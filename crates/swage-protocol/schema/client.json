@@ -1803,6 +1803,16 @@
         "status": {
           "description": "`polling` where messages are being read from the service, `degraded`\nwhere they cannot be, and otherwise `active` once the integration has\ncarried a message and `idle` before.",
           "type": "string"
+        },
+        "uncertain_replies": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UncertainReplies"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -9425,6 +9435,11 @@
         "cause": {
           "type": "string"
         },
+        "key_failure": {
+          "default": false,
+          "description": "True only when the key was unavailable or the provider refused it.",
+          "type": "boolean"
+        },
         "model": {
           "type": "string"
         },
@@ -9433,6 +9448,11 @@
             "string",
             "null"
           ]
+        },
+        "stopped_by_plugin": {
+          "default": false,
+          "description": "A plugin stopped the request or its reply.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -18215,6 +18235,29 @@
         "id",
         "slot",
         "filler"
+      ],
+      "type": "object"
+    },
+    "UncertainReplies": {
+      "description": "Chat replies that went out without confirmation, with the latest\ndestination so the operator can check there before sending again.",
+      "properties": {
+        "conversation": {
+          "type": "string"
+        },
+        "count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "latest_at": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "count",
+        "latest_at",
+        "conversation"
       ],
       "type": "object"
     },

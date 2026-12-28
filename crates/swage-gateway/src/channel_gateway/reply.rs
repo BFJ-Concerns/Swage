@@ -113,7 +113,10 @@ async fn cut_short(state: &AppState, turn: &Turn) -> &'static str {
     let account = match state.storage.list_messages_by_thread(turn.thread_id).await {
         Ok(messages) => messages
             .iter()
-            .filter(|message| message.turn_id == Some(turn.id))
+            .filter(|message| {
+                message.turn_id == Some(turn.id)
+                    && message.origin == swage_storage::MessageOrigin::Platform
+            })
             .find_map(|message| CutShort::from_account(&message.content)),
         Err(error) => {
             tracing::warn!(turn_id = %turn.id, %error, "could not read why a reply was cut short");
@@ -133,10 +136,15 @@ fn failure(turn: &Turn) -> String {
     let Some(recorded) = turn.failure_message.as_deref() else {
         return UNEXPLAINED.into();
     };
-    if turn.provider_failure.is_some() {
-        return "Swage could not use the key it has for the model.".into();
+    if let Some(failure) = &turn.provider_failure {
+        if failure.key_failure {
+            return "Swage could not use the key it has for the model.".into();
+        }
+        if failure.stopped_by_plugin {
+            return "A plugin in Swage stopped the model call. The conversation in Swage says more.".into();
+        }
     }
-    if crate::turn::is_provider_failure(recorded) {
+    if turn.provider_failure.is_some() || crate::turn::is_provider_failure(recorded) {
         return "The model could not be reached, or gave no usable answer. The conversation in Swage says more.".into();
     }
     if let Some(reason) = crate::turn::inbound_refusal_reason(recorded) {
@@ -157,4 +165,60 @@ fn shortened(reason: &str) -> String {
         Some((end, _)) => format!("{}…", reason[..end].trim_end()),
         None => reason.to_owned(),
     }
+}
+
+/// Keep the notice on the thread the reply came from, even if the person
+/// has since opened a different one. Never include a webhook URL here.
+pub(super) async fn announce_uncertain(
+    state: &AppState,
+    session_id: uuid::Uuid,
+    turn_id: uuid::Uuid,
+    target: &super::DeliveryTarget,
+    failure: &super::DeliveryFailure,
+) -> Result<(), swage_core::GatewayError> {
+    let Some(turn) = state.storage.get_turn(turn_id).await? else {
+        return Ok(());
+    };
+    let destination = match target {
+        super::DeliveryTarget::Channel {
+            integration: super::ExternalChannelIntegration::Telegram,
+            conversation,
+            ..
+        } => format!("Telegram chat {conversation}"),
+        super::DeliveryTarget::Webhook { .. } => "the web address".into(),
+        _ => "the destination".into(),
+    };
+    let content = match failure.confirmed_parts {
+        0 => format!(
+            "The reply to {destination} may have arrived. Swage received no confirmation, so sending it again could leave two copies."
+        ),
+        count => {
+            let received = if count == 1 {
+                "the first part".to_owned()
+            } else {
+                format!("the first {count} parts")
+            };
+            let next = if failure.unanswered {
+                "The next part may also have arrived."
+            } else {
+                "The next part was not delivered."
+            };
+            format!(
+                "{destination} received {received} of the reply. {next} Check the chat before sending it again."
+            )
+        }
+    };
+    crate::service::append_platform_message(
+        state,
+        crate::service::PlatformMessage {
+            session_id,
+            thread_id: turn.thread_id,
+            turn_id: Some(turn_id),
+            agent_id: turn.agent_id,
+            origin: swage_storage::MessageOrigin::Platform,
+            content,
+        },
+    )
+    .await?;
+    Ok(())
 }

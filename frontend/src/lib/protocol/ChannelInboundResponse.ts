@@ -2,7 +2,19 @@
 import type { DeliveryTarget } from "./DeliveryTarget";
 import type { QueuedMessageView } from "./QueuedMessageView";
 
-export type ChannelInboundResponse = { queued?: QueuedMessageView | null, session_id: string, delivered_to: Array<DeliveryTarget>,
+export type ChannelInboundResponse = { queued?: QueuedMessageView | null, session_id: string,
+/**
+ * Successful routes, including development channels that take no messages.
+ */
+delivered_to: Array<DeliveryTarget>,
+/**
+ * These destinations may already have the reply. Check before resending.
+ */
+uncertain_to?: Array<DeliveryTarget>,
+/**
+ * Definite failures alongside a confirmed or unconfirmed delivery.
+ */
+failed_to?: Array<DeliveryTarget>,
 /**
  * What was sent: the agent's answer, or word that none came and why.
  * Empty where nothing was sent yet, as for a queued message.

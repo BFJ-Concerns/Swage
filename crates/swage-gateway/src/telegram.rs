@@ -260,13 +260,14 @@ impl TelegramClient {
     }
 
     fn build(base_url: &str, timeout: Duration, token: TokenSource) -> Result<Self, GatewayError> {
-        let http =
-            swage_provider::http::build_client_for(base_url, |builder| builder.timeout(timeout))
-                .map_err(|reason| {
-                    GatewayError::ValidationError(format!(
-                        "failed to build telegram HTTP client: {reason}"
-                    ))
-                })?;
+        let http = swage_provider::http::build_client_for(base_url, |builder| {
+            builder
+                .timeout(timeout)
+                .redirect(crate::channel_gateway::delivery_redirects())
+        })
+        .map_err(|reason| {
+            GatewayError::ValidationError(format!("failed to build telegram HTTP client: {reason}"))
+        })?;
         Ok(Self {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -338,6 +339,7 @@ impl TelegramClient {
             return Err(TelegramError {
                 words: "This Telegram chat belongs to another bot.".into(),
                 unanswered: false,
+                confirmed_parts: 0,
             });
         }
         self.send(&token, chat_id, content).await
@@ -349,13 +351,26 @@ impl TelegramClient {
         chat_id: &str,
         content: &str,
     ) -> Result<(), TelegramError> {
-        for chunk in split_telegram_message(content) {
-            self.token.check(token).await?;
+        for (confirmed_parts, chunk) in split_telegram_message(content).into_iter().enumerate() {
             let request = SendMessageRequest {
                 chat_id,
                 text: chunk,
             };
-            self.answered(token, "sendMessage", Some(&request)).await?;
+            let sent = async {
+                self.token.check(token).await?;
+                self.answered(token, "sendMessage", Some(&request)).await
+            }
+            .await;
+            if let Err(mut error) = sent {
+                error.confirmed_parts = confirmed_parts;
+                if confirmed_parts > 0 {
+                    error.words = format!(
+                        "Telegram confirmed the reply up to part {confirmed_parts}. {}",
+                        error.words
+                    );
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -453,10 +468,16 @@ impl TelegramClient {
         }
         // An error of the request's own names its address, which holds the
         // token.
-        let response =
-            call.send()
-                .await
-                .map_err(|error| match ConnectFailure::beneath(&error) {
+        let response = crate::channel_gateway::delivery_response(call)
+            .await
+            .map_err(|error| {
+                let crate::channel_gateway::DeliveryRequestError::Request(error) = error else {
+                    return TelegramError {
+                        unanswered: true,
+                        ..self.failed(format_args!("redirected {method} but gave no confirmation"))
+                    };
+                };
+                match ConnectFailure::beneath(&error) {
                     Some(why) => self.failed(format_args!("could not be reached: {why}")),
                     None => TelegramError {
                         unanswered: true,
@@ -465,7 +486,8 @@ impl TelegramClient {
                             error.without_url()
                         ))
                     },
-                })?;
+                }
+            })?;
         let status = response.status();
         if status.is_success() || matches!(status.as_u16(), 401 | 404) {
             self.token.note_answer(token, status.is_success()).await;
@@ -497,8 +519,7 @@ impl TelegramClient {
             429 if method == "sendMessage" => Err(self.failed(format_args!(
                 "refused the message because the bot has sent too much for now (HTTP {status})"
             ))),
-            // Something between here and Telegram stopped waiting for it.
-            504 => Err(TelegramError {
+            _ if crate::channel_gateway::missing_upstream_answer(status) => Err(TelegramError {
                 unanswered: true,
                 ..self.failed(format_args!("gave no answer to {method} (HTTP {status})"))
             }),
@@ -514,6 +535,7 @@ impl TelegramClient {
         TelegramError {
             words: format!("Telegram at {at} {what}"),
             unanswered: false,
+            confirmed_parts: 0,
         }
     }
 
@@ -541,6 +563,8 @@ pub struct TelegramError {
     /// Whether Telegram may have done it all the same: the request went out
     /// and nothing said what became of it.
     pub(crate) unanswered: bool,
+    /// Successful sendMessage calls before the one that failed.
+    pub(crate) confirmed_parts: usize,
 }
 
 /// A poll that gave no messages.
@@ -555,6 +579,7 @@ impl From<GatewayError> for TelegramError {
         Self {
             words: error.to_string(),
             unanswered: false,
+            confirmed_parts: 0,
         }
     }
 }
@@ -1176,6 +1201,7 @@ mod tests {
         fail_send: Arc<AtomicBool>,
         /// A token Telegram answers 401 to.
         refused: Arc<Mutex<Option<String>>>,
+        lose_answer: Arc<AtomicBool>,
     }
 
     impl MockTelegramState {
@@ -1288,6 +1314,9 @@ mod tests {
             }
             state.sent.lock().unwrap().push(body);
             state.sent_changed.notify_one();
+            if state.lose_answer.load(Ordering::SeqCst) {
+                return StatusCode::GATEWAY_TIMEOUT.into_response();
+            }
             Json(json!({
                 "ok": true,
                 "result": { "message_id": 1 }
@@ -1834,6 +1863,76 @@ mod tests {
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].status, "sent");
         assert_eq!(deliveries[0].content, "telegram reply");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_telegram_took_without_confirming_is_uncertain() {
+        let (base_url, telegram) = start_mock_telegram().await;
+        let client = connect_mock_client(base_url).await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = test_state(
+            storage.clone(),
+            MockProvider::new(vec![MockProvider::text_round("telegram reply")]),
+            client.clone(),
+        );
+        Box::pin(link_chat(&state, &client, &telegram, 1, 777)).await;
+        let mut events = state.broadcast.subscribe();
+        telegram.lose_answer.store(true, Ordering::SeqCst);
+        telegram.push_update(2, 777, "hello");
+        Box::pin(poll_once(&state, &client)).await.unwrap();
+        telegram.wait_for_reply("777", "telegram reply").await;
+        let deliveries = wait_for_delivery(&storage).await;
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].status, "uncertain");
+        let session_id = deliveries[0].session_id.unwrap();
+        let log = crate::channel_gateway::read_delivery_log(
+            &state,
+            swage_protocol::channel::DeliveryLogQuery { session_id },
+        )
+        .await;
+        assert_eq!(log.deliveries[0].status, "uncertain");
+        let channels = crate::channel_gateway::list_channel_statuses(&state)
+            .await
+            .unwrap();
+        let channel = channels
+            .channels
+            .iter()
+            .find(|c| c.integration == "telegram")
+            .unwrap();
+        assert_eq!(channel.delivery_count, 0);
+        assert_eq!(channel.last_delivery_at, None);
+        let uncertain = channel.uncertain_replies.as_ref().unwrap();
+        assert_eq!(uncertain.count, 1);
+        assert_eq!(uncertain.conversation, "777");
+        assert_eq!(uncertain.latest_at, deliveries[0].delivered_at);
+        let notice = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let crate::websocket::ServerEvent::MessageAppended {
+                    session_id: id,
+                    message,
+                } = events.recv().await.unwrap()
+                    && id == session_id
+                    && message.content.contains("may have arrived")
+                {
+                    break message;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(notice.turn_id, deliveries[0].turn_id);
+        assert_eq!(notice.origin, swage_storage::MessageOrigin::Platform);
+        assert!(notice.content.contains("777"));
+        let messages = state
+            .storage
+            .list_messages_by_thread(notice.thread_id)
+            .await
+            .unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.id == notice.id && m.content == notice.content)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2431,6 +2530,7 @@ mod tests {
         .expect("the client settles");
         let status = crate::channel_gateway::list_channel_statuses(state)
             .await
+            .unwrap()
             .channels
             .into_iter()
             .find(|channel| channel.integration == "telegram")

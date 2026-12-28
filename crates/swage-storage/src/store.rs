@@ -419,6 +419,15 @@ pub trait ChannelLinkStore: Send + Sync {
 /// Explain what remains unsent, or return None if everything arrived.
 pub type DeliveryProblem = fn(&[ScheduleDelivery]) -> Option<String>;
 
+/// One integration's deliveries with the same outcome, without their contents.
+pub struct ChannelDeliverySummary {
+    pub integration: String,
+    pub status: String,
+    pub count: usize,
+    pub latest: chrono::DateTime<chrono::Utc>,
+    pub conversation: String,
+}
+
 #[async_trait]
 pub trait DeliveryStore: Send + Sync {
     async fn create_delivery_record(
@@ -451,6 +460,8 @@ pub trait DeliveryStore: Send + Sync {
         delivery: &ScheduleDelivery,
         problem: Option<DeliveryProblem>,
     ) -> Result<(), StorageError>;
+    async fn channel_delivery_summaries(&self)
+    -> Result<Vec<ChannelDeliverySummary>, StorageError>;
     async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError>;
     async fn list_delivery_records_by_session(
         &self,
@@ -3371,6 +3382,11 @@ mod tests {
             _: &ScheduleDelivery,
             _: Option<crate::store::DeliveryProblem>,
         ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn channel_delivery_summaries(
+            &self,
+        ) -> Result<Vec<crate::store::ChannelDeliverySummary>, StorageError> {
             unimplemented!()
         }
         async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError> {

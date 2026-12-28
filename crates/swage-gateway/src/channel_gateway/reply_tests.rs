@@ -198,7 +198,7 @@ async fn a_queued_message_whose_turn_fails_is_told_that_no_answer_came() {
         chat.received(),
         [
             "The first answer",
-            "No answer came to your message. Something went wrong while the agent was working. \
+            "No answer came to your message. The model could not be reached, or gave no usable answer. \
              The conversation in Swage says more."
         ]
     );
@@ -358,8 +358,10 @@ async fn each_ending_is_told_in_words_for_the_person() {
         ),
         (
             TurnState::Failed,
-            Some("config error: a plugin hook vetoed the inbound message: no phone numbers"),
-            "It was not let through: no phone numbers",
+            Some(
+                "config error: a plugin hook vetoed the inbound message: hooks.message_inbound.filter: Privacy: no phone numbers",
+            ),
+            "It was not let through: Privacy: no phone numbers",
         ),
         (
             TurnState::Failed,
@@ -407,6 +409,87 @@ async fn each_ending_is_told_in_words_for_the_person() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_chat_only_hears_about_a_key_for_a_key_problem() {
+    use swage_core::ProviderError;
+    let mut wrong = Vec::new();
+    for (chunk, key) in [
+        (
+            StreamChunk::ProviderFailure(ProviderError::Auth {
+                provider: "local".into(),
+                model: None,
+            }),
+            true,
+        ),
+        (
+            StreamChunk::ProviderFailure(ProviderError::KeyUnavailable {
+                message: "private detail".into(),
+            }),
+            true,
+        ),
+        (
+            StreamChunk::ProviderFailure(ProviderError::AfterRedirect("private detail".into())),
+            false,
+        ),
+        (
+            StreamChunk::ProviderFailure(ProviderError::NotConnected(
+                "No sign-in connected".into(),
+            )),
+            false,
+        ),
+    ] {
+        let chat = Chat::open().await;
+        let state = gateway(vec![vec![chunk.clone()]]);
+        send(&state, &chat, "hello").await.unwrap();
+        let received = chat.received();
+        assert_eq!(received.len(), 1);
+        if received[0].contains("key") != key {
+            wrong.push((chunk, received[0].clone()));
+        }
+        assert!(!received[0].contains("private detail"));
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_hears_that_a_plugin_stopped_the_call_and_the_conversation_keeps_why() {
+    for sent in [false, true] {
+        for chunk in [
+            StreamChunk::ProviderCallStopped {
+                message: "private detail".into(),
+                sent,
+            },
+            StreamChunk::ProviderFailure(swage_core::ProviderError::CallStopped {
+                provider: "local".into(),
+                reason: "private detail".into(),
+                sent,
+            }),
+        ] {
+            let chat = Chat::open().await;
+            let state = gateway(vec![vec![chunk]]);
+            let session = send(&state, &chat, "hello").await.unwrap().session_id;
+            assert_eq!(
+                chat.received(),
+                [
+                    "No answer came to your message. A plugin in Swage stopped the model call. \
+                 The conversation in Swage says more."
+                ]
+            );
+            let thread = resolve_thread_for_session(state.storage.as_ref(), session, None)
+                .await
+                .unwrap();
+            let turns = state.storage.list_turns_by_thread(thread.id).await.unwrap();
+            assert!(
+                turns[0]
+                    .failure_message
+                    .as_deref()
+                    .unwrap()
+                    .contains("private detail")
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_answer_cut_short_is_sent_with_why() {
     let chat = Chat::open().await;
     let state = gateway(vec![vec![
@@ -418,7 +501,9 @@ async fn an_answer_cut_short_is_sent_with_why() {
         },
     ]]);
 
-    let answered = send(&state, &chat, "Question").await.unwrap();
+    let answered = send(&state, &chat, "The reply stopped early: (content_filter)")
+        .await
+        .unwrap();
 
     assert!(answered.answered);
     assert_eq!(

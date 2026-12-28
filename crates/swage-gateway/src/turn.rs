@@ -45,6 +45,7 @@ use crate::heap_future;
 use crate::record_durability;
 use crate::skill::SkillManager;
 use crate::tool_executor::{GatewayExecutionStrategy, SandboxedExecutor};
+use swage_provider::live_work::LiveWork;
 
 use crate::{state::AppState, turn_queue::TurnEventReader, websocket::ServerEvent};
 
@@ -245,33 +246,39 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let turn_end_held = input.held_turn_end.is_some();
     let mut turn_end_hooks = TurnEnd::Unresolved(None);
     let mut admission = None;
-    let result = Box::pin(coordinate_turn(
-        state,
-        session_id,
-        target_thread_id,
-        input,
-        reader,
-        output_schema_override,
-        max_output_retries_override,
-        effort_override,
-        authority,
-        &mut held,
-        drained,
-        attendance,
-        composition,
-        agent_call_scope,
-        compaction_focus,
-        requested_model,
-        admitted_workflow_model,
-        workflow_observer,
-        workflow_run_id,
-        reuse_persisted_input,
-        &mut prepared_turn_id,
-        &mut unrecorded_input,
-        &mut turn_end_hooks,
-        &mut admission,
-    ))
-    .await;
+    let work = LiveWork::current().unwrap_or_default();
+    if let Some(held) = &input.held_turn_end {
+        held.held().work = work.clone();
+    }
+    let result = work
+        .clone()
+        .within(Box::pin(coordinate_turn(
+            state,
+            session_id,
+            target_thread_id,
+            input,
+            reader,
+            output_schema_override,
+            max_output_retries_override,
+            effort_override,
+            authority,
+            &mut held,
+            drained,
+            attendance,
+            composition,
+            agent_call_scope,
+            compaction_focus,
+            requested_model,
+            admitted_workflow_model,
+            workflow_observer,
+            workflow_run_id,
+            reuse_persisted_input,
+            &mut prepared_turn_id,
+            &mut unrecorded_input,
+            &mut turn_end_hooks,
+            &mut admission,
+        )))
+        .await;
     let stopped_by = admission.take().and_then(|work| work.stopped_by());
     if let Some(turn_id) = prepared_turn_id {
         if let Err(error) = &result {
@@ -306,6 +313,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let end = prepared_turn_id
         .filter(|_| !turn_end_held && !matches!(result, Err(GatewayError::TurnInProgress { .. })))
         .map(|turn_id| EarlyTurnEnd {
+            work,
             turn_id,
             hooks: turn_end_hooks,
             workflow_run_id,
@@ -344,6 +352,7 @@ pub(crate) struct HeldTurnEnd(Arc<std::sync::Mutex<HeldEnding>>);
 
 #[derive(Default)]
 struct HeldEnding {
+    work: LiveWork,
     hooks: Option<PendingHooks>,
     /// Keeps the turn's cost open for what the pass does around the turn.
     costs: Option<TurnCosts>,
@@ -363,6 +372,7 @@ impl HeldTurnEnd {
         let costs = TurnCosts::watch(state, turn_id);
         crate::completion_record::turn_cost::expect_more_after_reply(turn_id);
         Self(Arc::new(std::sync::Mutex::new(HeldEnding {
+            work: LiveWork::current().unwrap_or_default(),
             hooks: None,
             costs: Some(costs),
         })))
@@ -392,27 +402,31 @@ impl HeldTurnEnd {
         model_from: ModelFrom,
     ) {
         let HeldEnding {
+            work,
             hooks: kept,
             costs: _costs,
         } = std::mem::take(&mut *self.held());
-        match kept {
-            Some(hooks) => {
-                if let Some(final_state) = recorded_ending(state, turn_id).await {
-                    observe_turn_end(&hooks.slots, session_id, turn_id, final_state).await;
+        work.within(async {
+            match kept {
+                Some(hooks) => {
+                    if let Some(final_state) = recorded_ending(state, turn_id).await {
+                        observe_turn_end(&hooks.slots, session_id, turn_id, final_state).await;
+                    }
+                }
+                None => {
+                    resolve_and_tell_turn_end(
+                        state,
+                        session_id,
+                        turn_id,
+                        Some(graph),
+                        None,
+                        model_from,
+                    )
+                    .await;
                 }
             }
-            None => {
-                resolve_and_tell_turn_end(
-                    state,
-                    session_id,
-                    turn_id,
-                    Some(graph),
-                    None,
-                    model_from,
-                )
-                .await;
-            }
-        }
+        })
+        .await;
     }
 }
 
@@ -444,6 +458,7 @@ enum TurnEnd {
 
 /// The hooks a turn that returned before its runtime finished still owes.
 struct EarlyTurnEnd {
+    work: LiveWork,
     turn_id: Uuid,
     hooks: TurnEnd,
     workflow_run_id: Option<Uuid>,
@@ -451,21 +466,27 @@ struct EarlyTurnEnd {
 
 impl EarlyTurnEnd {
     async fn tell(self, state: &AppState, session_id: Uuid, recorded: Option<TurnState>) {
-        match self.hooks {
-            TurnEnd::Pending(hooks) => {
-                let final_state = match recorded {
-                    Some(ending) => Some(ending),
-                    None => recorded_ending(state, self.turn_id).await,
-                };
-                if let Some(final_state) = final_state {
-                    observe_turn_end(&hooks.slots, session_id, self.turn_id, final_state).await;
+        self.work
+            .within(async {
+                match self.hooks {
+                    TurnEnd::Pending(hooks) => {
+                        let final_state = match recorded {
+                            Some(ending) => Some(ending),
+                            None => recorded_ending(state, self.turn_id).await,
+                        };
+                        if let Some(final_state) = final_state {
+                            observe_turn_end(&hooks.slots, session_id, self.turn_id, final_state)
+                                .await;
+                        }
+                    }
+                    TurnEnd::Unresolved(_costs) => {
+                        tell_turn_end(state, session_id, self.turn_id, None, self.workflow_run_id)
+                            .await;
+                    }
+                    TurnEnd::Told => {}
                 }
-            }
-            TurnEnd::Unresolved(_costs) => {
-                tell_turn_end(state, session_id, self.turn_id, None, self.workflow_run_id).await;
-            }
-            TurnEnd::Told => {}
-        }
+            })
+            .await;
     }
 }
 
@@ -2286,10 +2307,7 @@ async fn coordinate_turn(
         &config,
     )?;
     let model_name = config.default_model_id().to_string();
-    let failure_wording = projection::TurnFailureWording::new(
-        &model_name,
-        crate::startup::selected_provider_route(&config).as_deref(),
-    );
+    let failure_wording = projection::TurnFailureWording::for_config(&config);
     let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
         state,
         &active_graph,

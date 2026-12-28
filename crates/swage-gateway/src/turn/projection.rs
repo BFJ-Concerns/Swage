@@ -20,6 +20,7 @@ use super::{
 use crate::lifecycle::ActivityTracker;
 use swage_config::PricingConfig;
 use swage_protocol::client::context::AssemblyReport;
+use swage_protocol::client::conversation::ProviderFailure;
 
 /// What the coordinator resolved before the agent started, borrowed by the
 /// loop for the turn's life.
@@ -59,37 +60,71 @@ pub(crate) fn is_provider_failure(failure: &str) -> bool {
 pub(crate) struct TurnFailureWording {
     /// The model serving the turn, named in a provider failure.
     model_name: String,
-    /// The configured provider and endpoint serving the turn, named in a
-    /// provider failure.
-    provider_route: Option<String>,
+    provider_id: Option<String>,
+    /// The turn's own endpoints, including any scoped overrides.
+    addresses: std::collections::HashMap<String, String>,
 }
 
 impl TurnFailureWording {
-    pub(crate) fn new(model_name: &str, provider_route: Option<&str>) -> Self {
+    pub(crate) fn new(model_name: &str, provider_id: Option<&str>) -> Self {
         Self {
             model_name: model_name.to_owned(),
-            provider_route: provider_route.map(str::to_owned),
+            provider_id: provider_id.map(str::to_owned),
+            addresses: Default::default(),
         }
     }
 
-    /// A runtime's error: a provider failure names the model and the route
-    /// it went by.
-    pub(super) fn error(&self, message: String, provider_failure: bool) -> String {
-        let model_name = &self.model_name;
-        if !provider_failure || model_name.is_empty() {
+    pub(super) fn for_config(config: &swage_config::ResolvedConfig) -> Self {
+        let mut wording = Self::new(config.default_model_id(), None);
+        for (id, provider) in &config.providers.entries {
+            if !provider.protocol.runs_installed_program() {
+                let address = provider.request_base_url();
+                wording.addresses.insert(
+                    id.clone(),
+                    swage_provider::call_wrapper::mask_address_credentials(address, address),
+                );
+            }
+        }
+        wording.provider_id = config
+            .models
+            .default_model()
+            .map(|model| &model.provider_id)
+            .filter(|id| wording.addresses.contains_key(*id))
+            .cloned();
+        wording
+    }
+
+    fn describe(&self, model: &str, provider_id: Option<&str>, cause: &str) -> String {
+        let route = match provider_id {
+            Some(id) => match self.addresses.get(id) {
+                Some(address) => format!("provider '{id}' at {address}: "),
+                None => format!("provider '{id}': "),
+            },
+            None => String::new(),
+        };
+        format!("{PROVIDER_FAILURE_OPENING}{model}: {route}{cause}")
+    }
+
+    pub(super) fn provider_error(&self, failure: &ProviderFailure) -> String {
+        self.describe(
+            &failure.model,
+            failure.provider_id.as_deref(),
+            &failure.cause,
+        )
+    }
+
+    fn error(&self, message: String, provider_failure: bool) -> String {
+        if !provider_failure || self.model_name.is_empty() {
             return message;
         }
-        match &self.provider_route {
-            Some(route) => format!("{PROVIDER_FAILURE_OPENING}{model_name}: {route}: {message}"),
-            None => format!("{PROVIDER_FAILURE_OPENING}{model_name}: {message}"),
-        }
+        self.describe(&self.model_name, self.provider_id.as_deref(), &message)
     }
 }
 
 impl swage_agent::FailureExplanation for TurnFailureWording {
     fn explain(&self, failure: &AgentEvent) -> Option<String> {
         match failure {
-            AgentEvent::ProviderFailure(failure) => Some(self.error(failure.cause.clone(), true)),
+            AgentEvent::ProviderFailure(failure) => Some(self.provider_error(failure)),
             AgentEvent::Error {
                 message,
                 provider_failure,
@@ -527,7 +562,7 @@ pub(super) async fn project_agent_events<T>(
                 .await;
                 let message =
                     swage_agent::failure_explanation::describe_schema_failure(attempts, &errors);
-                if confirm_runtime_failure(state, session_id, turn_id, &message).await {
+                if confirm_runtime_failure(state, session_id, turn_id, &message, None).await {
                     let _ = ws_tx.send(ServerEvent::OutputSchemaFailed {
                         failure_message: message,
                         turn_id,
@@ -671,10 +706,16 @@ pub(super) async fn project_agent_events<T>(
                     AgentEvent::Error {
                         message,
                         provider_failure,
-                    } => (message, provider_failure, None),
-                    AgentEvent::ProviderFailure(failure) => {
-                        (failure.cause.clone(), true, Some(failure))
-                    }
+                    } => (
+                        failure_wording.error(message, provider_failure),
+                        provider_failure,
+                        None,
+                    ),
+                    AgentEvent::ProviderFailure(failure) => (
+                        failure_wording.provider_error(&failure),
+                        true,
+                        Some(failure),
+                    ),
                     _ => unreachable!(),
                 };
                 flush_pending_snapshot(
@@ -685,7 +726,6 @@ pub(super) async fn project_agent_events<T>(
                     &mut record_integrity_lost,
                 )
                 .await;
-                let message = failure_wording.error(message, provider_failure);
                 if provider_failure && let Some(observer) = workflow_observer {
                     observer
                         .lock()
@@ -697,6 +737,7 @@ pub(super) async fn project_agent_events<T>(
                     session_id,
                     turn_id.unwrap_or(prepared_turn_id),
                     &message,
+                    notice.clone(),
                 )
                 .await
                 {
@@ -795,6 +836,7 @@ async fn confirm_runtime_failure(
     session_id: Uuid,
     turn_id: Uuid,
     message: &str,
+    failure: Option<ProviderFailure>,
 ) -> bool {
     use swage_storage::TurnState;
     if let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
@@ -805,7 +847,7 @@ async fn confirm_runtime_failure(
             TurnState::Failed | TurnState::Refused | TurnState::Interrupted
         );
     }
-    match super::turn_release::record_failed_state(state, session_id, turn_id, message).await {
+    match super::turn_release::record_failure(state, session_id, turn_id, message, failure).await {
         Ok(TurnState::Failed | TurnState::Refused | TurnState::Interrupted) => true,
         Ok(_) => false,
         Err(error) => {

@@ -113,7 +113,12 @@ pub enum ProviderError {
 
     /// The endpoint rejected the request as unauthorised.
     #[error("provider {provider} refused the key it was sent, or wants one and was sent none")]
-    Auth { provider: String },
+    Auth {
+        provider: String,
+        /// The model on the refused request, when the call reported one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
 
     /// No connection to the provider could be made, so nothing was sent
     /// (transient). The text says which way it failed.
@@ -923,6 +928,7 @@ mod tests {
     #[test]
     fn provider_auth_is_permanent() {
         let err = ProviderError::Auth {
+            model: None,
             provider: "openai".to_string(),
         };
         assert!(!err.is_retriable());
@@ -1331,6 +1337,7 @@ mod tests {
     #[test]
     fn swage_error_delegates_retriable_for_permanent_provider() {
         let err: SwageError = ProviderError::Auth {
+            model: None,
             provider: "openai".to_string(),
         }
         .into();
@@ -1471,6 +1478,7 @@ mod tests {
     fn gateway_error_from_provider() {
         // GatewayError::from(ProviderError) must work via #[from].
         let provider_err = ProviderError::Auth {
+            model: None,
             provider: "bad key".to_string(),
         };
         let gateway_err = GatewayError::from(provider_err);

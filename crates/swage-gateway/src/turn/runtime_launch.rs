@@ -416,6 +416,7 @@ pub(super) async fn launch_turn_runtime(
         turn_id: prepared_turn_id,
         topic_id: Some(topic_id),
     };
+    let work = swage_provider::live_work::LiveWork::current().unwrap_or_default();
     let handle = if let Some((provider_id, provider, program)) = installed_program(config) {
         // A program sends its own requests to its model, so no model call of
         // the turn will be recorded: the record says the turn ran in one.
@@ -449,14 +450,14 @@ pub(super) async fn launch_turn_runtime(
             failure_wording: failure_wording.clone(),
         };
         let program_state = state.clone();
-        tokio::spawn(async move {
+        tokio::spawn(work.within(async move {
             let _admission = admission;
             Box::pin(crate::installed_program::run_turn(
                 program_state,
                 program_turn,
             ))
             .await
-        })
+        }))
     } else {
         let turn_request = TurnRequest {
             execution,
@@ -469,10 +470,10 @@ pub(super) async fn launch_turn_runtime(
             cancellation_token: cancel_token,
             provider_withdrawal: Some(provider_withdrawal),
         };
-        tokio::spawn(async move {
+        tokio::spawn(work.within(async move {
             let _admission = admission;
             agent.process_turn_streaming(turn_request, event_tx).await
-        })
+        }))
     };
     Ok(handle)
 }

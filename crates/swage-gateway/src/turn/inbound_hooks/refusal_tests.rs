@@ -112,6 +112,47 @@ pub(super) async fn state_with_inbound_plugin(
     (state, storage, session)
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_hears_the_plugins_reason_alone() {
+    use crate::channel_gateway::{DevDmInboundRequest, handle_dev_dm_inbound};
+
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, _) = state_with_refusing_plugin(root.path()).await;
+    let reply = handle_dev_dm_inbound(
+        &state,
+        DevDmInboundRequest {
+            account: "account".into(),
+            user_id: "person".into(),
+            text: "refused".into(),
+            routing: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(&*storage, reply.session_id, None)
+            .await
+            .unwrap();
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert!(
+        turns[0]
+            .failure_message
+            .as_deref()
+            .unwrap()
+            .contains("message_inbound: not this one")
+    );
+    assert!(
+        reply.response.ends_with("not this one"),
+        "{}",
+        reply.response
+    );
+    assert!(
+        !reply.response.contains("message_inbound"),
+        "{}",
+        reply.response
+    );
+}
+
 /// A message a plugin refuses is never recorded, so the conversation keeps
 /// an account of the refusal in its place, carrying the turn's failure and
 /// why — what a reload shows is what the open view was told.

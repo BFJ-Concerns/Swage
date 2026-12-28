@@ -1928,6 +1928,15 @@ pub struct Agent {
 // Message processing — the core execution loop
 // ---------------------------------------------------------------------------
 
+/// An adapter can replace the opening snapshot with the request it actually
+/// sent. A model named later in the response need not be the requested one.
+fn requested_model(request: &serde_json::Value) -> Option<&str> {
+    request["body"]["model"]
+        .as_str()
+        .or_else(|| request["model_id"].as_str())
+        .filter(|model| !model.is_empty())
+}
+
 /// The record a Stop leaves of `attempt`: a settlement the provider already
 /// queued where one waits, otherwise ended now — as not sent where the
 /// adapter said its request was held (`departure`, or a
@@ -2792,6 +2801,35 @@ impl Agent {
         // The attempt settles before the error arrives. Keep the route it
         // actually used, which can differ from the first one requested.
         let mut serving_route = None;
+        let failed_request = |route: Option<(Option<String>, String)>,
+                              failure: &AgentError,
+                              cause: &str,
+                              stopped_by_plugin: bool| {
+            let (provider_id, model) = route.unwrap_or_else(|| {
+                (
+                    None,
+                    request
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| self.provider.model_id().to_owned()),
+                )
+            });
+            let provider_id =
+                provider_id.or_else(|| self.provider.configured_provider_id().map(str::to_owned));
+            // A key refusal may have stopped this call locally. In that
+            // case the refusal itself identifies the earlier request.
+            AgentEvent::ProviderFailure(
+                failure
+                    .key_failure(&model, provider_id.as_deref())
+                    .unwrap_or_else(|| swage_protocol::client::conversation::ProviderFailure {
+                        key_failure: false,
+                        stopped_by_plugin,
+                        cause: cause.to_owned(),
+                        provider_id,
+                        model,
+                    }),
+            )
+        };
         // Whether the open attempt's request has left, where its adapter
         // says: `Some(false)` from when it is ready until it leaves.
         let mut attempt_departure: Option<swage_core::RequestDeparture> = None;
@@ -2971,9 +3009,12 @@ impl Agent {
                         }
                         Some(StreamChunk::ProviderAttempt(mut record)) => {
                             record.round = round;
+                            let model = record.request.as_ref()
+                                .and_then(requested_model)
+                                .unwrap_or(&record.model_id);
+                            serving_route = Some((record.provider_id.clone(), model.to_owned()));
                             active_attempt = if record.ended_at_ms.is_none() {
                                 if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
-                                    serving_route = Some((record.provider_id.clone(), record.model_id.clone()));
                                     totals.begin_attempt();
                                     flush_reasoning(&mut pending_reasoning);
                                     record_witness(&mut latest_witness);
@@ -2989,6 +3030,11 @@ impl Agent {
                         // A retry layer folds this into its attempt; reached
                         // here, it belongs to the attempt still open.
                         Some(StreamChunk::ProviderRequestSent { request, .. }) => {
+                            if let Some(model) = requested_model(&request) {
+                                let provider = active_attempt.as_ref()
+                                    .and_then(|attempt| attempt.provider_id.clone());
+                                serving_route = Some((provider, model.to_owned()));
+                            }
                             if let Some(record) = active_attempt.as_mut() {
                                 record.request = Some(request);
                                 let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record: record.clone() });
@@ -3029,18 +3075,21 @@ impl Agent {
                             | StreamChunk::ProviderCallStopped { .. }
                         )) => {
                             use swage_core::ProviderError;
-                            let (error, message, show_cause) = match chunk {
+                            let stopped_by_plugin = matches!(
+                                &chunk,
+                                StreamChunk::ProviderCallStopped { .. }
+                                    | StreamChunk::ProviderFailure(ProviderError::CallStopped { .. })
+                            );
+                            let (error, message) = match chunk {
                                 StreamChunk::ProviderFailure(error) => {
-                                    let show = !matches!(error, ProviderError::HttpError { .. });
                                     let message = error.to_string();
-                                    (error, message, show)
+                                    (error, message)
                                 }
-                                StreamChunk::ProviderCallStopped { message, .. } =>
-                                    (ProviderError::StreamError(message.clone()), message, true),
-                                StreamChunk::Error { message }
+                                StreamChunk::ProviderCallStopped { message, .. }
+                                | StreamChunk::Error { message }
                                 | StreamChunk::ProviderClientUnavailable { message }
                                 | StreamChunk::ProviderRedirected { message } =>
-                                    (ProviderError::StreamError(message.clone()), message, false),
+                                    (ProviderError::StreamError(message.clone()), message),
                                 _ => unreachable!(),
                             };
                             flush_reasoning(&mut pending_reasoning);
@@ -3069,19 +3118,7 @@ impl Agent {
                                 &format!("{accumulated_prefix}{text}"),
                             ).await;
                             let failure = AgentError::ProviderFailed(error);
-                            let failed = if show_cause {
-                                let (provider_id, model) = serving_route.unwrap_or_else(|| (
-                                    self.provider.configured_provider_id().map(str::to_owned),
-                                    request.model.clone().unwrap_or_else(|| self.provider.model_id().to_owned()),
-                                ));
-                                AgentEvent::ProviderFailure(swage_protocol::client::conversation::ProviderFailure {
-                                    cause: message.clone(),
-                                    provider_id,
-                                    model,
-                                })
-                            } else {
-                                AgentEvent::Error { message: message.clone(), provider_failure: true }
-                            };
+                            let failed = failed_request(serving_route, &failure, &message, stopped_by_plugin);
                             self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
@@ -3129,10 +3166,7 @@ impl Agent {
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
                             );
-                            let failed = AgentEvent::Error {
-                                message: message.clone(),
-                                provider_failure: true,
-                            };
+                            let failed = failed_request(serving_route, &failure, &message, false);
                             self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
@@ -5413,35 +5447,17 @@ impl Agent {
         explanation: &str,
         failure: &AgentEvent,
     ) {
-        let ending = self.failed_ending(explanation, failure);
+        let ending = crate::failure_explanation::failed_ending(
+            self.failure_explanation.as_deref(),
+            explanation,
+            failure,
+        );
         if let Err(error) = self
             .storage
             .end_turn(thread_id, turn_id, None, Vec::new(), ending)
             .await
         {
             tracing::warn!(%turn_id, %error, "failed to mark the turn failed with its reason");
-        }
-    }
-
-    /// A failed ending, in the embedder's words for `failure` where it
-    /// words the failures it tells, or else as `explanation`.
-    fn failed_ending(
-        &self,
-        explanation: &str,
-        failure: &AgentEvent,
-    ) -> swage_storage::model::TurnEnding {
-        use swage_storage::model::TurnEnding;
-        let reason = self
-            .failure_explanation
-            .as_ref()
-            .and_then(|wording| wording.explain(failure))
-            .unwrap_or_else(|| explanation.to_owned());
-        match failure {
-            AgentEvent::ProviderFailure(failure) => TurnEnding::ProviderFailed {
-                reason,
-                failure: failure.clone(),
-            },
-            _ => TurnEnding::Failed(reason),
         }
     }
 
@@ -5538,7 +5554,11 @@ impl Agent {
         reply_events: &mut ReplyEvents<'_>,
     ) {
         let reply = self.terminal_reply(execution, text).await;
-        let ending = self.failed_ending(explanation, &failure);
+        let ending = crate::failure_explanation::failed_ending(
+            self.failure_explanation.as_deref(),
+            explanation,
+            &failure,
+        );
         self.end_turn_with_reply(
             execution.thread_id,
             execution.turn_id,

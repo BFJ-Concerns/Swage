@@ -59,8 +59,10 @@ pub async fn delivery_log(
 /// `GET /api/channels` — inspect channel routing and delivery health.
 pub async fn list_channel_statuses(
     State(state): State<AppState>,
-) -> Json<ChannelStatusListResponse> {
-    Json(crate::channel_gateway::list_channel_statuses(&state).await)
+) -> Result<Json<ChannelStatusListResponse>, ApiError> {
+    Ok(Json(
+        crate::channel_gateway::list_channel_statuses(&state).await?,
+    ))
 }
 
 /// `GET /api/onboarding/channels` — list durable external-channel links.

@@ -622,6 +622,7 @@ mod tests {
     fn permanent_error() -> ProviderError {
         // Auth is not retriable — must never trip the circuit.
         ProviderError::Auth {
+            model: None,
             provider: "test".into(),
         }
     }
@@ -1078,6 +1079,7 @@ mod tests {
     async fn streamed_permanent_rejections_do_not_open_the_circuit() {
         let rejection = || {
             vec![StreamChunk::ProviderFailure(ProviderError::Auth {
+                model: None,
                 provider: "office: backup".into(),
             })]
         };

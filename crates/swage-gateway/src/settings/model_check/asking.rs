@@ -1084,6 +1084,7 @@ mod tests {
         assert!(matches!(http(501), Miss::Broken(_)));
         assert!(matches!(
             Miss::of(ProviderError::Auth {
+                model: None,
                 provider: "p".to_owned()
             }),
             Miss::Key(ProviderError::Auth { .. })

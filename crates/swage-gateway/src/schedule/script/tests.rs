@@ -2154,7 +2154,7 @@ async fn each_retry_updates_the_history_and_the_next_brief_from_the_latest_attem
     let fixture = fixture(0, |_| {}).await;
     let state = &fixture.state;
     let (first, a, calls_a) = responding_webhook(vec![503, 200]).await;
-    let (second, b, calls_b) = responding_webhook(vec![502, 429, 200]).await;
+    let (second, b, calls_b) = responding_webhook(vec![403, 429, 200]).await;
     let mut routing = to_address(first.clone());
     routing
         .explicit_targets
@@ -2185,7 +2185,7 @@ async fn each_retry_updates_the_history_and_the_next_brief_from_the_latest_attem
     assert_eq!(partial.state, ScheduleRunState::Failed);
     assert!(error.contains(words), "{error}");
     assert!(
-        !words.contains(&first) && !words.contains("status 502"),
+        !words.contains(&first) && !words.contains("status 403"),
         "{words}"
     );
     assert!(

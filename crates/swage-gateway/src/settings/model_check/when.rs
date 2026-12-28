@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use swage_config::{
@@ -30,6 +30,7 @@ use swage_config::{
 use swage_core::ProviderError;
 use swage_protocol::client::settings::ModelCheckResponse;
 use swage_provider::attribution::{MadeFor, ModelCallPurpose, made_for};
+use swage_provider::live_work::{LiveWork, SharedCall};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
@@ -81,17 +82,40 @@ struct HeldModel {
     asking_api: Arc<tokio::sync::Mutex<()>>,
     /// Held while the model is checked.
     checking: Arc<tokio::sync::Mutex<()>>,
-    /// A check waiting for a quiet gateway. A failed key cancels it.
-    queued: Option<Queued>,
+    /// The task owns the check and its callers' work. The catalogue
+    /// can join or cancel it only while the task is alive.
+    queued: Weak<Queued>,
+    checks: Vec<Weak<CheckWork>>,
     api: Option<ApiAttempt>,
 }
 
-/// A check waiting for a quiet gateway, and the sessions whose work asks for
-/// it, which each asker adds to until it begins.
-#[derive(Clone, Default)]
+/// Each check can be stopped by a refusal elsewhere on the account.
+/// Only the check sees that refusal. The work of its callers remains
+/// independent unless their own shared request meets a refusal.
+struct CheckWork {
+    own: LiveWork,
+    shared: SharedCall,
+}
+
+impl HeldModel {
+    fn watch(&mut self, target: &Target, caller: &LiveWork) -> Arc<CheckWork> {
+        let own = LiveWork::default().for_account(target.connection.account.clone());
+        let shared = SharedCall::new(&own);
+        shared.include(caller);
+        let check = Arc::new(CheckWork { own, shared });
+        self.checks.retain(|entry| entry.strong_count() > 0);
+        self.checks.push(Arc::downgrade(&check));
+        check
+    }
+}
+
+/// A check waiting for a quiet gateway or already asking questions.
+/// The record names the sessions known when the check starts. The work
+/// a request serves can still grow while that request is being prepared.
 struct Queued {
     stop: CancellationToken,
-    sessions: Arc<Mutex<Vec<Uuid>>>,
+    work: Arc<CheckWork>,
+    sessions: Mutex<Vec<Uuid>>,
 }
 
 impl Queued {
@@ -147,6 +171,12 @@ impl PendingChecks {
         }
     }
 
+    pub(crate) fn work(&self) -> LiveWork {
+        LiveWork::current()
+            .unwrap_or_default()
+            .for_account(self.account.clone())
+    }
+
     pub(crate) fn failed(&self, error: &ProviderError) {
         if error.is_key_failure() {
             for entries in self.checks.models.on_account(&self.account) {
@@ -155,7 +185,10 @@ impl PendingChecks {
                     .unwrap_or_else(PoisonError::into_inner)
                     .values()
                 {
-                    if let Some(queued) = &model.queued {
+                    for check in model.checks.iter().filter_map(Weak::upgrade) {
+                        check.own.refused(error);
+                    }
+                    if let Some(queued) = model.queued.upgrade() {
                         queued.stop.cancel();
                     }
                 }
@@ -203,7 +236,7 @@ impl ModelChecks {
     fn cancelled(&self, target: &Target) -> bool {
         self.held(target, |held| {
             held.queued
-                .as_ref()
+                .upgrade()
                 .is_some_and(|queued| queued.stop.is_cancelled())
         })
     }
@@ -501,6 +534,8 @@ pub(crate) async fn before_use(
             causes
         }
     };
+    // A lookup and the questions it leaves for later serve the same work.
+    let work = LiveWork::current().unwrap_or_default();
     if target.endpoint.asks_which_api() && target.known_api().is_none() {
         // A task of its own, so that a turn stopped meanwhile leaves the
         // answer to the next.
@@ -508,7 +543,15 @@ pub(crate) async fn before_use(
             let (state, config, target) = (state.clone(), current.clone(), target.clone());
             let tracker = state.model_checks.under_way.clone();
             let sessions = sessions.clone();
-            tracker.spawn(async move { api_for_use(&state, &config, &target, sessions).await })
+            let check = state
+                .model_checks
+                .held(&target, |held| held.watch(&target, &work));
+            tracker.spawn(async move {
+                check
+                    .shared
+                    .within(api_for_use(&state, &config, &target, sessions))
+                    .await
+            })
         };
         if let Some(api) = asked.await.ok().transpose()?.flatten() {
             let served = target.clone().with_api(api, current);
@@ -523,7 +566,7 @@ pub(crate) async fn before_use(
             }
         }
     }
-    queue(state, target, sessions);
+    queue(state, target, sessions, &work);
     Ok(revised)
 }
 
@@ -622,7 +665,7 @@ async fn keep_for(
 }
 
 /// Have what is still open about a model found out once no turn is running.
-fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
+fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>, work: &LiveWork) {
     let checks = &state.model_checks;
     if !checks.started.load(Ordering::Acquire) {
         return;
@@ -647,13 +690,18 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
         return;
     }
     let Some(queued) = checks.held(&target, |held| {
-        if let Some(waiting) = &held.queued {
+        if let Some(waiting) = held.queued.upgrade() {
+            waiting.work.shared.include(work);
             waiting.ask_for(sessions);
             return None;
         }
-        let queued = Queued::default();
+        let queued = Arc::new(Queued {
+            stop: CancellationToken::new(),
+            work: held.watch(&target, work),
+            sessions: Mutex::default(),
+        });
         queued.ask_for(sessions);
-        held.queued = Some(queued.clone());
+        held.queued = Arc::downgrade(&queued);
         Some(queued)
     }) else {
         return;
@@ -670,13 +718,19 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
             };
             let _singly = queued.stop.run_until_cancelled(wait).await?;
             let sessions = queued.sessions().clone();
-            Some(check(&state, &target, false, sessions).await)
+            Some(
+                queued
+                    .work
+                    .shared
+                    .within(check(&state, &target, false, sessions))
+                    .await,
+            )
         };
         let outcome = tokio::select! {
             () = checks.stopping.cancelled() => None,
             outcome = checked => outcome,
         };
-        checks.held(&target, |held| held.queued = None);
+        drop(queued);
         if let Some(Err(error)) = outcome {
             tracing::warn!(
                 provider = target.model.provider_id,
@@ -741,9 +795,10 @@ pub(crate) async fn queue_newly_chosen(
     if !state.model_checks.started.load(Ordering::Acquire) {
         return;
     }
+    let work = LiveWork::current().unwrap_or_default();
     for key in chosen {
         match Target::of(after, key, ProviderKeys::for_call(state)).await {
-            Ok(Some(target)) => queue(state, target, sessions.to_vec()),
+            Ok(Some(target)) => queue(state, target, sessions.to_vec(), &work),
             Ok(None) => {}
             Err(error) => tracing::warn!(%key,%error,"could not read the key for a model check"),
         }
@@ -801,6 +856,10 @@ pub async fn check_model(
     };
     let state = state.clone();
     let tracker = state.model_checks.under_way.clone();
+    let work = LiveWork::current().unwrap_or_default();
+    let requested = state
+        .model_checks
+        .held(&target, |held| held.watch(&target, &work));
     tracker
         .spawn(async move {
             let stopping = state.model_checks.stopping.clone();
@@ -808,7 +867,7 @@ pub async fn check_model(
                 () = stopping.cancelled() => {
                     Err(ApiError::conflict("Swage is stopping, so the model was not checked".to_owned()))
                 }
-                checked = check(&state, &target, true, sessions) => checked,
+                checked = requested.shared.within(check(&state, &target, true, sessions)) => checked,
             }
         })
         .await

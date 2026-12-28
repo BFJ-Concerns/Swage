@@ -2,6 +2,7 @@ use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 use swage_core::{ProviderAttemptDestination, ProviderError, StreamChunk};
@@ -223,14 +224,20 @@ pub(crate) async fn completion_json<R: DeserializeOwned>(
     address: &str,
     provider: &str,
 ) -> Result<R, ProviderError> {
-    let reply: serde_json::Value =
-        reply_json(response, address, ProviderError::InvalidResponse).await?;
-    if identifies_key_failure(&reply["error"]) {
+    let reply: Value = reply_json(response, address, ProviderError::InvalidResponse).await?;
+    check_reply_key(&reply, provider)?;
+    let reply = unwrap_error_list(reply);
+    serde_json::from_value(reply).map_err(|error| ProviderError::InvalidResponse(error.to_string()))
+}
+
+pub(crate) fn check_reply_key(reply: &Value, provider: &str) -> Result<(), ProviderError> {
+    if reply_error(reply).is_some_and(identifies_key_failure) {
         return Err(ProviderError::Auth {
+            model: None,
             provider: provider.to_owned(),
         });
     }
-    serde_json::from_value(reply).map_err(|error| ProviderError::InvalidResponse(error.to_string()))
+    Ok(())
 }
 
 pub(crate) async fn read_failure_body(
@@ -299,7 +306,26 @@ pub struct SseEvent {
     pub data: String,
 }
 
+/// Give every adapter the same error envelope, including for an error
+/// sent without SSE framing.
+fn json_error_event(text: &str) -> Option<SseEvent> {
+    let reply = unwrap_error_list(serde_json::from_str(text).ok()?);
+    let error = reply_error(&reply)?;
+    Some(SseEvent {
+        event_type: Some("error".into()),
+        data: if reply.get("error").is_some() {
+            reply.to_string()
+        } else {
+            serde_json::json!({"error":error}).to_string()
+        },
+    })
+}
+
 impl SseEvent {
+    fn normalise_error(self) -> Self {
+        json_error_event(&self.data).unwrap_or(self)
+    }
+
     /// Some servers omit the event line and send its type in the JSON alone.
     pub(crate) fn with_payload_type(mut self) -> Self {
         if self
@@ -396,6 +422,18 @@ impl HttpClient {
         })
     }
 
+    fn api_key(&self) -> Option<&str> {
+        self.default_headers
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok())
+            .or_else(|| {
+                self.default_headers
+                    .get(reqwest::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("Bearer "))
+            })
+    }
+
     /// POST JSON body to `path` and deserialise the response. `sent` is
     /// told that the request left, as `call_wrapper::send_observed` tells it.
     pub async fn post_json<T, R>(
@@ -428,13 +466,13 @@ impl HttpClient {
 
         if !response.status().is_success() {
             let body_text = failure_text(response, &self.base_url).await?;
-            let bearer = self
-                .default_headers
-                .get(reqwest::header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "));
-            let body_text = crate::provider::without_key(&body_text, bearer);
-            return Err(map_http_error(&self.provider_id, status, body_text, None));
+            return Err(map_keyed_http_error(
+                &self.provider_id,
+                status,
+                body_text,
+                None,
+                self.api_key(),
+            ));
         }
 
         completion_json(response, &self.base_url, &self.provider_id).await
@@ -483,11 +521,12 @@ impl HttpClient {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
             let body_text = failure_text(response, &self.base_url).await?;
-            return Err(map_http_error(
+            return Err(map_keyed_http_error(
                 &self.provider_id,
                 status,
                 body_text,
                 retry_after,
+                self.api_key(),
             ));
         }
 
@@ -546,7 +585,7 @@ pub(crate) fn sse_stream_from_bytes(
         let mut line_start = 0;
         tokio::pin!(byte_stream);
 
-        'outer: while let Some(chunk) = byte_stream.next().await {
+        while let Some(chunk) = byte_stream.next().await {
             let bytes = match chunk {
                 Err(e) => {
                     let _ = tx.send(Err(body_read_failure(
@@ -554,7 +593,7 @@ pub(crate) fn sse_stream_from_bytes(
                         &address,
                         ProviderError::StreamError,
                     )));
-                    break;
+                    return;
                 }
                 Ok(b) => b,
             };
@@ -578,10 +617,11 @@ pub(crate) fn sse_stream_from_bytes(
                         if reads_reply {
                             read_bytes_to_end(&mut byte_stream, &tx, &address).await;
                         }
-                        break 'outer;
+                        return;
                     }
                 };
-                let event = parse_sse_block(block).map(|mut event| {
+                let event = parse_sse_block(block).map(|event| {
+                    let mut event = event.normalise_error();
                     event.data = crate::call_wrapper::mask_text(&event.data, &credentials);
                     event.event_type = event
                         .event_type
@@ -597,18 +637,26 @@ pub(crate) fn sse_stream_from_bytes(
                     // around the call reads the whole reply.
                     if event.data == END_OF_EVENTS {
                         if tx.send(Ok(event)).is_err() {
-                            break 'outer;
+                            return;
                         }
                         if reads_reply {
                             read_bytes_to_end(&mut byte_stream, &tx, &address).await;
                         }
-                        break 'outer;
+                        return;
                     }
                     if tx.send(Ok(event)).is_err() {
-                        break 'outer; // Receiver dropped — stop processing.
+                        return; // Receiver dropped — stop processing.
                     }
                 }
             }
+        }
+        // A server may answer a streaming request with an ordinary JSON
+        // error instead of SSE. Only dispatch a complete error at EOF.
+        if let Ok(text) = std::str::from_utf8(&buffer)
+            && let Some(mut event) = json_error_event(text)
+        {
+            event.data = crate::call_wrapper::mask_text(&event.data, &credentials);
+            let _ = tx.send(Ok(event));
         }
     })
 }
@@ -822,7 +870,7 @@ pub(crate) fn parse_sse_block(block: &str) -> Option<SseEvent> {
     }
 
     if data_lines.is_empty() {
-        return None;
+        return json_error_event(block);
     }
 
     Some(SseEvent {
@@ -836,7 +884,7 @@ pub(crate) fn parse_sse_block(block: &str) -> Option<SseEvent> {
 // ---------------------------------------------------------------------------
 
 /// Some endpoints report request validation failures as server errors.
-/// Recover only the upstream body formatted by `map_http_error` below,
+/// Recover only the upstream body formatted by `map_keyed_http_error` below,
 /// leaving transport failures and the default retry policy alone.
 pub(crate) fn server_error_body(error: &ProviderError) -> Option<&str> {
     match error {
@@ -848,11 +896,40 @@ pub(crate) fn server_error_body(error: &ProviderError) -> Option<&str> {
     }
 }
 
-/// An endpoint can reject a key in an error object even after sending
-/// HTTP 200. Look only at the protocol's error identifiers. A forbidden
-/// feature or a quota failure is not a refusal of the key.
-fn identifies_key_failure(error: &serde_json::Value) -> bool {
-    let identifier = |value: &serde_json::Value| {
+/// Google's OpenAI-compatible endpoint can wrap a single error in a list.
+/// A successful listing can itself be a list, so only unwrap an error.
+fn unwrap_error_list(mut reply: Value) -> Value {
+    if reply.is_array() && reply_error(&reply).is_some() {
+        return reply[0].take();
+    }
+    reply
+}
+
+/// The protocol error in a reply, including a bare authentication error.
+pub fn reply_error(reply: &Value) -> Option<&Value> {
+    let reply = match reply.as_array().map(Vec::as_slice) {
+        Some([one]) => one,
+        Some(_) => return None,
+        None => reply,
+    };
+    reply
+        .get("error")
+        .filter(|error| !error.is_null())
+        .or_else(|| {
+            let bare_error = reply["type"] == "error"
+                || matches!(
+                    reply["status"].as_str(),
+                    Some("INVALID_ARGUMENT" | "PERMISSION_DENIED")
+                )
+                || identifies_key_failure(reply);
+            bare_error.then_some(reply)
+        })
+}
+
+/// The provider refused the credential itself. A feature refusal or quota
+/// error can mention the key without invalidating it.
+pub fn identifies_key_failure(error: &Value) -> bool {
+    let identifier = |value: &Value| {
         value.as_u64() == Some(401)
             || matches!(
                 value.as_str(),
@@ -871,7 +948,23 @@ fn identifies_key_failure(error: &serde_json::Value) -> bool {
                 )
             )
     };
-    identifier(&error["code"])
+    // Google sometimes omits ErrorInfo. Match the diagnostic it gives
+    // instead, never a mention of a key in a feature's explanation.
+    let invalid_argument = error["status"] == "INVALID_ARGUMENT"
+        && error["message"].as_str().is_some_and(|message| {
+            let first = message.split('.').next().unwrap_or_default().trim();
+            [
+                "API key not valid",
+                "API key is invalid",
+                "Invalid API key",
+                "Please pass a valid API key",
+                "API key expired",
+            ]
+            .iter()
+            .any(|diagnostic| first.eq_ignore_ascii_case(diagnostic))
+        });
+    invalid_argument
+        || identifier(&error["code"])
         || identifier(&error["type"])
         || identifier(&error["status"])
         || error["details"]
@@ -883,11 +976,12 @@ fn identifies_key_failure(error: &serde_json::Value) -> bool {
 /// error's body, which may include the key itself.
 pub(crate) fn stream_failure(
     provider: &str,
-    error: &serde_json::Value,
+    error: &Value,
     fallback: impl FnOnce() -> String,
 ) -> StreamChunk {
     if identifies_key_failure(error) {
         StreamChunk::ProviderFailure(ProviderError::Auth {
+            model: None,
             provider: provider.to_owned(),
         })
     } else {
@@ -901,22 +995,19 @@ pub(crate) fn stream_failure(
 /// alone does not: it may reject a particular feature, such as reasoning
 /// summaries, or keep the model listing from a key that may run models.
 pub fn key_refused(status: u16, body: &str) -> bool {
-    if status == 401 {
-        return true;
-    }
-    if !matches!(status, 400 | 403) {
-        return false;
-    }
-    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|reply| {
-        // Google's OpenAI-compatible address wraps its error in a list of one.
-        let reply = reply.get(0).unwrap_or(&reply);
-        let error = reply.get("error").unwrap_or(reply);
-        identifies_key_failure(error)
-            // Google's OpenAI-compatible address can omit ErrorInfo on 400.
-            || (status == 400 && error["status"] == "INVALID_ARGUMENT"
-                && error["message"].as_str().is_some_and(|message|
-                    message.to_ascii_lowercase().contains("api key")))
-    })
+    status == 401
+        || serde_json::from_str::<Value>(body)
+            .is_ok_and(|reply| reply_error(&reply).is_some_and(identifies_key_failure))
+}
+
+#[cfg(test)]
+pub(crate) fn map_http_error(
+    provider: &str,
+    status: u16,
+    body: String,
+    retry_after: Option<u64>,
+) -> ProviderError {
+    map_keyed_http_error(provider, status, body, retry_after, None)
 }
 
 /// Map an HTTP error status code to the appropriate `ProviderError` variant.
@@ -924,16 +1015,26 @@ pub fn key_refused(status: u16, body: &str) -> bool {
 /// Server errors (500, 502, 503, 504) are classified as `Network` — transient
 /// and retriable. This is critical for the reliability stack: retry, circuit
 /// breaker, and failover decorators all key off `is_retriable()`.
-pub(crate) fn map_http_error(
+pub(crate) fn map_keyed_http_error(
     provider_id: &str,
     status: u16,
     body: String,
     retry_after: Option<u64>,
+    key: Option<&str>,
 ) -> ProviderError {
-    match status {
-        _ if key_refused(status, &body) => ProviderError::Auth {
+    // A short credential can itself be part of an error identifier
+    // such as `invalid_api_key`. Classify before masking it.
+    if key_refused(status, &body) {
+        return ProviderError::Auth {
+            model: None,
             provider: provider_id.to_owned(),
-        },
+        };
+    }
+    let body = match key {
+        Some(_) => crate::provider::without_key(&body, key),
+        None => body,
+    };
+    match status {
         // Rate limiting and upstream overload have different causes.
         429 => ProviderError::RateLimited {
             provider: provider_id.to_owned(),
@@ -1413,13 +1514,112 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn key_refusal_is_independent_of_the_error_envelope() {
+        use crate::openai::OpenAiProvider;
+        use crate::test_support::{empty_completion_request, serve_http_once};
+        use crate::{LlmProvider, ProviderConfig};
+
+        let invalid = r#"[{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Please pass a valid API key"}}]"#;
+        let feature = r#"{"error":{"status":"INVALID_ARGUMENT","message":"This API key cannot use summaries"}}"#;
+        for (status, body, refused) in [
+            ("400 Bad Request", feature, false),
+            ("200 OK", feature, false),
+            ("400 Bad Request", invalid, true),
+            ("200 OK", invalid, true),
+            (
+                "200 OK",
+                r#"{"error":{"status":"INVALID_ARGUMENT","message":"API key not valid. Please pass a valid API key."}}"#,
+                true,
+            ),
+            (
+                "403 Forbidden",
+                r#"{"error":{"code":"invalid_api_key"}}"#,
+                true,
+            ),
+            (
+                "500 Internal Server Error",
+                r#"{"error":{"code":"invalid_api_key"}}"#,
+                true,
+            ),
+        ] {
+            for stream in [false, true] {
+                let server = serve_http_once(status, "application/json", body.to_owned());
+                let provider = OpenAiProvider::from_config(ProviderConfig::new(
+                    "key",
+                    "model",
+                    server.base_url(),
+                ));
+                if stream {
+                    let chunks: Vec<_> =
+                        provider.stream(empty_completion_request()).collect().await;
+                    let last = chunks.last().unwrap();
+                    assert!(
+                        matches!(
+                            last,
+                            StreamChunk::ProviderFailure(_) | StreamChunk::Error { .. }
+                        ),
+                        "{chunks:?}"
+                    );
+                    assert_eq!(
+                        matches!(
+                            last,
+                            StreamChunk::ProviderFailure(ProviderError::Auth { .. })
+                        ),
+                        refused,
+                        "{status} {body} {chunks:?}"
+                    );
+                } else {
+                    let error = provider
+                        .complete(empty_completion_request())
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        matches!(error, ProviderError::Auth { .. }),
+                        refused,
+                        "{status} {body} {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn key_refusal_in_google_error_frames_reaches_the_stream_caller() {
+        use crate::google::GoogleProvider;
+        use crate::test_support::{empty_completion_request, serve_sse_once};
+        use crate::{LlmProvider, ProviderConfig};
+
+        for frame in [
+            r#"data: {"error":{"status":"INVALID_ARGUMENT","message":"Please pass a valid API key"}}"#,
+            r#"data: [{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}]"#,
+            "event: error\ndata: {\"code\":401}",
+            r#"data: {"status":"UNAUTHENTICATED"}"#,
+        ] {
+            let server = serve_sse_once(format!("{frame}\n\n"));
+            let provider = GoogleProvider::from_config(ProviderConfig::new(
+                "test-key",
+                "model",
+                server.base_url(),
+            ));
+            let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
+            assert!(
+                matches!(
+                    chunks.last(),
+                    Some(StreamChunk::ProviderFailure(ProviderError::Auth { .. }))
+                ),
+                "{frame} {chunks:?}"
+            );
+        }
+    }
+
     // --- HTTP error mapping ---
 
     #[test]
     fn map_401_to_auth_error() {
         let err = map_http_error("test-provider", 401, "Unauthorized".into(), None);
         assert!(
-            matches!(&err, ProviderError::Auth { provider } if provider == "test-provider"),
+            matches!(&err, ProviderError::Auth { provider, .. } if provider == "test-provider"),
             "the error names the configured provider, not the response body: {err}"
         );
     }

@@ -510,14 +510,13 @@ impl GoogleProvider {
 
         let status = response.status().as_u16();
         if !response.status().is_success() {
-            let body_text = self.redact_api_key_in_text(
-                crate::http::failure_text(response, &self.config.base_url).await?,
-            );
-            return Err(crate::http::map_http_error(
+            let body_text = crate::http::failure_text(response, &self.config.base_url).await?;
+            return Err(crate::http::map_keyed_http_error(
                 self.config.provider_id_or(ADAPTER),
                 status,
                 body_text,
                 None,
+                self.config.api_key.as_deref(),
             ));
         }
 
@@ -586,10 +585,6 @@ impl GoogleProvider {
             }
             other => other,
         }
-    }
-
-    fn redact_api_key_in_text(&self, text: impl AsRef<str>) -> String {
-        Self::redact_api_key(text.as_ref(), self.config.api_key.as_deref())
     }
 
     fn redact_api_key(text: &str, api_key: Option<&str>) -> String {
@@ -1385,13 +1380,19 @@ impl LlmProvider for GoogleProvider {
             if !response.status().is_success() {
                 let status = response.status().as_u16();
                 let body_text = match crate::http::failure_text(response, &address).await {
-                    Ok(text) => GoogleProvider::redact_api_key(&text, api_key.as_deref()),
+                    Ok(text) => text,
                     Err(stopped) => {
                         let _ = tx.send(crate::http::failure_chunk(stopped.into()));
                         return;
                     }
                 };
-                let err = crate::http::map_http_error(&provider_id, status, body_text, None);
+                let err = crate::http::map_keyed_http_error(
+                    &provider_id,
+                    status,
+                    body_text,
+                    None,
+                    api_key.as_deref(),
+                );
                 let _ = tx.send(crate::http::failure_chunk(err));
                 return;
             }
@@ -2412,13 +2413,9 @@ mod tests {
 
     #[test]
     fn redact_api_key_in_text_removes_embedded_key() {
-        let provider = GoogleProvider::from_config(ProviderConfig::new(
-            "test-key",
-            "gemini-pro",
-            "https://generativelanguage.googleapis.com",
-        ));
-        let redacted = provider.redact_api_key_in_text(
+        let redacted = GoogleProvider::redact_api_key(
             "request failed for https://x.test?key=test-key with body test-key",
+            Some("test-key"),
         );
         assert!(redacted.contains("REDACTED"));
         assert!(!redacted.contains("test-key"));
