@@ -2013,41 +2013,50 @@ impl BrowserTurn {
             registered: self.registered_secrets(),
         };
         let boxes = Arc::clone(&page.boxes);
-        let answered = tokio::select! {
-            biased;
-            done = command(&page.page) => {
-                done?;
-                answering
-            },
-            // Another box is no confirmation of an answer to the first.
-            _ = boxes.opens(answering.map(|open| open.number)) => None,
-        };
+        if answering.is_some() {
+            // Another box can interrupt an ordinary page command, but it
+            // cannot confirm or cancel the answer to the previous one.
+            command(&page.page).await?;
+        } else {
+            tokio::select! {
+                biased;
+                done = command(&page.page) => done?,
+                _ = boxes.opens(None) => {},
+            }
+        }
         navigation.receipt.acknowledged = true;
         if mask_target_after_action && let Some(target) = &target {
             page.mask_ref_target(target).await;
         }
         page.settle().await;
         navigation.observe_commits();
-        let (mut observation, mut audit) = self
+        let observed = self
             .observe_action(
                 page,
                 url_before,
                 navigation.receipt,
                 !mask_target_after_action,
             )
-            .await?;
+            .await;
         navigation.observe_commits();
-        if observation.message_box.is_none()
-            && let Some(still_open) = answered.and_then(|open| boxes.window_still_open(open))
-        {
+        navigation.receipt.answered_window_open =
+            answering.and_then(|open| boxes.window_still_open(open));
+        let (mut observation, mut audit) = observed?;
+        if let Some(still_open) = navigation.receipt.answered_window_open {
             audit.answered_window_open = Some(still_open);
-            navigation.receipt.answered_window_open = Some(still_open);
             let notice = if still_open {
                 message_box_definition::WINDOW_STILL_OPEN
             } else {
                 message_box_definition::WINDOW_CLOSED
             };
-            observation.output.insert_str(0, &format!("{notice}\n\n"));
+            let prefix = if observation.message_box.is_none() {
+                message_box_definition::MAIN_PAGE
+            } else {
+                ""
+            };
+            observation
+                .output
+                .insert_str(0, &format!("{prefix}{notice}\n\n"));
         }
         audit.navigated = navigation.receipt.navigated.unwrap_or(false);
         Ok((observation, audit))

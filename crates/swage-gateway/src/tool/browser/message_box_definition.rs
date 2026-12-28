@@ -21,10 +21,12 @@ pub(crate) const LEAVE: &str = "Leave";
 /// Button name for choosing to stay on a leaving question.
 pub(crate) const STAY: &str = "Stay";
 
-pub(crate) const WINDOW_CLOSED: &str = "This snapshot shows the main page. The separate window where you answered the message \
+pub(crate) const MAIN_PAGE: &str = "This snapshot shows the main page. ";
+
+pub(crate) const WINDOW_CLOSED: &str = "The separate window where you answered the message \
      box has closed. That alone does not tell you what the website did with your answer.";
 
-pub(crate) const WINDOW_STILL_OPEN: &str = "This snapshot shows the main page. The separate window where you answered the message \
+pub(crate) const WINDOW_STILL_OPEN: &str = "The separate window where you answered the message \
      box is still open, but you cannot see inside it. The window being open does not tell \
      you what the website did with your answer.";
 

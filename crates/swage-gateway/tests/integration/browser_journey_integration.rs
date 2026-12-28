@@ -379,6 +379,20 @@ impl CrossSiteFixture {
             .route("/inline", get(|| async {
                 Html(r#"<iframe srcdoc="<script>setTimeout(() => alert('We use cookies.'), 600)</script>"></iframe>"#)
             }))
+            .route("/asks-again", get(move || async move {
+                Html(format!(r#"<button onclick="open('http://localhost:{port}/ask-first', '_blank', 'width=400,height=300')">Stay</button>
+                    <button onclick="open('http://localhost:{port}/ask-first?close', '_blank', 'width=400,height=300')">Close</button>
+                    <button onclick="open('http://localhost:{port}/ask-first?again', '_blank', 'width=400,height=300')">Again</button>
+                    <script>onmessage = () => alert('Second question')</script>"#))
+            }))
+            .route("/ask-first", get(|| async {
+                Html(r#"<script>setTimeout(() => {
+                    alert('First question');
+                    if (location.search === '?again') return alert('Second question');
+                    opener.postMessage('answered', '*');
+                    if (location.search) close();
+                }, 600)</script>"#)
+            }))
             .route("/close-after", get(|| async {
                 Html(r#"<title>Question</title><script>setTimeout(() => { alert('We use cookies.'); close(); }, 600)</script>"#)
             }))
@@ -1845,6 +1859,53 @@ async fn a_window_is_named_and_checked_again_when_answered() {
             back.output
         );
         assert_eq!(audit.url_before.as_deref(), Some(url.as_str()));
+    }
+    host.shutdown().await;
+}
+
+/// A second message in the opener says nothing about the window that
+/// asked the first. Its answer still belongs to that window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answering_a_window_keeps_its_outcome_alongside_the_next_question() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    for (button, open, next_window) in [
+        ("Close", false, None),
+        ("Stay", true, None),
+        ("Again", true, Some(true)),
+    ] {
+        let turn = host.turn(button);
+        let page = turn.navigate(&fixture.url("/asks-again")).await.unwrap();
+        let mut first = click_on(&turn, &page.output, button).await;
+        for _ in 0..20 {
+            if first.contains("First question") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            first = turn.snapshot().await.unwrap().output;
+        }
+        assert!(first.contains("First question"), "{first}");
+        let ok = extract_ref_for_name(&first, "OK").unwrap();
+        let (second, audit) = soon("answering the window", turn.click(&ok)).await.unwrap();
+        assert!(
+            second.output.contains("Second question"),
+            "{}",
+            second.output
+        );
+        assert_eq!(audit.answered_window_open, Some(open), "{}", second.output);
+        let ok = extract_ref_for_name(&second.output, "OK").unwrap();
+        let (back, audit) = soon("answering the next question", turn.click(&ok))
+            .await
+            .unwrap();
+        assert_eq!(back.url, page.url);
+        assert_eq!(audit.answered_window_open, next_window);
     }
     host.shutdown().await;
 }
