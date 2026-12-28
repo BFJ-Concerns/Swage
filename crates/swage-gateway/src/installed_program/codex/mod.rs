@@ -124,7 +124,14 @@ pub async fn sign_in_state(state: &AppState) -> Result<ProviderSignInState, Stri
         } else {
             ProviderSignInStatus::SignedOut
         },
-        account: account.map(account_billed),
+        account: account.map(|value| {
+            let mut details = account_billed(value);
+            let secrets = state.storage.registered_secret_values();
+            secrets.mask_option(&mut details.email);
+            secrets.mask_option(&mut details.plan);
+            secrets.mask_option(&mut details.named);
+            details
+        }),
     })
 }
 

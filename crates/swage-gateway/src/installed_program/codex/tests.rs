@@ -71,7 +71,10 @@ async fn a_codex_sign_in_check_masks_both_generations_of_tokens_before_returning
             assert_eq!(request["params"]["refreshToken"], true);
             renew(generation);
             let response = if generation == "second" {
-                json!({"id":request["id"], "result":{"account":{"type":"chatgpt"}}})
+                json!({"id":request["id"], "result":{"account":{
+                    "type":"chatgpt", "email":"user@example.org",
+                    "workspaceName":"Team access-first access-second"
+                }}})
             } else {
                 json!({"id":request["id"], "error":{"code":-1,"message":"refused refresh-third"}})
             };
@@ -82,10 +85,15 @@ async fn a_codex_sign_in_check_masks_both_generations_of_tokens_before_returning
         };
         let (checked, ()) = tokio::join!(sign_in_state(&state), answer);
         if generation == "second" {
-            assert!(matches!(
-                checked.unwrap().status,
-                ProviderSignInStatus::SignedIn
-            ));
+            let checked = checked.unwrap();
+            assert!(matches!(checked.status, ProviderSignInStatus::SignedIn));
+            let details = checked.account.unwrap();
+            assert_eq!(details.email.as_deref(), Some("user@example.org"));
+            let name = details.named.unwrap();
+            assert!(
+                name.starts_with("Team ") && !name.contains("access-"),
+                "{name}"
+            );
         } else {
             let error = checked.unwrap_err();
             assert!(
