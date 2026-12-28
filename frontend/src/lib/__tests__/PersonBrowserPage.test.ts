@@ -47,7 +47,7 @@ beforeEach(() => {
     return view;
   });
   vi.mocked(generated.useBrowserPage).mockImplementation(async (_id, body) => ({ done: body.inputs.length, typed: 0 }));
-  vi.mocked(generated.closeBrowserPage).mockResolvedValue(undefined as never);
+  vi.mocked(generated.closeBrowserPage).mockResolvedValue({ agent_pictures_withheld: false });
 });
 afterEach(() => {
   if (component) unmount(component);

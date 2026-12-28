@@ -1899,7 +1899,7 @@ async fn an_empty_window_belongs_to_the_site_of_the_frame_that_opened_it() {
 
         assert_eq!(
             close_page(&pages.router, page, true).await.0,
-            StatusCode::NO_CONTENT
+            StatusCode::OK
         );
         let mut settings = pages.browser.clone();
         settings.allow_hosts.retain(|host| host != "localhost");
@@ -3234,7 +3234,7 @@ async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
         json!({"finished": true}),
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
     let handed_back = ws_recv_until(&mut ws_read, |event| {
         event["type"] == "tool_end" && event["call_id"] == "ask-person"
     })
@@ -3427,7 +3427,7 @@ async fn a_question_waits_for_a_person_who_is_part_way_through_what_it_asks() {
                 json!({"finished": true}),
             )
             .await;
-            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            assert_eq!(status, StatusCode::OK, "{body}");
         } else {
             let half_an_hour = std::time::Duration::from_secs(30 * 60);
             swage_gateway::handlers::browser_pages::close_unseen_pages(
@@ -3512,7 +3512,7 @@ async fn an_agent_that_needs_no_leave_still_asks_the_person_to_sign_in() {
             json!({"finished": true}),
         )
         .await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(status, StatusCode::OK, "{body}");
         let answered = ws_recv_until(&mut ws_read, |event| {
             event["type"] == "tool_end" && event["call_id"] == "ask-person"
         })
@@ -3605,7 +3605,7 @@ impl TakenPages {
             json!({"finished": true}),
         )
         .await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(status, StatusCode::OK, "{body}");
         let BrowserObservation { output, refs, .. } =
             agent.snapshot().await.expect("the page is back");
         let picture = pictured(&agent).await;
@@ -3697,7 +3697,7 @@ async fn a_person_answers_the_message_box_an_agent_left_open() {
         json!({"finished": true}),
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
     let read = agent.snapshot().await.expect("the page is back");
     assert!(read.output.contains("files deleted"), "{}", read.output);
     pages.host.shutdown().await;
@@ -4974,7 +4974,7 @@ async fn nothing_but_what_was_typed_is_hidden() {
     assert!(got["stopped"].to_string().contains("had closed"), "{got}");
     assert_eq!(
         close_page(&pages.router, page, true).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::OK
     );
     assert!(pictured(&agent).await, "no website was given the answer");
     pages.host.shutdown().await;
@@ -5353,7 +5353,7 @@ async fn nothing_slips_in_as_a_page_is_handed_back() {
     let (closed, body) = handing_back.await.expect("handing back");
     let (_, slipped) = last.await.expect("the last input");
     assert!(
-        closed != StatusCode::NO_CONTENT || slipped["done"] != 1,
+        closed != StatusCode::OK || slipped["done"] != 1,
         "handed back ({body}) with a window the person had just opened"
     );
     pages.host.shutdown().await;
@@ -5558,10 +5558,7 @@ async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&st
     let (_, listed) = http(&router, "GET", "/api/browser-pages").await;
     assert_eq!(listed["pages"][0]["site"], json!(expected));
     act(&router, page, answer_box(&view)).await;
-    assert_eq!(
-        close_page(&router, page, true).await.0,
-        StatusCode::NO_CONTENT
-    );
+    assert_eq!(close_page(&router, page, true).await.0, StatusCode::OK);
     let handed_back = ws_recv_until(&mut ws_read, |event| {
         event["type"] == "tool_end" && event["call_id"] == "ask-person"
     })
@@ -5814,7 +5811,7 @@ async fn a_page_is_not_handed_back_from_under_a_window_or_a_message() {
     })
     .await;
     let (status, body) = close_page(&pages.router, &page, true).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
     let read = agent.snapshot().await.expect("the page is back").output;
     assert!(read.contains("Signed in as Ada"), "{read}");
     pages.host.shutdown().await;
@@ -5912,6 +5909,56 @@ async fn reloading_a_failed_address_clears_the_notice_only_when_it_opens() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handing_back_reports_the_last_field_even_without_a_further_view() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for (text, finished, withheld) in [
+        ("428", true, true),
+        ("longer", true, false),
+        ("51", false, false),
+    ] {
+        let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+        let session = body["id"].as_str().unwrap();
+        let agent = BrowserTurn::new(pages.host.clone(), session.into(), &pages.browser);
+        agent
+            .navigate(&pages.site.url("/changing-fields"))
+            .await
+            .unwrap();
+        let (_, taken) = send_json(
+            &pages.router,
+            "/api/browser-pages",
+            json!({"session_id": session}),
+        )
+        .await;
+        let id = taken["id"].as_str().unwrap();
+        let view = view_until(&pages.router, id, |v| part(v, "field", "Code").is_some()).await;
+        assert_eq!(view["agent_pictures_withheld"], false);
+        act(
+            &pages.router,
+            id,
+            json!([
+                {"kind":"key", "key":"Tab"},
+                {"kind":"text", "text":text}
+            ]),
+        )
+        .await;
+        let (status, result) = close_page(&pages.router, id, finished).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result, json!({"agent_pictures_withheld": withheld}));
+        if finished {
+            let read = agent.snapshot().await.unwrap();
+            assert!(read.output.contains("Code"));
+            assert!(!read.output.contains(text));
+            assert_eq!(read.pictures_withheld, withheld);
+        }
+    }
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_person_and_agent_are_told_when_a_code_stops_pictures() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
@@ -5939,10 +5986,9 @@ async fn a_person_and_agent_are_told_when_a_code_stops_pictures() {
     })
     .await;
     assert_eq!(view["agent_pictures_withheld"], true);
-    assert_eq!(
-        close_page(&pages.router, id, true).await.0,
-        StatusCode::NO_CONTENT
-    );
+    let (status, closed) = close_page(&pages.router, id, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(closed["agent_pictures_withheld"], true);
     let read = agent.snapshot().await.unwrap();
     assert!(read.pictures_withheld);
     assert!(!read.output.contains(SITE_CODE));
@@ -5977,7 +6023,7 @@ async fn a_page_that_stops_answering_can_still_be_closed() {
     };
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let (status, body) = soon("closing", close_page(&pages.router, &page, false)).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
     pressed.abort();
 
     pages.host.shutdown().await;
@@ -6131,7 +6177,7 @@ async fn a_page_handed_back_is_read_with_no_question_about_its_website() {
         json!({"finished": true}),
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
     let (asker, mut asked) = tokio::sync::mpsc::unbounded_channel();
@@ -6201,7 +6247,7 @@ async fn a_person_opens_a_page_after_the_browser_stopped() {
         json!({"finished": true}),
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
     agent.snapshot().await.expect("the page was handed back");
     pages.host.shutdown().await;
 }
@@ -6272,7 +6318,7 @@ async fn a_page_takes_each_touch_where_its_picture_shows_it() {
             json!({"finished": true}),
         )
         .await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
     host.shutdown().await;
 }
@@ -6350,7 +6396,7 @@ async fn a_person_signs_in_through_a_window_with_no_agent_asking() {
         json!({"finished": true}),
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::OK);
     let (_, listed) = http(&router, "GET", "/api/browser-pages").await;
     assert_eq!(listed, json!({"pages": []}));
 

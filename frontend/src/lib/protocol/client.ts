@@ -20,6 +20,7 @@ import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
 import type { ChannelStatusListResponse } from "./ChannelStatusListResponse";
 import type { CheckModelRequest } from "./CheckModelRequest";
 import type { CloseBrowserPageRequest } from "./CloseBrowserPageRequest";
+import type { CloseBrowserPageResponse } from "./CloseBrowserPageResponse";
 import type { ConversationBranchListResponse } from "./ConversationBranchListResponse";
 import type { ConversationBranchResponse } from "./ConversationBranchResponse";
 import type { ConversationDeletionResponse } from "./ConversationDeletionResponse";
@@ -863,8 +864,8 @@ export async function useBrowserPage(id: string, body: BrowserPageInputRequest):
 }
 
 /** Finish with a page: hand it back to the conversation's agent, or close it undone. */
-export async function closeBrowserPage(id: string, body: CloseBrowserPageRequest): Promise<void> {
-  return request<void>("POST", `/api/browser-pages/${encodeURIComponent(id)}/close`, body);
+export async function closeBrowserPage(id: string, body: CloseBrowserPageRequest): Promise<CloseBrowserPageResponse> {
+  return request<CloseBrowserPageResponse>("POST", `/api/browser-pages/${encodeURIComponent(id)}/close`, body);
 }
 
 /** List the questions sessions are waiting on the person to answer, optionally those one agent asked. */

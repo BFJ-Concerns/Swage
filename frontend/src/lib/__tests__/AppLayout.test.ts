@@ -20,6 +20,7 @@ import {
   makeConversationSummary,
 } from "./fixtures/conversations";
 
+import * as generated from "../protocol/client";
 import * as operatorApi from "../api/operator";
 import * as sessionsApi from "../api/sessions";
 
@@ -27,6 +28,9 @@ import * as sessionsApi from "../api/sessions";
 // the reads their subject makes, so it answers from here.
 vi.mock("../protocol/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../protocol/client")>()),
+  listBrowserPages: vi.fn(),
+  viewBrowserPage: vi.fn(),
+  closeBrowserPage: vi.fn(),
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
 }));
 
@@ -483,6 +487,41 @@ describe("AppLayout shell navigation", () => {
     document.body.replaceChildren();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("reports a picture restriction learnt only at hand-back in the returning session", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    vi.mocked(generated.listBrowserPages).mockResolvedValueOnce({
+      pages: [{ id: "page-1", session_id: "conv-1", site: "https://example.org", opened_at: "2026-12-24T10:00:00Z" }],
+    });
+    vi.mocked(generated.viewBrowserPage).mockImplementation(() => new Promise(() => {}));
+    vi.mocked(generated.closeBrowserPage).mockResolvedValueOnce({ agent_pictures_withheld: true });
+    const onNavigate = vi.fn();
+    const layout = createClassComponent({
+      component: AppLayout,
+      target: document.body,
+      props: {
+        conversationStore: mockConversationStoreWithMessages([]),
+        connectionStore: mockConnectionStore(),
+        streamingStore: mockStreamingStore(),
+        topicStore: mockTopicStore(),
+        route: parseRoute("/browser/page-1"),
+        onNavigate,
+        onRetry: () => {},
+      },
+    });
+    try {
+      await vi.waitFor(() => expect(buttonNamed("Hand back to agent")).toBeDefined());
+      buttonNamed("Hand back to agent").click();
+      await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith("/conversations/conv-1"));
+      layout.$set({ route: parseRoute("/conversations/conv-1") });
+      flushSync();
+      expect(document.body.textContent).toContain("no pictures until that page closes");
+      flushSync(() => buttonNamed("Dismiss").click());
+      expect(document.body.textContent).not.toContain("no pictures until that page closes");
+    } finally {
+      layout.$destroy();
+    }
   });
 
   it("shows every place on the rail while settings are open without a session", () => {

@@ -263,6 +263,7 @@ pub(crate) struct ClosedPage {
     pub(crate) session_id: Option<Uuid>,
     pub(crate) site: Option<String>,
     pub(crate) ending: Ending,
+    pub(crate) agent_pictures_withheld: bool,
     pub(crate) open_for: Duration,
 }
 
@@ -1736,6 +1737,9 @@ impl PersonPage {
             Leaving::NotFinished => Ending::NotFinished,
             Leaving::Unused => Ending::LeftUnused,
         };
+        // The final field can settle the picture policy during hand-back,
+        // after the person has already seen the last view of this page.
+        let agent_pictures_withheld = session.as_ref().is_some_and(|page| page.no_pictures);
         self.slot.return_from_person(session, idle).await;
         let site = self.now().site.clone();
         ClosedPage {
@@ -1743,6 +1747,7 @@ impl PersonPage {
             session_id: self.session_id,
             site,
             ending,
+            agent_pictures_withheld,
             open_for: self.opened.elapsed(),
         }
     }

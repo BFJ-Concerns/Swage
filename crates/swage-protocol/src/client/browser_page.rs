@@ -382,6 +382,13 @@ impl std::fmt::Debug for BrowserPageInput {
     }
 }
 
+/// What the agent can see once the person has finished with the page.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, JsonSchema)]
+pub struct CloseBrowserPageResponse {
+    /// The page was handed back with pictures withheld until it closes.
+    pub agent_pictures_withheld: bool,
+}
+
 /// The person is done with a page: `POST /api/browser-pages/{id}/close`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, JsonSchema)]
 pub struct CloseBrowserPageRequest {

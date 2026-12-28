@@ -28,7 +28,7 @@ use super::{
     browser_page::{
         BrowserPageInputRequest, BrowserPageInputResponse, BrowserPageListResponse,
         BrowserPageSummary, BrowserPageView, BrowserPageViewQuery, CloseBrowserPageRequest,
-        OpenBrowserPageRequest,
+        CloseBrowserPageResponse, OpenBrowserPageRequest,
     },
     channel::{
         ChannelLinkCodeListResponse, ChannelLinkCodeResponse, ChannelLinkListResponse,
@@ -2557,8 +2557,8 @@ pub fn routes() -> Vec<Route> {
 
             request: schema::<CloseBrowserPageRequest>(),
             response: Response {
-                status: 204,
-                body: None,
+                status: 200,
+                body: schema::<CloseBrowserPageResponse>(),
             },
         },
         Route {

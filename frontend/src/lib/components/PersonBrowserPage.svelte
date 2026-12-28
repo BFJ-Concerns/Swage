@@ -23,9 +23,10 @@
   interface Props {
     pageId: string;
     onNavigate?: (path: string) => void;
+    onPicturesWithheld?: (sessionId: string) => void;
   }
 
-  let { pageId, onNavigate }: Props = $props();
+  let { pageId, onNavigate, onPicturesWithheld }: Props = $props();
 
   // One of these is for one page, whatever the address bar goes on to: what
   // is done here never reaches another. A new page is given a new one.
@@ -169,8 +170,10 @@
       if (how === "finish") await queue.settled();
       if (refused || overtaken()) return;
       told = true;
-      await generated.closeBrowserPage(id, { finished: how === "finish" });
-      if (!overtaken()) onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
+      const closed = await generated.closeBrowserPage(id, { finished: how === "finish" });
+      if (overtaken()) return;
+      if (sessionId && closed.agent_pictures_withheld) onPicturesWithheld?.(sessionId);
+      onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
     } catch (error) {
       if (overtaken()) return;
       if (error instanceof ApiError && error.is("not_found")) ended = error.message;

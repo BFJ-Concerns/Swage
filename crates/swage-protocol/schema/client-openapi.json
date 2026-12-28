@@ -2141,6 +2141,19 @@
         ],
         "type": "object"
       },
+      "CloseBrowserPageResponse": {
+        "description": "What the agent can see once the person has finished with the page.",
+        "properties": {
+          "agent_pictures_withheld": {
+            "description": "The page was handed back with pictures withheld until it closes.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "agent_pictures_withheld"
+        ],
+        "type": "object"
+      },
       "CommunicationConfig": {
         "additionalProperties": false,
         "description": "Messaging between agents: what a delegation carries and how long a\nmessage waits. It has no Settings control; the file sets it and a\ngeneral save carries it unchanged.",
@@ -21284,8 +21297,15 @@
           "required": true
         },
         "responses": {
-          "204": {
-            "description": "Success, no body."
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloseBrowserPageResponse"
+                }
+              }
+            },
+            "description": "Success."
           },
           "default": {
             "$ref": "#/components/responses/Error"
