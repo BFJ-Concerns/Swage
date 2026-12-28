@@ -1354,7 +1354,7 @@ mod tests {
     #[tokio::test]
     async fn restricted_keys_are_refused_in_completions_and_streams() {
         let feature = r#"{"error":{"status":"INVALID_ARGUMENT","message":"This API key cannot use summaries"}}"#;
-        assert!(!crate::http::key_refused(403, feature, false));
+        assert!(!crate::http::key_refused(403, feature));
         let body = r#"{"error":{"code":403,"message":"test-key","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_SERVICE_BLOCKED"}]}}"#;
         for adapter in ["google", "openai", "responses", "anthropic"] {
             let endpoint = ErrorEndpoint::start(vec![403], body).await;

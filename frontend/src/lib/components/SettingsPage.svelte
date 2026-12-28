@@ -804,6 +804,7 @@
         draft.restart_required = live.restart_required;
         draft.listed_model_counts = live.listed_model_counts;
         draft.agent_set_addresses = live.agent_set_addresses;
+        draft.provider_problems = live.provider_problems;
       }));
       saved = live;
       readings += 1;
@@ -887,6 +888,7 @@
         draft.restart_required = answer.restart_required;
         draft.listed_model_counts = answer.listed_model_counts;
         draft.agent_set_addresses = answer.agent_set_addresses;
+        draft.provider_problems = answer.provider_problems;
         draft.can_restart = answer.can_restart;
       }));
       stored.providers = providersForSave(answer, answer);

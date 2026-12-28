@@ -11,7 +11,7 @@
 //! with the reasoning than without. A provider that reports no counts, and
 //! whose model does not name the word, leaves the answer not known.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -27,6 +27,7 @@ use swage_core::{
 };
 use swage_provider::LlmProvider;
 
+use super::image_refusal::takes_no_pictures;
 use crate::experimentation::{LOCATION_MODEL_CHECK_PROMPT, select_value_once};
 use crate::provider_keys::ProviderKeys;
 use crate::state::AppState;
@@ -168,7 +169,12 @@ pub(super) enum Miss {
     /// No other API or capability request can fix a failed key.
     Key(ProviderError),
     /// The endpoint will not take the request as it was made.
-    Refused { status: u16, words: String },
+    Refused {
+        status: u16,
+        words: String,
+        /// The whole of what it answered.
+        body: String,
+    },
     /// The endpoint answered with an error of its own, or with something
     /// that is no reply in the API it was asked over.
     Broken(String),
@@ -187,6 +193,7 @@ impl Miss {
                 Self::Refused {
                     status,
                     words: answered(status, body),
+                    body: body.clone(),
                 }
             }
             ProviderError::HttpError { status, ref body } => Self::Broken(answered(status, body)),
@@ -241,6 +248,29 @@ struct Reply {
     upstream: Option<String>,
 }
 
+/// The requests one check made, and what each that brought no reply met.
+#[derive(Default)]
+pub(super) struct Requests(Mutex<Made>);
+
+#[derive(Default, Clone)]
+pub(super) struct Made {
+    pub sent: u32,
+    pub failures: Vec<String>,
+}
+
+impl Requests {
+    fn change(&self, change: impl FnOnce(&mut Made)) {
+        change(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    pub(super) fn made(&self) -> Made {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// One request of a check.
 struct Ask {
     messages: Vec<ChatMessage>,
@@ -280,7 +310,7 @@ pub(super) struct Subject<'a> {
     config: ResolvedConfig,
     key: String,
     wording: Wording,
-    sent: &'a AtomicU32,
+    sent: &'a Requests,
 }
 
 /// A greeting that was answered: the model can be reached, over the API it
@@ -300,7 +330,7 @@ impl<'a> Subject<'a> {
         model: &ModelEndpointConfig,
         api: Option<OpenAiApi>,
         wording: Wording,
-        sent: &'a AtomicU32,
+        sent: &'a Requests,
     ) -> Self {
         let mut config = config.clone();
         let mut model = model.clone();
@@ -391,7 +421,7 @@ impl<'a> Subject<'a> {
         most: Duration,
         call: impl Future<Output = Result<T, ProviderError>>,
     ) -> Result<T, Miss> {
-        self.sent.fetch_add(1, Ordering::Relaxed);
+        self.sent.change(|made| made.sent += 1);
         match tokio::time::timeout(most, call).await {
             Ok(answered) => answered.map_err(Miss::of),
             Err(_) => Err(Miss::Unreached(format!(
@@ -399,6 +429,7 @@ impl<'a> Subject<'a> {
                 most.as_secs()
             ))),
         }
+        .inspect_err(|miss| self.sent.change(|made| made.failures.push(miss.words())))
     }
 
     /// Ask for the shortest reply there is. The cap goes where an endpoint
@@ -463,7 +494,7 @@ pub(super) async fn which_api(
     endpoint: &ProviderEndpointConfig,
     model: &ModelEndpointConfig,
     wording: Wording,
-    sent: &AtomicU32,
+    sent: &Requests,
 ) -> Result<ApiAnswered, Miss> {
     let needs_chat = model.capabilities.effort_parameters.is_some()
         || matches!(
@@ -833,8 +864,13 @@ impl<'a> Examination<'a> {
                 }
                 Some(reply)
             }
-            Err(Miss::Refused { .. }) if self.upstream.is_some() => return Ok(Finding::CannotTell),
-            Err(Miss::Refused { .. }) => None,
+            // Any other refusal may be of this picture alone.
+            Err(Miss::Refused { ref body, .. })
+                if self.upstream.is_none() && takes_no_pictures(body) =>
+            {
+                None
+            }
+            Err(Miss::Refused { .. }) => return Ok(Finding::CannotTell),
             Err(key @ Miss::Key(_)) => return Err(key),
             Err(_) => return Ok(Finding::Failed),
         };
@@ -994,6 +1030,27 @@ mod tests {
         assert!(word.is_in("It was **Lantern 4821**."));
         assert!(!word.is_in("UNKNOWN"));
         assert!(!word.is_in("LANTERN"));
+    }
+
+    /// A strict endpoint reads the whole file and its checksums.
+    #[test]
+    fn the_picture_is_sound_and_shows_green_beside_orange() {
+        let url = two_colours_url();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.ignore_checksums(false);
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let frame = reader.next_frame(&mut pixels).unwrap();
+        reader.finish().unwrap();
+        assert_eq!(frame.color_type, png::ColorType::Rgb);
+        for row in pixels.chunks(frame.line_size) {
+            let (left, right) = row.split_at(row.len() / 2);
+            assert!(left.chunks(3).all(|p| p[1] > p[0] && p[1] > p[2]));
+            assert!(right.chunks(3).all(|p| p[0] > p[1] && p[1] > p[2]));
+        }
     }
 
     #[test]

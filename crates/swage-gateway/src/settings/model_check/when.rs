@@ -19,7 +19,7 @@
 //! adapter settles the rest.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,9 @@ use swage_provider::attribution::{MadeFor, ModelCallPurpose, made_for};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
-use super::asking::{ApiAnswered, Examination, Miss, Questions, Subject, Wording, which_api};
+use super::asking::{
+    ApiAnswered, Examination, Miss, Questions, Requests, Subject, Wording, which_api,
+};
 use super::{CheckFindings, Kept, store_findings};
 use crate::error::ApiError;
 use crate::model_connection::HeldByConnection;
@@ -545,7 +547,7 @@ async fn api_for_use(
     {
         return attempt.answer;
     }
-    let sent = AtomicU32::new(0);
+    let sent = Requests::default();
     let answered = tokio::select! {
         () = checks.stopping.cancelled() => return Ok(None),
         answered = made_for(
@@ -793,6 +795,7 @@ pub async fn check_model(
                 failed: Some(words),
                 through: None,
                 requests: 0,
+                failures: Vec::new(),
             });
         }
     };
@@ -828,6 +831,7 @@ async fn check(
             failed: None,
             through: None,
             requests: 0,
+            failures: Vec::new(),
         });
     }
     let config = state.active_config();
@@ -836,9 +840,10 @@ async fn check(
             failed: Some("the provider changed before its model was checked".to_owned()),
             through: None,
             requests: 0,
+            failures: Vec::new(),
         });
     };
-    let sent = AtomicU32::new(0);
+    let sent = Requests::default();
     let target = if all {
         target
     } else {
@@ -853,6 +858,10 @@ async fn check(
         },
     )
     .await;
+    let mut made = sent.made();
+    for words in &mut made.failures {
+        crate::answer_masking::mask_answer_text(state.storage.as_ref(), words).await;
+    }
     let Examined {
         target,
         upstream,
@@ -872,7 +881,8 @@ async fn check(
     Ok(ModelCheckResponse {
         failed,
         through: upstream,
-        requests: sent.load(Ordering::Relaxed),
+        requests: made.sent,
+        failures: made.failures,
     })
 }
 
@@ -907,7 +917,7 @@ async fn examine(
     examined: &mut Examined,
     all: bool,
     wording: Wording,
-    sent: &AtomicU32,
+    sent: &Requests,
 ) -> Result<(), Miss> {
     let checks = &state.model_checks;
     let target = &examined.target;

@@ -1477,6 +1477,19 @@ describe("ambient channel control path", () => {
     expect(note(waiting()[1])).toBe("sending");
   });
 
+  it("says that a message did not arrive where the gateway answered it with an error alone and the record lacks it", async () => {
+    vi.mocked(getConversation).mockImplementation(async (id: string) => ({ ...detail(id), root_thread_id: "root-1" }));
+    onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+    await mountAppOnConversation();
+    wsClient.onStatusChange.mock.lastCall![0]("connected");
+    await sendDraft();
+    wsClient.onEvent.mock.lastCall![0]({ type: "error", code: "internal_error", message: "The sandbox could not be started." });
+    const waiting = () => document.querySelector('[aria-label="Waiting message"]');
+    await vi.waitFor(() => expect(waiting()?.querySelector("header .margin-note")?.textContent).toBe("not sent"));
+    expect(waiting()!.textContent).toContain("This message did not arrive: Swage has no record of it.");
+    expect(document.body.textContent).toContain("The sandbox could not be started.");
+  });
+
   describe("what the browser kept from before the page was reloaded", () => {
     function shelfHolding(records: Record<string, unknown>): Shelf & {
       kept: Map<string, unknown>;

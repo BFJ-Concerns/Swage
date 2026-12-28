@@ -79,13 +79,25 @@ pub async fn load_settings(state: &AppState) -> Result<SettingsResponse, ApiErro
         state.restart_required().await?,
         state.can_restart(),
     )?;
-    read_key_updates(state, &mut settings).await;
+    read_provider_state(state, &mut settings).await;
     Ok(settings)
 }
 
-// A rotation keeps its reference. Compare the store's change time without
-// reading the key itself. Missing metadata must not prevent repairing a key.
-async fn read_key_updates(state: &AppState, settings: &mut SettingsResponse) {
+/// Add what the configuration does not hold of each provider: when its key
+/// was last changed, and what last stopped the gateway using it.
+async fn read_provider_state(state: &AppState, settings: &mut SettingsResponse) {
+    settings.provider_problems = state
+        .active_config()
+        .providers
+        .entries
+        .iter()
+        .filter_map(|(id, endpoint)| {
+            let problem = state.provider_standings.problem(id, endpoint)?;
+            Some((id.clone(), problem))
+        })
+        .collect();
+    // A rotation keeps its reference. Compare the store's change time without
+    // reading the key itself. Missing metadata must not prevent repairing a key.
     for provider in settings.providers.values_mut() {
         if let Some(reference) = &provider.api_key_secret_ref
             && let Ok(id) = parse_secret_reference(reference)
@@ -191,6 +203,7 @@ fn settings_from_config(
         agent_set_addresses,
         rules_renamed: Vec::new(),
         rules_taking_hold: Vec::new(),
+        provider_problems: Default::default(),
         providers,
         listed_model_counts,
         model_effort_choices,
@@ -363,6 +376,7 @@ fn install_snapshot(
         "models",
         "model_effort_choices",
         "listed_model_counts",
+        "provider_problems",
         "default_provider",
         "can_restart",
         "restart_required",
@@ -2457,6 +2471,12 @@ async fn change_catalogue_locked(
             // changed since, here or anywhere else; the rest are reused, by this
             // change and by the operation that holds them.
             keys.forget_changed().await;
+            for provider_id in rotations.keys() {
+                if let Some(endpoint) = runtime_config.providers.entries.get(provider_id) {
+                    state.provider_standings.key_changed(provider_id, endpoint);
+                }
+            }
+            crate::provider_keys::note_keys_found_changed(state, keys, &runtime_config).await;
             if keys.retain_current_findings(&mut runtime_config).await {
                 response = settings_from_config(
                     runtime_config.clone(),
@@ -2588,7 +2608,7 @@ async fn change_catalogue_locked(
             }
             response.rules_renamed = rules_renamed?;
             response.rules_taking_hold = rule_changes.withheld;
-            read_key_updates(state, &mut response).await;
+            read_provider_state(state, &mut response).await;
             Ok(response)
         }
         .in_current_span()
@@ -2683,7 +2703,12 @@ pub async fn discover_models_for(
     // of the provider's key.
     let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
     let read = state.listing_reads.begin();
-    let mut models = list_models(state, &keys, &provider_id, &provider, draft_api_key).await?;
+    let standing = follows_listing.then(|| state.provider_standings.of(&provider_id, &provider));
+    let listing = list_models(state, &keys, &provider_id, &provider, draft_api_key).await;
+    let mut models = match standing {
+        Some(standing) => note_listing(state, &standing, &provider_id, &provider, listing)?,
+        None => listing?,
+    };
     if follows_listing {
         listing_refresh::follow_listing_for(
             state,
@@ -2712,6 +2737,35 @@ pub async fn discover_models_for(
     Ok(ModelDiscoveryResponse {
         provider_id,
         models,
+    })
+}
+
+/// Note what `listing`, read from `provider`, says of sending it a message,
+/// and give the listing back. A refusal of a key that messages are answered
+/// with is told as a listing kept from it.
+fn note_listing<T>(
+    state: &AppState,
+    standing: &crate::provider_standing::ProviderStanding,
+    provider_id: &str,
+    provider: &swage_config::ProviderEndpointConfig,
+    listing: Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    let agent_address = state
+        .active_config()
+        .provider_endpoint_chosen_by(provider_id, provider)
+        == swage_config::EndpointChosenBy::Agent;
+    standing.listing(listing_call::outcome(&listing, agent_address));
+    listing.map_err(|error| {
+        if error.code() == swage_protocol::client::error::ErrorCode::ProviderRefusedKey
+            && standing.listing_refuses_a_good_key()
+        {
+            return listing_call::listing_failure(
+                "The provider answers messages but does not list its models for this request. \
+                 Add the ones you use by their ids"
+                    .to_owned(),
+            );
+        }
+        error
     })
 }
 
@@ -2895,12 +2949,35 @@ fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
             swage_protocol::client::error::ErrorCode::ProviderKeyUnavailable,
             error.to_string(),
         ),
-        ProviderError::InvalidConfig { .. }
-        | ProviderError::ClientUnavailable { .. }
-        | ProviderError::CallStopped { sent: false, .. } => ApiError::validation(error.to_string()),
+        ProviderError::InvalidConfig { .. } | ProviderError::ClientUnavailable { .. } => {
+            ApiError::validation(error.to_string())
+        }
+        ProviderError::CallStopped {
+            sent: false,
+            provider,
+            reason,
+        } => ApiError::validation(error.to_string()).caused_by(ProviderError::CallStopped {
+            provider: provider.clone(),
+            reason: reason.clone(),
+            sent: false,
+        }),
+        ProviderError::HttpError { status, body }
+            if swage_provider::http::key_refused(*status, body) =>
+        {
+            listing_call::key_refused("the provider's server", format_args!("HTTP {status}"))
+        }
+        ProviderError::HttpError { status: 403, .. } => {
+            listing_call::listing_withheld("The provider's server", 403).caused_by(
+                ProviderError::HttpError {
+                    status: 403,
+                    body: String::new(),
+                },
+            )
+        }
         ProviderError::Auth { provider } => {
             listing_call::key_refused(&format!("provider {provider}"), "its adapter said so")
         }
+        ProviderError::NotConnected(_) => listing_call::unreachable(error.to_string()),
         _ => listing_call::listing_failure(error.to_string()),
     }
 }
@@ -3142,6 +3219,7 @@ fn settings_response_from_saved_config(
         agent_set_addresses: Vec::new(),
         rules_renamed: Vec::new(),
         rules_taking_hold: Vec::new(),
+        provider_problems: Default::default(),
     }
 }
 
@@ -3573,7 +3651,7 @@ async fn discover_openai_compatible_models(
     }
     let response = call.send(request).await?;
     if !response.status().is_success() {
-        return Err(call.failed_status(response).await);
+        return Err(call.failed_status(response, api_key.is_some()).await);
     }
     let body: serde_json::Value = response
         .json()
@@ -3613,7 +3691,9 @@ async fn openrouter_key_refusal(
         response.status(),
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
     ) {
-        return Some(call.failed_status(response).await);
+        let failure = call.failed_status(response, true).await;
+        return (failure.code() == swage_protocol::client::error::ErrorCode::ProviderRefusedKey)
+            .then_some(failure);
     }
     // Whatever stands around the call reads the reply whole.
     let _ = response.bytes().await;

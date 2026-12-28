@@ -12,6 +12,7 @@ import type { MemoryConfig } from "./MemoryConfig";
 import type { ModelSettings } from "./ModelSettings";
 import type { ObservabilityConfig } from "./ObservabilityConfig";
 import type { PricingConfig } from "./PricingConfig";
+import type { ProviderProblem } from "./ProviderProblem";
 import type { ProviderSettings } from "./ProviderSettings";
 import type { SandboxConfig } from "./SandboxConfig";
 import type { SessionsConfig } from "./SessionsConfig";
@@ -65,4 +66,10 @@ rules_renamed?: Array<string>,
  * tool bundle now has, and so withholds its tools from here on, each
  * place named for the person.
  */
-rules_taking_hold?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };
+rules_taking_hold?: Array<string>,
+/**
+ * What stopped the gateway using a provider when it last tried, by
+ * provider. One it has not tried since it started, or whose last try
+ * met none of these, has none.
+ */
+provider_problems?: { [key in string]: ProviderProblem }, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };

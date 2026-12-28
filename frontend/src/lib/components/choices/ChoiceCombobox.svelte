@@ -10,7 +10,7 @@
   `takeOnLeave`, leaves the field.
 -->
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { choiceLabel, matchingChoices, namedChoice, type SettingsChoice } from "../../settings-choices";
 
   interface Props {
@@ -18,6 +18,8 @@
     /** The field's accessible name. */
     label: string;
     choices: readonly SettingsChoice[];
+    /** Whether the offered choices have been read. */
+    known?: boolean;
     /** What the field shows while nothing is being typed. */
     text?: string;
     selectedValue?: string;
@@ -38,7 +40,7 @@
   }
 
   let {
-    id, label, choices, text = "", selectedValue, allowOther = false, otherVerb = "Use", takeOnLeave = false,
+    id, label, choices, known = true, text = "", selectedValue, allowOther = false, otherVerb = "Use", takeOnLeave = false,
     placeholder, disabled = false, invalid = false, describedBy, mono = false, onpick, onclear,
   }: Props = $props();
 
@@ -49,6 +51,9 @@
   // Track a keyboard selection by value so a refresh cannot move it to
   // another item. Null means the extra option for taking what was typed.
   let cursor = $state<string | null>();
+  // Whether the mark was set before the choices were read, by a person who
+  // has not moved it since.
+  let early = $state(false);
   const listId = $derived(`${id}-choices`);
   const matches = $derived(typed === null ? [...choices] : matchingChoices(choices, typed));
   // What was typed, where it can be taken as it stands and names no choice.
@@ -81,10 +86,16 @@
   // Choose a starting value only on user input. A refresh may leave
   // nothing marked until the person moves the cursor again.
   function markInitial(): void {
+    early = !known;
     const saved = typed === null && shown.find(choice =>
       selectedValue === undefined ? choiceLabel(choice) === text : choice.value === selectedValue);
     cursor = (saved || shown[0])?.value ?? (other === null ? undefined : null);
   }
+  // The first reading of the choices is no refresh: what was typed is judged
+  // against them as if they had been there.
+  $effect.pre(() => {
+    if (known && early) untrack(markInitial);
+  });
   const optionId = (index: number) => `${id}-choice-${index}`;
   const markedId = $derived(open && marked >= 0 ? optionId(marked) : undefined);
 
@@ -109,6 +120,7 @@
     typed = null;
     open = false;
     cursor = undefined;
+    early = false;
     if (!field) return;
     // Text typed and settled within one update leaves nothing for the next
     // drawing to change, so the field is put back by hand.
@@ -149,6 +161,7 @@
         const down = event.key === "ArrowDown";
         const index = marked < 0 ? (down ? 0 : count - 1) : (marked + (down ? 1 : count - 1)) % count;
         cursor = shown[index]?.value ?? null;
+        early = false;
       }
     } else if (event.key === "Enter") {
       // Enter in a field of a form would otherwise submit the form.
