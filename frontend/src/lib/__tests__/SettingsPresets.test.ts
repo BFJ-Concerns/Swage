@@ -416,4 +416,35 @@ describe("SettingsPage: generation presets", () => {
     expect(request.generation_presets.fast.max_tokens).toBe(512);
     expect(request.models[key].generation_preset).toBe("fast");
   });
+
+  it.each(["left", "still being typed in"])("gives a model no preset whose number cannot be read, with the field %s", async (when) => {
+    const settings = configuredProvider();
+    const key = settings.default_model;
+    settings.generation_presets = {
+      fast: { max_tokens: 5, temperature: null, stop_sequences: [] },
+      slow: { max_tokens: 9, temperature: null, stop_sequences: [] },
+    };
+    settings.models[key].generation_preset = "slow";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    vi.useFakeTimers();
+    flushSync(() => buttonNamed("fast").click());
+    const tokens = document.querySelector<HTMLInputElement>('input[type="number"]')!;
+    let badInput = true;
+    Object.defineProperty(tokens, "validity", { configurable: true, get: () => ({ badInput }) });
+    tokens.dispatchEvent(new Event("input", { bubbles: true }));
+    if (when === "left") tokens.dispatchEvent(new Event("change", { bubbles: true }));
+    flushSync();
+    [...document.querySelectorAll<HTMLButtonElement>(".model-row button")].find((button) => button.textContent === "fast")!.click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain(`Model ${key} takes preset fast once that preset saves.`);
+    badInput = false;
+    type(tokens, "512");
+    await vi.advanceTimersByTimeAsync(1000);
+    const [request] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(request.generation_presets.fast.max_tokens).toBe(512);
+    expect(request.models[key].generation_preset).toBe("fast");
+  });
 });
