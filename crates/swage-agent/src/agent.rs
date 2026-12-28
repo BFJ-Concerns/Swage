@@ -3903,7 +3903,10 @@ impl Agent {
                 .await;
             ending_calls.extend(nested);
             return Err(AgentError::ToolQuestionTimedOut {
-                account: ctx.progress.cut_short_account(),
+                account: ctx
+                    .progress
+                    .cut_short_account()
+                    .map(|account| self.masked_account(dispatcher, account)),
             });
         };
         // The call is settled with the turn's ending, by whoever holds its
@@ -3916,14 +3919,13 @@ impl Agent {
             &execution_outcome,
         ));
         let (settlement, status) = self.stopped_call_settlement(execution.turn_id).await;
-        let mut raw_result = swage_storage::store::cut_short_result(
-            settlement,
-            ctx.progress.cut_short_account().as_deref(),
+        let result = self.masked_account(
+            dispatcher,
+            swage_storage::store::cut_short_result(
+                settlement,
+                ctx.progress.cut_short_account().as_deref(),
+            ),
         );
-        self.storage
-            .registered_secret_values()
-            .mask(&mut raw_result);
-        let result = self.scan_output(&dispatcher.scan_output_text(&raw_result));
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
                 &result,
@@ -3958,6 +3960,14 @@ impl Agent {
         Err(AgentError::Cancelled)
     }
 
+    /// `text`, which tells what a call cut short had done in the tool's own
+    /// words, as it may be recorded, shown and given to the model: with no
+    /// stored secret in it, nor anything that looks like a credential.
+    fn masked_account(&self, dispatcher: &ToolDispatcher, mut text: String) -> String {
+        self.storage.registered_secret_values().mask(&mut text);
+        self.scan_output(&dispatcher.scan_output_text(&text))
+    }
+
     /// What the calls nested in one whose question ran out of time are
     /// settled with by the turn's ending: as it settles any call it cuts
     /// off, with what each had done. One that reported nothing, or whose
@@ -3981,10 +3991,10 @@ impl Agent {
                     continue;
                 }
             };
-            let mut result =
-                swage_storage::store::cut_short_result(settlement, Some(&nested.account));
-            self.storage.registered_secret_values().mask(&mut result);
-            let result = self.scan_output(&dispatcher.scan_output_text(&result));
+            let result = self.masked_account(
+                dispatcher,
+                swage_storage::store::cut_short_result(settlement, Some(&nested.account)),
+            );
             let (model_result, execution) = swage_storage::store::started_call_settled_record(
                 turn_id,
                 &record.call_id,

@@ -2531,6 +2531,10 @@ async fn a_stopped_call_is_settled_with_what_it_had_done() {
     assert_eq!(live_end, Some(json!(expected)));
 }
 
+/// A secret Swage holds, and a credential it does not, in a tool's report.
+const STORED_SECRET: &str = "the-stored-value-of-the-shop";
+const UNHELD_CREDENTIAL: &str = "sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ";
+
 /// Reports what it has done, runs a call of its own that does too, and then
 /// asks a question nobody answers.
 struct AskingTool {
@@ -2583,7 +2587,9 @@ impl Tool for AskingTool {
             .await
             .expect("nested record");
         nested.recorded_as(record.id);
-        nested.progress().report("clicked link \"Pay\"");
+        nested.progress().report(format!(
+            "clicked link \"Pay\", with {STORED_SECRET} and {UNHELD_CREDENTIAL}"
+        ));
         ctx.ask(swage_tool::question::ToolQuestion {
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "browser_act".into(),
@@ -2604,9 +2610,12 @@ impl Tool for AskingTool {
 
 /// A call cut short because nobody answered what it asked is settled with
 /// what it had done, as a stopped one is, and so is the call it was running.
+/// No secret in what they reported is recorded, replayed or shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_whose_question_runs_out_of_time_is_settled_with_what_it_had_done() {
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    swage_storage::SecretStore::registered_secret_values(storage.as_ref())
+        .replace(vec![STORED_SECRET.into()]);
     let provider = Arc::new(StreamingProvider::new(vec![vec![
         StreamChunk::ToolUse {
             call_id: "call-asking".into(),
@@ -2658,6 +2667,7 @@ async fn a_call_whose_question_runs_out_of_time_is_settled_with_what_it_had_done
         // As it stood once the call unwound, and what its own call had done.
         assert!(text.contains("the door was then ajar"), "{text}");
         assert!(text.contains("browser_act clicked link"), "{text}");
+        assert_holds_no_secret(text);
     }
     let nested = call("call-nested");
     assert_eq!(
@@ -2667,6 +2677,7 @@ async fn a_call_whose_question_runs_out_of_time_is_settled_with_what_it_had_done
     for text in [&nested.result, &nested.model_result] {
         let text = text.as_deref().expect("settled");
         assert!(text.contains("clicked link"), "{text}");
+        assert_holds_no_secret(text);
     }
     let mut live_end = None;
     while let Ok(event) = event_rx.try_recv() {
@@ -2678,13 +2689,17 @@ async fn a_call_whose_question_runs_out_of_time_is_settled_with_what_it_had_done
             live_end = Some(result);
         }
     }
-    assert!(
-        live_end
-            .as_ref()
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|text| text.contains("the door was then ajar")),
-        "{live_end:?}"
-    );
+    let shown = live_end
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .expect("the call's end is shown");
+    assert!(shown.contains("the door was then ajar"), "{shown}");
+    assert_holds_no_secret(shown);
+}
+
+fn assert_holds_no_secret(text: &str) {
+    assert!(!text.contains(STORED_SECRET), "{text}");
+    assert!(!text.contains(UNHELD_CREDENTIAL), "{text}");
 }
 
 /// A stopped call whose progress account contains an unregistered credential
