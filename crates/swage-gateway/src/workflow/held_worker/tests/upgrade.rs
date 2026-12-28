@@ -7,6 +7,7 @@ use axum::extract::State;
 use serde_json::{Value, json};
 use swage_protocol::client::workflow::PostWorkflowRunEventRequest;
 use swage_storage::{SqliteStorage, WorkflowStore};
+use swage_workflow::journal_args_hash;
 use uuid::Uuid;
 
 use crate::error::{Json, Path};
@@ -18,9 +19,36 @@ use crate::workflow::test_support::{
     wait_for_active_workflow_run_release, wait_for_run_state,
 };
 
-// The 0.4.0 worker code produced these requests, hashes and replies. Only
-// the fields used by replay are retained. In particular, neither a refused
-// opening nor a rejected change of briefing took a sequence position.
+const V03: &str = include_str!("../../../../../swage-storage/src/sqlite/release_steps/0.3.0.sql");
+const V04: &str = include_str!("../../../../../swage-storage/src/sqlite/release_steps/0.4.0.sql");
+
+// Both releases made these requests. The stored examples omit served_family
+// as 0.3.0 did. A refused opening or briefing change took no position.
+fn journal(name: &str) -> Vec<Value> {
+    let mut journals: std::collections::HashMap<String, Vec<Value>> =
+        serde_json::from_str(include_str!("parked.json")).expect("release journals");
+    journals.remove(name).expect("journal")
+}
+
+fn completed(kind: &str, request: Value, result: Value) -> Value {
+    json!({
+        "id": Uuid::new_v4(), "kind": kind, "status": "completed",
+        "args_hash": journal_args_hash(&request), "request": request, "result": result,
+    })
+}
+
+fn recorded_answer(prompt: &str) -> Value {
+    completed(
+        "agent_call",
+        json!({"prompt": prompt, "model": null, "schema": null, "max_attempts": 3, "label": null}),
+        json!({
+            "output": "recorded",
+            "usage": {"availability": "known", "input_tokens": 1, "output_tokens": 1},
+            "served_model": "pinned",
+        }),
+    )
+}
+
 fn parked_run(
     schema: &str,
     source: &str,
@@ -130,48 +158,79 @@ async fn check_replay(name: &str, source: &str, expected: Value) {
 }
 
 async fn check_release_replay(name: &str, source: &str, v03: &Value, v04: &Value) {
-    let journals: Value =
-        serde_json::from_str(include_str!("parked.json")).expect("release journals");
-    for (schema, expected) in [
+    let mut entries = journal(name);
+    check_parked(V03, source, &entries, v03).await;
+    for entry in &mut entries {
+        if entry["kind"] == "agent_call" && entry["status"] == "completed" {
+            entry["result"]["served_family"] = Value::Null;
+        }
+    }
+    check_parked(V04, source, &entries, v04).await;
+}
+
+async fn check_parked(schema: &str, source: &str, entries: &[Value], expected: &Value) {
+    let (_directory, storage, id) = parked_run(schema, source, entries);
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(vec![scripted_text_output("new work")].into()),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        provider.clone(),
+        fallback_test_config(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    wake(&state, id, "operator.continue").await;
+    wait_for_run_state(&storage, id, "parked").await;
+    wait_for_active_workflow_run_release(&state, id).await;
+    let journal = storage
+        .list_workflow_journal(id)
+        .await
+        .expect("extended journal");
+    let fresh = journal
+        .iter()
+        .find(|entry| entry.request["prompt"] == "fresh")
+        .expect("new turn");
+    assert!(fresh.request["label"].is_null());
+    wake(&state, id, "operator.finish").await;
+    let run = wait_for_run_state(&storage, id, "completed").await;
+    assert_eq!(run.final_output.as_ref(), Some(expected));
+    assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_parked_through_0_4_replays_the_worker_data_used_in_a_later_call() {
+    // The released 0.4.0 migration left the 0.3.0 journal unaltered.
+    // A later success written by 0.4.0 means it resumed the run there.
+    let source = r#"
+        export const defaults = {label: "default"};
+        const w = await session({label: null});
+        await send(w, "first");
+        let reason;
+        try { await send(w, "try", {role: null}); }
+        catch (e) { reason = e.message; }
+        const review = await agent(JSON.stringify([w.answeredBy?.model, reason]), {label: null});
+        await awaitEvent({kinds: ["operator.continue"]});
+        const answer = await send(w, "fresh");
+        await awaitEvent({kinds: ["operator.finish"]});
+        return [review, answer, w.turns];
+    "#;
+    for (prompt, family) in [
+        (r#"[null,"unknown send() option 'role'"]"#, None),
         (
-            include_str!("../../../../../swage-storage/src/sqlite/release_steps/0.3.0.sql"),
-            v03,
-        ),
-        (
-            include_str!("../../../../../swage-storage/src/sqlite/release_steps/0.4.0.sql"),
-            v04,
+            r#"["pinned","'role' is fixed when a worker is created; open a new worker instead of changing it mid-session"]"#,
+            Some("gpt"),
         ),
     ] {
-        let (_directory, storage, id) =
-            parked_run(schema, source, journals[name].as_array().expect("journal"));
-        let provider = Arc::new(ScriptedRecordingProvider {
-            outputs: std::sync::Mutex::new(vec![scripted_text_output("new work")].into()),
-            requests: std::sync::Mutex::new(Vec::new()),
-        });
-        let state = AppState::for_test(
-            storage.clone(),
-            storage.clone(),
-            provider.clone(),
-            fallback_test_config(),
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-            None,
-        );
-        wake(&state, id, "operator.continue").await;
-        wait_for_run_state(&storage, id, "parked").await;
-        wait_for_active_workflow_run_release(&state, id).await;
-        let journal = storage
-            .list_workflow_journal(id)
-            .await
-            .expect("extended journal");
-        let fresh = journal
-            .iter()
-            .find(|entry| entry.request["prompt"] == "fresh")
-            .expect("new turn");
-        assert!(fresh.request["label"].is_null());
-        wake(&state, id, "operator.finish").await;
-        let run = wait_for_run_state(&storage, id, "completed").await;
-        assert_eq!(run.final_output.as_ref(), Some(expected));
-        assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+        let mut entries = journal("label");
+        let mut review = recorded_answer(prompt);
+        if let Some(family) = family {
+            review["result"]["served_family"] = json!(family);
+        }
+        entries.insert(2, review);
+        check_parked(V04, source, &entries, &json!(["recorded", "new work", 2])).await;
     }
 }
 
