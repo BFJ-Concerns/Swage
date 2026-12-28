@@ -2224,7 +2224,7 @@ async fn coordinate_turn(
         .record(
             state,
             summary_took_over(&assembly_report.compaction_applied),
-            &assembly_report,
+            (&assembly_report, &assembled_messages),
         )
         .await
     {

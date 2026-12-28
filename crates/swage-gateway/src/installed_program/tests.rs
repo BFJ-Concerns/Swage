@@ -171,6 +171,12 @@ struct Steps {
     fails: bool,
     /// Text to take out of every message there is.
     takes_out: Option<&'static str>,
+    /// Whether the last message there is is left out.
+    drops_the_last: bool,
+    /// Whether all but the last message there is gives way to a summary.
+    sums_up: bool,
+    /// What the step has the person say as well, last.
+    adds: Option<&'static str>,
     failures: Arc<crate::turn_graph::steps::StepFailurePolicy>,
 }
 
@@ -185,6 +191,14 @@ impl ModelCallSteps for Steps {
                 })
                 .collect();
         }
+        if self.drops_the_last {
+            messages.pop();
+        }
+        if self.sums_up {
+            messages.drain(..messages.len() - 1);
+            messages.insert(0, user("Summary: the invoice was sent."));
+        }
+        messages.extend(self.adds.map(user));
         messages.insert(0, system("Added by a step."));
         messages
     }
@@ -1587,6 +1601,231 @@ async fn what_a_step_takes_out_of_earlier_messages_does_not_reach_the_program() 
             "And again.",
             [claude_replies("whole", "Done.", |stage, _| {
                 assert_eq!(stage.argument("--resume"), None);
+            })],
+        )
+        .await;
+}
+
+/// Where a step takes out what the person has just asked, there is nothing to
+/// answer. What they asked before has been answered, so asking it again would
+/// have the program do its work twice.
+#[tokio::test]
+async fn an_answered_message_is_not_asked_again_where_a_step_takes_out_the_latest() {
+    for kept in [true, false] {
+        let mut session = Session::new(Program::ClaudeCode).await;
+        let mut context = vec![user("Send the invoice.")];
+        if kept {
+            session
+                .run(
+                    context.clone(),
+                    "Send the invoice.",
+                    [claude_replies("kept", "Sent.", |_, _| {})],
+                )
+                .await;
+        }
+        context.extend([assistant("Sent."), user("Thank you.")]);
+        session.steps = Some(Arc::new(Steps {
+            drops_the_last: true,
+            ..Steps::default()
+        }));
+        // No part is played: the program is not to be run at all.
+        let ran = session.run(context, "Thank you.", []).await;
+        let refused = ran.result.expect_err("nothing is asked").to_string();
+        assert!(refused.contains("left nothing for the model"), "{refused}");
+    }
+}
+
+/// A step can put the request in words the person has used before. It is asked
+/// all the same, and where a step takes it out, the earlier message in those
+/// words is not.
+#[tokio::test]
+async fn a_request_in_words_used_before_is_told_from_the_one_already_answered() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.steps = Some(Arc::new(Steps {
+        takes_out: Some("Please "),
+        ..Steps::default()
+    }));
+    let context = vec![
+        user("Run the tests."),
+        assistant("They passed."),
+        user("Please Run the tests."),
+    ];
+    let asks = claude_replies("new", "They passed again.", |stage, prompt| {
+        assert_eq!(prompt, "Run the tests.");
+        let told = stage.argument_file("--append-system-prompt-file");
+        assert!(told.contains("They passed."), "{told}");
+    });
+    let ran = session.run(context, "Please Run the tests.", [asks]).await;
+    ran.result.expect("the request is answered");
+
+    session.steps = Some(Arc::new(Steps {
+        takes_out: Some(" All green."),
+        drops_the_last: true,
+        ..Steps::default()
+    }));
+    let context = vec![
+        user("Run the tests."),
+        assistant("They passed. All green."),
+        user("Run the tests."),
+    ];
+    let ran = session.run(context, "Run the tests.", []).await;
+    let refused = ran.result.expect_err("nothing is asked").to_string();
+    assert!(refused.contains("left nothing for the model"), "{refused}");
+}
+
+/// A step can put a summary in place of what was said before and rewrite the
+/// request as well, in words used before too. The summary is told, and is no
+/// part of what is asked.
+#[tokio::test]
+async fn a_step_s_summary_is_told_and_not_asked_with_a_rewritten_request() {
+    for request in ["Book the room.", "Send the invoice."] {
+        let mut session = Session::new(Program::ClaudeCode).await;
+        session.steps = Some(Arc::new(Steps {
+            takes_out: Some("Please "),
+            sums_up: true,
+            ..Steps::default()
+        }));
+        let as_sent = format!("Please {request}");
+        let context = vec![
+            user("Send the invoice."),
+            assistant("Sent."),
+            user(&as_sent),
+        ];
+        let asks = claude_replies("new", "Done.", move |stage, prompt| {
+            assert_eq!(prompt, request);
+            let told = stage.argument_file("--append-system-prompt-file");
+            assert!(told.contains("the invoice was sent"), "{told}");
+        });
+        let ran = session.run(context, &as_sent, [asks]).await;
+        ran.result.expect("the request is answered");
+    }
+}
+
+/// Where a step rewrites an answered message into the words of the request and
+/// takes the request out, none of what was answered is asked again.
+#[tokio::test]
+async fn answered_messages_a_step_makes_alike_are_not_asked_again() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.steps = Some(Arc::new(Steps {
+        takes_out: Some("Please "),
+        drops_the_last: true,
+        ..Steps::default()
+    }));
+    let context = vec![
+        user("Please Run the tests."),
+        assistant("They passed."),
+        user("Run the tests."),
+        assistant("They passed again."),
+        user("Run the tests."),
+    ];
+    let ran = session.run(context, "Run the tests.", []).await;
+    let refused = ran.result.expect_err("nothing is asked").to_string();
+    assert!(refused.contains("left nothing for the model"), "{refused}");
+}
+
+/// A step can add to what the person asks and rewrite it as well, or rewrite
+/// the reply before it. The program is asked both, and nothing earlier.
+#[tokio::test]
+async fn a_rewritten_request_is_asked_with_what_a_step_adds_to_it() {
+    for takes_out in ["Please ", "e"] {
+        let mut session = Session::new(Program::ClaudeCode).await;
+        session.steps = Some(Arc::new(Steps {
+            takes_out: Some(takes_out),
+            adds: Some("Also book a projector."),
+            ..Steps::default()
+        }));
+        let context = vec![
+            user("Send the invoice."),
+            assistant("Sent."),
+            user("Please Book the room."),
+        ];
+        let request = "Please Book the room.".replace(takes_out, "");
+        let asks = claude_replies("new", "Booked.", move |_, prompt| {
+            assert_eq!(prompt, format!("{request}\n\nAlso book a projector."));
+        });
+        let ran = session.run(context, "Please Book the room.", [asks]).await;
+        ran.result.expect("the request is answered");
+    }
+}
+
+/// A context put together without the person's message has it added, and what
+/// they asked before stays what was said before.
+#[tokio::test]
+async fn a_context_without_the_person_s_message_asks_it_and_no_earlier_one() {
+    let session = Session::new(Program::ClaudeCode).await;
+    session
+        .run(
+            vec![user("Send the invoice."), assistant("Sent.")],
+            "Thank you.",
+            [claude_replies("new", "Done.", |stage, prompt| {
+                assert_eq!(prompt, "Thank you.");
+                let told = stage.argument_file("--append-system-prompt-file");
+                assert!(told.contains("[user] Send the invoice."), "{told}");
+            })],
+        )
+        .await;
+}
+
+/// Messages that waited for the turn before to end are answered by one turn,
+/// so a program new to the conversation is asked all of them.
+#[tokio::test]
+async fn messages_that_waited_together_are_all_asked_of_a_new_program() {
+    let session = Session::new(Program::ClaudeCode).await;
+    session
+        .run(
+            vec![
+                user("Send the invoice."),
+                assistant("Sent."),
+                user("Book the room."),
+                user("And the projector."),
+            ],
+            "Book the room.\n\nAnd the projector.",
+            [claude_replies("new", "Booked.", |stage, prompt| {
+                assert_eq!(prompt, "Book the room.\n\nAnd the projector.");
+                let told = stage.argument_file("--append-system-prompt-file");
+                assert!(!told.contains("Book the room."), "{told}");
+            })],
+        )
+        .await;
+}
+
+/// What corrects something the program was told earlier goes with the
+/// person's message. Where a step takes it out, the program would go on by
+/// what it was told, so it begins another conversation.
+#[tokio::test]
+async fn a_program_is_not_gone_on_with_where_a_step_takes_out_the_correction() {
+    let note = swage_context::opening::change_note(&[swage_context::opening::OpeningChange {
+        element: "prompts".to_owned(),
+        key: "AGENTS.md".to_owned(),
+        label: "AGENTS.md".to_owned(),
+        text: Some("Release on Tuesdays.".to_owned()),
+        earlier: None,
+    }])
+    .expect("a change is told");
+    let mut session = Session::new(Program::ClaudeCode).await;
+    let mut context = vec![user("One?")];
+    session
+        .run(
+            context.clone(),
+            "One?",
+            [claude_replies("kept", "One.", |_, _| {})],
+        )
+        .await;
+    context.extend([
+        assistant("One."),
+        swage_context::opening::noted(user("Two?"), &note),
+    ]);
+    session.steps = Some(Arc::new(Steps {
+        takes_out: Some(Box::leak(note.into_boxed_str())),
+        ..Steps::default()
+    }));
+    session
+        .run(
+            context,
+            "Two?",
+            [claude_replies("new", "Two.", |stage, prompt| {
+                assert_eq!(stage.argument("--resume"), None);
+                assert_eq!(prompt.trim(), "Two?");
             })],
         )
         .await;

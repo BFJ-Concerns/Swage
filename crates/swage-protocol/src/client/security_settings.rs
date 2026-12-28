@@ -144,12 +144,29 @@ pub struct SecuritySettingsResponse {
     pub effective: EffectiveSecurityChecks,
     pub overrides: SecurityOverrides,
     pub relaxed: Vec<RelaxedCheck>,
-    /// The install's checks as its configuration file has them, where a
-    /// hand edit left it otherwise than `effective`. They take effect when
-    /// the gateway next starts.
+    /// The tools an attended workspace session in the scope is asked about
+    /// before they run: `effective.require_approval` with bundles expanded
+    /// and tools the scope does not grant left out, and the tools that
+    /// always ask. Absent from a record made before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
-    pub after_restart: Option<EffectiveSecurityChecks>,
+    pub tools_asked_about: Option<Vec<RequireApprovalEntry>>,
+    /// The install's checks as its configuration file has them, where a
+    /// hand edit left them, or the tools asked about, otherwise than they
+    /// run. They take effect when the gateway next starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub after_restart: Option<ChecksAfterRestart>,
+}
+
+/// The install's checks as the gateway will run them once it next starts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, TS)]
+pub struct ChecksAfterRestart {
+    #[serde(flatten)]
+    pub checks: EffectiveSecurityChecks,
+    /// The tools an attended workspace session will be asked about, as
+    /// `SecuritySettingsResponse::tools_asked_about` gives them now.
+    pub tools_asked_about: Vec<RequireApprovalEntry>,
 }
 
 /// Changes to a scope's security overrides. Absent fields leave stored

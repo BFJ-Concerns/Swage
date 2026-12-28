@@ -1977,6 +1977,78 @@
       ],
       "type": "object"
     },
+    "ChecksAfterRestart": {
+      "description": "The install's checks as the gateway will run them once it next starts.",
+      "properties": {
+        "access_gate": {
+          "$ref": "#/$defs/AccessGateMode",
+          "description": "How a binding beyond loopback gates requests; loopback is never gated."
+        },
+        "egress_hosts": {
+          "description": "The hosts a sandboxed command reaches without the request judge being\nasked, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "environment_passthrough": {
+          "description": "The gateway's environment variables, by name, that every command\nstarted for an agent is also given. The install's alone, set in its\nconfiguration file and read when the gateway starts.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "local_sockets": {
+          "description": "The local sockets a sandboxed command may connect to beyond its own,\neach a socket or a folder of them, by absolute path or from `~/`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permission_preset": {
+          "$ref": "#/$defs/PermissionPreset",
+          "description": "The preset a new session in the scope starts under."
+        },
+        "questions_skipped": {
+          "description": "Whether `dangerously_skip_permissions` is set for the scope or the\ngateway: questions are skipped, while the grants still decide every\ncall.",
+          "type": "boolean"
+        },
+        "require_approval": {
+          "description": "The tools an attended session is asked about before they run.",
+          "items": {
+            "$ref": "#/$defs/RequireApprovalEntry"
+          },
+          "type": "array"
+        },
+        "sandbox_enabled": {
+          "type": "boolean"
+        },
+        "sandbox_network": {
+          "$ref": "#/$defs/SandboxNetwork",
+          "description": "What a sandboxed command reaches on the network."
+        },
+        "tools_asked_about": {
+          "description": "The tools an attended workspace session will be asked about, as\n`SecuritySettingsResponse::tools_asked_about` gives them now.",
+          "items": {
+            "$ref": "#/$defs/RequireApprovalEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sandbox_enabled",
+        "sandbox_network",
+        "require_approval",
+        "access_gate",
+        "permission_preset",
+        "questions_skipped",
+        "local_sockets",
+        "egress_hosts",
+        "environment_passthrough",
+        "tools_asked_about"
+      ],
+      "type": "object"
+    },
     "ClientEvent": {
       "description": "Events sent by the client over the WebSocket connection.",
       "oneOf": [
@@ -13025,13 +13097,13 @@
         "after_restart": {
           "anyOf": [
             {
-              "$ref": "#/$defs/EffectiveSecurityChecks"
+              "$ref": "#/$defs/ChecksAfterRestart"
             },
             {
               "type": "null"
             }
           ],
-          "description": "The install's checks as its configuration file has them, where a\nhand edit left it otherwise than `effective`. They take effect when\nthe gateway next starts."
+          "description": "The install's checks as its configuration file has them, where a\nhand edit left them, or the tools asked about, otherwise than they\nrun. They take effect when the gateway next starts."
         },
         "available_tools": {
           "description": "Tools currently registered with the gateway, available to the approval picker.",
@@ -13054,6 +13126,16 @@
         },
         "scope": {
           "$ref": "#/$defs/SettingsScope"
+        },
+        "tools_asked_about": {
+          "description": "The tools an attended workspace session in the scope is asked about\nbefore they run: `effective.require_approval` with bundles expanded\nand tools the scope does not grant left out, and the tools that\nalways ask. Absent from a record made before it was kept.",
+          "items": {
+            "$ref": "#/$defs/RequireApprovalEntry"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
