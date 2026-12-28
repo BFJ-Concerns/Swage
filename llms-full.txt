@@ -7205,18 +7205,31 @@ the roles are not set up on two families.
 A script may open with `export const defaults = { ... };` before its body.
 These are merged into every `agent()` / `agentStart()` call — call-site values
 override, but `undefined` at the call site falls back to the default; `null`
-clears it. `session()` takes the header's creation options, and every `send()`
-its `schema`, `maxAttempts`, `timeoutMs`, `phase`, `identity` and `minEffort`.
-The last three reach a held worker's turns from the header alone: as an option
-of `send()` itself each is refused with `HeldWorkerError`.
+clears it.
+
+What the header gives a worker is settled as the worker opens:
+
+- `session()` takes the header's creation options, `null` leaving one out, and
+  every `send()` is sent what the worker was opened with, whatever the header
+  sets. From the header a `send()` takes only `schema`, `maxAttempts`,
+  `timeoutMs`, `phase`, `identity` and `minEffort`. The last three reach a held
+  worker's turns from the header alone: as an option of `send()` itself each is
+  refused with `HeldWorkerError`.
+- A call that continues an earlier one (`session`) keeps the `agent`, `task`,
+  `tools`, `skills`, `model` and placement its worker started with. The
+  header's values for those are not asked of it. Its `effort`, `minEffort`,
+  `fallbackModel`, `elements`, `variables` and `assembly` are chosen call by
+  call, so the header gives them as it does to any call. Under a header `role`
+  the call counts as the work of the role its worker was opened for, and of
+  none where the worker was opened on a model of its own.
 
 ### Global API
 
 | Function | Returns | Notes |
 |---|---|---|
 | `agent(prompt, options?)` | `Promise<Value>` | Await the agent's output. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key whose value is not `undefined` throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
-| `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory`, `.answeredBy` and a `.result` promise. On success it sets `.done` and updates the continuation token, the host-resolved working directory and who answered (*Role work*) from the response. Accepts the same options as `agent()`. |
-| `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `cwd`, `isolation`, `label`. |
+| `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory`, `.answeredBy` and a `.result` promise. `.done` turns true when the call ends, answered or failed. An answer also updates the continuation token, the host-resolved working directory and who answered (*Role work*). Accepts the same options as `agent()`. |
+| `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `cwd`, `isolation`, `elements`, `variables`, `assembly`, `label`. |
 | `send(worker, prompt, options?)` | `Promise<Value>` | Runs the held worker's next sequential turn. Turn options: `schema`, `maxAttempts`, `timeoutMs`, `label`. |
 | `staleness(worker)` | `Promise<StalenessReading>` | Returns `{stale, idleMs, thresholdMs, route}` from a journalled reading. |
 | `close(worker)` | `Promise<void>` | Closes a held worker. Repeated calls with the same JS worker object are no-ops. |
@@ -7371,7 +7384,7 @@ await close(reviewer);
 ```
 
 `session()` fixes `agent`, `tools`, `skills`, `model` or `role`, `effort`,
-`cwd`, and `isolation` at creation. The host resolves an omitted model and
+`cwd`, `isolation`, `elements`, `variables` and `assembly` at creation. The host resolves an omitted model and
 effort at that point, so later configuration changes do not move the worker to
 a different route. Script defaults contribute only creation fields when
 opening a worker; per-turn defaults such as `maxAttempts` do not make
@@ -8024,8 +8037,9 @@ the next `agent()` or `agentStart()` call; that call continues the worker's
 session and thread. The session must have been created by this run; any other
 is refused with `AgentCallError`, as is a continued call that names a `model`
 or `role`, or `tools` or `skills` other than the worker's. One with `cwd` or
-`isolation` is refused with `WorkerPlacementError`. Values from `defaults`
-count; `null` on the call clears them. It holds through parking and replay.
+`isolation` is refused with `WorkerPlacementError`. What `defaults` gives a new
+worker is not asked of one already open (*Defaults header*). It holds through
+parking and replay.
 
 ## Cancellation
 

@@ -136,6 +136,19 @@ async fn run_held_worker_run(
         )
         .expect("write agent config");
     }
+    // The context a header or an opening may name for its workers.
+    for (path, content) in [
+        ("elements/owner.md", "The owner is {{owner}}."),
+        ("elements/aside.md", "Left out of the briefing."),
+        (
+            "assemblies/focused.js",
+            "for (const element of elements) add(typeof element.render === 'function' ? element.render() : element);",
+        ),
+    ] {
+        let path = swage_home.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("create it");
+        std::fs::write(path, content).expect("write a piece of context");
+    }
     let run = storage
         .create_workflow_run(NewWorkflowRun {
             source: Some(source.into()),
@@ -1021,4 +1034,145 @@ async fn a_caught_held_worker_refusal_preserves_journal_replay() {
         .map(|entry| (entry.seq, entry.request["action"].as_str()))
         .collect::<Vec<_>>();
     assert_eq!(worker_positions, [(0, Some("open")), (1, Some("close"))]);
+}
+
+/// What each request the provider was sent says of the owner, and whether
+/// it carries the element left out.
+fn briefings(provider: &ScriptedRecordingProvider) -> Vec<(bool, bool)> {
+    provider
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .map(|request| {
+            let text = request
+                .messages
+                .iter()
+                .map(swage_core::ChatMessage::text_content)
+                .collect::<Vec<_>>()
+                .join("\n");
+            (
+                text.contains("The owner is Ada."),
+                text.contains("Left out of the briefing."),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_context_a_header_names_reaches_every_turn_of_a_held_worker() {
+    let source = r#"
+        export const defaults = {
+            elements: ["owner"], variables: { owner: "Ada" }, assembly: "focused",
+        };
+        const worker = await session({ agent: "worker" });
+        await send(worker, "first");
+        const second = await send(worker, "second");
+        await close(worker);
+        return second;
+    "#;
+    let (_storage, run, provider, _home) = run_held_worker_script_with_config(
+        source,
+        vec![
+            scripted_text_output("first done"),
+            scripted_text_output("second done"),
+        ],
+        held_worker_route_config(None),
+    )
+    .await;
+    assert_eq!(run.state, "completed", "run error: {:?}", run.error_message);
+    assert_eq!(run.final_output, Some(Value::from("second done")));
+    assert_eq!(briefings(&provider), [(true, false), (true, false)]);
+}
+
+/// `null` at the opening makes a worker without what the header gives, and
+/// it is then sent its turns as it was opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_opened_without_what_the_header_sets_can_be_sent_every_turn() {
+    for (setting, value) in [
+        ("agent", r#""worker""#),
+        ("task", r#""no-such-task""#),
+        ("tools", r#"["knowledge_search"]"#),
+        ("skills", r#"["no-such-skill"]"#),
+        ("fallbackModel", r#""steady""#),
+        ("effort", r#""high""#),
+        ("elements", r#"["aside"]"#),
+        ("variables", r#"{ owner: "nobody" }"#),
+        ("assembly", r#""focused""#),
+    ] {
+        let source = format!(
+            r#"
+            export const defaults = {{ {setting}: {value} }};
+            const worker = await session({{ {setting}: null }});
+            await send(worker, "first");
+            return await send(worker, "second");
+            "#
+        );
+        let (_storage, run, provider, _home) = run_held_worker_script_with_config(
+            &source,
+            vec![
+                scripted_text_output("first done"),
+                scripted_text_output("second done"),
+            ],
+            held_worker_route_config(None),
+        )
+        .await;
+        assert_eq!(run.state, "completed", "{setting}: {:?}", run.error_message);
+        assert_eq!(provider.requests.lock().expect("requests").len(), 2);
+    }
+}
+
+/// A call that goes on with an earlier call's worker sends it what it
+/// started with, whatever the header gives a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_does_not_stop_a_call_that_continues_an_earlier_one() {
+    for (header, opening) in [
+        (r#"{ model: "steady" }"#, "{}"),
+        (r#"{ agent: "worker", tools: ["knowledge_search"] }"#, "{}"),
+        (
+            r#"{ agent: "worker", tools: ["knowledge_search"], skills: ["no-such-skill"] }"#,
+            "{ agent: null, tools: null, skills: null }",
+        ),
+        (r#"{ task: "no-such-task" }"#, "{ task: null }"),
+        (r#"{ cwd: "/no/such/folder" }"#, "{ cwd: null }"),
+    ] {
+        let source = format!(
+            r#"
+            export const defaults = {header};
+            const drafted = agentStart("draft", {opening});
+            await drafted.result;
+            const revised = agentStart("revise", {{ session: drafted.session }});
+            await revised.result;
+            return await agent("polish", {{ session: revised.session }});
+            "#
+        );
+        let (_storage, run, _provider, _home) = run_held_worker_script_with_config(
+            &source,
+            vec![
+                scripted_text_output("drafted"),
+                scripted_text_output("revised"),
+                scripted_text_output("polished"),
+            ],
+            held_worker_route_config(None),
+        )
+        .await;
+        assert_eq!(run.state, "completed", "{header}: {:?}", run.error_message);
+        assert_eq!(run.final_output, Some(Value::from("polished")), "{header}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_whose_call_failed_is_done() {
+    let source = r#"
+        const handle = agentStart("work", { agent: "no-such-agent" });
+        const atOnce = handle.done;
+        const wake = await wait({ watches: [handle] });
+        return { atOnce, failed: wake.error !== undefined, done: handle.done };
+    "#;
+    let (_storage, run, _provider, _home) = run_held_worker_script(source, vec![]).await;
+    assert_eq!(run.state, "completed", "run error: {:?}", run.error_message);
+    assert_eq!(
+        run.final_output,
+        Some(serde_json::json!({ "atOnce": false, "failed": true, "done": true }))
+    );
 }

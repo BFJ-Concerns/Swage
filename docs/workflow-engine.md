@@ -127,8 +127,10 @@ A script may open with `export const defaults = { ... };` to set default
 options (agent name, model, schema) merged into every `agent()` and
 `agentStart()` call. Call-site values override; unset fields fall through to
 the default, and `null` at the call clears it. A [held worker](#held-workers)
-takes the options that make it from the header, and each `send()` takes those
-of a turn, such as `schema` and `timeoutMs`.
+takes the options that make it from the header as it opens, and each `send()`
+takes only those of a turn, such as `schema` and `timeoutMs`. A call that
+[continues an earlier worker](#worker-session-continuity) is not asked to
+change what that worker started with.
 
 ### Choosing worker models
 
@@ -299,7 +301,9 @@ given.
 
 Use `session()` when several stages should return to the same worker and keep
 its accumulated conversation. Creation fixes the worker's agent, tools,
-skills, model or role, effort, working directory, and isolation. The model and effort
+skills, model or role, effort, working directory, isolation, and the
+`elements`, `variables` and `assembly` its context is made of. Pass `null` for
+one the script's `defaults` set and the worker should not have. The model and effort
 are resolved when the worker opens, so a later settings change cannot move the
 conversation to another route. Per-turn controls remain separate:
 
@@ -841,8 +845,8 @@ return await agent("Shorten it to one paragraph.", { session: draft.session });
 The session must come from the same run; one from any other run is refused.
 The worker keeps its model, so a continued call that names one is refused too.
 So is one with a `cwd` or `isolation`, or with `tools` or `skills` other than
-those the worker started with. The script's `defaults` count: pass `null` on
-the continued call for one it sets. The session can still be continued after
+those the worker started with. The script's `defaults` never cause this: what
+they give a new worker is left out of a call that continues one. The session can still be continued after
 the run has parked and resumed, because a replayed run gets it back from its
 journal. To send a worker several turns, use a [held worker](#held-workers).
 

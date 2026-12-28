@@ -1,9 +1,9 @@
 //! Workers a script keeps open across calls.
 //!
-//! A held worker is settled when it is opened: its model, effort, placement
-//! and grants. Each later turn is checked against that, its idle time is
-//! read against its route's staleness threshold, and every worker still
-//! open is closed when its run ends.
+//! A held worker is settled when it is opened: its model, effort, placement,
+//! grants and what its briefing is made of. Each later turn is checked
+//! against that, its idle time is read against its route's staleness
+//! threshold, and every worker still open is closed when its run ends.
 
 use std::sync::Arc;
 
@@ -37,10 +37,11 @@ pub(super) struct HeldWorkerTurnState {
 
 /// Whether a turn may be sent to this worker.
 ///
-/// Model, effort, placement and requested grants are settled when a worker is
-/// opened. Wanting a bigger model or more effort partway through is a fresh
-/// dispatch — a new worker with its own context — never a switch under a
-/// conversation the provider has already seen.
+/// Model, effort, placement, requested grants and what its briefing is made
+/// of are settled when a worker is opened. Wanting a bigger model or more
+/// effort partway through is a fresh dispatch — a new worker with its own
+/// context — never a switch under a conversation the provider has already
+/// seen.
 pub(super) fn check_held_worker_turn(
     worker: &HeldWorker,
     worker_id: Uuid,
@@ -72,6 +73,21 @@ pub(super) fn check_held_worker_turn(
             serde_json::json!(request.effort),
             serde_json::json!(worker.open.effort),
         ),
+        (
+            "elements",
+            serde_json::json!(request.elements),
+            serde_json::json!(worker.open.elements),
+        ),
+        (
+            "variables",
+            serde_json::json!(request.variables),
+            serde_json::json!(worker.open.variables),
+        ),
+        (
+            "assembly",
+            serde_json::json!(request.assembly),
+            serde_json::json!(worker.open.assembly),
+        ),
     ];
     if let Some((field, requested, opened)) = fixed
         .into_iter()
@@ -99,12 +115,9 @@ pub(super) fn check_held_worker_turn(
     }
     if (request.session.is_none() && request.fallback_model != worker.open.fallback_model)
         || (request.session.is_some() && request.fallback_model.is_some())
-        || request.elements.is_some()
-        || request.variables.is_some()
-        || request.assembly.is_some()
     {
         return Err(format!(
-            "HeldWorkerError: worker {worker_id} cannot change fallback model or context composition after creation"
+            "HeldWorkerError: worker {worker_id} cannot change fallback model after creation"
         ));
     }
     let opened_session = worker
@@ -295,6 +308,9 @@ pub(super) fn held_worker_replay_matches(
         && requested.skills == recorded.skills
         && requested.cwd == recorded.cwd
         && requested.isolation == recorded.isolation
+        && requested.elements == recorded.elements
+        && requested.variables == recorded.variables
+        && requested.assembly == recorded.assembly
         && requested.label == recorded.label
         && requested.fallback_model.is_none() == recorded.fallback_model.is_none()
         && requested_fallback == recorded.fallback_model
