@@ -1257,6 +1257,7 @@ describe("SchedulesPage", () => {
     expect(run.textContent).toContain("Could not be sent to Telegram · 42 via bot: Telegram could not be reached.");
     // What was to be sent is still there to read.
     expect(run.textContent).toContain("did the thing");
+    expect(run.textContent!.indexOf("Send again")).toBeLessThan(run.textContent!.indexOf("did the thing"));
 
     vi.mocked(operatorApi.sendScheduleRunAgain).mockImplementation(async () => {
       vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE] });

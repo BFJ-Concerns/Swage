@@ -248,7 +248,7 @@
     openRunsId = schedule.id;
     await readRuns(schedule.id);
     await tick();
-    document.getElementById(`schedule-run-${runId}`)?.scrollIntoView({ block: "nearest" });
+    document.getElementById(`schedule-run-${runId}`)?.scrollIntoView({ block: "start" });
   }
 
   async function toggleRuns(schedule: Schedule): Promise<void> {
@@ -1113,11 +1113,6 @@
                   {#if outcome}
                     <p class="run-outcome" class:failed={runRegister(run) === "trouble"}>{outcome}</p>
                   {/if}
-                  {#if reply && run.script?.script.then === "deliver_output"}
-                    <p class="run-outcome">{reply}</p>
-                  {:else if reply}
-                    <div class="run-outcome reply"><RenderedMarkdown text={reply} {onNavigate} /></div>
-                  {/if}
                   {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
                     {@const target = delivery.target}
                     <p class="run-check" class:failed={canSendAgain(delivery)}>
@@ -1136,6 +1131,11 @@
                   {#if run.deliveries?.some(({ next_to_send }) => next_to_send)}
                     {#if choice}<p class="run-check">{choice}</p>{/if}
                     <div>{@render sendAgainControl(schedule, run.id)}</div>
+                  {/if}
+                  {#if reply && run.script?.script.then === "deliver_output"}
+                    <p class="run-outcome">{reply}</p>
+                  {:else if reply}
+                    <div class="run-outcome reply"><RenderedMarkdown text={reply} {onNavigate} /></div>
                   {/if}
                   {#if run.script?.result === "wake_agent" && run.session_id}
                     <p class="run-check">{SCRIPT_WOKE_AGENT}</p>
