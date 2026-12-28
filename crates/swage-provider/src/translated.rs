@@ -24,7 +24,7 @@ use swage_core::{
 use swage_protocol::client::provider_account::TranslatedRequestEnvelope;
 use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
 
-use crate::http::{build_provider_client, map_http_error, provider_read_bound};
+use crate::http::{build_provider_client, map_keyed_http_error, provider_read_bound};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
@@ -152,17 +152,19 @@ impl TranslatedProvider {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok());
             let text = crate::http::failure_text(response, &config.base_url).await?;
-            return Err(map_http_error(
+            return Err(map_keyed_http_error(
                 config.provider_id_or(label),
                 http_status,
                 text,
                 retry_after,
+                config.api_key.as_deref(),
             ));
         }
         let answer: Value = crate::http::reply_json(response, &config.base_url, |error| {
             ProviderError::ProviderAnomaly(format!("the endpoint's answer was not JSON: {error}"))
         })
         .await?;
+        crate::http::check_reply_key(&answer, config.provider_id_or(label))?;
         let reply = round.read_reply(&answer).await?;
         Ok(Exchange {
             reply,

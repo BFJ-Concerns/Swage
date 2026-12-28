@@ -136,7 +136,7 @@ async fn selected_responses_entry_sharing_an_upstream_id_is_served_by_its_own_pr
     let error = events
         .iter()
         .find_map(|event| match event {
-            ServerEvent::Error { message, .. } => Some(message.as_str()),
+            ServerEvent::TurnFailed { message, .. } => Some(message.as_str()),
             _ => None,
         })
         .expect("the failed turn shows an error");
@@ -494,7 +494,7 @@ async fn assert_topic_provider_route(override_kind: &str) {
     let error = events
         .iter()
         .find_map(|event| match event {
-            ServerEvent::Error { message, .. } => Some(message),
+            ServerEvent::TurnFailed { message, .. } => Some(message),
             _ => None,
         })
         .expect("failed turn's visible error");
@@ -503,6 +503,12 @@ async fn assert_topic_provider_route(override_kind: &str) {
     } else {
         "configured"
     };
+    let failure = turn
+        .provider_failure
+        .as_ref()
+        .expect("the failed request's route");
+    assert_eq!(failure.provider_id.as_deref(), Some(provider_id));
+    assert_eq!(failure.model, expected_model);
     let snapshot: serde_json::Value =
         serde_json::from_str(&state.storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
     let request_routes: Vec<_> = received

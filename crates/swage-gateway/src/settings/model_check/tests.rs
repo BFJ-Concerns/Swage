@@ -122,10 +122,14 @@ impl Running {
 }
 
 async fn running(endpoint: Endpoint) -> Running {
+    running_with_routes(endpoint, axum::Router::new()).await
+}
+
+async fn running_with_routes(endpoint: Endpoint, routes: axum::Router) -> Running {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let behaves = Arc::new(Mutex::new(endpoint));
     let sent_first_key = Arc::new(Mutex::new(Vec::new()));
-    let router = axum::Router::new().fallback({
+    let router = routes.fallback({
         let (asked, behaves) = (Arc::clone(&asked), Arc::clone(&behaves));
         let sent_first_key = Arc::clone(&sent_first_key);
         move |uri: Uri, headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
@@ -2101,4 +2105,215 @@ async fn a_topics_first_completion_uses_its_own_discovered_api() {
         assert_eq!(reply.unwrap().content, "OK");
         gateway.state.model_checks.drained().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_follows_a_listing_to_a_check_already_asking() {
+    for (scheduled, forbidden, other_key) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let wait = Arc::new(tokio::sync::Notify::new());
+        let routes = axum::Router::new().route(
+            "/v1/v1beta/models",
+            axum::routing::get(move || async move {
+                if forbidden {
+                    StatusCode::FORBIDDEN.into_response()
+                } else {
+                    axum::Json(json!({"error":{"details":[{"reason":"API_KEY_INVALID"}]}}))
+                        .into_response()
+                }
+            }),
+        );
+        let endpoint = running_with_routes(
+            Endpoint {
+                wait: Some(wait.clone()),
+                ..CARRIES
+            },
+            routes,
+        )
+        .await;
+        let gateway = Gateway::on(&endpoint, "google", json!({})).await;
+        let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+        const SOURCE: &str = "SWAGE_TEST_LISTING_CHECK_KEY";
+        env.set_var(SOURCE, "first");
+        gateway.set_provider("api_key_env", SOURCE).await;
+        let state = &gateway.state;
+        state.model_checks.start();
+        let refuse = async {
+            crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+                .await
+                .expect("the greeting reached the server");
+            if scheduled {
+                crate::settings::listing_refresh::refresh_every_listing(
+                    state,
+                    &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await;
+            } else {
+                let draft = other_key.then(|| {
+                    serde_json::from_value(json!({
+                        "protocol":"google", "base_url":endpoint.base_url, "api_key":"second"
+                    }))
+                    .unwrap()
+                });
+                assert!(
+                    crate::settings::discover_models(state, "local".into(), None, draft)
+                        .await
+                        .is_err()
+                );
+            }
+            wait.notify_one();
+        };
+        let (result, ()) = tokio::join!(gateway.check_again(), refuse);
+        if forbidden || other_key {
+            assert!(endpoint.asked() > 1, "{result:?}");
+        } else {
+            assert_eq!(endpoint.asked(), 1, "scheduled={scheduled}: {result:?}");
+            assert!(result.failed.is_some(), "{result:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_follows_an_account_to_a_check_already_asking_under_an_alias() {
+    for explicit in [false, true] {
+        refusal_during_check(explicit, false).await;
+        refusal_during_check(explicit, true).await;
+    }
+}
+
+async fn refusal_during_check(explicit: bool, router: bool) {
+    let wait = Arc::new(tokio::sync::Notify::new());
+    let endpoint = running(Endpoint {
+        only: None,
+        wait: Some(wait.clone()),
+        refuse_key_at: Some(1),
+        ..CARRIES
+    })
+    .await;
+    let protocol = if router {
+        "openrouter"
+    } else {
+        "openai-responses"
+    };
+    let gateway = Gateway::on(&endpoint, protocol, json!({})).await;
+    let provider = json!({"protocol":protocol, "base_url":endpoint.base_url});
+    let alias = if router {
+        json!({"protocol":"openai", "api":"chat_completions", "base_url":format!("{}/.", endpoint.base_url)})
+    } else {
+        provider.clone()
+    };
+    gateway
+        .save(json!({
+            "default_provider": "local",
+            "providers": {"local":provider, "alias":alias},
+            "default_model": KEY,
+            "models": {
+                KEY: {"provider_id":"local","model_id":"chat","aliases":[]},
+                "alias:second": {"provider_id":"alias","model_id":"second","aliases":[]}
+            },
+            "generation_presets": {}
+        }))
+        .await;
+    let state = &gateway.state;
+    state.model_checks.start();
+    let checking = async {
+        if explicit {
+            let result = check_model(state, "alias", "second", Vec::new())
+                .await
+                .unwrap();
+            assert!(result.failed.is_some(), "{result:?}");
+        } else {
+            before_use(state, &state.active_config(), "alias:second", None)
+                .await
+                .unwrap();
+        }
+    };
+    let refuse = async {
+        crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+            .await
+            .expect("the first question reached the server");
+        let failure = state
+            .active_provider()
+            .complete(swage_core::CompletionRequest {
+                model: Some("chat".into()),
+                messages: vec![],
+                max_tokens: None,
+                effort: None,
+                temperature: None,
+                metadata: None,
+                tool_definitions: vec![],
+                stop_sequences: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(failure.is_key_failure(), "{failure}");
+        wait.notify_one();
+    };
+    tokio::join!(checking, refuse);
+    state.model_checks.drained().await;
+    assert_eq!(
+        endpoint.asked(),
+        2,
+        "no later question may follow the refusal, explicit={explicit}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_follows_the_key_that_was_told_the_output_limit() {
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let app = axum::Router::new().fallback(|| async {
+        (StatusCode::BAD_REQUEST, axum::Json(json!({"error": {
+            "type":"invalid_request_error",
+            "message":"max_tokens: 128000 > 2048, which is the maximum allowed number of output tokens for chat"
+        }})))
+    });
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let endpoint = running(CARRIES).await;
+    let gateway = Gateway::on(&endpoint, "anthropic", json!({})).await;
+    let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+    const SOURCE: &str = "SWAGE_TEST_OUTPUT_LIMIT_KEY";
+    env.set_var(SOURCE, "first");
+    gateway.set_provider("base_url", &url).await;
+    gateway.set_provider("api_key_env", SOURCE).await;
+    let state = &gateway.state;
+    let config = state.active_config();
+    let adapter = async || {
+        let route =
+            swage_config::resolve_provider_route(&config.models, &config.providers, Some(KEY))
+                .unwrap();
+        crate::startup::unretried_provider_with_keys(
+            state,
+            &config,
+            route,
+            &crate::provider_keys::ProviderKeys::for_call(state),
+            std::convert::identity,
+        )
+        .await
+        .unwrap()
+    };
+    let first = adapter().await;
+    let previous = first.output_limit("chat");
+    let _ = first
+        .complete(swage_core::CompletionRequest {
+            model: Some("chat".into()),
+            messages: vec![],
+            max_tokens: None,
+            effort: None,
+            temperature: None,
+            metadata: None,
+            tool_definitions: vec![],
+            stop_sequences: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(adapter().await.output_limit("chat"), Some(2048));
+    env.set_var(SOURCE, "second");
+    assert_eq!(adapter().await.output_limit("chat"), previous);
+    server.abort();
 }

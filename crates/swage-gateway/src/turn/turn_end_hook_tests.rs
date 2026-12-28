@@ -1503,3 +1503,66 @@ async fn a_turn_whose_pass_goes_on_after_its_reply_has_no_final_cost_until_the_p
     assert_eq!(turn.cost_microcents, Some(13));
     assert!(!turn_context(&state, turn_id).await.cost_pending);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_follows_a_streamed_turn_to_its_end_hook() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let received = Arc::new(AtomicUsize::new(0));
+    let count = received.clone();
+    let app = axum::Router::new().fallback(move || async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        axum::http::StatusCode::UNAUTHORIZED
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let (state, session) = gateway_for_hooks(
+        root.path(),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        Arc::new(swage_storage::SqliteStorage::in_memory().unwrap()),
+    )
+    .await;
+    crate::settings::save_settings(
+        &state,
+        serde_json::from_value(serde_json::json!({
+            "default_provider":"local",
+            "providers":{"local":{"protocol":"openai","api":"chat_completions","base_url":url}},
+            "default_model":"local:chat",
+            "models":{"local:chat":{"provider_id":"local","model_id":"chat","aliases":[]}},
+            "generation_presets":{}
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    attach_end_hook(
+        &state,
+        root.path(),
+        r#"
+        try { await swage.complete({ messages: [{ role: "user", content: "end" }] }); }
+        catch (error) { return { action: "caught " + error.message }; }
+        return { action: "answered" };
+    "#,
+    )
+    .await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = process_turn(
+        &state,
+        session,
+        None,
+        "Hi",
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+    let told = told_end(&state).await;
+    assert!(
+        told.iter().any(|why| why.contains("refused the key")),
+        "{told:?}"
+    );
+    assert_eq!(received.load(Ordering::SeqCst), 1);
+    server.abort();
+}

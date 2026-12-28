@@ -963,6 +963,7 @@ mod tests {
         let p1 = SequencedProvider::new(
             "p1",
             vec![Err(ProviderError::Auth {
+                model: None,
                 provider: "p1".into(),
             })],
         );

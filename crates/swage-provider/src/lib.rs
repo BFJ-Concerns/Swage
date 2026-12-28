@@ -14,6 +14,7 @@ pub mod departure;
 pub mod endpoint_reach;
 pub mod google;
 pub mod http;
+pub mod live_work;
 pub mod openai;
 pub mod own_addresses;
 pub mod provider;

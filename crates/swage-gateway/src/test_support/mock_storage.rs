@@ -35,6 +35,7 @@ pub(crate) struct MockStorage {
     remove_completed_turn_on_read: AtomicBool,
     fail_next_turn_read: AtomicBool,
     fail_next_response_write: AtomicBool,
+    pub(crate) fail_next_ending: AtomicBool,
     fail_turn_state_writes: AtomicBool,
     fail_failure_message_writes: AtomicBool,
     turn_state_write_calls: AtomicUsize,
@@ -1066,6 +1067,7 @@ impl MockStorage {
             remove_completed_turn_on_read: AtomicBool::new(false),
             fail_next_turn_read: AtomicBool::new(false),
             fail_next_response_write: AtomicBool::new(false),
+            fail_next_ending: AtomicBool::new(false),
             fail_turn_state_writes: AtomicBool::new(false),
             fail_failure_message_writes: AtomicBool::new(false),
             turn_state_write_calls: AtomicUsize::new(0),
@@ -3680,6 +3682,11 @@ impl TurnStore for MockStorage {
         calls: Vec<swage_storage::model::ToolCallSettlement>,
         ending: swage_storage::model::TurnEnding,
     ) -> Result<TurnState, StorageError> {
+        if self.fail_next_ending.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected ending write failure".into(),
+            ));
+        }
         let recorded = self
             .get_turn(turn_id)
             .await?

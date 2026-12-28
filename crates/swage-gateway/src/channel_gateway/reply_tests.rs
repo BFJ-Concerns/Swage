@@ -198,7 +198,7 @@ async fn a_queued_message_whose_turn_fails_is_told_that_no_answer_came() {
         chat.received(),
         [
             "The first answer",
-            "No answer came to your message. Something went wrong while the agent was working. \
+            "No answer came to your message. The model could not be reached, or gave no usable answer. \
              The conversation in Swage says more."
         ]
     );
@@ -416,6 +416,7 @@ async fn a_chat_only_hears_about_a_key_for_a_key_problem() {
         (
             StreamChunk::ProviderFailure(ProviderError::Auth {
                 provider: "local".into(),
+                model: None,
             }),
             true,
         ),

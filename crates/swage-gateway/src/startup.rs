@@ -1946,13 +1946,17 @@ pub(crate) async fn selected_model_provider(
     }
     let resolved_at = state.provider_key_changes();
     let provider = selected_model_provider_now(state, config).await;
-    let (state_for_resolve, config) = (state.clone(), Arc::new(config.clone()));
+    let (state_for_resolve, captured) = (state.clone(), Arc::new(config.clone()));
     Arc::new(crate::provider_keys::KeyFollowingProvider::new(
         state,
         resolved_at,
+        config
+            .models
+            .default_model()
+            .map(|model| model.provider_id.as_str()),
         provider,
         Arc::new(move || {
-            let (state, config) = (state_for_resolve.clone(), Arc::clone(&config));
+            let (state, config) = (state_for_resolve.clone(), Arc::clone(&captured));
             Box::pin(async move { selected_model_provider_now(&state, &config).await })
         }),
     ))
@@ -2217,9 +2221,19 @@ pub(crate) fn adapter_output_limit(state: &crate::state::AppState, key: &str) ->
     } else {
         let stated = (endpoint.protocol == swage_config::Protocol::Anthropic)
             .then(|| {
+                let built = state.keys_built();
+                let crate::provider_keys::BuiltKey::Sent(key) =
+                    built.chat.get(&model.provider_id)?
+                else {
+                    return None;
+                };
                 state
                     .route_output_limits()
-                    .for_endpoint(&model.provider_id, endpoint.request_base_url())
+                    .of(swage_config::ModelConnection::of(
+                        endpoint,
+                        model,
+                        key.clone(),
+                    ))
                     .get(&model.model_id)
             })
             .flatten();
@@ -2317,22 +2331,6 @@ fn same_connection(
             ..endpoint.clone()
         };
     resolved(a) == resolved(b)
-}
-
-/// Names the configured provider and endpoint serving the selected model,
-/// for error copy the user reads when that provider fails.
-pub(crate) fn selected_provider_route(config: &swage_config::ResolvedConfig) -> Option<String> {
-    let model = config.models.entries.get(&config.models.default)?;
-    let provider = config.providers.entries.get(&model.provider_id)?;
-    if provider.protocol.runs_installed_program() {
-        return None;
-    }
-    let address = provider.request_base_url();
-    Some(format!(
-        "provider '{}' at {}",
-        model.provider_id,
-        swage_provider::call_wrapper::mask_address_credentials(address, address)
-    ))
 }
 
 /// Create the LLM provider from resolved configuration before installed
@@ -2588,7 +2586,7 @@ async fn recorded_completion_adapter(
                 endpoint,
                 &serving.protocol,
                 provider_config
-                    .with_corrections(watch.corrections.of(connection))
+                    .with_corrections(watch.corrections.of(connection.clone()))
                     .with_provider_id(provider_id)
                     .with_reasoning_replay(serving.reasoning_replay)
                     .with_instruction_layout(serving.instruction_layout)
@@ -2599,7 +2597,7 @@ async fn recorded_completion_adapter(
                 config,
                 limits
                     .filter(|_| endpoint.protocol == swage_config::Protocol::Anthropic)
-                    .map(|limits| limits.for_endpoint(provider_id, endpoint.request_base_url())),
+                    .map(|limits| limits.of(connection)),
             )
         }
         Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::unavailable(

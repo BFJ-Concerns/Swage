@@ -277,8 +277,11 @@ where
     let departing = crate::departure::Departing::current();
     let lazy_receiver = futures::stream::once(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // OpenAI streams can have large futures. Pass a pointer through
+        // the task-local scopes so their poll frames fit a worker stack.
+        let stream = Box::pin(forwarder(tx));
         let mut task = Some(AbortTaskOnDrop(tokio::spawn(purpose.carried(
-            crate::withdrawal::within(withdrawn, departing.carry(forwarder(tx))),
+            crate::withdrawal::within(withdrawn, departing.carry(stream)),
         ))));
         futures::stream::poll_fn(move |cx| {
             let _ = &withdraw_on_drop;

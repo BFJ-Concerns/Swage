@@ -202,6 +202,12 @@ pub trait DelegationSnapshotRecorder: Send + Sync {
 /// Assembles model context after the delegated child session has been created.
 #[async_trait::async_trait]
 pub trait DelegationContextAssembler: Send + Sync {
+    /// How the child's conversation describes a failed model call, including
+    /// calls made while assembling its context.
+    fn failure_explanation(&self) -> Option<Arc<dyn crate::FailureExplanation>> {
+        None
+    }
+
     async fn assemble(
         &self,
         session: &swage_storage::Session,
@@ -274,6 +280,29 @@ pub struct DelegatedAssembly {
 }
 
 impl DelegationExecutor {
+    async fn record_child_failure(
+        &self,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        error: &AgentError,
+        failure: Option<swage_protocol::client::conversation::ProviderFailure>,
+        wording: Option<&dyn crate::FailureExplanation>,
+    ) -> Result<(), swage_core::StorageError> {
+        let reason = error.to_string();
+        let Some(failure) = failure else {
+            return self.storage.fail_turn(turn_id, &reason).await;
+        };
+        let ending = crate::failure_explanation::failed_ending(
+            wording,
+            &reason,
+            &AgentEvent::ProviderFailure(failure),
+        );
+        self.storage
+            .end_turn(thread_id, turn_id, None, Vec::new(), ending)
+            .await
+            .map(|_| ())
+    }
+
     /// Execute a delegation: instantiate the target agent, run it, and deliver
     /// the result back to the sender.
     ///
@@ -518,6 +547,8 @@ impl DelegationExecutor {
         // the turn records why before it is marked failed and the sender gets
         // that failure as its Result.
         let message_lifetime_secs = target_config.message_lifetime_secs;
+        let model = target_config.model_id.clone();
+        let wording = self.context_assembler.failure_explanation();
         // Whatever ends the child after its assembly began, the observers the
         // assembly resolved are told of the ending the turn settles in.
         let mut observe_end = None;
@@ -585,6 +616,9 @@ impl DelegationExecutor {
                 .provider(self.provider.clone())
                 .storage(self.storage.clone());
 
+            if let Some(wording) = &wording {
+                builder = builder.failure_explanation(wording.clone());
+            }
             if let Some(dispatcher) = assembled.tool_dispatcher.or(target_tool_dispatcher) {
                 builder = builder.tool_dispatcher(dispatcher);
             }
@@ -651,7 +685,11 @@ impl DelegationExecutor {
                 // The child's work is shown as it comes; the diagnostic data
                 // that belongs in its local record waits for it to end.
                 let mut unrecorded = Vec::new();
+                let mut provider_failure = None;
                 let mut show = |event| {
+                    if let AgentEvent::ProviderFailure(failure) = &event {
+                        provider_failure = Some(failure.clone());
+                    }
                     if let Some(recorder) = &self.snapshot_recorder {
                         unrecorded.extend(recorder.show(turn_id, event));
                     }
@@ -686,8 +724,15 @@ impl DelegationExecutor {
                         self.storage.get_turn(turn_id).await,
                         Ok(Some(ref turn)) if !turn.state.is_terminal()
                     )
-                    && let Err(update_error) =
-                        self.storage.fail_turn(turn_id, &error.to_string()).await
+                    && let Err(update_error) = self
+                        .record_child_failure(
+                            thread.id,
+                            turn_id,
+                            error,
+                            provider_failure,
+                            wording.as_deref(),
+                        )
+                        .await
                 {
                     tracing::warn!(%turn_id, %update_error, "failed to mark the delegated turn failed with its reason");
                 }
@@ -706,7 +751,18 @@ impl DelegationExecutor {
                         .update_turn_state(turn_id, TurnState::Cancelled)
                         .await
                 } else {
-                    self.storage.fail_turn(turn_id, &error.to_string()).await
+                    let failure = error.key_failure(
+                        model.as_deref().unwrap_or_else(|| self.provider.model_id()),
+                        self.provider.configured_provider_id(),
+                    );
+                    self.record_child_failure(
+                        thread.id,
+                        turn_id,
+                        &error,
+                        failure,
+                        wording.as_deref(),
+                    )
+                    .await
                 };
                 if let Err(update_error) = ended {
                     return Err(AgentError::InvalidConfig(format!(
@@ -1184,7 +1240,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_whose_agent_cannot_be_built_settles_as_a_failed_run() {
-        assert_failed_child(serde_json::json!({"type":42}), "output schema", false).await;
+        assert_failed_child(
+            serde_json::json!({"type":42}),
+            "output schema",
+            false,
+            Arc::new(PassthroughAssembler),
+        )
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1193,15 +1255,56 @@ mod tests {
             serde_json::json!({"type":"object","properties":{"result":{"type":"string"}}}),
             "/result",
             true,
+            Arc::new(PassthroughAssembler),
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn child_preparation_keeps_the_refused_provider_on_the_turn() {
+        struct RefusedAssembly;
+
+        #[async_trait::async_trait]
+        impl DelegationContextAssembler for RefusedAssembly {
+            async fn assemble(
+                &self,
+                _: &swage_storage::Session,
+                _: Uuid,
+                _: Vec<ChatMessage>,
+                _: &CancellationToken,
+                _: Option<DelegationAdmission>,
+            ) -> Result<DelegatedAssembly, DelegatedAssemblyError> {
+                Err(AgentError::ProviderFailed(ProviderError::Auth {
+                    model: Some("child-reader".into()),
+                    provider: "child-provider".into(),
+                })
+                .into())
+            }
+        }
+
+        let turn = assert_failed_child(
+            serde_json::json!({"type":"object"}),
+            "child-provider",
+            false,
+            Arc::new(RefusedAssembly),
+        )
+        .await;
+        let failure = turn.provider_failure.expect("the child's recorded cause");
+        assert_eq!(failure.provider_id.as_deref(), Some("child-provider"));
+        assert_eq!(failure.model, "child-reader");
+        assert!(
+            failure.cause.contains("refused the key"),
+            "{}",
+            failure.cause
+        );
     }
 
     async fn assert_failed_child(
         schema: serde_json::Value,
         expected_reason: &str,
         schema_retry: bool,
-    ) {
+        context_assembler: Arc<dyn DelegationContextAssembler>,
+    ) -> swage_storage::Turn {
         let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory storage"));
         let topic = storage.general_scope().await.expect("default topic");
         let storage_trait: Arc<dyn Storage> = storage.clone();
@@ -1238,13 +1341,14 @@ mod tests {
             delegation_handler: None,
             router,
             active_delegations: ActiveDelegations::new(),
-            context_assembler: Arc::new(PassthroughAssembler),
+            context_assembler,
             snapshot_recorder: None,
             interruption: None,
             stopped: None,
             result_written: None,
         };
-        let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
+        let mut config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
+        config.model_id = Some("child-model".into());
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
 
         let mut execution = Box::pin(executor.execute_delegation(
@@ -1336,6 +1440,7 @@ mod tests {
         } else {
             assert_eq!(reason, error);
         }
+        turns.into_iter().next().unwrap()
     }
 
     struct FailingStreamProvider;

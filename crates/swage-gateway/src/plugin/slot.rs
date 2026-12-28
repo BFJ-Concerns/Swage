@@ -69,7 +69,7 @@ impl PluginHost for CompletionRecorder {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .or_else(|| self.model.clone());
-        let capture = Arc::new(succession::SummaryCapture::default());
+        let capture = Arc::new(completion::SummaryAttempt::default());
         let completion = SUMMARY_CAPTURE.scope(Arc::clone(&capture), self.inner.complete(request));
         let started = std::time::Instant::now();
         let reply = match self.attribution {
@@ -93,11 +93,15 @@ impl PluginHost for CompletionRecorder {
                     provider_stop_reason: None,
                     duration_ms: None,
                 },
-                fails_pass: None,
+                fails_pass: capture
+                    .refusal
+                    .get()
+                    .cloned()
+                    .map(SuccessionError::Provider),
             },
         };
         recorded.call.duration_ms = Some(duration_ms);
-        capture.apply(&mut recorded.call);
+        capture.exchange.apply(&mut recorded.call);
         self.completions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -623,12 +627,19 @@ impl PluginSlot {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .drain(..)
                 .map(|recorded| {
-                    if fails_pass.is_none() {
+                    if fails_pass.is_none()
+                        || matches!(&recorded.fails_pass, Some(SuccessionError::Provider(_)))
+                    {
                         fails_pass = recorded.fails_pass;
                     }
                     recorded.call
                 }),
         );
+        // The plugin may throw the host error or catch it. Neither
+        // should turn a key refusal into a retryable summary failure.
+        if let Some(error @ SuccessionError::Provider(_)) = fails_pass {
+            return Err(SummaryStepFailure::Unusable(error));
+        }
         let output = output
             .map_err(|error| SummaryStepFailure::Plugin(self.step_failure(function, error)))?;
         // Notes written from a reply cut, refused or filtered are not
@@ -2067,6 +2078,61 @@ mod tests {
             recorded.lock().unwrap().clone(),
             vec![("the turn_start hook".to_owned(), "time_limit".to_owned())]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_follows_a_plugin_summary_even_when_the_plugin_catches_it() {
+        let mut summariser = slot(
+            "summariser",
+            "[[provides.slots]]\nname = \"succession\"",
+            r#"swage.provide.slot("succession", async input => {
+                try { await swage.complete({ messages: input.messages }); } catch (_) {}
+                return { summary: "no answer" };
+            });"#,
+            Arc::new(SummarisingHost::default()),
+        )
+        .await;
+        let provider: Arc<dyn LlmProvider> =
+            Arc::new(swage_provider::UnsupportedLlmProvider::unavailable(
+                swage_core::ProviderError::Auth {
+                    model: None,
+                    provider: "local".into(),
+                },
+                "chat",
+            ));
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            provider.clone(),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        summariser.context.session_id.clear();
+        summariser.use_provider(&state, &provider);
+        let request = CompletionRequest {
+            messages: vec![ChatMessage::new(Role::User, "one")],
+            model: Some("chat".into()),
+            effort: None,
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: vec![],
+        };
+        let mut calls = Vec::new();
+        let result = summariser.summarise(request, None, &mut calls).await;
+        assert!(
+            matches!(
+                result,
+                Err(SuccessionError::Provider(
+                    swage_core::ProviderError::Auth { .. }
+                ))
+            ),
+            "{result:?} {calls:?}"
+        );
+        assert_eq!(calls.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

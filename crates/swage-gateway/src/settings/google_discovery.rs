@@ -92,14 +92,7 @@ pub(super) async fn discover_models(
         if let Some(token) = &page_token {
             request = request.query(&[("pageToken", token)]);
         }
-        let response = call.send(request).await?;
-        if !response.status().is_success() {
-            return Err(call.failed_status(response, api_key.is_some()).await);
-        }
-        let page: Page = response
-            .json()
-            .await
-            .map_err(|error| call.unreadable(error))?;
+        let page: Page = call.page(request, api_key.is_some()).await?;
         models.extend(page.models.into_iter().filter_map(Model::into_discovered));
         match page.next_page_token.filter(|token| !token.is_empty()) {
             None => return Ok(models),
@@ -117,6 +110,66 @@ pub(super) async fn discover_models(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn key_refusal_on_a_later_page_is_distinct_from_an_empty_or_withheld_listing() {
+        use super::super::listing_call::{ListingCall, outcome};
+        use crate::provider_standing::ListingOutcome;
+        use serde_json::json;
+
+        for (page, expected) in [
+            (json!({}), ListingOutcome::Read),
+            (
+                json!({"error":{"code":403,"status":"PERMISSION_DENIED"}}),
+                ListingOutcome::Forbidden,
+            ),
+            (
+                json!({"error":{"status":"INVALID_ARGUMENT","message":"This API key cannot list models"}}),
+                ListingOutcome::Failed,
+            ),
+            (
+                json!({"error":{"status":"INVALID_ARGUMENT","message":"Please pass a valid API key"}}),
+                ListingOutcome::KeyRefused,
+            ),
+            (
+                json!([{"error":{"code":403,"details":[{"reason":"API_KEY_SERVICE_BLOCKED"}],"message":"echoed-secret"}}]),
+                ListingOutcome::KeyRefused,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let provider = swage_config::ProviderEndpointConfig {
+                protocol: swage_config::Protocol::Google,
+                base_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+                ..Default::default()
+            };
+            let endpoint = axum::Router::new().route(
+                "/v1beta/models",
+                axum::routing::get(move |uri: axum::http::Uri| async move {
+                    axum::Json(
+                        if uri.query().unwrap_or_default().contains("pageToken=second") {
+                            page
+                        } else {
+                            json!({"nextPageToken":"second"})
+                        },
+                    )
+                }),
+            );
+            let server =
+                tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+            let call = ListingCall::for_provider("google", &provider, None).unwrap();
+            let listing = discover_models(&provider, Some("echoed-secret"), call).await;
+            server.abort();
+            if let Err(error) = &listing {
+                assert!(!error.to_string().contains("echoed-secret"), "{error}");
+            }
+            assert_eq!(
+                std::mem::discriminant(&outcome(&listing, false)),
+                std::mem::discriminant(&expected)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn every_page_is_read_and_only_models_that_generate_content_are_taken() {
