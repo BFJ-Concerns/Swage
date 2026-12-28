@@ -296,9 +296,16 @@ impl AppServerSupervisor {
             // A long-lived child must have every pipe drained; otherwise a
             // verbose CLI can fill the kernel buffer and stall unrelated RPCs.
             let secrets = self.secrets.clone();
+            let auth_store = config.state_dir.join("auth.json");
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(mut line)) = lines.next_line().await {
+                    if !tracing::enabled!(tracing::Level::DEBUG) {
+                        continue;
+                    }
+                    // A new token can be printed before the answer to the
+                    // request that renewed it reaches the gateway.
+                    crate::auth::conceal_tokens(&auth_store, &secrets).await;
                     secrets.mask(&mut line);
                     tracing::debug!(message = %line, "Codex App Server stderr");
                 }

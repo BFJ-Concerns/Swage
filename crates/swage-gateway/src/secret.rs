@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use swage_core::secret_masking::{
-    HeldSecretValue, RegisteredSecretValues, SHORTEST_MASKED_SECRET, is_long_enough_to_mask,
+    RegisteredSecretValues, SHORTEST_MASKED_SECRET, is_long_enough_to_mask,
 };
 use swage_core::{GatewayError, StorageError};
 use swage_storage::{
@@ -147,18 +147,9 @@ pub struct SecretManager {
     /// then given with nobody else taking it between, though the person's
     /// password store may be a minute saving the login.
     names: Arc<OneAtATime<String>>,
-    codex_tokens: Arc<Mutex<CodexTokens>>,
-}
-
-/// The tokens Codex has had since the gateway started. Whoever Codex calls
-/// can repeat one that has been renewed since, and a Codex that is finishing a
-/// turn goes on in the folder it was started with after another is named, so
-/// each is masked for as long as the gateway runs.
-#[derive(Default)]
-struct CodexTokens {
-    /// The files Codex has kept them in.
-    auth_stores: Vec<PathBuf>,
-    held: Vec<HeldSecretValue>,
+    /// A Codex finishing a turn can renew tokens in its original folder
+    /// after a different one has been chosen.
+    codex_auth_stores: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 pub use swage_storage::model::{AGENT_OWNER, PERSON_OWNER};
@@ -321,7 +312,7 @@ impl SecretManager {
             stopping: CancellationToken::new(),
             retention: Arc::default(),
             names: Arc::default(),
-            codex_tokens: Arc::default(),
+            codex_auth_stores: Arc::default(),
         }
     }
 
@@ -330,7 +321,7 @@ impl SecretManager {
         Self {
             storage: Arc::clone(&self.storage),
             caller: caller.into(),
-            codex_tokens: Arc::clone(&self.codex_tokens),
+            codex_auth_stores: Arc::clone(&self.codex_auth_stores),
             store: self.store.clone(),
             stopping: self.stopping.clone(),
             retention: Arc::clone(&self.retention),
@@ -1490,35 +1481,18 @@ impl SecretManager {
         Ok(reading.finish(values).as_ref().clone())
     }
 
-    fn codex_tokens(&self) -> std::sync::MutexGuard<'_, CodexTokens> {
-        self.codex_tokens
+    fn codex_auth_stores(&self) -> std::sync::MutexGuard<'_, Vec<PathBuf>> {
+        self.codex_auth_stores
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
 
     /// Mask the tokens Codex keeps now in each folder it has been given.
-    async fn hold_codex_tokens(&self) {
-        let auth_stores = self.codex_tokens().auth_stores.clone();
+    pub(crate) async fn hold_codex_tokens(&self) {
+        let auth_stores = self.codex_auth_stores().clone();
+        let secrets = self.storage.registered_secret_values();
         for auth_store in auth_stores {
-            // There is none until somebody signs in, and one that is being
-            // written is read the next time.
-            let Some(kept) = tokio::fs::read(&auth_store)
-                .await
-                .ok()
-                .and_then(|kept| serde_json::from_slice::<Value>(&kept).ok())
-            else {
-                continue;
-            };
-            let mut tokens = self.codex_tokens();
-            for (_, _, pointer) in CODEX_AUTH_TOKENS {
-                if let Some(token) = kept.pointer(pointer).and_then(Value::as_str)
-                    && !token.is_empty()
-                    && tokens.held.iter().all(|held| held.value() != token)
-                {
-                    let held = self.storage.registered_secret_values().hold(token);
-                    tokens.held.push(held);
-                }
-            }
+            swage_codex::auth::conceal_tokens(&auth_store, &secrets).await;
         }
     }
 
@@ -1530,16 +1504,16 @@ impl SecretManager {
     /// currently using. Idempotent: an existing active record for either
     /// token is re-pointed at the current path rather than duplicated.
     /// Registration precedes sign-in, so the file need not exist yet. The
-    /// tokens of the paths before it stay masked ([`CodexTokens`]).
+    /// tokens of the paths before it stay masked ([`Self::hold_codex_tokens`]).
     pub async fn register_codex_auth_store(
         &self,
         state_dir: &Path,
     ) -> Result<Vec<SecretResponse>, GatewayError> {
         let auth_store = state_dir.join("auth.json");
         {
-            let mut tokens = self.codex_tokens();
-            if !tokens.auth_stores.contains(&auth_store) {
-                tokens.auth_stores.push(auth_store.clone());
+            let mut stores = self.codex_auth_stores();
+            if !stores.contains(&auth_store) {
+                stores.push(auth_store.clone());
             }
         }
         let mut registered = Vec::with_capacity(CODEX_AUTH_TOKENS.len());
@@ -1865,12 +1839,12 @@ const CODEX_AUTH_TOKENS: [(&str, &str, &str); 2] = [
     (
         "codex.access_token",
         "oauth_access_token",
-        "/tokens/access_token",
+        swage_codex::auth::ACCESS_TOKEN,
     ),
     (
         "codex.refresh_token",
         "oauth_refresh_token",
-        "/tokens/refresh_token",
+        swage_codex::auth::REFRESH_TOKEN,
     ),
 ];
 

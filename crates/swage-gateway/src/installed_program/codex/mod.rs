@@ -93,10 +93,20 @@ async fn answering(state: &AppState) -> Result<AppServerClient, String> {
 }
 
 pub async fn sign_in_state(state: &AppState) -> Result<ProviderSignInState, String> {
-    let response = answering(state)
-        .await?
-        .request("account/read", json!({"refreshToken":true}))
-        .await;
+    let client = answering(state).await?;
+    let secrets = Arc::clone(&state.secret_manager);
+    // Codex can replace both tokens even if the check fails or the page
+    // closes. Once asked, finish the reading independently of the caller.
+    secrets.hold_codex_tokens().await;
+    let response = tokio::spawn(async move {
+        let response = client
+            .request("account/read", json!({"refreshToken":true}))
+            .await;
+        secrets.hold_codex_tokens().await;
+        response
+    })
+    .await
+    .map_err(|_| "Could not finish checking the Codex sign-in.".to_owned())?;
     let response = match response {
         Ok(response) => response,
         Err(ClientError::Rpc { message, .. }) if is_authentication_error(&message) => {
@@ -105,7 +115,7 @@ pub async fn sign_in_state(state: &AppState) -> Result<ProviderSignInState, Stri
                 account: None,
             });
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(account::without_keys(state, error.to_string())),
     };
     let account = response.get("account").filter(|value| !value.is_null());
     Ok(ProviderSignInState {

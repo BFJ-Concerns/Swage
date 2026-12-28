@@ -72,7 +72,7 @@ pub(crate) async fn sign_in_state(
 
 /// `why` with no key in it: whoever the program calls can repeat one it was
 /// handed.
-fn without_keys(state: &AppState, mut why: String) -> String {
+pub(super) fn without_keys(state: &AppState, mut why: String) -> String {
     state.storage.registered_secret_values().mask(&mut why);
     why
 }

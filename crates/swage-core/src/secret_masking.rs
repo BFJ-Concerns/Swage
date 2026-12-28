@@ -314,7 +314,9 @@ impl RegisteredSecretValues {
     /// revoked, removed or given another value.
     pub fn keep_given(&self, value: &str) {
         let mut set = self.write();
-        set.given.insert(value.to_owned());
+        if !set.given.insert(value.to_owned()) {
+            return;
+        }
         let mut values = set.current.as_ref().clone();
         values.push(value.to_owned());
         set.current = Arc::new(masked_values(values));
