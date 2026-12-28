@@ -162,12 +162,14 @@ function mockSurfacesStore(): SurfacesStore {
     refreshLibrary: async () => {},
     writeModule: async () => ({ outcome: "written", module: surface.modules[0]! }),
     deleteModule: async () => {},
+    restoreModule: async () => {},
     moveModule: async () => {},
     annotate: async () => {},
     updateAnnotation: async () => {},
     renameSurface: async () => {},
     resolveAnnotation: async () => {},
     removeAnnotation: async () => {},
+    restoreAnnotation: async () => {},
     stopListening: () => {},
   };
 }

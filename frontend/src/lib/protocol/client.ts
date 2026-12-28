@@ -674,6 +674,16 @@ export async function deleteSurfaceModule(surfaceId: string, moduleId: string): 
   return request<DeleteSurfaceModuleResponse>("DELETE", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}`);
 }
 
+/** Put a removed module back where it was on its surface, with the notes that were on it. Answers with the surface as it then stands. */
+export async function restoreSurfaceModule(surfaceId: string, moduleId: string): Promise<SurfaceResponse> {
+  return request<SurfaceResponse>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}/restore`);
+}
+
+/** Put a removed note back on its module as it was. Refused where the module is no longer on the surface. */
+export async function restoreSurfaceAnnotation(surfaceId: string, annotationId: string): Promise<SurfaceAnnotationView> {
+  return request<SurfaceAnnotationView>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/annotations/${encodeURIComponent(annotationId)}/restore`);
+}
+
 /** Place a module at a position among its surface's modules (0 first; past the end is last). Answers with the surface in its new order. */
 export async function moveSurfaceModule(surfaceId: string, moduleId: string, body: MoveSurfaceModuleRequest): Promise<SurfaceResponse> {
   return request<SurfaceResponse>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}/position`, body);

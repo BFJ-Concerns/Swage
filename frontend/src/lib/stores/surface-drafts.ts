@@ -59,6 +59,22 @@ export interface LibrarySave extends Saved {
   newTag: string;
 }
 
+// A module or a note the person took off a surface, for as long as they are
+// offered it back: until they take it or dismiss the offer.
+export interface Removed {
+  id: string;
+  /** The module a note was on; null where a module itself was removed. */
+  noteOn: string | null;
+  /** What was removed, said as a sentence. */
+  said: string;
+  /** The modules that came after a removed module, nearest first. */
+  before: readonly string[];
+  /** It is being put back. */
+  undoing: boolean;
+  /** Why it could not be put back, to be said beside the offer. */
+  error: string | null;
+}
+
 /** Everything being written on one surface. */
 export interface SurfaceWriting {
   /** The surface's new name, while it is being renamed. */
@@ -72,6 +88,8 @@ export interface SurfaceWriting {
   notes: Readonly<Record<string, Writing>>;
   /** Notes being reworded, by note. */
   rewordings: Readonly<Record<string, Writing>>;
+  /** What the person removed and can still have back, oldest first. */
+  removed: readonly Removed[];
   // Why something done to the surface that left nothing typed was refused:
   // a move, a removal, a tick.
   error: string | null;
@@ -158,6 +176,10 @@ export interface SurfaceDrafts {
   // Say something of the surface that belongs to no draft: why a move, a
   // removal or a tick was refused, or what a save to the library did.
   say(surfaceId: string, said: Partial<Pick<SurfaceWriting, "error" | "librarySaved">>): void;
+  // Offer something just removed back, in place of any earlier offer of it.
+  offerBack(surfaceId: string, removed: Removed): void;
+  /** Change an offer that still stands, or with null withdraw it. */
+  changeOffer(surfaceId: string, id: string, change: Partial<Removed> | null): void;
   /** Module sources being rewritten, by surface and module. */
   readonly edits: Drafts<[surfaceId: string, moduleId: string], ModuleEdit>;
   /** Notes being left, by surface and the module each is for. */
@@ -186,6 +208,7 @@ export const NOTHING_WRITTEN: SurfaceWriting = {
   edits: {},
   notes: {},
   rewordings: {},
+  removed: [],
   error: null,
 };
 
@@ -310,6 +333,20 @@ export function createSurfaceDrafts(): SurfaceDrafts {
         const next = { ...now, ...said };
         return next.error === now.error && next.librarySaved === now.librarySaved ? now : next;
       });
+    },
+    offerBack(surfaceId, removed): void {
+      write(surfaceId, (now) => ({
+        ...now,
+        removed: [...now.removed.filter((other) => other.id !== removed.id), removed],
+      }));
+    },
+    changeOffer(surfaceId, id, change): void {
+      write(surfaceId, (now) => ({
+        ...now,
+        removed: change === null
+          ? now.removed.filter((offer) => offer.id !== id)
+          : now.removed.map((offer) => (offer.id === id ? { ...offer, ...change } : offer)),
+      }));
     },
     edits: manyToASurface((now) => now.edits, (now, edits) => ({ ...now, edits })),
     notes: manyToASurface((now) => now.notes, (now, notes) => ({ ...now, notes })),

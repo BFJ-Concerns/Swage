@@ -24380,6 +24380,47 @@
         "summary": "Resolve a note while keeping it in the record."
       }
     },
+    "/api/surfaces/{surface_id}/annotations/{annotation_id}/restore": {
+      "post": {
+        "operationId": "restore_surface_annotation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "surface_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "annotation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SurfaceAnnotationView"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Put a removed note back on its module as it was. Refused where the module is no longer on the surface."
+      }
+    },
     "/api/surfaces/{surface_id}/modules": {
       "post": {
         "operationId": "write_surface_module",
@@ -24512,6 +24553,47 @@
           }
         },
         "summary": "Place a module at a position among its surface's modules (0 first; past the end is last). Answers with the surface in its new order."
+      }
+    },
+    "/api/surfaces/{surface_id}/modules/{module_id}/restore": {
+      "post": {
+        "operationId": "restore_surface_module",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "surface_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "module_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SurfaceResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Put a removed module back where it was on its surface, with the notes that were on it. Answers with the surface as it then stands."
       }
     },
     "/api/surfaces/{surface_id}/save": {
