@@ -139,3 +139,66 @@ async fn only_a_websites_address_is_opened_and_never_swages_own() {
         assert_eq!(body_json(refused).await["message"], refusal, "{address}");
     }
 }
+
+#[tokio::test]
+async fn an_unused_page_releases_a_reply_buttons_sign_in_question() {
+    use swage_protocol::client::question::{
+        AnswerScope, QuestionOwner, QuestionSubject, ReplyActionRef,
+    };
+    use swage_storage::{ApprovalState, NewApprovalRequest};
+
+    let storage = Arc::new(MockStorage::new());
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        storage as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(vec![])),
+        sandboxed_turn_config(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let session_id = Uuid::new_v4();
+    let question = state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::ReplyAction(ReplyActionRef {
+                message_id: Uuid::new_v4(),
+                invocation_id: Uuid::new_v4(),
+            }),
+            subject: QuestionSubject::SignIn {
+                site: "https://example.org".into(),
+                session_id,
+            },
+            agent_id: "assistant".into(),
+            offered: vec![AnswerScope::Once],
+            tool_name: Some("browser_hand_over".into()),
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Sign in".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+        })
+        .await
+        .unwrap();
+    let (send, mut answer) = tokio::sync::oneshot::channel();
+    state
+        .approval_channels
+        .lock()
+        .unwrap()
+        .insert(question.id, send.into());
+    super::answer_the_agent(&state, session_id, super::Ending::LeftUnused).await;
+    assert_eq!(
+        state
+            .storage
+            .get_approval(question.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Expired
+    );
+    assert!(matches!(
+        answer.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
+}

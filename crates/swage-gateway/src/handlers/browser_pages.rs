@@ -159,6 +159,34 @@ pub async fn close_unseen_pages(state: &AppState, now: Instant) {
     for closed in browser.close_unseen_pages(now).await {
         settle_closed(state, &closed).await;
     }
+    // A browser that stopped can no longer return its pages. A view may
+    // already have noticed that, or the person may never have opened one.
+    if state
+        .approval_channels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+    {
+        return;
+    }
+    let pending = pending_sign_ins(state).await;
+    // Look up the current host after the questions. Settings may have
+    // replaced the whole browser while the sweep was running.
+    let Some(browser) = state.browser_runtime.host().await else {
+        return;
+    };
+    for (session_id, question) in pending {
+        if !browser.has_sign_in_page(session_id).await
+            && let Err(error) = crate::approval_scope::leave_unanswered(
+                state,
+                &question,
+                "the browser stopped before the page was handed back",
+            )
+            .await
+        {
+            warn!(%error, "the agent could not be told that the browser stopped");
+        }
+    }
 }
 
 /// Record a closed page and tell the agent that waits for it. The page is
@@ -175,19 +203,28 @@ async fn settle_closed(state: &AppState, closed: &ClosedPage) {
 /// so a question that cannot be answered here is left on the conversation,
 /// where the person can still answer it.
 async fn answer_the_agent(state: &AppState, session_id: Uuid, ending: Ending) {
-    let pending = match state.storage.list_all_pending().await {
-        Ok(pending) => pending,
-        Err(error) => {
-            warn!(%error, "the waiting questions could not be read");
-            return;
+    for (asker, question) in pending_sign_ins(state).await {
+        if asker != session_id {
+            continue;
         }
-    };
-    let asked = pending.into_iter().filter(|question| {
-        matches!(question.subject, QuestionSubject::SignIn { session_id: asker, .. } if asker == session_id)
-    });
-    for question in asked {
         if let Err(error) = crate::approval_scope::end_sign_in(state, &question, ending).await {
             warn!(%error, "the agent could not be told that the person is done with its page");
+        }
+    }
+}
+
+async fn pending_sign_ins(state: &AppState) -> Vec<(Uuid, swage_storage::ApprovalRequest)> {
+    match state.storage.list_all_pending().await {
+        Ok(pending) => pending
+            .into_iter()
+            .filter_map(|question| match question.subject {
+                QuestionSubject::SignIn { session_id, .. } => Some((session_id, question)),
+                _ => None,
+            })
+            .collect(),
+        Err(error) => {
+            warn!(%error, "the waiting questions could not be read");
+            Vec::new()
         }
     }
 }

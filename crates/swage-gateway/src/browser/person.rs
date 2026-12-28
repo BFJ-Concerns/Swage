@@ -233,6 +233,17 @@ impl BrowserHost {
         Ok(page.close(leaving, still, KEPT_FOR_AGENT, given).await)
     }
 
+    /// A pending sign-in keeps its page reserved, even before the person
+    /// opens it. The slot goes away with that browser.
+    pub(crate) async fn has_sign_in_page(&self, session: Uuid) -> bool {
+        self.lifecycle
+            .lock()
+            .await
+            .sessions
+            .running(&session.to_string())
+            .is_some()
+    }
+
     /// Close the pages the person left open and has not looked at for
     /// [`KEPT_UNSEEN`]. None goes back to an agent: nobody said it was done.
     pub(crate) async fn close_unseen_pages(&self, now: Instant) -> Vec<ClosedPage> {
