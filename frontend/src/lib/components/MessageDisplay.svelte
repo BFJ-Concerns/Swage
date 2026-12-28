@@ -386,8 +386,11 @@
     return provider ? `/settings/providers?provider=${encodeURIComponent(provider)}` : "/settings/providers";
   }
 
-  function errorSummary(detail: string, model?: string | null, interrupted = false, failure?: MessageView["provider_failure"]): string {
+  function errorSummary(detail: string, model?: string | null, interrupted = false, failure?: MessageView["provider_failure"], refusedBecause?: string | null): string {
     if (interrupted) return detail;
+    // No request was made of any provider: the message was stopped on its
+    // way in, and the reason is the refuser's own.
+    if (refusedBecause) return `This message was refused before it reached the agent: ${refusedBecause}`;
     if (!failure && detail.startsWith("validation error: ")) return detail.slice("validation error: ".length);
     const { model: recordedModel, provider } = failure
       ? { model: failure.model, provider: failure.provider_id }
@@ -936,7 +939,7 @@
           {/if}
         {/each}
         {#if message.failure_message && message.turn_state !== "cancelled" && isLastTurnMessage(message)}
-          {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted", message.provider_failure)}
+          {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted", message.provider_failure, message.refused_because)}
         {/if}
         {#if !message.failure_message && retryRequest(message) !== null && !isStreaming}
           <button class="text-btn" onclick={() => retry(retryRequest(message)!)}>Try again</button>
@@ -1177,16 +1180,16 @@
   {/each}
 {/snippet}
 
-{#snippet failureNotice(detail: string, model: string | null | undefined, request: Resubmission | null, interrupted = false, failure?: MessageView["provider_failure"])}
+{#snippet failureNotice(detail: string, model: string | null | undefined, request: Resubmission | null, interrupted = false, failure?: MessageView["provider_failure"], refusedBecause?: string | null)}
   <div class="turn-error" role="alert">
     <span class="error-icon" aria-hidden="true"><Icon name="alert" /></span>
     <div class="error-message">
-      <p>{errorSummary(detail, model, interrupted, failure)}</p>
+      <p>{errorSummary(detail, model, interrupted, failure, refusedBecause)}</p>
       <div class="error-actions">
         {#if request !== null}
           <button class="text-btn" disabled={isStreaming} onclick={() => retry(request)}>Try again</button>
         {/if}
-        {#if !interrupted}
+        {#if !interrupted && !refusedBecause}
           <a class="text-btn" href={providerSettingsLink(detail, failure)}>Provider settings</a>
         {/if}
       </div>

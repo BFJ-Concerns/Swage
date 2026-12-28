@@ -73,6 +73,7 @@ fn message_view_of_parts(
         parts,
         failure_message: None,
         provider_failure: None,
+        refused_because: None,
         step_failure_notices: Vec::new(),
     })
 }
@@ -496,6 +497,8 @@ impl TurnAccounts {
         {
             view.failure_message = Some(failure.message.clone());
             view.provider_failure.clone_from(&failure.provider);
+            view.refused_because =
+                crate::turn::inbound_refusal_reason(&failure.message).map(str::to_owned);
         }
         if let Some(turn_id) = turn_id
             && self

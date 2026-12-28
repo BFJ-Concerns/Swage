@@ -3058,10 +3058,10 @@ queue, and nothing of it is recorded. The gateway answers that socket with
 `request_failed`, or `internal_error` where the session's skills could not be
 read, `message` saying why); a running turn carries on. Give the message's
 text and attachments back to the composer. The same frame follows for a
-message that was queued and that a plugin then vetoed as its turn began, so
-keep a queued message's text and attachments until its turn answers. A send
-that has its turn and then fails ends that turn's frames with `turn_failed` or
-a turn-ending `error`, on the turn's own stream.
+message a plugin vetoed as its turn began, whether it had been queued or
+began that turn itself, so keep a message's text and attachments until its
+turn answers. A send that has its turn and then fails ends that turn's frames
+with `turn_failed` or a turn-ending `error`, on the turn's own stream.
 
 A frame that does not parse as a client frame, one missing a required
 field included, is answered with `error` (`code` `request_failed`,
@@ -3113,9 +3113,10 @@ recorded message ID. A request that turn refuses ends it `failed`, with
 - Vetoed by a plugin hook the turn's revision attaches at `message_inbound`
   (`InboundRefusal::Vetoed`): the message is deleted
   (`messages_removed` names its `id`), and a platform-origin message saying
-  the request was refused and not kept stands for it on the failed turn. For
-  each one sent with a `client_id`, `message_refused` follows on the
-  conversation's socket.
+  the request was refused and not kept stands for it on the failed turn. That
+  message's `refused_because` (`MessageView`) is the hook's own reason, apart
+  from the diagnostic in `failure_message`. For each one sent with a
+  `client_id`, `message_refused` follows on the conversation's socket.
 
 A request removed before it ran, because its conversation or topic was
 deleted, polls as `state: "discarded"` with `failure_message` saying how. A
@@ -3353,7 +3354,8 @@ diagnostic. `step_failure_notices` carries reasons
 that were shown while taking the site's normal fallback. The last
 assistant reply carries them, or the last turn message if there is no
 assistant reply. The web UI renders both fields as text and offers
-**Try again** on a failed turn. Once a retry reaches model history, it
+**Try again** on a failed turn, until a later turn for the same request has
+been answered or has failed in its turn. Once a retry reaches model history, it
 replaces earlier unanswered attempts at the same request there. All
 attempts stay in the transcript. An attempt with a partial reply or a tool
 round keeps its input in model history too.

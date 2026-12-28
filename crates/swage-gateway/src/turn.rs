@@ -1582,8 +1582,15 @@ async fn coordinate_turn(
         // is removed, as a vetoed direct message is never recorded.
         Err((_, InboundRefusal::Vetoed(refusal))) => {
             *unrecorded_input = None;
-            record_inbound_refusal(state, session_id, prepared_turn_id, &refusal.to_string())
-                .await?;
+            let sent_direct = awaiting_admission.is_empty().then_some(client_id).flatten();
+            record_inbound_refusal(
+                state,
+                session_id,
+                prepared_turn_id,
+                &refusal.to_string(),
+                sent_direct,
+            )
+            .await?;
             return Err(refusal);
         }
     };

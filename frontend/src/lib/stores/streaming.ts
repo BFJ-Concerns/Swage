@@ -1226,16 +1226,24 @@ export function createStreamingStore(
 
           case "message_refused": {
             const pending = stream.pendingRequest;
+            // A refusal that names the message is that message's, whether or
+            // not its turn was announced first: a plugin refuses a message
+            // once the turn that carries it has begun. One that names none
+            // is the message's only while no turn has taken it.
             const matchesPending = Boolean(
-              pending && !pending.queued && !stream.runningTurnId &&
-              (event.client_id == null || event.client_id === pending.message.client_id),
+              pending && !pending.queued &&
+              (event.client_id == null ? !stream.runningTurnId : event.client_id === pending.message.client_id),
             );
             const targetClientId = event.client_id ?? (matchesPending ? pending?.message.client_id : null);
-            if (matchesPending && ownerId && pending) {
-              options?.conversationStore?.discardOptimisticRequest?.(pending.message.client_id, ownerId);
-              setStreamActive(ownerId, stream, false);
-              stream.turnStartedAtStore.set(null);
+            if (ownerId && targetClientId) {
+              // The conversation does not hold the message, so nothing drawn
+              // of it as sent stays, whether or not the account of its turn
+              // came first and ended the turn here.
+              options?.conversationStore?.discardOptimisticRequest?.(targetClientId, ownerId);
             }
+            // The turn's failure follows, and the record's own account of it
+            // says why: with no request here, none of it is drawn twice.
+            if (matchesPending && ownerId) finishStream(ownerId, stream);
             if (ownerId && targetClientId) {
               ledger.refuse(ownerId, targetClientId, event.message);
             }

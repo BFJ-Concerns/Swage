@@ -377,17 +377,23 @@ async fn tell_messages_vetoed(
         )
         .await;
     for client_id in vetoed.iter().filter_map(|message| message.client_id) {
-        state
-            .send_to_session(
-                session_id,
-                &ServerEvent::MessageRefused {
-                    client_id: Some(client_id),
-                    code: crate::websocket::error_codes::REQUEST_FAILED.to_string(),
-                    message: "A plugin refused your message, so it did not reach the agent. The conversation says why. You can change it and send it again.".to_string(),
-                },
-            )
-            .await;
+        tell_message_given_back(state, session_id, client_id).await;
     }
+}
+
+/// Tell the view that sent the message `client_id` names to give it back:
+/// a plugin refused it, and the conversation keeps none of it.
+async fn tell_message_given_back(state: &AppState, session_id: Uuid, client_id: Uuid) {
+    state
+        .send_to_session(
+            session_id,
+            &ServerEvent::MessageRefused {
+                client_id: Some(client_id),
+                code: crate::websocket::error_codes::REQUEST_FAILED.to_string(),
+                message: "A plugin refused your message, so it did not reach the agent. The conversation says why. You can change it and send it again.".to_string(),
+            },
+        )
+        .await;
 }
 
 /// Write the ending a turn was concluded with: a failure together with
@@ -579,11 +585,15 @@ pub(super) async fn end_on_preparation_failure(
 }
 
 /// Record the veto's terminal state and its notice in one transaction.
+/// A message sent to an idle conversation was never recorded, so no row of
+/// it is removed: `unrecorded` names it for the view that sent it, which is
+/// told to give it back as it is for a queued message.
 pub(super) async fn record_inbound_refusal(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
     explanation: &str,
+    unrecorded: Option<Uuid>,
 ) -> Result<(), GatewayError> {
     let ending = state
         .turn_ownership
@@ -592,6 +602,9 @@ pub(super) async fn record_inbound_refusal(
         .await;
     crate::heap_future::build(|| write_ending(state, session_id, turn_id, ending, explanation))
         .await?;
+    if let Some(client_id) = unrecorded {
+        tell_message_given_back(state, session_id, client_id).await;
+    }
     Ok(())
 }
 

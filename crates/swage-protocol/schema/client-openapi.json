@@ -6956,6 +6956,13 @@
               }
             ]
           },
+          "refused_because": {
+            "description": "Why the turn's message was refused before it reached the agent, in\nthe words of the hook or plugin that refused it, where that is how\nthe turn failed. The full diagnostic remains in the failure message.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "role": {
             "type": "string"
           },

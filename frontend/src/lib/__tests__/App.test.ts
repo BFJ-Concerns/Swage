@@ -1119,6 +1119,59 @@ describe("ambient channel control path", () => {
     expect(document.body.textContent).not.toContain("Provider settings");
   });
 
+  it("gives a message a plugin refused back to the box, and says in the conversation why it was refused", async () => {
+    const signal = mockSessionSignal();
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    setStatus("connected");
+    await sendDraft();
+    const clientId = wsClient.send.mock.lastCall![0].client_id;
+    const diagnostic = "config error: a plugin hook vetoed the inbound message: message_inbound: not this one";
+    // The conversation keeps an account of the refusal, and none of the message.
+    const words = "Your message was refused before it reached the agent, and it was not kept in this conversation.";
+    const account = {
+      id: "account-1", position: 1, thread_id: "root-1", turn_id: "turn-1", role: "user" as const, origin: "platform" as const,
+      content: words, parts: [{ type: "text" as const, text: words }],
+      timestamp: "2026-08-29T10:00:02Z", turn_state: "failed" as const,
+      failure_message: diagnostic, refused_because: "not this one",
+    };
+    vi.mocked(getConversation).mockImplementation(async (id: string) => id !== "conv-1" ? detail(id) : {
+      ...detail(id), messages: [...detail(id).messages, account],
+    });
+    onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+
+    // In the order the gateway tells it: the account, the message given back, the turn's end.
+    receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId });
+    receive({ type: "message_appended", session_id: "conv-1", message: account });
+    receive({
+      type: "message_refused", client_id: clientId, code: "request_failed",
+      message: "A plugin refused your message, so it did not reach the agent. The conversation says why.",
+    });
+    receive({ type: "turn_failed", turn_id: "turn-1", code: "request_failed", message: diagnostic });
+    signal();
+
+    await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("First message"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("not kept in this conversation"));
+    await new Promise((resolve) => setTimeout(resolve));
+    flushSync();
+    // The message is in the box, and nowhere in the conversation as one on its way.
+    expect(document.querySelector('[aria-label="Waiting message"]')).toBeNull();
+    expect(document.querySelectorAll('[aria-label="Your message"]')).toHaveLength(1);
+    expect(document.body.textContent).toContain("A plugin refused your message");
+    // The conversation gives the plugin's reason, and sends nobody to the providers.
+    const notices = Array.from(document.querySelectorAll(".turn-error p"), (notice) => notice.textContent);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("not this one");
+    expect(document.body.textContent).not.toContain("Request failed");
+    expect(document.body.textContent).not.toContain("Provider settings");
+
+    // Nothing was left unsent there for another session to speak of.
+    selectSession("Ledger migration");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
+    expect(document.body.textContent).not.toContain("was not sent");
+  });
+
   it.each(["connected", "error"] as const)("checks again after the first read fails with socket status %s", async (status) => {
     await mountAppOnConversation();
     const setStatus = wsClient.onStatusChange.mock.lastCall![0];

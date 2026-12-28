@@ -763,7 +763,8 @@ agent has it:
   by itself.
 - A message that comes back returns to the message box with the reason
   beneath it. Where you have typed something else since, it is shown by
-  the box with **Add to draft**.
+  the box with **Add to draft**. A message a plugin refuses comes back this
+  way, and the conversation says why in the plugin's own words.
 - **not sent** beside a message means it was written to a connection that
   was lost (including during a gateway shutdown), or that its turn was
   stopped or failed before Swage had stored it, and Swage has no record of
