@@ -4661,6 +4661,39 @@ async fn work_codex_had_not_confirmed_as_it_went_is_on_the_record() {
     assert_eq!(kept[0]["may_have_started_a_turn"], true);
 }
 
+/// Codex can say that a turn began, do some of it and go without answering for
+/// it. What it did is the turn's, and the record names what may go on.
+#[tokio::test]
+async fn what_codex_did_of_a_turn_it_never_answered_for_is_kept_as_it_goes() {
+    let on_turn = |method: &str, mut params: Value| {
+        params["threadId"] = "fake-thread".into();
+        params["turnId"] = "fake-turn".into();
+        json!({"jsonrpc":"2.0","method":method,"params":params})
+    };
+    let ran = Scripted::new(json!({"steps":[
+        opening(),
+        {"receive":{"method":"turn/start"},"send":[
+            {"jsonrpc":"2.0","method":"turn/started","params":{
+                "threadId":"fake-thread","turn":{"id":"fake-turn"}
+            }},
+            on_turn("item/agentMessage/delta", json!({"itemId":"m","delta":"so far"})),
+            on_turn("item/started", json!({"item":{
+                "id":"make","type":"commandExecution","command":"make","status":"inProgress"
+            }})),
+        ],"close":true},
+    ]}))
+    .run()
+    .await;
+    let turn = ran.turn().await;
+    assert_eq!(turn.state, TurnState::Failed);
+    assert_eq!(turn.assistant_response.as_deref(), Some("so far"));
+    let (call, _) = one_command(&ran).await;
+    assert!(call.result.unwrap().contains("may still be running"));
+    let kept = ran.recorded("installed_program_not_stopped").await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["turns"], json!(["fake-turn"]));
+}
+
 /// Codex numbers the work of each thread by itself, so an agent's command can
 /// have the id of one of the turn's own. Each is shown and recorded.
 #[tokio::test]

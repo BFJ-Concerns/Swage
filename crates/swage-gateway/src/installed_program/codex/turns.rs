@@ -298,6 +298,10 @@ impl CodexTurns {
                 }
                 Err(error) => Err(error),
             };
+            // Codex can go straight after it said that the turn began.
+            while let Ok(turn_id) = begun.try_recv() {
+                turns.account().announced(&thread_id, &turn_id);
+            }
             let started = match answer {
                 Ok(started) => started
                     .pointer("/turn/id")
@@ -428,9 +432,11 @@ impl CodexTurns {
         self.account().unheard_start().is_some()
     }
 
-    /// Whether a turn it was asked for may yet be heard to have begun.
+    /// Whether a turn it was asked for may yet be heard to have begun, or was
+    /// since it was last asked to stop.
     pub(super) fn may_yet_start(&self) -> bool {
-        self.account().may_yet_start()
+        let account = self.account();
+        account.may_yet_start() || !account.unasked().is_empty()
     }
 
     /// Have the next stop ask again for what Codex would not stop because it
