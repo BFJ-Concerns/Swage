@@ -120,9 +120,7 @@ pub(crate) fn sockets_in(folder: &Path) -> Vec<PathBuf> {
                 .is_ok_and(|target| target.starts_with(&place) && is_socket(&target))
         }));
     }
-    let own: Vec<PathBuf> = crate::socket::own_socket_roots()
-        .filter_map(|root| root.canonicalize().ok())
-        .collect();
+    let own = own_folders();
     found.retain(|socket| {
         !socket
             .parent()
@@ -133,12 +131,24 @@ pub(crate) fn sockets_in(folder: &Path) -> Vec<PathBuf> {
 }
 
 /// The sockets on this machine a command under `config` could connect to
-/// and may not, for the mount layer to cover.
+/// and may not, for the mount layer to cover. The folders Swage keeps its own
+/// in stand for those inside: each belongs to one sandbox and goes when that
+/// ends, and one that is gone by the time it is covered stops the command.
 pub(crate) fn refused(config: &SandboxConfig) -> Vec<PathBuf> {
     let reachable = reachable(config);
+    let own = own_folders();
     listening()
         .into_iter()
-        .filter(|socket| !reachable.iter().any(|path| socket.starts_with(path)))
+        .filter(|socket| !own.iter().any(|folder| socket.starts_with(folder)))
+        .chain(own.iter().cloned())
+        .filter(|path| !reachable.iter().any(|open| path.starts_with(open)))
+        .collect()
+}
+
+/// The folders on this machine that Swage makes its own sockets in.
+fn own_folders() -> Vec<PathBuf> {
+    crate::socket::own_socket_roots()
+        .filter_map(|root| root.canonicalize().ok())
         .collect()
 }
 
@@ -257,7 +267,7 @@ fn bound_paths(table: &str) -> impl Iterator<Item = PathBuf> + '_ {
     })
 }
 
-fn is_socket(path: &Path) -> bool {
+pub(crate) fn is_socket(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 
