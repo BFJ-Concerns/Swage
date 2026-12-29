@@ -2433,6 +2433,12 @@ impl ScheduleStore for MockStorage {
                 entity: "ScheduleRun".into(),
                 id: id.to_string(),
             })?;
+        if run.state.is_terminal() {
+            if update.state.is_none() && update.turn_id.is_some() {
+                run.turn_id = update.turn_id;
+            }
+            return Ok(());
+        }
         if let Some(state) = update.state {
             run.state = state;
             if matches!(state, ScheduleRunState::Running) && run.started_at.is_none() {

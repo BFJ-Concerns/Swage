@@ -823,7 +823,10 @@ impl ScheduleStore for SqliteStorage {
                 .is_some_and(ScheduleRunState::is_terminal)
                 .then_some(now);
 
-            conn.execute(
+            // Deleting the conversation and the task carrying the run can
+            // both reach an ending. Only the first gets to account for it.
+            let tx = conn.unchecked_transaction()?;
+            let changed = tx.execute(
                 "UPDATE schedule_runs
                  SET state = COALESCE(?1, state),
                      skip_reason = COALESCE(?2, skip_reason),
@@ -837,7 +840,7 @@ impl ScheduleStore for SqliteStorage {
                      started_at = COALESCE(?10, started_at),
                      completed_at = COALESCE(?11, completed_at),
                      script_json = COALESCE(?13, script_json)
-                 WHERE id = ?12",
+                 WHERE id = ?12 AND state IN ('pending', 'running')",
                 params![
                     &state,
                     &skip_reason,
@@ -854,6 +857,22 @@ impl ScheduleStore for SqliteStorage {
                     &script_json,
                 ],
             )?;
+            if changed > 0
+                && let Some(reason) = update.no_delivery
+            {
+                no_delivery(&tx, id, &reason)?;
+            } else if changed == 0
+                && update.state.is_none()
+                && let Some(turn) = turn_id
+            {
+                // Admission can refuse a queued brief and end its run before
+                // the queue links that refusal to a turn of its own.
+                tx.execute(
+                    "UPDATE schedule_runs SET turn_id = ?2 WHERE id = ?1",
+                    params![id.to_string(), turn],
+                )?;
+            }
+            tx.commit()?;
             Ok(())
         })
         .await

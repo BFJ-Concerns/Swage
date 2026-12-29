@@ -373,6 +373,43 @@ async fn a_resumed_interval_starts_when_the_change_takes_effect() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_failure_is_accounted_for_after_restart() {
+    let (state, id, _, storage) = interval().await;
+    let schedule = get_schedule(&state, id).await.unwrap();
+    let run = state
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(
+            id,
+            ScheduleRunTrigger::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
+    storage.with_conn(|conn| conn.execute_batch(
+        "CREATE TRIGGER interrupted BEFORE INSERT ON delivery_records BEGIN SELECT RAISE(ABORT, 'no'); END;"
+    )).await.unwrap();
+    assert!(
+        fail_run(&state, &schedule, run.id, "No agent".into(), None, false)
+            .await
+            .is_err()
+    );
+    storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER interrupted"))
+        .await
+        .unwrap();
+    state
+        .storage
+        .recover_incomplete_schedule_runs("Interrupted")
+        .await
+        .unwrap();
+    let ended = fetch_run(&state, run.id).await.unwrap();
+    assert_eq!(ended.state, ScheduleRunState::Failed);
+    let records = state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].error, ended.error_message);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_personal_edit_cannot_release_the_agents_limits() {
     let (state, id, session, storage) = interval().await;
     agent_edit(&state, id, session).await.unwrap();
@@ -460,6 +497,68 @@ async fn an_overlap_without_its_history_cannot_spend_a_one_off() {
     let records = state.storage.list_delivery_records().await.unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].run_id, Some(skip.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_ending_cannot_replace_the_deletion_of_the_runs_conversation() {
+    let (state, _, session_id, _) = interval().await;
+    let topic_id = state
+        .storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let schedule = create_schedule(
+        &state,
+        wire::CreateScheduleRequest {
+            message: "Read".into(),
+            spec: wire::ScheduleSpec::Interval {
+                every: "every 1 hour".into(),
+            },
+            session: SessionPolicy::Fresh {
+                topic_id: Some(topic_id),
+                agent_id: "gateway".into(),
+            },
+            routing: None,
+            gate: None,
+            script: None,
+        },
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    let run = state
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(
+            schedule.id,
+            ScheduleRunTrigger::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
+    state
+        .storage
+        .update_schedule_run(
+            run.id,
+            ScheduleRunUpdate {
+                session_id: Some(session_id),
+                output_text: Some("Saved before deletion".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(state.storage.delete_session(session_id).await.unwrap());
+    let deleted = fetch_run(&state, run.id).await.unwrap();
+    let late = complete_run(&state, run.id, "Late".into()).await.unwrap();
+    assert_eq!(late.state, ScheduleRunState::Failed);
+    assert_eq!(late.completed_at, deleted.completed_at);
+    assert_eq!(late.error_message, deleted.error_message);
+    assert_eq!(late.output_text.as_deref(), Some("Saved before deletion"));
+    let records = state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].error, late.error_message);
 }
 
 #[tokio::test(flavor = "multi_thread")]

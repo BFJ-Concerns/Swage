@@ -2277,13 +2277,7 @@ async fn deliver_output(
     output: &str,
 ) -> Result<(), String> {
     if output.trim().is_empty() {
-        return crate::channel_gateway::record_no_delivery(
-            state,
-            run_id,
-            "the run wrote nothing to send",
-        )
-        .await
-        .map_err(|error| reason_words(&error));
+        return Ok(());
     }
     delivery::send_all(state, schedule, run_id, from, output, Sends::Output)
         .await
@@ -2521,6 +2515,8 @@ async fn complete_run(
             run_id,
             ScheduleRunUpdate {
                 state: Some(state_value),
+                no_delivery: (state_value == ScheduleRunState::CompletedEmpty)
+                    .then(|| "the run wrote nothing to send".into()),
                 output_text: Some(output),
                 ..Default::default()
             },
@@ -2545,10 +2541,7 @@ async fn fail_run(
     // Deleting the run's conversation ends the run with its own account,
     // which the ending of the turn it stopped does not replace.
     let recorded = fetch_run(state, run_id).await?;
-    if matches!(
-        recorded.state,
-        ScheduleRunState::Failed | ScheduleRunState::Stopped
-    ) {
+    if recorded.state.is_terminal() {
         return Ok(recorded);
     }
     // A script whose ending never reached the record is over all the same,
@@ -2568,7 +2561,8 @@ async fn fail_run(
             run_id,
             ScheduleRunUpdate {
                 state: Some(ScheduleRunState::Failed),
-                error_message: Some(message.clone()),
+                no_delivery: (!delivery_attempted).then(|| message.clone()),
+                error_message: Some(message),
                 output_text: output,
                 script,
                 ..Default::default()
@@ -2576,9 +2570,6 @@ async fn fail_run(
         )
         .await?;
     notify_schedules_changed(state);
-    if !delivery_attempted {
-        crate::channel_gateway::record_no_delivery(state, run_id, &message).await?;
-    }
     tracing::warn!(
         schedule_id = %schedule.id,
         run_id = %run_id,
@@ -2606,13 +2597,13 @@ async fn stop_run(
             run_id,
             ScheduleRunUpdate {
                 state: Some(ScheduleRunState::Stopped),
+                no_delivery: Some(message.clone()),
                 error_message: Some(message.clone()),
                 ..Default::default()
             },
         )
         .await?;
     notify_schedules_changed(state);
-    crate::channel_gateway::record_no_delivery(state, run_id, &message).await?;
     tracing::info!(
         schedule_id = %schedule.id,
         run_id = %run_id,
@@ -2651,6 +2642,11 @@ async fn skip_run(
     gate: Option<GateDecision>,
     message: Option<String>,
 ) -> Result<ScheduleRun, GatewayError> {
+    let explanation = message.as_deref().unwrap_or(match reason {
+        SkipReason::Gate => "schedule gate decided no work was needed",
+        SkipReason::Script => "the schedule's script found nothing to do",
+        SkipReason::Overlap => "schedule run overlapped an in-flight run",
+    });
     state
         .storage
         .update_schedule_run(
@@ -2659,22 +2655,17 @@ async fn skip_run(
                 state: Some(ScheduleRunState::Skipped),
                 skip_reason: Some(reason),
                 gate,
+                no_delivery: Some(explanation.to_owned()),
                 error_message: message.clone(),
                 ..Default::default()
             },
         )
         .await?;
     notify_schedules_changed(state);
-    let reason = message.as_deref().unwrap_or(match reason {
-        SkipReason::Gate => "schedule gate decided no work was needed",
-        SkipReason::Script => "the schedule's script found nothing to do",
-        SkipReason::Overlap => "schedule run overlapped an in-flight run",
-    });
-    crate::channel_gateway::record_no_delivery(state, run_id, reason).await?;
     tracing::info!(
         schedule_id = %schedule.id,
         run_id = %run_id,
-        reason = %reason,
+        reason = %explanation,
         "schedule run skipped"
     );
     fetch_run(state, run_id).await

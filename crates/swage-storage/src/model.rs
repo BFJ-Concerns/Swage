@@ -3641,6 +3641,8 @@ pub struct ScheduleRunUpdate {
     /// it starts and again as it ends.
     pub script: Option<ScriptRun>,
     pub output_text: Option<String>,
+    /// Record why nothing was sent in the same write as the ending.
+    pub no_delivery: Option<String>,
     pub error_message: Option<String>,
 }
 
