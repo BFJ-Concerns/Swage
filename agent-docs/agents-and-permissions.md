@@ -1988,9 +1988,14 @@ limits it started with.
 A schedule has one open `schedule_needs` question at most. `for_schedule::ask`
 replaces it, in one write, by one with everything still asked for whenever the
 schedule's needs, message or script change, and deleting the schedule withdraws
-it. An agent that changes a schedule's message or script leaves its answers
-standing, and `for_schedule::say_kept` says so in the conversation and the linked
-chats, with the new script.
+it. An agent that changes a schedule's message, script or check leaves its
+answers standing, and `for_schedule::say_kept` says so in a conversation and its
+linked chats, with the new script and what of the check changed
+(`wording::check_changes`). `notice::conversation` picks the conversation: the
+one making the change, else one the schedule continues or came from, else one
+opened for the schedule and named by its `schedule_told_in` audit event, which
+later notices use again. A change through the API is the person's own and is
+told nowhere, since the Schedules page shows all of it.
 
 `keep_change::ask_after_settings` compares the default model and the voice
 settings (`keep_change::ways_in`), with whose choice the model was and the

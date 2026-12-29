@@ -584,3 +584,143 @@ async fn a_change_to_the_files_a_check_looks_at_names_them() {
     let told = gateway.told().await;
     assert!(told.last().unwrap().contains("inbox/late.txt"), "{told:?}");
 }
+
+/// The conversations the person can find, by id.
+async fn conversations(gateway: &Fixture) -> Vec<Uuid> {
+    gateway
+        .state
+        .storage
+        .list_recent_sessions(swage_storage::SessionListing::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|listed| listed.session.id)
+        .collect()
+}
+
+/// What Swage has said in `conversation`.
+async fn said_in(gateway: &Fixture, conversation: Uuid) -> Vec<String> {
+    let storage = &gateway.state.storage;
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(storage.as_ref(), conversation, None)
+            .await
+            .unwrap();
+    let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
+    messages
+        .into_iter()
+        .map(|message| message.content)
+        .collect()
+}
+
+async fn person_rewords(gateway: &Fixture, schedule_id: Uuid, message: &str) {
+    crate::schedule::update_schedule(
+        &gateway.state,
+        schedule_id,
+        swage_protocol::client::schedule::UpdateScheduleRequest {
+            message: Some(message.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// The person reads their own change on the Schedules page, where they made
+/// it, and it reaches no conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_own_change_to_a_schedule_is_told_in_no_conversation() {
+    let gateway = started().await;
+    let id = id_of(&made(&gateway, &["administrator"]).await);
+    gateway.say("yes").await;
+    let (there, told) = (conversations(&gateway).await, gateway.told().await);
+    person_rewords(&gateway, id, "Back up the letters").await;
+    assert_eq!(gateway.told().await, told);
+    // Nor is one opened for it, where none belongs to the schedule.
+    gateway
+        .state
+        .storage
+        .delete_session(gateway.session_id)
+        .await
+        .unwrap();
+    person_rewords(&gateway, id, "Back up the diaries").await;
+    let now = conversations(&gateway).await;
+    assert!(now.iter().all(|id| there.contains(id)), "{now:?}");
+    assert_eq!(allowed(&gateway.state, id).await.unwrap().len(), 1);
+}
+
+/// A schedule nobody's conversation belongs to has one opened for what its
+/// runs change, once, and every later notice is there too, from whichever
+/// run, until the person deletes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_with_no_conversation_is_told_about_in_one() {
+    use swage_storage::{SessionOrigin, SessionStore, TopicStore};
+    let gateway = started().await;
+    let schedule_id = id_of(&made(&gateway, &["administrator"]).await);
+    gateway.say("yes").await;
+    gateway
+        .state
+        .storage
+        .delete_session(gateway.session_id)
+        .await
+        .unwrap();
+    let topic = gateway.storage.general_scope().await.unwrap();
+    let run_changes_it = async |message: &str| {
+        let run = gateway
+            .storage
+            .create_session(swage_storage::NewSession {
+                origin: SessionOrigin::ScheduleRun { schedule_id },
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
+        crate::schedule::update_schedule_change(
+            &gateway.state,
+            schedule_id,
+            swage_protocol::client::schedule::UpdateScheduleRequest {
+                message: Some(message.into()),
+                ..Default::default()
+            },
+            "schedule",
+            Some(crate::work_behind::AskedIn::session(run.id)),
+            Limits::NONE,
+        )
+        .await
+        .unwrap();
+        run.id
+    };
+    let told_in = async || {
+        let mut found = Vec::new();
+        for id in conversations(&gateway).await {
+            let session = gateway
+                .state
+                .storage
+                .get_session(id)
+                .await
+                .unwrap()
+                .unwrap();
+            if session.origin == SessionOrigin::Direct {
+                found.push(id);
+            }
+        }
+        found
+    };
+
+    run_changes_it("Check the letters").await;
+    let [opened] = told_in().await.try_into().unwrap();
+    let run = run_changes_it("Check the diaries").await;
+    assert_eq!(told_in().await, [opened]);
+    let said = said_in(&gateway, opened).await;
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[1].contains("diaries"), "{said:?}");
+    // What else a run of it has to say goes there too.
+    let place = crate::question::notice::conversation(&gateway.state, Some(run), None)
+        .await
+        .unwrap();
+    assert_eq!(place, opened);
+
+    gateway.state.storage.delete_session(opened).await.unwrap();
+    run_changes_it("Check the photos").await;
+    let [again] = told_in().await.try_into().unwrap();
+    assert_ne!(again, opened);
+    assert_eq!(said_in(&gateway, again).await.len(), 1);
+}

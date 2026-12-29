@@ -1732,9 +1732,13 @@ extend to a message you send later in the same conversation. **Forget**
 takes that permission away from later runs.
 
 If the instructions, script, what it needs, what follows it or the check
-changes, the schedule keeps your permission. Swage tells you what changed
-in a conversation and its linked chats. The **Schedules** page shows what
-the schedule may do. If you reconsider a refusal after the work changes,
+changes, the schedule keeps your permission. When an agent made the change,
+Swage tells you what changed in the conversation it was made from, or in one
+of the schedule's, and in its linked chats. If the schedule has no
+conversation, Swage opens one and uses it for every later notice about that
+schedule. A change you make yourself on the **Schedules** page is not told to
+you again: the page shows what the schedule does, the whole of its check
+included, and what it may do. If you reconsider a refusal after the work changes,
 Swage shows you the current work before accepting your permission. A run
 that needs something nobody named asks then, and that answer belongs to
 the schedule too.
