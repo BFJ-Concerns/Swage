@@ -423,10 +423,14 @@ fn changed_by(question: &ApprovalRequest) -> Option<Changed> {
 }
 
 /// Undo the change `question` asked about, since the person did not say to
-/// keep it, and tell them.
-pub(crate) async fn undo(state: &AppState, question: &ApprovalRequest) -> Result<(), GatewayError> {
+/// keep it, and tell them. Returns whether anything went back; `false` means
+/// the person's later choice stayed in place.
+pub(crate) async fn undo(
+    state: &AppState,
+    question: &ApprovalRequest,
+) -> Result<bool, GatewayError> {
     let Some(changed) = changed_by(question) else {
-        return Ok(());
+        return Ok(false);
     };
     let undone = put_back(state, &changed)
         .await
@@ -434,8 +438,9 @@ pub(crate) async fn undo(state: &AppState, question: &ApprovalRequest) -> Result
     // Where somebody has changed it since, theirs stands.
     if let Some(undone) = undone {
         tell(state, question, wording::undone(&undone)).await;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Give up undoing the change that question `id` asked about, where it did

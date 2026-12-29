@@ -576,6 +576,46 @@ impl TurnAccess {
         super::session_policy(&self.config).skip_questions
     }
 
+    /// Check whether every one of `needs` could be settled for `call` before
+    /// the person is asked to approve the call itself. Something the call
+    /// cannot have is refused and recorded here, so nobody is asked to approve
+    /// a call that cannot run.
+    pub(crate) async fn check_for_review(
+        &self,
+        needs: &[Resource],
+        call: NamingCall<'_>,
+    ) -> Result<(), ToolError> {
+        if needs.is_empty() {
+            return Ok(());
+        }
+        let (access, logins) = self.now_with_logins().await;
+        let mut lacks = Vec::new();
+        for named in needs {
+            let (resource, because) = match self.settle(named, call, &logins) {
+                Ok(resource) => (resource, None),
+                Err(because) => (named.clone(), Some(because)),
+            };
+            let standing = match because {
+                Some(_) => Standing::CannotHave,
+                None => access.standing(&resource),
+            };
+            if standing == Standing::CannotHave {
+                self.record(
+                    &resource,
+                    standing,
+                    &Decision::Refused(because),
+                    &call.recorded(),
+                )
+                .await?;
+                lacks.push(lacked(&resource, standing, because));
+            }
+        }
+        if !lacks.is_empty() {
+            return Err(self.refused(call, lacks, &access).await);
+        }
+        Ok(())
+    }
+
     /// What of `needs` waits for the person's yes, for a question about
     /// `call` to say that a yes to it opens it too. None where the call would
     /// be refused one of them whatever they say.
@@ -593,6 +633,7 @@ impl TurnAccess {
             settled.push(self.settle(named, call, &logins).ok()?);
         }
         settled.sort_by_key(folders_first);
+        let reply_action = is_reply_action(call.ctx);
         let mut waiting = Vec::new();
         for resource in settled {
             match access.standing(&resource) {
@@ -601,10 +642,10 @@ impl TurnAccess {
                 Standing::CanTake => {}
                 Standing::MustAsk => waiting.push(AlsoOpens {
                     times_marked: logins.times_marked(&resource),
-                    words: words_of_opening(&resource, &access),
+                    words: words_of_opening(&resource, &access, reply_action),
                     note: match &resource.item {
                         ResourceItem::Folder { path, .. } => {
-                            crate::tool::workspace::what_it_holds(call.ctx, Path::new(path))
+                            crate::tool::workspace::what_it_holds_in(&self.state, Path::new(path))
                         }
                         _ => None,
                     },
@@ -646,15 +687,19 @@ impl TurnAccess {
         &self,
         waiting: Vec<AlsoOpens>,
         call: NamingCall<'_>,
-    ) -> Vec<(AlsoOpens, Instant)> {
+    ) -> (Vec<(AlsoOpens, Instant)>, Option<Uuid>) {
         let (Some(first), Ok(session_id)) = (waiting.first(), call.ctx.session_id().parse()) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let raised = (call.tool.name().to_owned(), call.arguments.clone());
+        let schedule_id = self
+            .answer_place(Some(session_id))
+            .and_then(|place| place.schedule_id);
         let used = crate::question::waiting::use_answer(
             &self.state,
             session_id,
             call.ctx.turn_id(),
+            schedule_id,
             &QuestionSubject::for_resource(&first.resource),
             Some(raised),
             &waiting,
@@ -665,11 +710,14 @@ impl TurnAccess {
             None
         });
         match used {
-            Some(_) => {
+            Some(taken) => {
                 let now = Instant::now();
-                waiting.into_iter().map(|opens| (opens, now)).collect()
+                (
+                    waiting.into_iter().map(|opens| (opens, now)).collect(),
+                    Some(taken.id),
+                )
             }
-            None => Vec::new(),
+            None => (Vec::new(), None),
         }
     }
 
@@ -681,6 +729,23 @@ impl TurnAccess {
         &self,
         needs: &[Resource],
         call: NamingCall<'_>,
+    ) -> Result<LoginsOfOneCall<'_>, ToolError> {
+        let mut taken_answer: Option<Uuid> = None;
+        let outcome = Box::pin(self.obtain_inner(needs, call, &mut taken_answer)).await;
+        if outcome.is_err()
+            && let Some(answer_id) = taken_answer
+            && let Err(error) = self.state.storage.give_back_answers(vec![answer_id]).await
+        {
+            tracing::warn!(%answer_id, %error, "could not give back one-time answer after obtain failed");
+        }
+        outcome
+    }
+
+    async fn obtain_inner(
+        &self,
+        needs: &[Resource],
+        call: NamingCall<'_>,
+        taken_answer: &mut Option<Uuid>,
     ) -> Result<LoginsOfOneCall<'_>, ToolError> {
         let mut of_this_call = LoginsOfOneCall::begin(self);
         if needs.is_empty() {
@@ -738,7 +803,9 @@ impl TurnAccess {
             .collect();
         if told.is_empty() && !waiting.is_empty() {
             let waiting = self.waiting_among(&waiting, call).await;
-            told = self.told_earlier(waiting.unwrap_or_default(), call).await;
+            let (earlier, answer_id) = self.told_earlier(waiting.unwrap_or_default(), call).await;
+            told = earlier;
+            *taken_answer = answer_id;
         }
         for (resource, _) in wanted {
             // The person may have listed this while an earlier question
@@ -758,7 +825,8 @@ impl TurnAccess {
                         (Decision::Allowed(AnswerScope::Once), marks)
                     } else {
                         let subject = QuestionSubject::for_resource(&resource);
-                        let prompt = prompt(&resource, call.ctx, &access);
+                        let prompt =
+                            prompt(&resource, &self.state, &access, is_reply_action(call.ctx));
                         self.ask(subject, prompt, call).await
                     }
                 }
@@ -875,6 +943,11 @@ impl TurnAccess {
             }
             None => false,
         }
+    }
+
+    /// The current standing of `name` under this turn's limits.
+    pub(crate) async fn tool_standing(&self, name: &str) -> Standing {
+        self.now().await.standing(&tool_named(name))
     }
 
     /// Have `tool`, which the turn's grants do not reach, for the call that
@@ -1152,13 +1225,17 @@ impl TurnAccess {
         let also_opens = admission
             .map(|admission| admission.to_tell())
             .unwrap_or_default();
+        let context = swage_storage::model::with_tool_call_id(
+            AlsoOpens::kept_in(&also_opens, None),
+            call.ctx.call_id(),
+        );
         let answer = questions
             .ask_with_marks(ToolQuestion {
                 prompt,
                 subject,
                 tool_name: call.tool.name().to_owned(),
                 arguments: call.arguments.clone(),
-                context: AlsoOpens::kept_in(&also_opens, None),
+                context,
                 timeout_secs: None,
                 timeout_policy: None,
                 hook_name: None,
@@ -1179,10 +1256,11 @@ impl TurnAccess {
     /// by the answer.
     pub(crate) async fn ask_about_call(
         &self,
-        question: ToolQuestion,
+        mut question: ToolQuestion,
         ctx: &dyn ToolContext,
     ) -> Result<Option<u32>, ToolError> {
         let tool = question.tool_name.clone();
+        question.context = swage_storage::model::with_tool_call_id(question.context, ctx.call_id());
         let resource = question
             .subject
             .resource()
@@ -1201,10 +1279,7 @@ impl TurnAccess {
             .await?;
         answer
             .map(|_| marks)
-            .map_err(|error| ToolError::ExecutionFailed {
-                name: tool,
-                message: error.to_string(),
-            })
+            .map_err(|error| error.into_tool_error(tool))
     }
 
     /// Record what was decided about `resource`: one `resource_decided`
@@ -1867,11 +1942,24 @@ fn folders_first(resource: &Resource) -> usize {
     }
 }
 
+/// Whether `ctx` belongs to a reply control (plugin button) rather than a turn.
+fn is_reply_action(ctx: &dyn ToolContext) -> bool {
+    ctx.as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .is_some_and(|host| {
+            matches!(
+                host.invocation(),
+                Some(crate::tool_executor::ToolInvocation::ReplyAction(_))
+            )
+        })
+}
+
 /// What a yes to a call lets the agent do besides, and for how long.
-fn words_of_opening(resource: &Resource, access: &RunAccess) -> String {
+fn words_of_opening(resource: &Resource, access: &RunAccess, reply_action: bool) -> String {
     let lasts = match &resource.item {
         ResourceItem::Login { .. } | ResourceItem::Unconfined => "for this command",
         ResourceItem::Tool { .. } if access.lists(resource) => "for this call only",
+        _ if reply_action => "for this action",
         _ => "until it has finished this turn",
     };
     let act = crate::question::wording::resource_words(resource);
@@ -1879,21 +1967,43 @@ fn words_of_opening(resource: &Resource, access: &RunAccess) -> String {
 }
 
 /// What the person reads with the question.
-fn prompt(resource: &Resource, ctx: &dyn ToolContext, access: &RunAccess) -> String {
+fn prompt(
+    resource: &Resource,
+    state: &crate::state::AppState,
+    access: &RunAccess,
+    reply_action: bool,
+) -> String {
+    let duration = if reply_action {
+        "for this action"
+    } else {
+        "until it finishes this turn"
+    };
     match &resource.item {
-        ResourceItem::Tool { name } if !access.lists(resource) => format!(
-            "Allow access to “{name}”?\n\nAllowing this once lets the agent use “{name}” until it finishes this turn."
+        ResourceItem::Tool { name } if access.lists(resource) => format!(
+            "Allow access to “{name}”?\n\nAllowing this once lets the agent make this one call only."
+        ),
+        ResourceItem::Tool { name } => format!(
+            "Allow access to “{name}”?\n\nAllowing this once lets the agent use “{name}” {duration}."
         ),
         ResourceItem::Folder { path, access } => {
-            let question = crate::tool::workspace::location_question(ctx, Path::new(path), *access);
+            let question =
+                crate::tool::workspace::location_question_in(state, Path::new(path), *access);
+            let until = if reply_action {
+                "for this action"
+            } else {
+                "until the agent finishes this turn"
+            };
             format!(
-                "{question}\n\nAllow once opens this location until the agent finishes this turn, \
+                "{question}\n\nAllow once opens this location {until}, \
                  even if this command never runs."
             )
         }
         ResourceItem::Login { name, .. } => format!(
             "Approval required to use the login “{name}”.\n\nAllow once gives this login to this command only."
         ),
+        ResourceItem::Site { .. } | ResourceItem::LocalService { .. } if reply_action => {
+            format!("Approval required to use {resource}\n\nAllow once opens this for this action.")
+        }
         _ => format!("Approval required to use {resource}"),
     }
 }

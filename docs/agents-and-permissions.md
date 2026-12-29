@@ -86,7 +86,10 @@ future sessions. For example:
 
 > Create a global agent called Reader, id reader, that searches and reads
 > files without changing them. Give it standing instructions to avoid
-> modifications and allow only file_read, file_list and file_search.
+> modifications, start it with file_read, file_list and file_search, and deny
+> file_write, file_edit, shell, python_execute, configuration,
+> memory-authoring, surfaces-write, knowledge-write, scheduling and
+> browser_actions.
 
 To edit it, ask: “Change Reader's instructions to cite file paths in answers,
 keeping its other settings.” The agent can list definitions to find the id
@@ -159,11 +162,16 @@ a topic's own, deletes one. A complete request to `POST`:
   "instructions": "You help the user find and read information. Do not modify files.",
   "tool_permissions": {
     "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "file_list", "file_search", "url_fetch", "web_search"],
-    "deny": [],
+    "deny": ["file_write", "file_edit", "shell", "python_execute", "configuration", "memory-authoring", "surfaces-write", "knowledge-write", "scheduling", "browser_actions"],
     "bundles": {}
   }
 }
 ```
+
+`allow` sets only the tools the agent starts with: under every way of running
+except **Only what you gave it**, an agent can name and take any other tool
+that is not denied. Put writing and execution tools (or their bundles) in
+`deny` to keep an agent read-only under every preset.
 
 `description` is required. `topic_id` scopes the definition to one topic; omit
 it for a global definition. The `tool_permissions` object carries `allow`,
@@ -1089,9 +1097,11 @@ An approval rule tells Swage when to ask. It never overrides a denial.
 With the default installation rule `*`, an agent with
 `allow: ["knowledge_search", "knowledge_orient"]` starts with just those
 two tools. With `allow: []` it starts with none. It can still name another
-tool. Under **No limits** or with [questions skipped](#skipping-questions)
-it can use that tool without asking. **Ask me before it changes anything**
-still applies if you select it.
+tool. Under **Only what you gave it** it has to ask you first; under **Gets
+what it needs**, **No limits, but asks about the short list**, **No limits**,
+or with [questions skipped](#skipping-questions), it can take any non-denied
+tool without asking (unless that tool is marked to ask first). **Ask me before
+it changes anything** still applies if you select it.
 
 To keep a tool from an agent however it runs, add it to the agent's
 `deny` list. To withhold it from all agents, add it to **Settings → Tools →
@@ -1612,7 +1622,7 @@ a chat linked to it: "allow", "allow for this topic", "don't allow". A plain
 in the branch you are writing in and you have not answered it: then it goes to
 the agent. In a linked chat, if your reply could answer more than one
 question, Swage leaves them all open and asks which one you mean. Add the
-code shown beside that question to your answer, as in “allow #ab123456”.
+number shown beside that question to your answer, as in “allow #3” or “allow 3”.
 A message with other words, or one that starts with a slash, goes to the agent. If a question runs out just as you answer it,
 or cannot be allowed for whom you say, Swage says that your answer changed
 nothing. Asked to use a page yourself, you open it with **Open the page**, since

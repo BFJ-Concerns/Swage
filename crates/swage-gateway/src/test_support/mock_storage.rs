@@ -5045,6 +5045,7 @@ impl ApprovalStore for MockStorage {
         &self,
         sessions: Vec<Uuid>,
         _turn_id: Option<Uuid>,
+        schedule_id: Option<Uuid>,
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<swage_protocol::client::question::AlsoOpens>,
@@ -5058,7 +5059,7 @@ impl ApprovalStore for MockStorage {
                 answer.state == ApprovalState::Approved
                     && answer.used_at.is_none()
                     && matches!(answer.owner, QuestionOwner::Session(id) if sessions.contains(&id))
-                    && answer.allows_once(&asked, call.as_ref(), &also_opens)
+                    && answer.allows_once(&asked, call.as_ref(), &also_opens, schedule_id)
             })
             .collect();
         unused.sort_by_key(|answer| answer.created_at);

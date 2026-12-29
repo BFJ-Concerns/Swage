@@ -883,11 +883,13 @@ fn client_event_approval_decision_approved_deserialises() {
             decision,
             scope,
             reason,
+            allow_after_all,
         } => {
             assert_eq!(approval_id, expected_id);
             assert_eq!(decision, "approved");
             assert_eq!(scope, swage_agent::approval::AnswerScope::Once);
             assert!(reason.is_none(), "reason should be None when absent");
+            assert!(!allow_after_all);
         }
         other => panic!("unexpected variant: {other:?}"),
     }
@@ -906,11 +908,13 @@ fn client_event_approval_decision_rejected_with_reason_deserialises() {
             decision,
             scope,
             reason,
+            allow_after_all,
         } => {
             assert_eq!(approval_id, expected_id);
             assert_eq!(decision, "rejected");
             assert_eq!(scope, swage_agent::approval::AnswerScope::Once);
             assert_eq!(reason.as_deref(), Some("too risky"));
+            assert!(!allow_after_all);
         }
         other => panic!("unexpected variant: {other:?}"),
     }

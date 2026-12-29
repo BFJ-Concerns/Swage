@@ -33,6 +33,7 @@ const QUOTED: usize = 80;
 /// The question about `subject`, raised by `call` (a tool's name and its
 /// arguments) of `agent_id` at work in `session_id`. `asked` is the question
 /// as its asker put it.
+#[cfg(test)]
 pub(crate) async fn in_words(
     state: &AppState,
     session_id: Uuid,
@@ -41,7 +42,31 @@ pub(crate) async fn in_words(
     call: Option<&(String, Value)>,
     asked: String,
 ) -> String {
+    in_words_for_place(state, session_id, agent_id, None, subject, call, asked).await
+}
+
+/// As [`in_words`], naming the schedule too where the question comes from a
+/// schedule's run.
+pub(crate) async fn in_words_for_place(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    schedule_id: Option<Uuid>,
+    subject: &QuestionSubject,
+    call: Option<&(String, Value)>,
+    asked: String,
+) -> String {
     let who = agent_name(state, agent_id, session_id).await;
+    let schedule = match schedule_id {
+        Some(id) => state
+            .storage
+            .get_schedule(id)
+            .await
+            .ok()
+            .flatten()
+            .map(|schedule| schedule_name(&schedule.message)),
+        None => None,
+    };
     let act = match subject {
         QuestionSubject::Location { path, access } => folder_words(path, *access),
         QuestionSubject::Site { host } => format!("contact {host}"),
@@ -75,7 +100,10 @@ pub(crate) async fn in_words(
         Some((line, beneath)) => (line, Some(beneath)),
         None => (act.as_str(), None),
     };
-    let mut question = format!("Let {who} {line}?");
+    let mut question = match schedule {
+        Some(schedule) => format!("Let {who} in the schedule {schedule} {line}?"),
+        None => format!("Let {who} {line}?"),
+    };
     if let Some(beneath) = beneath {
         question.push('\n');
         question.push_str(beneath);
@@ -456,7 +484,7 @@ async fn operation_words(
                 .unwrap_or_else(|_| default_workspace_permissions());
             let writes = permissions.iter().any(|permission| permission == "write");
             format!(
-                "give every conversation in {} the folder {}, to {}",
+                "give every conversation in {} the folder {}, to {} and follow its instructions",
                 in_topic().await,
                 folder(),
                 if writes { "read and change" } else { "read" }
@@ -470,19 +498,38 @@ async fn operation_words(
                 .await
                 .unwrap_or_else(|| "one it has now".to_owned())
         ),
-        "update_topic_workspace_trust" => format!(
-            "{} the instructions in {} of {}",
+        "update_topic_workspace_trust" => {
+            let attachment = match id_of(&path["workspace_id"]) {
+                Some(id) => state
+                    .storage
+                    .get_workspace_attachment(id)
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            let folder_label = attachment
+                .as_ref()
+                .map(|ws| format!("the folder {}", home_as_tilde(&ws.path)))
+                .unwrap_or_else(|| "a folder".to_owned());
+            let writes = attachment.as_ref().is_none_or(|ws| {
+                ws.permissions
+                    .iter()
+                    .any(|permission| permission == "write")
+            });
+            let access = if writes { "read and change" } else { "read" };
             if body["is_trusted"] == false {
-                "stop following"
+                format!(
+                    "stop trusting {folder_label} of {}, stopping its instructions and taking away access to it",
+                    in_topic().await
+                )
             } else {
-                "follow"
-            },
-            attached().await.map_or_else(
-                || "a folder".to_owned(),
-                |path| format!("the folder {path}")
-            ),
-            in_topic().await
-        ),
+                format!(
+                    "trust {folder_label} of {}, following its instructions and letting agents {access} it",
+                    in_topic().await
+                )
+            }
+        }
         "set_default_agent" => {
             let place = match topic(&body["topic_id"]).await {
                 Some(name) => format!("new conversations in the topic {name}"),
@@ -589,7 +636,7 @@ fn preset_words(preset: PermissionPreset) -> String {
         PermissionPreset::Workspace => "it asks you for the rest",
         PermissionPreset::TakesWhatItNeeds => "it asks you only for what is on your list",
         PermissionPreset::UnrestrictedButAsks => {
-            "it runs commands outside the sandbox and asks you only for what is on your list"
+            "it runs commands inside the sandbox and asks you only for what is on your list"
         }
         PermissionPreset::Unrestricted => "it asks nothing and runs commands outside the sandbox",
     };
@@ -856,10 +903,9 @@ fn tool_lines(tools: DefinedTools, without: &str) -> String {
 async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
     let action = arguments["action"].as_str()?;
     if action == "create" {
-        return Some(format!(
-            "make a schedule\n\n{}",
-            arguments["message"].as_str()?
-        ));
+        let mut text = format!("make a schedule\n\n{}", arguments["message"].as_str()?);
+        describe_schedule_call(&mut text, arguments, None);
+        return Some(text);
     }
     let schedule = state
         .storage
@@ -873,7 +919,93 @@ async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
         "run_now" => "run",
         action => action,
     };
-    Some(format!("{act} the schedule {}", quoted(&schedule.message)))
+    let mut text = format!("{act} the schedule {}", quoted(&schedule.message));
+    if action == "update" {
+        if let Some(message) = arguments["message"].as_str()
+            && message != schedule.message
+        {
+            text.push_str("\n\nNew instructions:\n\n");
+            text.push_str(message);
+        }
+        describe_schedule_call(&mut text, arguments, Some(&schedule));
+    }
+    Some(text)
+}
+
+/// Append the script and check details a `schedule` create or update call
+/// sets, so a linked chat never allows a script without seeing it.
+fn describe_schedule_call(
+    text: &mut String,
+    arguments: &Value,
+    existing: Option<&swage_storage::Schedule>,
+) {
+    if arguments["remove_script"] == true {
+        text.push_str("\n\nIt will no longer run a script.");
+    } else {
+        let command = arguments["script"].as_str().or_else(|| {
+            existing
+                .and_then(|s| s.script.as_ref())
+                .map(|s| s.command.as_str())
+        });
+        let touches_script = arguments.get("script").is_some()
+            || arguments.get("script_then").is_some()
+            || arguments.get("script_timeout_secs").is_some()
+            || arguments.get("script_needs").is_some();
+        if let Some(command) = command
+            && (existing.is_none() || touches_script)
+        {
+            text.push_str("\n\nEach run starts with this script.\n\n");
+            text.push_str(&shown_script(command));
+            text.push_str("\n\n");
+            let needs: Vec<String> = arguments
+                .get("script_needs")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                .or_else(|| {
+                    existing
+                        .and_then(|s| s.script.as_ref())
+                        .map(|s| s.needs.clone())
+                })
+                .unwrap_or_default();
+            if !needs.is_empty() {
+                text.push_str(&format!("The script needs {}. ", needs.join(", ")));
+            }
+            let timeout_secs = match arguments.get("script_timeout_secs") {
+                Some(Value::Null) => None,
+                Some(v) => v.as_u64(),
+                None => existing
+                    .and_then(|s| s.script.as_ref())
+                    .and_then(|s| s.timeout_secs),
+            };
+            if let Some(seconds) = timeout_secs {
+                let unit = if seconds == 1 { "second" } else { "seconds" };
+                text.push_str(&format!("It can run for up to {seconds} {unit}. "));
+            }
+            let then = arguments["script_then"].as_str().or_else(|| {
+                existing
+                    .and_then(|s| s.script.as_ref())
+                    .map(|s| match s.then {
+                        swage_storage::ScriptFollowUp::DeliverOutput => "deliver_output",
+                        swage_storage::ScriptFollowUp::WakeAgent => "wake_agent",
+                    })
+            });
+            text.push_str(match then {
+                Some("deliver_output") => "Swage delivers the output directly.",
+                _ => "The script can wake the agent with its output.",
+            });
+        }
+    }
+    match arguments["gate_action"].as_str() {
+        Some("clear") => {
+            text.push_str("\n\nIt will no longer check whether the agent needs to wake.");
+        }
+        Some("set") => {
+            text.push_str("\n\nA check decides whether to wake the agent.");
+        }
+        _ if existing.is_none() && arguments["gate_model"].as_str().is_some() => {
+            text.push_str("\n\nA check decides whether to wake the agent.");
+        }
+        _ => {}
+    }
 }
 
 /// `act`, then the things the call's ids and names point at.

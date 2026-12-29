@@ -215,7 +215,9 @@ async fn handle_inbound(
     let session_id =
         ensure_session_for_origin(state, &origin, SessionResolutionPolicy::AllowDefaultTopic)
             .await?;
-    if let Some(response) = answer_question(state, &origin, session_id, &text, None).await? {
+    if let Some(response) =
+        answer_question(state, &origin, session_id, &text, chrono::Utc::now(), None).await?
+    {
         return Ok(ChannelInboundResponse {
             delivered_to: vec![origin.home_target()],
             response,
@@ -270,7 +272,7 @@ async fn handle_inbound(
                 crate::turn::Limits::NONE,
             )
             .await?;
-            crate::question::waiting::let_go(state, session_id).await?;
+            crate::question::waiting::let_go(state, session_id, found_holding).await?;
             Ok(ChannelInboundResponse {
                 queued: Some(queued),
                 ..empty_response(session_id)
@@ -545,36 +547,31 @@ pub(crate) fn origin_of_link(
 /// that chat, and say in the chat how it was taken. `None` is a message for
 /// the agent.
 ///
-/// `kept` is the message's place in the inbox. It leaves the inbox before the
-/// answer is given, so that a gateway stopped between the two gives it to no
-/// other question as it comes back: the question then still waits.
+/// `kept` is the message's place in the inbox. It stays in the inbox until the
+/// answer is recorded (or rejected as too late / not offered), so a transient
+/// failure while taking the answer does not drop the person's reply.
 async fn answer_question(
     state: &AppState,
     origin: &ChannelOrigin,
     session_id: Uuid,
     text: &str,
+    received_at: chrono::DateTime<chrono::Utc>,
     kept: Option<Uuid>,
 ) -> Result<Option<String>, GatewayError> {
-    let Some(answer) = crate::question::chats::answer(state, origin, session_id, text).await?
+    let Some(answer) =
+        crate::question::chats::answer(state, origin, session_id, text, received_at).await?
     else {
         return Ok(None);
     };
-    if let Some(message_id) = kept {
-        state
+    let mut taken = answer.give(state).await?;
+    if let Some(message_id) = kept
+        && let Err(error) = state
             .storage
             .discard_channel_messages(vec![message_id], "answered_question")
-            .await?;
+            .await
+    {
+        tracing::warn!(%session_id, %message_id, %error, "answer was recorded, but its inbox message could not be discarded");
     }
-    let mut taken = match answer.give(state).await {
-        Ok(text) => text,
-        Err(error) if kept.is_some() => {
-            tracing::warn!(%session_id, %error, "an answer from a chat could not be taken");
-            "Something went wrong while your answer was being taken. Open Swage to see whether \
-             the question is still waiting."
-                .to_owned()
-        }
-        Err(error) => return Err(error),
-    };
     // Direct inbound callers receive this text too, even if delivery fails.
     state.storage.registered_secret_values().mask(&mut taken);
     // The answer stands whether or not the chat hears that it does.
@@ -632,9 +629,16 @@ async fn resolve_channel_destination(
         }
         Err(error) => return Err(error),
     };
-    if answer_question(state, &origin, session_id, &row.content, Some(row.id))
-        .await?
-        .is_some()
+    if answer_question(
+        state,
+        &origin,
+        session_id,
+        &row.content,
+        row.received_at,
+        Some(row.id),
+    )
+    .await?
+    .is_some()
     {
         return Ok(None);
     }
@@ -692,7 +696,7 @@ async fn queue_channel_rows(
     }
     // A turn that waits for an answer goes on, now that they said something
     // else.
-    crate::question::waiting::let_go(state, session_id).await
+    crate::question::waiting::let_go(state, session_id, found_holding).await
 }
 
 /// Where the reply to a message goes, as kept with the message.

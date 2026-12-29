@@ -405,6 +405,7 @@ fn project(event: ServerEvent) -> Option<TurnFollowEvent> {
             approval: ApprovalSummary {
                 id: approval_id,
                 asked_in_turn: owner.turn_id(),
+                tool_call_id: None,
                 // Whoever follows a turn sent it, so no schedule asks here.
                 schedule_id: None,
                 owner,
