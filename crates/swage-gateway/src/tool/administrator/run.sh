@@ -1,4 +1,4 @@
-# Runs as the signed-in account. Only the approved command runs as root.
+# Prepare the command and password as the signed-in account.
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
@@ -53,27 +53,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
-if [ "$1" = password ]; then
-    # The FIFO is private to this invocation and contains no file data.
-    # Only the first askpass can read it, even if sudo asks again.
-    mkfifo "$work/input"
-    cat > "$work/askpass" <<'ASKPASS'
-#!/bin/sh
-dir=${0%/*}
-mkdir "$dir/read" 2>/dev/null || exit 1
-exec /bin/cat "$dir/input"
-ASKPASS
-    chmod 700 "$work/askpass"
-    export SUDO_ASKPASS="$work/askpass"
-    exec 3<&0
-    cat <&3 > "$work/input" &
-    writer=$!
-    exec 3<&-
-    mode=-A
-else
-    mode=-n
-fi
-exec </dev/null
+mode=$1
 shift
 if [ "$1" = script ]; then
     test -f "$2" && cat "$2" > "$work/script" || exit 1
@@ -99,5 +79,47 @@ else
     fi
     shift 3
 fi
-# Ignore any cached authentication and leave none behind for another call.
-/usr/bin/sudo -k "$mode" -- "$@"
+# Check the account may run this exact command as well as the supervisor.
+# -l never runs a command. Neither invocation uses or caches authentication.
+if [ "$mode" = password ]; then
+    unset password
+    IFS= read -r password
+    printf '%s\n' "$password" | /usr/bin/sudo -k -S -p '' -l -- "$@" >/dev/null
+
+    # Only the first askpass can read the private FIFO. The password is
+    # already off the control stream before sudo and the watcher start.
+    mkfifo "$work/input"
+    cat > "$work/askpass" <<'ASKPASS'
+#!/bin/sh
+dir=${0%/*}
+mkdir "$dir/read" 2>/dev/null || exit 1
+exec /bin/cat "$dir/input"
+ASKPASS
+    chmod 700 "$work/askpass"
+    export SUDO_ASKPASS="$work/askpass"
+    printf '%s\n' "$password" > "$work/input" &
+    writer=$!
+    unset password
+    mode=-A
+else
+    /usr/bin/sudo -k -n -l -- "$@" </dev/null >/dev/null
+    mode=-n
+fi
+
+# The gateway account cannot signal a root process. Bash job control
+# gives the approved command a separate group on both Linux and macOS.
+# On Stop, timeout or disconnect, the privileged watcher sees EOF and
+# ends that group, even if the gateway or the local sudo has died.
+/usr/bin/sudo -k "$mode" -- /bin/bash --noprofile --norc -p -c '
+    set -m
+    if read -r -t 0; then exit 1; fi
+    "$@" </dev/null &
+    job=$!
+    ( IFS= read -r _ || kill -KILL -- "-$job" ) <&0 &
+    watcher=$!
+    wait "$job"
+    status=$?
+    kill "$watcher" 2>/dev/null
+    wait "$watcher" 2>/dev/null
+    exit "$status"
+' swage "$@"

@@ -220,8 +220,11 @@ impl Tool for AdministratorTool {
             _ => return Err(failed("Permission changed before the command could start.")),
         }
         let mut process = target::command(&request, digest.as_deref())?;
+        let control = target::private_input(
+            &mut process,
+            password.as_ref().map(|login| login.value.as_str()),
+        )?;
         if let Some(password) = password {
-            process.stdin(target::private_input(&password.value)?);
             state
                 .secret_manager
                 .record_given(
@@ -234,7 +237,8 @@ impl Tool for AdministratorTool {
                 .await
                 .map_err(|_| failed("The use of the password could not be recorded."))?;
         }
-        let mut result = super::shell::run_process(process, NAME, timeout, self.cap, ctx).await?;
+        let mut result =
+            super::shell::run_process(process, NAME, timeout, self.cap, ctx, Some(control)).await?;
         // SSH uses 255 when the connection fails. The program could also
         // have returned 255, so do not assume the remote work finished.
         if request.machine.is_some() && result["exit_code"] == 255 {

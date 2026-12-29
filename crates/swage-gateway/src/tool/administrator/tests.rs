@@ -363,3 +363,76 @@ async fn administrator_commands_use_each_containers_own_login_once() {
         assert!(!format!("{result}{events:?}").contains(value.trim()));
     }
 }
+
+/// A root-owned child that outlives its shell would still write the second
+/// line even though the caller has already seen the command stop.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the two password-protected sudo containers"]
+async fn stopping_an_administrator_command_ends_its_privileged_children() {
+    use swage_tool::call_stop::CallStop;
+
+    assert!(std::path::Path::new("/.dockerenv").exists());
+    let _key = crate::secret::tests::with_secret_env().await;
+    let gateway = started().await;
+    let run = executor(&gateway);
+    let tool = AdministratorTool::new(&gateway.state.config.runtime.tools);
+    for (account, host) in [("local", None), ("remote", Some("remote"))] {
+        let value = std::fs::read_to_string(format!("/run/swage-test/{account}")).unwrap();
+        login(&gateway, account, value.trim()).await;
+        for end in ["timed_out", "stopped", "dropped"] {
+            let marker = format!("/run/swage-test/{}", uuid::Uuid::new_v4());
+            let check = async || {
+                if let Some(host) = host {
+                    tokio::process::Command::new("ssh")
+                        .args([host, "cat", &marker])
+                        .output()
+                        .await
+                        .unwrap()
+                        .stdout
+                } else {
+                    std::fs::read(&marker).unwrap_or_default()
+                }
+            };
+            let mut args = json!({
+                "command":["/bin/sh", "-c",
+                    r#"(umask 022; id -u > "$1"; sleep 2; echo late >> "$1") & wait"#, "update", marker],
+                "login":format!("login:{account}"), "timeout_secs": if end == "timed_out" {1} else {10}
+            });
+            if let Some(host) = host {
+                args["machine"] = host.into();
+            }
+            let person = Arc::new(Person {
+                allow_first: true,
+                ..Default::default()
+            });
+            let stop = CallStop::default();
+            let ctx = gateway
+                .context()
+                .with_questions(Some(person))
+                .with_call_stop(stop.clone());
+            {
+                let mut running = Box::pin(run.execute(&tool, NAME, &args, &ctx));
+                if end != "timed_out" {
+                    tokio::select! {
+                        result = &mut running => panic!("ended before Stop: {result:?}"),
+                        () = async {
+                            while check().await.is_empty() {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                        } => {}
+                    }
+                    if end == "stopped" {
+                        stop.raise().expect("the command attends Stop");
+                    }
+                }
+                if end != "dropped" {
+                    let result = running.await.unwrap();
+                    assert_eq!(result[end], true, "{result}");
+                    assert_eq!(result["partial"], true);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(check().await, b"0\n", "{account} {end}");
+        }
+    }
+}

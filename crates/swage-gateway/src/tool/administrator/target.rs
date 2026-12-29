@@ -1,5 +1,6 @@
 //! Run the same fixed helper on either target. The only input stream to
-//! the helper is the password pipe. Neither sudo nor its child inherits it.
+//! the helper carries an optional password line, then stays open until
+//! cancellation. The approved command inherits neither.
 
 use std::io::Write;
 use std::process::Stdio;
@@ -154,14 +155,20 @@ pub(super) fn command(request: &Request, digest: Option<&str>) -> Result<Command
 
 /// One line in a fresh pipe before spawning. Keep below the POSIX minimum
 /// pipe capacity so this write never needs the reader to have started.
-pub(super) fn private_input(password: &str) -> Result<Stdio, ToolError> {
-    if password.is_empty() || password.len() >= 512 || password.contains(['\r', '\n', '\0']) {
-        return Err(failed(
-            "The stored password is empty, too long or contains a line break.",
-        ));
-    }
+pub(super) fn private_input(
+    process: &mut Command,
+    password: Option<&str>,
+) -> Result<std::io::PipeWriter, ToolError> {
     let pipe_failed = |_| failed("Could not prepare the private password pipe.");
     let (reader, mut writer) = std::io::pipe().map_err(pipe_failed)?;
-    writeln!(writer, "{password}").map_err(pipe_failed)?;
-    Ok(reader.into())
+    if let Some(password) = password {
+        if password.is_empty() || password.len() >= 512 || password.contains(['\r', '\n', '\0']) {
+            return Err(failed(
+                "The stored password is empty, too long or contains a line break.",
+            ));
+        }
+        writeln!(writer, "{password}").map_err(pipe_failed)?;
+    }
+    process.stdin(reader);
+    Ok(writer)
 }

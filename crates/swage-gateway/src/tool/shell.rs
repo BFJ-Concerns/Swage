@@ -178,7 +178,15 @@ impl Tool for ShellTool {
             .arg(command)
             .current_dir(ctx.working_directory())
             .stdin(std::process::Stdio::null());
-        run_process(process, self.name(), timeout, self.max_output_bytes, ctx).await
+        run_process(
+            process,
+            self.name(),
+            timeout,
+            self.max_output_bytes,
+            ctx,
+            None,
+        )
+        .await
     }
 }
 
@@ -190,6 +198,7 @@ pub(super) async fn run_process(
     timeout: Duration,
     cap: usize,
     ctx: &dyn ToolContext,
+    control: Option<io::PipeWriter>,
 ) -> Result<Value, ToolError> {
     // Attended from before the command starts, so a stop raised while it
     // starts is answered; one raised already starts nothing.
@@ -271,6 +280,17 @@ pub(super) async fn run_process(
         if matches!(end, CommandEnd::Exited(_)) {
             process_group.disarm();
         } else {
+            // A privileged target cannot be stopped by our process group
+            // alone. Closing its pipe also reaches it over SSH. Give the
+            // helper a moment to clean up before ending the local group.
+            if let Some(pipe) = control {
+                drop(pipe);
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(Duration::from_millis(50), child.wait()).await
+                {
+                    process_group.disarm();
+                }
+            }
             kill_child(&mut child, &mut process_group).await;
             if !drained {
                 // An escaped descendant can hold a pipe open. Leave
