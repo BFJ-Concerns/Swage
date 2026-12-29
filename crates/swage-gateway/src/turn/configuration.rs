@@ -324,8 +324,8 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     );
     let (tool_root, mut allowed_paths) = workspace_with_scratch(&workspace_policy, scratch.clone());
     let answers = answers.clone().within(handed_on);
-    let withdrawable_paths = withdrawable_paths(&tool_root, &allowed_paths, &answers);
     append_remembered_write_locations(&mut allowed_paths, &answers, None);
+    let withdrawable_paths = withdrawable_paths(&tool_root, &allowed_paths);
     let mut agent_config =
         build_agent_config_with_workspace(agent_id, config, None, &tool_root, allowed_paths);
     agent_config.withdrawable_paths = withdrawable_paths;
@@ -507,32 +507,19 @@ pub(super) fn agent_workspace_from_policy(
     (tool_root.path, allowed_paths)
 }
 
-/// Those of `attached`, the roots a turn starts with before the person's
-/// answers join them, that are the turn's only while their folder stays
-/// attached and trusted. Its scratch folder is Swage's own, and a folder the
-/// person also allowed for writing in answer to a question stays open
-/// whatever becomes of the attachment.
+/// Those of `allowed`, the roots a turn starts with, that are the turn's only
+/// while their folder stays attached and trusted, or while the person's yes
+/// to it stands: all but its scratch folder, which is Swage's own.
 pub(super) fn withdrawable_paths(
     tool_root: &ResolvedToolRoot,
-    attached: &[PathBuf],
-    answers: &crate::question::SessionAnswers,
+    allowed: &[PathBuf],
 ) -> Vec<PathBuf> {
-    // Its directory is a placed worker's whole authority, and no answer is.
-    if tool_root.source == ToolRootSource::WorkerPlacement {
-        return attached.to_vec();
-    }
-    let answered: Vec<PathBuf> = answers
-        .locations()
-        .into_iter()
-        .filter(|(_, access)| *access == LocationAccess::Write)
-        .map(|(path, _)| path)
-        .collect();
     let is_scratch = |path: &PathBuf| {
         tool_root.source == ToolRootSource::ManagedScratch && *path == tool_root.path
     };
-    attached
+    allowed
         .iter()
-        .filter(|path| !is_scratch(path) && !answered.contains(path))
+        .filter(|path| !is_scratch(path))
         .cloned()
         .collect()
 }

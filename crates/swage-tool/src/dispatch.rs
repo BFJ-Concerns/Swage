@@ -120,6 +120,12 @@ pub trait ToolExecutionStrategy: Send + Sync {
         Vec::new()
     }
 
+    /// What the person has allowed the turn beforehand, as it stands now, or
+    /// `None` where nothing here can tell.
+    async fn answers_in_force(&self) -> Option<Vec<QuestionSubject>> {
+        None
+    }
+
     /// Take up a yes the person gave to `subject`, raised by `call` (a tool's
     /// name and its arguments), while nothing was waiting on it, where its
     /// question said that a yes opens all of `also_opens`. Each such yes is
@@ -548,6 +554,17 @@ impl ToolDispatcher {
             return Ok(subject);
         }
         Ok(crate::approval_subject::approval_subject(tool, params))
+    }
+
+    /// What the person has allowed the turn beforehand, as it stands now
+    /// (`ToolExecutionStrategy::answers_in_force`).
+    pub async fn answers_in_force(
+        &self,
+    ) -> Option<Vec<swage_protocol::client::question::QuestionSubject>> {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.answers_in_force().await,
+            None => None,
+        }
     }
 
     /// Take up a yes the person gave to `subject` while nothing was waiting on

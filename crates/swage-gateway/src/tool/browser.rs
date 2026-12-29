@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_core::secret_masking::{REDACTED_SECRET, mask_record_text};
 use swage_protocol::client::question::QuestionSubject;
-use swage_protocol::client::resource::{Resource, ResourceItem, Standing, site_host};
+use swage_protocol::client::resource::{
+    RefusedBecause, Resource, ResourceItem, Standing, site_host,
+};
 use swage_storage::Decision;
 use swage_tool::context::ToolContext;
 use swage_tool::normalisation::without_ignored_arguments;
@@ -133,7 +135,7 @@ impl Tool for BrowserNavigateTool {
 /// has to ask puts the question through the running call. Outside a turn
 /// nothing says what may be opened, and only the address's own checks apply.
 /// A refusal is an error; a question to ask is returned for the caller to
-/// put.
+/// put, and nothing says yet that it was.
 async fn reach_site(
     tool_name: &str,
     parsed: &reqwest::Url,
@@ -154,7 +156,9 @@ async fn reach_site(
     mask_record_text(&mut reported_host, &secrets);
     mask_record_text(&mut reported_url, &secrets);
     let call = RecordedCall::new(tool_name, ctx);
-    let account = access.now().await;
+    // Commands can be given every name beneath one. A browser carries what the
+    // person signed in to, so it opens only a site named in full.
+    let account = access.now().await.without_site_patterns();
     let standing = account.standing(&Resource::site(&host));
     let reported = Resource::here(ResourceItem::Site {
         host: reported_host.clone(),
@@ -181,9 +185,6 @@ async fn reach_site(
                         .into(),
                 });
             }
-            access
-                .record(&reported, standing, &Decision::Asked, &call)
-                .await?;
             Ok(SiteReach::Ask(Box::new(ToolQuestion {
                 subject: QuestionSubject::Site { host: host.clone() },
                 tool_name: tool_name.into(),
@@ -221,8 +222,9 @@ fn turn_access(ctx: &dyn ToolContext) -> Option<(Arc<TurnAccess>, TurnCallPolicy
     Some((gateway.access.clone()?, gateway.call_policy()?))
 }
 
-/// Put `question` about a site to the person, and keep what they said: the
-/// record of it, and the site for the rest of the turn where they allowed it.
+/// Put `question` about a site to the person, and keep that it was asked and
+/// what they said: the record of it, and the site for the rest of the turn
+/// where they allowed it.
 async fn ask_for_site(
     question: ToolQuestion,
     person: Arc<dyn AskQuestion>,
@@ -230,6 +232,14 @@ async fn ask_for_site(
     call: RecordedCall,
 ) -> Result<(), QuestionError> {
     let site = question.subject.resource();
+    if let Some(site) = &site
+        && let Err(error) = access
+            .record(site, Standing::MustAsk, &Decision::Asked, &call)
+            .await
+    {
+        tracing::warn!(%error, "a question about a site could not be recorded, so it was not asked");
+        return Err(QuestionError::Unavailable);
+    }
     let answer = person.ask(question).await;
     // The turn ended with the question open, which is what the record says.
     if matches!(answer, Err(QuestionError::Unavailable)) {
@@ -249,6 +259,25 @@ async fn ask_for_site(
         }
     }
     answer.map(drop)
+}
+
+/// Record that the site `subject` would have asked about was refused with
+/// nobody asked.
+async fn refuse_site_unasked(
+    subject: &QuestionSubject,
+    standing: Standing,
+    because: Option<RefusedBecause>,
+    access: &TurnAccess,
+    call: &RecordedCall,
+) {
+    let Some(site) = subject.resource() else {
+        return;
+    };
+    let refused = Decision::Refused(because);
+    // The site stays shut either way.
+    if let Err(error) = access.record(&site, standing, &refused, call).await {
+        tracing::warn!(%error, "a site refused with nobody asked is missing from the record");
+    }
 }
 
 /// Have `host`, whose page the person just handed back, for the rest of the
@@ -377,7 +406,7 @@ async fn with_site_decisions<T>(
             // yes wherever it leads.
             let only_listed = match target.host_str() {
                 Some(host) => {
-                    browser.host_configured(host)
+                    access.settings_open_site(host)
                         || (access.now().await)
                             .waits_only_as_listed(&Resource::site(&site_host(host)))
                 }
@@ -386,10 +415,29 @@ async fn with_site_decisions<T>(
             if !only_listed
                 && let Err(error) = crate::browser::check_destination(&target, tool_name).await
             {
+                let call = RecordedCall::new(tool_name, ctx);
+                refuse_site_unasked(
+                    &question.subject,
+                    Standing::CannotHave,
+                    None,
+                    &access,
+                    &call,
+                )
+                .await;
                 request.answer(Err(refusal_reason(error)));
                 continue;
             }
             let Some(person) = ctx.questions() else {
+                let call = RecordedCall::new(tool_name, ctx);
+                let because = Some(RefusedBecause::NobodyToAsk);
+                refuse_site_unasked(
+                    &question.subject,
+                    Standing::MustAsk,
+                    because,
+                    &access,
+                    &call,
+                )
+                .await;
                 request.answer(Err(QuestionError::Unavailable.to_string()));
                 continue;
             };
@@ -1181,6 +1229,15 @@ mod tests {
     /// The settings open the sites of `allow_hosts`, and `listed` waits for
     /// the person's yes besides what does as shipped.
     async fn fixture_with(allow_hosts: &[&str], listed: &[&str]) -> Fixture {
+        fixture_reaching(allow_hosts, &[], listed).await
+    }
+
+    /// As [`fixture_with`], where commands reach `egress_hosts`.
+    async fn fixture_reaching(
+        allow_hosts: &[&str],
+        egress_hosts: &[&str],
+        listed: &[&str],
+    ) -> Fixture {
         let allow_hosts: Vec<String> = allow_hosts.iter().map(|&host| host.into()).collect();
         let root = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
@@ -1191,6 +1248,7 @@ mod tests {
             .unwrap();
         let mut config = swage_config::ResolvedConfig::default();
         config.runtime.tools.browser.allow_hosts = allow_hosts.clone();
+        config.sandbox.egress_hosts = egress_hosts.iter().map(|&host| host.into()).collect();
         config
             .waits_for_yes
             .0
@@ -1386,14 +1444,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_listed_site_on_a_private_address_is_asked_about_where_it_would_have_opened() {
         const HERE: &[&str] = &["127.0.0.1"];
-        for (allowed, preset, asks) in [
-            (HERE, PermissionPreset::Workspace, true),
-            (HERE, PermissionPreset::UnrestrictedButAsks, true),
-            (&[][..], PermissionPreset::UnrestrictedButAsks, true),
-            (&[][..], PermissionPreset::TakesWhatItNeeds, true),
-            (&[][..], PermissionPreset::Workspace, false),
+        const NONE: &[&str] = &[];
+        for (allowed, commands, preset, asks) in [
+            (HERE, NONE, PermissionPreset::Workspace, true),
+            (HERE, NONE, PermissionPreset::UnrestrictedButAsks, true),
+            // A site named in full for commands opens in the browser too.
+            (NONE, HERE, PermissionPreset::Workspace, true),
+            (NONE, NONE, PermissionPreset::UnrestrictedButAsks, true),
+            (NONE, NONE, PermissionPreset::TakesWhatItNeeds, true),
+            (NONE, NONE, PermissionPreset::Workspace, false),
         ] {
-            let fixture = fixture_with(allowed, &["site:127.0.0.1"]).await;
+            let fixture = fixture_reaching(allowed, commands, &["site:127.0.0.1"]).await;
             let person = Arc::new(Person {
                 answer: Ok(AnswerScope::Once),
                 asked: Mutex::new(Vec::new()),
@@ -1427,6 +1488,44 @@ mod tests {
                 vec![]
             };
             assert_eq!(*person.asked.lock().unwrap(), expected);
+            // Activity says that the person was asked only where they were.
+            let decided: Vec<_> = fixture
+                .storage
+                .list_audit_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .rev()
+                .filter(|event| event.event_kind == "resource_decided")
+                .map(|event| event.metadata["decision"].as_str().unwrap().to_owned())
+                .collect();
+            let said: &[&str] = if asks {
+                &["asked", "allowed"]
+            } else {
+                &["refused"]
+            };
+            assert_eq!(decided, said, "{preset:?}, allowed {allowed:?}");
+        }
+    }
+
+    /// Commands may be given every name beneath one. The browser, with what
+    /// the person signed in to, asks about each.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pattern_of_sites_for_commands_opens_none_in_the_browser() {
+        let fixture = fixture_reaching(&[], &["*.example.org", "news.example"], &[]).await;
+        for (url, asks) in [
+            ("https://mail.example.org/", true),
+            ("https://news.example/", false),
+        ] {
+            let (_, asked) = fixture
+                .decide(
+                    url,
+                    PermissionPreset::Workspace,
+                    TurnAttendance::Attended,
+                    Err(()),
+                )
+                .await;
+            assert_eq!(!asked.is_empty(), asks, "{url}");
         }
     }
 

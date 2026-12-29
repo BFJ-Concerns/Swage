@@ -246,8 +246,9 @@ pub fn policy_command(
     egress_socket: Option<&Path>,
 ) -> Result<Command, SandboxError> {
     // Where the kernel cannot refuse a connection to a socket by its path,
-    // each one the policy does not name is covered as a masked file is.
-    let covered_sockets = if crate::landlock::KernelRefusals::here().socket_paths {
+    // each one the policy does not name is covered as a masked file is, and
+    // the folders of Swage's own as a masked folder is.
+    let covered = if crate::landlock::KernelRefusals::here().socket_paths {
         Vec::new()
     } else {
         crate::local_sockets::refused(config)
@@ -258,7 +259,7 @@ pub fn policy_command(
         sockets,
         executables,
         egress_socket,
-        &covered_sockets,
+        &covered,
     )
 }
 
@@ -268,7 +269,7 @@ fn policy_command_covering(
     sockets: &[&Path],
     executables: &[&Path],
     egress_socket: Option<&Path>,
-    covered_sockets: &[PathBuf],
+    covered: &[PathBuf],
 ) -> Result<Command, SandboxError> {
     let mut cmd = Command::new(bwrap_path);
     // Only the constructed environment crosses the process boundary
@@ -333,19 +334,16 @@ fn policy_command_covering(
     // masked path absent on the host needs no mask. A read-only path this
     // process holds a checked file for shows that file, read from its
     // descriptor and not from the path (`crate::held_file`).
-    let reopened = reopened_sockets_among(
-        config,
-        &shown_and_masked(config, sockets, egress_socket),
-        &crate::local_sockets::named(config),
-    );
-    let mounts = policy_mounts(
-        config,
-        sockets,
-        executables,
-        egress_socket,
-        &reopened,
-        covered_sockets,
-    );
+    let mut shown = shown_and_masked(config, sockets, egress_socket);
+    let covered: Vec<_> = covered
+        .iter()
+        // What the sandbox does not show is not there to be covered.
+        .filter(|path| hidden_by(config, &shown, path).is_none())
+        .filter_map(|path| Some((path.as_path(), cover_for(path)?)))
+        .collect();
+    shown.extend(covered);
+    let reopened = reopened_sockets_among(config, &shown, &crate::local_sockets::named(config));
+    let mounts = policy_mounts(config, shown, executables, &reopened);
     for (path, kind) in &mounts {
         let p = path.as_os_str();
         match kind {
@@ -518,14 +516,11 @@ fn reopened_sockets_among(
 /// then a read-only grant, so a grant that names a masked path reopens it
 /// and a read-only grant of a written path holds it read-only.
 fn policy_mounts<'a>(
-    config: &'a SandboxConfig,
-    sockets: &[&'a Path],
+    config: &SandboxConfig,
+    mut mounts: Vec<(&'a Path, PolicyMount<'a>)>,
     executables: &[&'a Path],
-    egress_socket: Option<&'a Path>,
     reopened_sockets: &'a [PathBuf],
-    covered_sockets: &'a [PathBuf],
 ) -> Vec<(&'a Path, PolicyMount<'a>)> {
-    let mut mounts = shown_and_masked(config, sockets, egress_socket);
     // Permission to connect is no use to a command that cannot see the
     // socket, so one hidden by an overlay is shown.
     mounts.extend(
@@ -533,13 +528,6 @@ fn policy_mounts<'a>(
             .iter()
             .map(|path| (path.as_path(), PolicyMount::Socket)),
     );
-    // A socket the sandbox does not show is not there to be covered.
-    let shown_sockets: Vec<_> = covered_sockets
-        .iter()
-        .filter(|socket| hidden_by(config, &mounts, socket).is_none())
-        .map(|socket| (socket.as_path(), PolicyMount::MaskFile))
-        .collect();
-    mounts.extend(shown_sockets);
     // Only reopen executables hidden by an overlay. Binding an already
     // visible executable is unnecessary and fails for symlink destinations
     // such as /usr/bin/python3. An exact mask still wins over an executable.
@@ -551,6 +539,18 @@ fn policy_mounts<'a>(
     mounts.extend(executable_mounts);
     mounts.sort_by_key(|(path, kind)| bind_order(path, *kind));
     mounts
+}
+
+/// What covers the socket at `path`, or the folder of them. `None` where it
+/// has gone since it was found: nothing is there to connect to, and
+/// bubblewrap cannot start with a cover for it, as it would have to make the
+/// file on a filesystem mounted read-only.
+fn cover_for<'a>(path: &Path) -> Option<PolicyMount<'a>> {
+    if path.is_dir() {
+        Some(PolicyMount::MaskDirectory)
+    } else {
+        crate::local_sockets::is_socket(path).then_some(PolicyMount::MaskFile)
+    }
 }
 
 /// What the policy shows and what it masks, in no order: the mounts that
@@ -676,7 +676,9 @@ mod tests {
 
     #[test]
     fn a_whole_machine_command_covers_refused_sockets_in_the_hosts_tmp() {
-        let socket = PathBuf::from("/tmp/service.sock");
+        let place = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = place.path().join("service.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let config = SandboxConfig::builder()
             .working_directory("/")
             .write_path("/")
@@ -975,30 +977,121 @@ mod tests {
 
     #[test]
     fn a_covered_socket_binds_only_where_the_sandbox_shows_it() {
-        let hidden = tempfile::tempdir().unwrap();
+        let own_tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let place = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let hidden = root.join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        // Bound through a short link, as a socket's path may be 107 bytes.
+        let link = own_tmp.path().join("root");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let _listeners = [
+            link.join("hidden/bus"),
+            link.join("engine.sock"),
+            own_tmp.path().join("other.sock"),
+        ]
+        .map(|path| std::os::unix::net::UnixListener::bind(path).unwrap());
         let config = SandboxConfig::builder()
-            .working_directory("/srv/work")
-            .write_path("/srv/work")
-            .masked_path(hidden.path())
+            .working_directory(&root)
+            .write_path(&root)
+            .masked_path(&hidden)
             .build()
             .unwrap();
         let sockets = [
-            hidden.path().join("bus"),
-            PathBuf::from("/tmp/tmux-1000/default"),
-            PathBuf::from("/run/docker.sock"),
-            PathBuf::from("/srv/work/engine.sock"),
+            hidden.join("bus"),
+            own_tmp.path().join("other.sock"),
+            root.join("engine.sock"),
         ];
-        let covered: Vec<_> = policy_mounts(&config, &[], &[], None, &[], &sockets)
-            .into_iter()
-            .filter(|(_, kind)| *kind == PolicyMount::MaskFile)
-            .map(|(path, _)| path)
+        let command =
+            policy_command_covering(Path::new("bwrap"), &config, &[], &[], None, &sockets).unwrap();
+        let covered: Vec<_> = args_of(&command)
+            .windows(3)
+            .filter(|args| args[..2] == [OsStr::new("--ro-bind"), OsStr::new("/dev/null")])
+            .map(|args| args[2].to_owned())
             .collect();
+        assert_eq!(covered, [root.join("engine.sock")]);
+    }
+
+    /// Every sandbox makes sockets of its own and takes them away as it ends,
+    /// whichever others are starting then. A command starts all the same, has
+    /// the ones made for it, and no other sandbox's.
+    #[tokio::test]
+    async fn a_command_starts_though_another_sandboxs_socket_goes_and_never_reaches_one() {
+        if probe_host().is_err() {
+            return;
+        }
+        let create = |name| crate::SocketManager::create(name).unwrap();
+        let (ours, _our_listener) = create("covered-ours");
+        let (login, _login_listener) = create("covered-login");
+        let (others, _others_listener) = create("covered-others");
+        let (going, going_listener) = create("covered-going");
+        let config = SandboxConfig::builder()
+            .working_directory("/")
+            .reachable_socket(login.path())
+            .build()
+            .unwrap();
+        let mut covered = crate::local_sockets::refused(&config);
+        // Only what this test made is still sure to be there as it starts.
+        let own = ours.path().parent().unwrap();
+        covered.retain(|path| path.starts_with(own));
+        assert!(!covered.is_empty());
+        let mut command = policy_command_covering(
+            &find_bwrap().unwrap(),
+            &config,
+            &[ours.path()],
+            &[],
+            None,
+            &covered,
+        )
+        .unwrap();
+        drop((going, going_listener));
+        let output = command
+            .args(["--", "python3", "-c"])
+            .arg(
+                "import socket, sys\n\
+                 for path in sys.argv[1:]:\n\
+                 \x20   try:\n\
+                 \x20       socket.socket(socket.AF_UNIX).connect(path)\n\
+                 \x20       print('connected')\n\
+                 \x20   except OSError:\n\
+                 \x20       print('refused')\n",
+            )
+            .args([ours.path(), login.path(), others.path()])
+            .output()
+            .await
+            .unwrap();
         assert_eq!(
-            covered,
-            [
-                Path::new("/run/docker.sock"),
-                Path::new("/srv/work/engine.sock")
-            ]
+            String::from_utf8_lossy(&output.stdout),
+            "connected\nconnected\nrefused\n",
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A service can stop after its socket was found.
+    #[tokio::test]
+    async fn a_command_starts_though_a_socket_it_was_to_be_kept_from_has_gone() {
+        if probe_host().is_err() {
+            return;
+        }
+        let place = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let gone = place.path().canonicalize().unwrap().join("gone.sock");
+        let config = SandboxConfig::builder()
+            .working_directory("/")
+            .build()
+            .unwrap();
+        let bwrap = find_bwrap().unwrap();
+        let output = policy_command_covering(&bwrap, &config, &[], &[], None, &[gone])
+            .unwrap()
+            .args(["--", "echo", "ran"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "ran\n",
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 

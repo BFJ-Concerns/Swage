@@ -756,6 +756,10 @@ impl HostedTurn {
             Some(paused) => paused.subject.clone(),
             None => dispatcher.approval_subject(&tool, &arguments),
         };
+        progress
+            .approval_scope
+            .follow_what_was_taken_back(Some(dispatcher))
+            .await;
         // The review the dispatcher pauses a call for and one a hook asks for
         // are passed alike, and neither for a call asked about every time.
         if progress.approval_scope.allows(&subject)

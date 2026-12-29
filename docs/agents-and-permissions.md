@@ -781,8 +781,9 @@ no scheme, port, path or `*`. A topic's own list stands in place of the
 install's. Swage's own address is refused whatever the list says. A listed
 site is also open to `url_fetch` and, where the sandbox's network is `proxy`,
 to commands. A whole host listed under `sandbox.egress_hosts` opens in the
-browser in the same way. An agent you grant `security_settings` can change
-the list for you.
+browser in the same way. A site you also put on the list of [what waits for
+your yes](#what-waits-for-your-yes) is asked about first all the same. An
+agent you grant `security_settings` can change the list for you.
 
 ### Asking before changes
 
@@ -962,7 +963,9 @@ opens it as far as you say. To be asked about a tool, put it in
 `require_approval`, which can also set how long its question waits. That too
 holds from then on. Codex cannot be made to ask halfway through a turn, so
 where it could run commands or change files unasked, its turn is stopped and
-the next one asks. A Docker
+the next one asks. A listed folder of services is closed to Codex as a whole,
+even a service in it that you allowed: its sandbox cannot show one thing in a
+hidden folder. A Docker
 or Podman socket you add to **Local sockets** yourself is allowed by that, and
 is not asked about again unless you name that socket on the list.
 
