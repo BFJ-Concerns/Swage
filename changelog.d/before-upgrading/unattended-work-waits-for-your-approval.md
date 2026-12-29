@@ -1,6 +1,8 @@
-- If `require_approval` names a tool that your schedules, workflows or API
-  turns use, their calls to it now wait for you, where they used to go ahead
-  unasked. So does a call that a hook of yours asks to have reviewed. Answer
-  the first one **for this schedule**, or for the agent, and later runs go
-  ahead. A session set to **No limits**, which was called **Unrestricted**, or
-  with questions skipped, still asks nothing.
+- **Check unattended work against Settings → Security → Approval prompts.**
+  Check topic overrides and any `require_approval` lists in agent
+  configuration files too. A schedule, workflow worker or API turn that needs
+  approval for a tool leaves the question with you and continues without the
+  call. A scheduled script can fail if it lacks permission to run. Check
+  **Schedules → Show runs** after upgrading. **No limits** and skipping
+  questions bypass the tool list. **Ask me before it changes anything** still
+  applies.
