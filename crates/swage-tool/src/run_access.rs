@@ -551,7 +551,7 @@ impl RunAccess {
             }),
             // A name that has not been looked up is no login.
             ResourceItem::Login { id, .. } if id.is_none() || self.logins_unread => true,
-            ResourceItem::AdministratorCommand { login_id: Some(_), .. } if self.logins_unread => true,
+            ResourceItem::AdministratorCommand { call } if call.login_id.is_some() && self.logins_unread => true,
             _ => self.refused.iter().any(|refused| refused.lists(asked)),
         }
     }

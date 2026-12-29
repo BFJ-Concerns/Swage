@@ -282,13 +282,14 @@ fn mask_resource(resource: &mut Resource, secrets: &[String]) -> bool {
         | ResourceItem::Login { name: text, .. }
         | ResourceItem::Setting { name: text }
         | ResourceItem::Site { host: text } => mask_record_text(text, secrets),
-        ResourceItem::AdministratorCommand {
-            destination,
-            command,
-            script,
-            login,
-            ..
-        } => {
+        ResourceItem::AdministratorCommand { call } => {
+            let swage_protocol::client::resource::AdministratorCommand {
+                destination,
+                command,
+                script,
+                login,
+                ..
+            } = call.as_mut();
             let mut changed = false;
             for text in command
                 .iter_mut()

@@ -386,9 +386,7 @@ fn refused(why: &str) -> rusqlite::Error {
 fn is_about(subject: &QuestionSubject, id: Uuid) -> bool {
     match subject {
         QuestionSubject::Secret { secret_id, .. } => *secret_id == id,
-        QuestionSubject::Resource { resource } => {
-            matches!(resource.item, ResourceItem::Login { id: Some(login), .. } | ResourceItem::AdministratorCommand { login_id: Some(login), .. } if login == id)
-        }
+        QuestionSubject::Resource { resource } => resource.item.login_id() == Some(id),
         _ => false,
     }
 }
@@ -430,15 +428,13 @@ fn rename_in_answers(
         let mut subject = stored.answer.subject.clone();
         match &mut subject {
             QuestionSubject::Secret { name, .. } => *name = now_called.to_owned(),
-            QuestionSubject::Resource { resource } => {
-                if let ResourceItem::Login { name, .. }
-                | ResourceItem::AdministratorCommand {
-                    login: Some(name), ..
-                } = &mut resource.item
-                {
-                    *name = now_called.to_owned();
+            QuestionSubject::Resource { resource } => match &mut resource.item {
+                ResourceItem::Login { name, .. } => *name = now_called.to_owned(),
+                ResourceItem::AdministratorCommand { call } => {
+                    call.login = Some(now_called.to_owned())
                 }
-            }
+                _ => {}
+            },
             _ => continue,
         }
         if !super::approval::store_answers_subject(conn, stored.id, &subject)? {

@@ -210,14 +210,9 @@ pub(crate) async fn answers_to_remember(
 
 /// The login `subject` is about, by its id.
 fn login_of(subject: &QuestionSubject) -> Option<Uuid> {
-    use swage_protocol::client::resource::ResourceItem;
     match subject {
         QuestionSubject::Secret { secret_id, .. } => Some(*secret_id),
-        QuestionSubject::Resource { resource } => match resource.item {
-            ResourceItem::Login { id, .. }
-            | ResourceItem::AdministratorCommand { login_id: id, .. } => id,
-            _ => None,
-        },
+        QuestionSubject::Resource { resource } => resource.item.login_id(),
         _ => None,
     }
 }

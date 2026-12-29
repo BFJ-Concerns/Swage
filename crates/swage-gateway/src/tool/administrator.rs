@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
-use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
+use swage_protocol::client::resource::{AdministratorCommand, Resource, ResourceItem, Standing};
 use swage_storage::SecretRecord;
 use swage_tool::context::ToolContext;
 use swage_tool::session_policy::CallEffect;
@@ -120,13 +120,15 @@ impl Request {
             None => None,
         };
         Ok(Resource::here(ResourceItem::AdministratorCommand {
-            destination: self.machine.clone(),
-            login: password.as_ref().map(|record| record.name.clone()),
-            login_id: password.as_ref().map(|record| record.id),
-            times_marked: password.as_ref().map(|record| record.times_marked),
-            command: self.command.clone().unwrap_or_default(),
-            script: self.script.clone(),
-            digest,
+            call: Box::new(AdministratorCommand {
+                destination: self.machine.clone(),
+                login: password.as_ref().map(|record| record.name.clone()),
+                login_id: password.as_ref().map(|record| record.id),
+                times_marked: password.as_ref().map(|record| record.times_marked),
+                command: self.command.clone().unwrap_or_default(),
+                script: self.script.clone(),
+                digest,
+            }),
         }))
     }
 }
@@ -182,15 +184,15 @@ impl Tool for AdministratorTool {
             here: true,
         };
         let once = access.administrator_command(&resource, call).await?;
-        let ResourceItem::AdministratorCommand {
+        let ResourceItem::AdministratorCommand { call: approved } = &resource.item else {
+            unreachable!()
+        };
+        let AdministratorCommand {
             login_id,
             times_marked,
             digest,
             ..
-        } = &resource.item
-        else {
-            unreachable!()
-        };
+        } = approved.as_ref();
 
         let session = ctx.session_id().parse().ok();
         let password = if let Some(id) = login_id {

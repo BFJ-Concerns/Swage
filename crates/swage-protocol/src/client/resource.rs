@@ -84,29 +84,43 @@ pub enum ResourceItem {
     /// when both command and script are absent. Only the gateway resolves
     /// these, never a name supplied in a tool's generic needs.
     AdministratorCommand {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional = nullable)]
-        destination: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional = nullable)]
-        login: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional = nullable)]
-        login_id: Option<Uuid>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional = nullable)]
-        times_marked: Option<u32>,
-        command: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional = nullable)]
-        script: Option<String>,
-        /// SHA-384 of the script bytes covered by this answer.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional = nullable)]
-        digest: Option<String>,
+        #[serde(flatten)]
+        #[ts(flatten)]
+        call: Box<AdministratorCommand>,
     },
     /// Running something where Swage's limits do not hold it.
     Unconfined,
+}
+
+/// The machine, login and work covered by one administrator answer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
+#[schemars(inline)]
+pub struct AdministratorCommand {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub login_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub times_marked: Option<u32>,
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub script: Option<String>,
+    /// SHA-384 of the script bytes covered by this answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub digest: Option<String>,
+}
+impl AdministratorCommand {
+    pub fn allows_any_command(&self) -> bool {
+        self.command.is_empty() && self.script.is_none()
+    }
 }
 
 /// How a run stands towards one resource, freest first.
@@ -223,11 +237,8 @@ impl Resource {
             (ResourceItem::Administrator, ResourceItem::AdministratorCommand { .. }) => true,
             (
                 ResourceItem::Login { id: Some(id), .. },
-                ResourceItem::AdministratorCommand {
-                    login_id: Some(using),
-                    ..
-                },
-            ) => id == using,
+                ResourceItem::AdministratorCommand { call },
+            ) => Some(*id) == call.login_id,
             _ => self.item.covers(&asked.item),
         }
     }
@@ -253,6 +264,15 @@ pub fn site_host(host: &str) -> String {
 }
 
 impl ResourceItem {
+    /// The stored login this resource uses, including one used only by sudo.
+    pub fn login_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Login { id, .. } => *id,
+            Self::AdministratorCommand { call } => call.login_id,
+            _ => None,
+        }
+    }
+
     /// Whether whoever has `self` has `asked`, both on one machine. For
     /// folders this is the paths and the access alone: what a private place
     /// or a read-only workspace inside one withholds is
@@ -282,30 +302,16 @@ impl ResourceItem {
             }
             (Self::Login { id: None, .. }, _) => false,
             (
-                Self::AdministratorCommand {
-                    destination,
-                    login_id,
-                    times_marked,
-                    command,
-                    script,
-                    digest,
-                    ..
-                },
-                Self::AdministratorCommand {
-                    destination: target,
-                    login_id: id,
-                    times_marked: marks,
-                    command: argv,
-                    script: path,
-                    digest: hash,
-                    ..
-                },
+                Self::AdministratorCommand { call: allowed },
+                Self::AdministratorCommand { call: need },
             ) => {
-                destination == target
-                    && login_id == id
-                    && times_marked == marks
-                    && ((command.is_empty() && script.is_none())
-                        || (command == argv && script == path && digest == hash))
+                allowed.destination == need.destination
+                    && allowed.login_id == need.login_id
+                    && allowed.times_marked == need.times_marked
+                    && (allowed.allows_any_command()
+                        || (allowed.command == need.command
+                            && allowed.script == need.script
+                            && allowed.digest == need.digest))
             }
             (
                 Self::Folder { .. }
@@ -346,14 +352,15 @@ impl fmt::Display for Resource {
             ResourceItem::Site { host } => write!(f, "site:{host}"),
             ResourceItem::LocalService { path } => write!(f, "service:{path}"),
             ResourceItem::Administrator => f.write_str("administrator"),
-            ResourceItem::AdministratorCommand {
-                destination,
-                login,
-                command,
-                script,
-                digest,
-                ..
-            } => {
+            ResourceItem::AdministratorCommand { call } => {
+                let AdministratorCommand {
+                    destination,
+                    login,
+                    command,
+                    script,
+                    digest,
+                    ..
+                } = call.as_ref();
                 let mut declaration = serde_json::json!({});
                 if let Some(host) = destination {
                     declaration["machine"] = host.clone().into();

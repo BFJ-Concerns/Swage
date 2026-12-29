@@ -622,16 +622,10 @@ impl QuestionSubject {
             _ => return Vec::new(),
         };
         for resource in resources {
-            if let ResourceItem::AdministratorCommand {
-                command,
-                script,
-                digest,
-                ..
-            } = &mut resource.item
-            {
-                command.clear();
-                *script = None;
-                *digest = None;
+            if let ResourceItem::AdministratorCommand { call } = &mut resource.item {
+                call.command.clear();
+                call.script = None;
+                call.digest = None;
             }
         }
         if &wider == self {

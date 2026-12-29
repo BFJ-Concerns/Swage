@@ -189,13 +189,7 @@ async fn a_chat_can_choose_other_commands_for_one_schedule_by_code() {
     for machine in ["desk", "nas"] {
         assert!(kept.iter().any(|subject| matches!(
             subject.resource().map(|resource| resource.item),
-            Some(ResourceItem::AdministratorCommand {
-                destination: Some(host),
-                command,
-                script: None,
-                login_id: None,
-                ..
-            }) if host == machine && command.is_empty()
+            Some(ResourceItem::AdministratorCommand { call }) if call.destination.as_deref() == Some(machine) && call.login_id.is_none() && call.allows_any_command()
         )));
     }
 }

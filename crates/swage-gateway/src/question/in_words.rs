@@ -249,8 +249,7 @@ pub(super) fn wider_commands(question: &ApprovalRequest) -> Option<Vec<&Resource
         .filter(|resource| {
             matches!(
                 &resource.item,
-                ResourceItem::AdministratorCommand { command, script: None, .. }
-                    if command.is_empty()
+                ResourceItem::AdministratorCommand { call } if call.allows_any_command()
             )
         })
         .collect();

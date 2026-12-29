@@ -314,14 +314,15 @@ pub(crate) fn resource_words(resource: &Resource) -> String {
                 home_as_tilde(path)
             )
         }
-        ResourceItem::AdministratorCommand {
-            destination,
-            login,
-            command,
-            script,
-            digest,
-            ..
-        } => {
+        ResourceItem::AdministratorCommand { call } => {
+            let swage_protocol::client::resource::AdministratorCommand {
+                destination,
+                login,
+                command,
+                script,
+                digest,
+                ..
+            } = call.as_ref();
             let target = destination.as_ref().map_or_else(
                 || "this computer".to_owned(),
                 |host| format!("{} over SSH", quoted(host)),

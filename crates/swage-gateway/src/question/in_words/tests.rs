@@ -137,13 +137,15 @@ async fn agent_says(gateway: &Fixture, thread_id: Uuid, content: &str) {
 fn administrator_command(destination: &str, command: &[&str]) -> QuestionSubject {
     QuestionSubject::Resource {
         resource: Resource::here(ResourceItem::AdministratorCommand {
-            destination: Some(destination.into()),
-            login: None,
-            login_id: None,
-            times_marked: None,
-            command: command.iter().copied().map(String::from).collect(),
-            script: None,
-            digest: None,
+            call: Box::new(swage_protocol::client::resource::AdministratorCommand {
+                destination: Some(destination.into()),
+                login: None,
+                login_id: None,
+                times_marked: None,
+                command: command.iter().copied().map(String::from).collect(),
+                script: None,
+                digest: None,
+            }),
         }),
     }
 }
@@ -236,12 +238,10 @@ async fn a_wider_yes_cannot_supply_a_missing_choice_or_choose_another_login_or_m
     let [mut question] = gateway.waiting().await.try_into().unwrap();
     let mut with_login = administrator_command("desk", &[]);
     if let QuestionSubject::Resource { resource } = &mut with_login
-        && let ResourceItem::AdministratorCommand {
-            login, login_id, ..
-        } = &mut resource.item
+        && let ResourceItem::AdministratorCommand { call } = &mut resource.item
     {
-        *login = Some("Office".into());
-        *login_id = Some(Uuid::new_v4());
+        call.login = Some("Office".into());
+        call.login_id = Some(Uuid::new_v4());
     }
     let yes = read("allow any administrator command everywhere").unwrap();
     for choices in [
