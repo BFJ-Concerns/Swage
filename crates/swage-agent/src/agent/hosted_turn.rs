@@ -626,6 +626,7 @@ impl HostedTurn {
             let (questions, mut asked) = crate::tool_questions::channel();
             let mut ctx = self.action_context(call_id);
             ctx.questions = Some(questions);
+            let stop = ctx.stop.clone();
             let mut settling = std::pin::pin!(settle(ctx));
             let mut withdrawn = std::pin::pin!(withdrawn);
             loop {
@@ -638,6 +639,7 @@ impl HostedTurn {
                 };
                 let mut answering = std::pin::pin!(self.agent.answer_tool_question(
                     question,
+                    &stop,
                     &self.execution,
                     &self.event_tx,
                     &wanted,

@@ -260,6 +260,20 @@ pub trait ToolExecutionStrategy: Send + Sync {
     }
 }
 
+/// Run a tool in this process, with the executing context of this call.
+pub async fn execute_direct(
+    tool: &dyn Tool,
+    params: Value,
+    ctx: &dyn ToolContext,
+) -> Result<Value, ToolError> {
+    if !tool.reports_execution_start() {
+        ctx.mark_execution_started();
+    }
+    tool.execute(params, ctx)
+        .await
+        .map_err(ToolError::execution_uncertain)
+}
+
 /// Calls `tool.execute(params, ctx)` directly — the baseline behaviour.
 pub struct DefaultExecutionStrategy;
 
@@ -272,10 +286,7 @@ impl ToolExecutionStrategy for DefaultExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
-        ctx.mark_execution_started();
-        tool.execute(params.clone(), ctx)
-            .await
-            .map_err(ToolError::execution_uncertain)
+        execute_direct(tool, params.clone(), ctx).await
     }
 }
 
@@ -1234,14 +1245,14 @@ impl ToolDispatcher {
         let start = Instant::now();
         let mut raw_output = match &self.execution_strategy {
             Some(strategy) => strategy.execute(tool, tool_name, &params, ctx).await,
-            None => {
-                ctx.mark_execution_started();
-                tool.execute(params, ctx).await
-            }
+            None => execute_direct(tool, params, ctx).await,
         }
         .map_err(ToolError::execution_uncertain)?;
         self.point_to_tools_held(&mut raw_output);
         let execution = tool.execution_outcome(&raw_output);
+        if let Some(stop) = ctx.call_stop() {
+            stop.report_execution(execution);
+        }
         let duration = start.elapsed();
 
         // Step 6: Scan every result. Reuse the original JSON when the

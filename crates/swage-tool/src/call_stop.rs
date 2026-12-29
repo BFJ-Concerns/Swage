@@ -45,9 +45,11 @@
 //!   error is the return's shape and nothing reads its text where a stop is
 //!   held: whoever raised the stop reads [`CallStop::reported_cut_off`] and
 //!   settles the call's record as cancelled at that stage.
-//! - **A call that says nothing in time is cut off** as far as its context
-//!   knows: started or not, by
-//!   [`ToolContext::mark_execution_started`](crate::context::ToolContext::mark_execution_started).
+//! - **A call that says nothing in time** leaves the execution facts it
+//!   reported through [`CallStop::report_execution`]. A tool that can tell
+//!   preparation from execution opts into [`Tool::reports_execution_start`](crate::tool::Tool::reports_execution_start).
+//!   Report before waiting again, e.g. on observing exit, before draining
+//!   output. No result bytes travel with this evidence.
 //!
 //! An execution strategy answering a stop for a worker it can ask:
 //!
@@ -99,7 +101,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use swage_core::ToolError;
-use swage_protocol::client::conversation::ToolExecution;
+use swage_protocol::client::conversation::{ToolCompletion, ToolExecution};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -130,12 +132,14 @@ impl CutOff {
 #[derive(Clone)]
 pub struct CallStop {
     shared: Arc<Shared>,
+    pub(crate) outputs: Option<std::sync::Weak<crate::output::PendingOutputs>>,
 }
 
 struct Shared {
     /// The instant an answer to the stop is due by, once the stop is raised.
     /// Its receivers are the parties attending.
     answer_by: watch::Sender<Option<Instant>>,
+    execution: Mutex<Option<ToolExecution>>,
     cut_off: Mutex<Option<CutOff>>,
     answered: AtomicBool,
 }
@@ -143,8 +147,10 @@ struct Shared {
 impl Default for CallStop {
     fn default() -> Self {
         Self {
+            outputs: None,
             shared: Arc::new(Shared {
                 answer_by: watch::channel(None).0,
+                execution: Mutex::default(),
                 cut_off: Mutex::default(),
                 answered: AtomicBool::new(false),
             }),
@@ -196,6 +202,38 @@ impl CallStop {
         awaiting_answer
             .then(|| *self.shared.answer_by.borrow())
             .flatten()
+    }
+
+    /// Record the best evidence available if dispatch is dropped. A handover
+    /// that may have started work can report Unknown until the target replies.
+    /// Once completion is confirmed a later loss of contact cannot undo it.
+    pub fn report_execution(&self, execution: ToolExecution) {
+        let mut known = self
+            .shared
+            .execution
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !known.is_some_and(|e| e.completion == ToolCompletion::Confirmed) {
+            *known = Some(execution);
+        }
+    }
+
+    /// An explicit worker cut-off supersedes a strategy's estimate at
+    /// handover. A confirmed result survives even a stop in an output hook.
+    pub fn interrupted_execution(&self) -> ToolExecution {
+        let known = *self
+            .shared
+            .execution
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match known {
+            Some(e) if e.completion == ToolCompletion::Confirmed => e,
+            _ => self
+                .reported_cut_off()
+                .map(CutOff::execution)
+                .or(known)
+                .unwrap_or_else(|| CutOff::NotStarted.execution()),
+        }
     }
 
     /// Whether `other` is this same call's stop.

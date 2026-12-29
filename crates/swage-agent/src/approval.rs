@@ -154,6 +154,7 @@ pub(crate) fn still_waiting_feedback() -> String {
 /// model-facing content carries the feedback. Storage metadata and hooks use
 /// the payload unchanged.
 pub(crate) struct ToolDispatchResult {
+    pub outputs: Option<Arc<swage_tool::output::PendingOutputs>>,
     pub content: String,
     pub is_error: bool,
     pub status: String,
@@ -170,6 +171,7 @@ impl From<(String, bool, String)> for ToolDispatchResult {
         Self {
             content,
             is_error,
+            outputs: None,
             status: status.clone(),
             approval_note: None,
             delivered: false,

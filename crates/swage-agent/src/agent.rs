@@ -4115,9 +4115,7 @@ impl Agent {
         // else can still be asked about what holds agents, and a turn nobody
         // attends leaves its question with the person.
         ctx.questions = Some(questions);
-        // `None` where the tool's question ran out of time, which nothing
-        // running the call is asked about: it is dropped where it was.
-        let stopped = {
+        let (timed_out, stopped) = {
             let dispatch = async {
                 if reviewed {
                     dispatcher
@@ -4156,7 +4154,7 @@ impl Agent {
                     _ = cancel_token.cancelled() => break false,
                     result = &mut dispatch => return Ok(result),
                     Some(request) = requests.recv() => {
-                        match self.answer_tool_question(request, execution, event_tx, cancel_token, approval_scope).await {
+                        match self.answer_tool_question(request, &ctx.stop, execution, event_tx, cancel_token, approval_scope).await {
                             Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break false,
                             Err(AgentError::ToolQuestionTimedOut { .. }) => {
                                 // The turn's ending (`end_turn`) settles this
@@ -4171,23 +4169,24 @@ impl Agent {
                     never = &mut reports => match never {},
                 }
             };
-            // Whatever is running the call hears the stop and may still answer
-            // it (`crate::stopped_call`). An answered call is the caller's to
-            // record, as any call's answer is; only a cut-off call is settled
-            // here. Dropping `dispatch` at the end of this block lets whatever
-            // the tool reports as it unwinds land in `ctx.progress` below.
-            if timed_out {
-                None
-            } else {
-                Some(crate::stopped_call::stop_call(&ctx, dispatch).await)
-            }
+            // Expiry interrupts the turn even if the tool answers. Give it
+            // the same bounded stop and let dispatch unwind before reading
+            // the account it left.
+            (
+                timed_out,
+                crate::stopped_call::stop_call(&ctx, dispatch).await,
+            )
         };
+        use crate::stopped_call::StoppedCall;
         let execution_outcome = match stopped {
-            Some(crate::stopped_call::StoppedCall::Answered(result)) => return Ok(result),
-            Some(crate::stopped_call::StoppedCall::CutOff(execution)) => Some(execution),
-            None => None,
+            StoppedCall::Answered(result) if !timed_out => return Ok(result),
+            StoppedCall::Answered(Ok(output)) => output.execution,
+            // An expired question can itself return a refusal. That says
+            // nothing about work the tool did before it asked.
+            StoppedCall::Answered(Err(_)) => ctx.stop.interrupted_execution(),
+            StoppedCall::CutOff(execution) => execution,
         };
-        approval_scope.taken.cut_off = execution_outcome;
+        approval_scope.taken.cut_off = Some(execution_outcome);
         // Calls it ran on the session's behalf settle their own records,
         // each with what it had done, possibly on another task: they are
         // given a moment to, so the turn is not told ended before them.
@@ -4202,18 +4201,19 @@ impl Agent {
                 "calls nested in a stopped call had not settled in time; the turn's ending settles them"
             );
         }
-        let Some(execution_outcome) = execution_outcome else {
+        if timed_out {
             let nested = self
                 .unfinished_nested_settlements(dispatcher, execution.turn_id, &ctx.progress)
                 .await;
             ending_calls.extend(nested);
             return Err(AgentError::ToolQuestionTimedOut {
+                execution: execution_outcome,
                 account: ctx
                     .progress
                     .cut_short_account()
                     .map(|account| self.masked_account(dispatcher, account)),
             });
-        };
+        }
         // The call is settled with the turn's ending, by whoever holds its
         // partial reply (`settle_stopped_turn_with_calls`), so its account,
         // partial reply, state and idle thread land in one write.
@@ -4478,9 +4478,9 @@ impl Agent {
         // The call came back from execution having done nothing and waits
         // on the location: a call cut short now ran nothing, so its record
         // holds no handover until it is handed over again.
+        ctx.stop
+            .report_execution(swage_tool::call_stop::CutOff::NotStarted.execution());
         ctx.admission.withdraw().await;
-        ctx.execution_started
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         let timer = self.question_timer(
             swage_protocol::client::question::QuestionKind::Location,
             timeout_secs.map(std::time::Duration::from_secs),
@@ -5014,7 +5014,8 @@ impl Agent {
         ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
     ) -> Result<ToolDispatchResult, AgentError> {
         approval_scope.taken.cut_off = None;
-        let ctx = self.tool_context(call, execution, record_id, admission);
+        let mut ctx = self.tool_context(call, execution, record_id, admission);
+        let outputs = record_id.map(|_| swage_tool::output::PendingOutputs::track(&mut ctx.stop));
         let outcome = Box::pin(self.dispatch_tool_call_in_turn_inner(
             call,
             &ctx,
@@ -5042,8 +5043,8 @@ impl Agent {
                         == swage_protocol::client::conversation::ToolCompletion::NotRun
                 }
                 None => {
-                    !ctx.execution_started
-                        .load(std::sync::atomic::Ordering::SeqCst)
+                    ctx.stop.interrupted_execution().completion
+                        == swage_protocol::client::conversation::ToolCompletion::NotRun
                         && admission.admitted().is_none()
                 }
             },
@@ -5057,7 +5058,10 @@ impl Agent {
                 .give_back_answers(ids, &self.question_context(execution))
                 .await;
         }
-        outcome
+        outcome.map(|mut result| {
+            result.outputs = outputs;
+            result
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5434,6 +5438,7 @@ impl Agent {
             .await
         {
             return Ok(ToolDispatchResult {
+                outputs: None,
                 content: format!(
                     "delegation not started: the turn's wait could not be recorded ({error}); a restart could not resume it"
                 ),
