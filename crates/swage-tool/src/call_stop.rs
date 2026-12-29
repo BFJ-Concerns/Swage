@@ -165,7 +165,7 @@ impl std::fmt::Debug for CallStop {
             .field("answer_by", &*self.shared.answer_by.borrow())
             .field("attended", &(self.shared.answer_by.receiver_count() > 0))
             .field("cut_off", &self.reported_cut_off())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
