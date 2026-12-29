@@ -111,8 +111,12 @@ hidden folders**. It lists any folder that account can read, to anyone who
 can use the gateway, and never the files in one.
 
 **Agents may change files in it** is selected by default. Leave it selected
-for coding, or clear it for a repository the agent should only read. Click
-**Attach folder**. The first folder you attach to a topic becomes the working
+for coding, or clear it to prevent writes by file tools and sandboxed
+commands. **Commands running without the sandbox can still write here**,
+including under **No limits**. Check the session's **Permissions** before
+you rely on this restriction.
+
+Click **Attach folder**. The first folder you attach to a topic becomes the working
 folder for conversations without an explicit workspace selection, and its row
 is marked **the working folder**. To make another folder the working one, ask
 an agent to attach it as the topic's default, detaching it first if it is
@@ -152,9 +156,7 @@ A read-only attachment still blocks writes unless a more specific trusted
 writable attachment governs the path. A remembered answer cannot override the
 read-only restriction, and neither can handing the work on: an agent given
 work in a folder has there what the nearest attached folder gives, in its
-commands and its file tools, whoever handed it the work. Commands are held to
-this by the sandbox, so a command run without it, as in a **No limits**
-session, can still write there.
+sandboxed commands and file tools, whoever handed it the work.
 
 [Agents and permissions](agents-and-permissions.md#operator-guidance-agentsmd)
 explains how workspace guidance layers into the full instruction chain and

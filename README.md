@@ -105,24 +105,40 @@ build with the web UI in it in `~/.local/bin`, run `just install`, which needs
 the [just command runner](https://just.systems/); see [Install a
 build](docs/interfaces-and-tooling.md#install-a-build).
 
-Start the gateway; it can run before a provider is configured. To try
-Swage without touching a real installation, start it with `SWAGE_HOME`
-pointing at a throwaway directory instead, as in
-`SWAGE_HOME=/tmp/swage-try ./target/debug/swage gateway start`; if Swage is
-already running, also give it its own port, as in
-[A second, isolated instance](#a-second-isolated-instance).
+Choose one of the following starts. The gateway can run before you set up
+a provider.
+
+**For a trial**, use a fresh data directory and a separate port. Run these
+commands together from the repository root. Open the address Vite prints
+and follow [Choose how agents run](#choose-how-agents-run). When you finish,
+press Ctrl+C to stop the web UI, then stop the trial gateway in the same
+terminal.
+
+```bash
+trial_home=$(mktemp -d) &&
+  SWAGE_HOME="$trial_home" ./target/debug/swage gateway start --port 3100 &&
+  (cd frontend && npm ci && npm run build && SWAGE_GATEWAY_URL=http://127.0.0.1:3100 npm run dev -- --port 5174)
+```
+
+```bash
+SWAGE_HOME="${trial_home:?Use the terminal that started the trial}" ./target/debug/swage gateway stop
+```
+
+The trial keeps its files in `$trial_home`, including any keys you entered.
+This separates Swage's data. Agents can still work on your machine.
+
+**For your usual installation**, start the gateway and web UI from the
+repository root.
 
 ```bash
 ./target/debug/swage gateway start          # listens on 127.0.0.1:3000
-
-# In another terminal, from the repository root:
-# install and build the frontend, then serve the web UI on http://localhost:5173
 (cd frontend && npm ci && npm run build && npm run dev)
 ```
 
 ### Choose how agents run
 
-Open `http://localhost:5173`. On a new installation with no preset in
+Open the address Vite prints, normally `http://localhost:5173` or
+`http://localhost:5174` for the trial. On a new installation with no preset in
 `config.toml`, Swage asks **How should your agents run?** Choose the default
 for new sessions and press **Use this**. Skipping saves **Only what you
 gave it**.
@@ -377,16 +393,10 @@ port, pairing and the sandbox.
 
 ### A second, isolated instance
 
-Give a development gateway its own data root and port, so it never opens
-your real store or collides with the running instance; `SWAGE_HOME` also
-gives it its own metadata file:
-
-```bash
-SWAGE_HOME=/tmp/swage-dev ./target/debug/swage gateway start --port 3100
-
-# Point the dev web UI at it
-(cd frontend && SWAGE_GATEWAY_URL=http://127.0.0.1:3100 npm run dev)
-```
+Use the [trial commands in Quick start](#quick-start). `SWAGE_HOME` gives
+the second gateway its own store and runtime metadata. The gateway's
+`--port` must match the port in `SWAGE_GATEWAY_URL`, which tells the
+development web UI where to send requests.
 
 ## Licence
 
