@@ -1871,8 +1871,14 @@ impl DelegationHandler for GatewayDelegationHandler {
                     .await
             }
             None => {
-                crate::permission_preset::for_session_opened_by(&self.state, default, &work.behind)
-                    .await
+                let came_with = self.access.as_ref().and_then(|access| access.came_with());
+                crate::permission_preset::for_session_opened_by(
+                    &self.state,
+                    default,
+                    &work.behind,
+                    came_with,
+                )
+                .await
             }
         }
         .map_err(unsettled)?;
@@ -2079,6 +2085,11 @@ impl DelegationHandler for GatewayDelegationHandler {
             &mut target_agent_config,
         );
         let mut worktree_owner_id = None;
+        // Whether this work may have the directory it is given.
+        let may_use = |placement: &ResolvedWorkerDirectory| {
+            (handed_on.as_ref()).is_none_or(|handed_on| handed_on.reads(&placement.path))
+                && !WaitingFolders::of(&target_resolved, []).holds(&placement.path)
+        };
         let placement = if existing_named_child.is_some() {
             reauthorise_named_child_placement(
                 &self.state,
@@ -2110,11 +2121,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                     None => sender_filesystem_authority
                         .placement
                         .clone()
-                        .filter(|placement| {
-                            (handed_on.as_ref())
-                                .is_none_or(|handed_on| handed_on.reads(&placement.path))
-                                && !WaitingFolders::of(&target_resolved, []).holds(&placement.path)
-                        }),
+                        .filter(may_use),
                 },
                 Some(swage_protocol::client::workflow::WorkerIsolation::Worktree) => {
                     let repo = cwd.as_deref().ok_or_else(|| {
@@ -2154,11 +2161,30 @@ impl DelegationHandler for GatewayDelegationHandler {
                 }
             }
         };
-        if let Some(placement) = placement.as_ref() {
-            tool_root = ResolvedToolRoot::worker_placement(placement.path.clone());
+        // A folder given by name, now or as the helper was made, stays the
+        // helper's for work that may use it. This work is otherwise done in
+        // the folder Swage keeps for the helper, as a turn of its own is
+        // (`worker_placement_within`). A worktree made for it is its own.
+        let works_in = placement.as_ref().filter(|placement| {
+            !placement.path.starts_with(&placement.authority_path) || may_use(placement)
+        });
+        if placement.is_some() {
+            tool_root = match works_in {
+                Some(placement) => ResolvedToolRoot::worker_placement(placement.path.clone()),
+                None => ResolvedToolRoot {
+                    path: super::configuration::session_tool_output_directory(
+                        &self.state.config_root,
+                        &topic.location(),
+                        output_owner,
+                        Some(&session_metadata),
+                    ),
+                    source: super::configuration::ToolRootSource::ManagedScratch,
+                },
+            };
             target_agent_config =
                 super::configuration::place_worker(target_agent_config, &tool_root);
         }
+        let works_in = works_in.map(|placement| placement.path.to_string_lossy().into_owned());
         target_agent_config.approval_prompts_enabled = false;
         let target_context_transfer_config = target_resolved
             .runtime
@@ -2185,7 +2211,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 place: Some(&place),
                 admission: None,
                 tool_surface: None,
-                browser: Some(Arc::new(browser)),
+                browser: Some(Arc::new(browser.listing_the_sites_of(&target_resolved))),
                 config: &effective_target_resolved,
                 agent_config: &target_agent_config,
                 session_metadata: Some(&session_metadata),
@@ -2326,7 +2352,7 @@ impl DelegationHandler for GatewayDelegationHandler {
 
         let mut payload = delegate_message_payload(composition, task, task_definition.as_deref())?;
         payload["placement"] = serde_json::json!({
-            "cwd": placement.as_ref().map(|placement| &placement.path),
+            "cwd": works_in,
             "requested_cwd": cwd,
             "isolation": isolation,
         });
@@ -2406,9 +2432,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                                     child_cancel_token.clone(),
                                     Some(started_tx),
                                     existing_child,
-                                    placement.as_ref().map(|placement| {
-                                        placement.path.to_string_lossy().into_owned()
-                                    }),
+                                    works_in,
                                     child_effort,
                                 ));
                                 track_delegated_session(
@@ -2510,31 +2534,26 @@ impl DelegationHandler for GatewayDelegationHandler {
                 let tracking_state = self.state.clone();
                 let detached_router = router.clone();
                 let worktree_host = Arc::clone(&self.state.worktree_host);
-                let placement = placement.clone();
                 let retain_worktree = child.is_some();
 
                 tokio::spawn(LiveWork::current().unwrap_or_default().within(
                     swage_provider::withdrawal::within(child_withdrawal.clone(), async move {
-                        let execution = Box::pin(
-                            executor.execute_delegation(
-                                &delegate_msg,
-                                Some(sender_turn_id),
-                                Some(sender_session_id),
-                                topic_id,
-                                Arc::new(target_agent_config),
-                                target_context_transfer_config,
-                                None,
-                                session_metadata,
-                                session_runtime,
-                                child_cancel_token.clone(),
-                                Some(started_tx),
-                                existing_child,
-                                placement
-                                    .as_ref()
-                                    .map(|placement| placement.path.to_string_lossy().into_owned()),
-                                child_effort,
-                            ),
-                        );
+                        let execution = Box::pin(executor.execute_delegation(
+                            &delegate_msg,
+                            Some(sender_turn_id),
+                            Some(sender_session_id),
+                            topic_id,
+                            Arc::new(target_agent_config),
+                            target_context_transfer_config,
+                            None,
+                            session_metadata,
+                            session_runtime,
+                            child_cancel_token.clone(),
+                            Some(started_tx),
+                            existing_child,
+                            works_in,
+                            child_effort,
+                        ));
                         let result = Box::pin(track_delegated_session(
                             &tracking_state,
                             child_cancel_token,

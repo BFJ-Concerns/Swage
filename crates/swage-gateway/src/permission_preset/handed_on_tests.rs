@@ -626,6 +626,52 @@ async fn a_conversation_an_agent_opens_starts_under_that_agents_preset() {
     );
 }
 
+/// A turn doing work handed on by a stricter one opens conversations no freer
+/// than that work, though the conversation it runs in is free by now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_opened_by_a_held_turn_is_no_freer_than_the_turn() {
+    use swage_protocol::client::conversation::CreateConversationRequest;
+    let on = Gateway::new(vec![]).await;
+    let conversation = on.conversation(Unrestricted).await;
+    let handed_on = TurnAccess::for_tests(&on.state, conversation, ASKS_BEFORE_CHANGES)
+        .hand_on()
+        .await;
+    let held = || {
+        RouteCaller::from(AgentCaller {
+            tool: "conversation_turn",
+            session_id: conversation,
+            agent_id: "gateway".into(),
+            turn_id: None,
+            access: Some(Arc::new(
+                TurnAccess::for_tests(&on.state, conversation, Unrestricted)
+                    .under(handed_on.clone()),
+            )),
+            reply_control: None,
+        })
+    };
+    let before = on.sessions().await;
+    crate::handlers::conversations::create_conversation(
+        State(on.state.clone()),
+        held(),
+        Some(crate::error::Json(CreateConversationRequest {
+            permission_preset: Some(Unrestricted),
+            ..Default::default()
+        })),
+    )
+    .await
+    .map(drop)
+    .expect_err("freer than the turn that asks");
+    assert_eq!(on.sessions().await, before);
+
+    crate::handlers::conversations::create_conversation(State(on.state.clone()), held(), None)
+        .await
+        .map(drop)
+        .expect("opened");
+    let mut opened = on.sessions().await;
+    opened.retain(|session| !before.contains(session));
+    assert_eq!(on.stored(opened[0]).await, Some(ASKS_BEFORE_CHANGES));
+}
+
 /// A message an agent sends to a freer conversation is acted on under the
 /// agent's preset, whoever chose the conversation's own. The person's next
 /// message there has the conversation's.
@@ -712,52 +758,6 @@ async fn a_schedule_follows_the_conversation_that_made_it() {
     }
 }
 
-/// A yes to what an agent's work asked in a freer conversation lets that one
-/// thing go ahead: more work the agent sends there is held as the turn that
-/// asked was, and the person's own next turn is not.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn work_taken_up_after_a_yes_is_still_held_to_who_started_it() {
-    let on = Gateway::new(acting_turns(4)).await;
-    let starter = on.conversation(ASKS_BEFORE_CHANGES).await;
-    let freer = on.conversation(Unrestricted).await;
-    on.sends(on.agent_in(starter).await, freer).await;
-    on.finishes(freer, 1).await;
-    assert_eq!(on.acted_in(freer), 0, "it waits for the yes");
-    crate::question::in_words::answer(&on.state, freer, None, "allow")
-        .await
-        .unwrap()
-        .expect("the question takes the answer");
-    on.finishes(freer, 2).await;
-    assert_eq!(on.acted_in(freer), 1, "what they allowed");
-
-    on.sends(on.agent_in(starter).await, freer).await;
-    on.finishes(freer, 3).await;
-    assert_eq!(on.acted_in(freer), 1, "held as the turn that asked was");
-
-    on.sends(RouteCaller::PERSON, freer).await;
-    on.finishes(freer, 4).await;
-    assert_eq!(on.acted_in(freer), 2, "the person's own");
-}
-
-/// Work outlives the conversation that started it: once that is deleted, the
-/// preset recorded with the work is the limit. A record from 0.2.0 or before
-/// says only whose the work is, and holds it to that conversation while there
-/// is one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_limit_outlives_the_conversation_it_came_from() {
-    let on = Gateway::new(vec![]).await;
-    let starter = on.conversation(ASKS_BEFORE_CHANGES).await;
-    let before = on.conversation(Unrestricted).await;
-    let work = crate::work_behind::of_session(&on.state, starter)
-        .await
-        .unwrap();
-    let as_0_2_0_recorded: Behind = serde_json::from_value(serde_json::json!({
-        "sessions": [starter, before], "runs": [], "whole": true,
-    }))
-    .unwrap();
-    let limit = async |work: &Behind| limit_of(&on.state, work).await.unwrap();
-    assert_eq!(limit(&work).await, Some(ASKS_BEFORE_CHANGES));
-    assert_eq!(limit(&as_0_2_0_recorded).await, Some(ASKS_BEFORE_CHANGES));
 /// A schedule restored from a recovery bundle still follows the conversation
 /// that made it, restored beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -889,6 +889,52 @@ async fn a_saved_workflow_follows_the_conversation_that_saved_it() {
     assert!(!on.workflow_acts(composing).await, "composed");
 }
 
+/// A yes to what an agent's work asked in a freer conversation lets that one
+/// thing go ahead: more work the agent sends there is held as the turn that
+/// asked was, and the person's own next turn is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_taken_up_after_a_yes_is_still_held_to_who_started_it() {
+    let on = Gateway::new(acting_turns(4)).await;
+    let starter = on.conversation(ASKS_BEFORE_CHANGES).await;
+    let freer = on.conversation(Unrestricted).await;
+    on.sends(on.agent_in(starter).await, freer).await;
+    on.finishes(freer, 1).await;
+    assert_eq!(on.acted_in(freer), 0, "it waits for the yes");
+    crate::question::in_words::answer(&on.state, freer, None, "allow")
+        .await
+        .unwrap()
+        .expect("the question takes the answer");
+    on.finishes(freer, 2).await;
+    assert_eq!(on.acted_in(freer), 1, "what they allowed");
+
+    on.sends(on.agent_in(starter).await, freer).await;
+    on.finishes(freer, 3).await;
+    assert_eq!(on.acted_in(freer), 1, "held as the turn that asked was");
+
+    on.sends(RouteCaller::PERSON, freer).await;
+    on.finishes(freer, 4).await;
+    assert_eq!(on.acted_in(freer), 2, "the person's own");
+}
+
+/// Work outlives the conversation that started it: once that is deleted, the
+/// preset recorded with the work is the limit. A record from 0.2.0 or before
+/// says only whose the work is, and holds it to that conversation while there
+/// is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limit_outlives_the_conversation_it_came_from() {
+    let on = Gateway::new(vec![]).await;
+    let starter = on.conversation(ASKS_BEFORE_CHANGES).await;
+    let before = on.conversation(Unrestricted).await;
+    let work = crate::work_behind::of_session(&on.state, starter)
+        .await
+        .unwrap();
+    let as_0_2_0_recorded: Behind = serde_json::from_value(serde_json::json!({
+        "sessions": [starter, before], "runs": [], "whole": true,
+    }))
+    .unwrap();
+    let limit = async |work: &Behind| limit_of(&on.state, work).await.unwrap();
+    assert_eq!(limit(&work).await, Some(ASKS_BEFORE_CHANGES));
+    assert_eq!(limit(&as_0_2_0_recorded).await, Some(ASKS_BEFORE_CHANGES));
 
     on.set(starter, Workspace).await;
     assert_eq!(

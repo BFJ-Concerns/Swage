@@ -289,6 +289,12 @@ impl TurnAccess {
         self.config.permission_choice()
     }
 
+    /// How freely the turn may run by the limits its work came with; `None`
+    /// where the person asked for it.
+    pub(crate) fn came_with(&self) -> Option<swage_protocol::client::permission::PermissionChoice> {
+        self.handed_on.as_ref().map(HandedOn::choice)
+    }
+
     /// What the turn may use as the record stands now.
     pub(crate) async fn now(&self) -> RunAccess {
         self.now_with_logins().await.0
@@ -333,8 +339,16 @@ impl TurnAccess {
         // Immediate work has what the turn had. Work saved for later
         // starts without any yes, including a page the person handed back.
         let mut now = hand_on(self.with_answers(base.clone(), &policy, &answers), &taken);
-        taken.retain(|held| held.unasked);
         base.handed_on = base.handed_on.map(|by| Box::new(by.without_answers()));
+        // What was taken only because of a yes given to whoever handed the
+        // turn its work goes with that yes.
+        taken.retain(|held| {
+            held.unasked
+                && base
+                    .handed_on
+                    .as_ref()
+                    .is_none_or(|by| by.standing(&held.resource) <= Standing::CanTake)
+        });
         now.keep_independent(hand_on(base, &taken));
         if now.independent.is_some() {
             now.earlier_answers = answers

@@ -278,6 +278,11 @@ impl Limits {
         }
     }
 
+    /// How freely the run that handed on the work could run.
+    pub(crate) fn choice(&self) -> Option<PermissionChoice> {
+        self.0.as_deref().map(choice_of)
+    }
+
     /// These limits, holding a run of the schedule `id`.
     pub(crate) fn for_schedule(mut self, id: uuid::Uuid) -> Self {
         if let Some(access) = &mut self.0 {
@@ -465,7 +470,20 @@ impl HandedWork {
     }
 }
 
+/// How freely a run whose account is `access` may run.
+fn choice_of(access: &RunAccess) -> PermissionChoice {
+    PermissionChoice {
+        preset: access.preset,
+        ask_before_changes: access.holds_changes(),
+    }
+}
+
 impl HandedOn {
+    /// How freely the run that handed on the work could run.
+    pub(super) fn choice(&self) -> PermissionChoice {
+        choice_of(&self.access)
+    }
+
     /// How the run that handed on the work stands towards `asked`.
     pub(crate) fn standing(&self, asked: &Resource) -> Standing {
         self.access.standing(asked)

@@ -3948,3 +3948,43 @@ async fn a_worker_making_a_schedule_cannot_keep_the_senders_forgotten_answer() {
     );
     assert!(fixture.run(id).await.script.unwrap().problem.is_some());
 }
+
+/// A yes given for one turn lets the agent that turn hands work to use what
+/// was allowed. What that agent saves for later goes without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_making_a_schedule_cannot_keep_a_yes_for_the_senders_turn() {
+    use swage_protocol::client::question::AnswerScope;
+    use swage_protocol::client::resource::Standing;
+    use swage_storage::Decision;
+
+    let _env = crate::secret::tests::with_secret_env().await;
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    crate::security_settings::record_install_settings_in_force(state)
+        .await
+        .unwrap();
+    let resources = reviewed_resources(&fixture).await;
+    let (sender, topic_id, session_id) = making_turn(&fixture, &resources).await;
+    let site = &resources[2];
+    sender
+        .keep(site.clone(), &Decision::Allowed(AnswerScope::Once))
+        .await;
+    let kept = sender.hand_on().await.stored();
+    let worker =
+        crate::turn::TurnAccess::for_tests(state, session_id, PermissionPreset::TakesWhatItNeeds)
+            .under(Limits::from_stored(kept.as_ref()).unwrap());
+    assert!(worker.now().await.standing(site) <= Standing::CanTake);
+    worker.keep(site.clone(), &Decision::Taken).await;
+
+    let id = first_handover(
+        state,
+        topic_id,
+        FirstHandover::Create,
+        worker.hand_on().await,
+    )
+    .await;
+    assert_eq!(
+        next_run_access(state, id).await.standing(site),
+        Standing::MustAsk
+    );
+}
