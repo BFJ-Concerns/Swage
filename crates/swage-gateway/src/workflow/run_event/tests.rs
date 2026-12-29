@@ -594,3 +594,51 @@ async fn await_event_consumes_match_that_arrives_during_park_cas() {
     drop(tx);
     task.await.expect("host loop");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parking_never_keeps_an_external_event_without_its_wake() {
+    let (state, storage) = crate::workflow::test_support::workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"return await awaitEvent({ kinds: ["operator.decision"] });"#.into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start");
+    wait_for_run_state(&storage, run.id, "parked").await;
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER refuse_wake BEFORE UPDATE OF wake_at ON workflow_runs
+         BEGIN SELECT RAISE(ABORT, 'wake write failed'); END;",
+            )
+        })
+        .await
+        .expect("refuse the wake");
+    let request = PostWorkflowRunEventRequest {
+        kind: "operator.decision".into(),
+        payload: serde_json::json!("ship"),
+    };
+    assert!(
+        post_run_event(
+            State(state),
+            crate::config_change::RouteCaller::default(),
+            Path(run.id),
+            Json(request)
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        storage
+            .list_workflow_run_events(run.id)
+            .await
+            .expect("events")
+            .is_empty()
+    );
+}

@@ -2370,3 +2370,112 @@ async fn a_recorded_answer_of_any_kind_keeps_its_place() {
         host.await.expect("host loop");
     }
 }
+
+/// A gap between two calls in the same turn of the script is not a wait.
+/// Give the gateway time to record the first question in that gap.
+#[tokio::test(flavor = "multi_thread")]
+async fn parking_waits_for_both_questions_in_one_turn_of_the_script() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let (state, _) = scripted_state(&storage, vec![]);
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                const first = hold({ content: "First?", verdicts: ["ship", "hold"] });
+                for (let i = 0; i < 50000; ++i) await Promise.resolve();
+                const second = hold({ content: "Second?", verdicts: ["ship", "hold"] });
+                return (await Promise.race([first, second])).content;
+            "#
+            .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start");
+    wait_for_run_state(&storage, run.id, "parked").await;
+    let holds = storage
+        .list_workflow_run_holds(run.id)
+        .await
+        .expect("questions");
+    assert_eq!(holds.len(), 2);
+    answer_open_hold(
+        &state,
+        holds.iter().find(|h| h.content == "Second?").unwrap().id,
+    )
+    .await;
+    let ended = wait_for_run_state(&storage, run.id, "completed").await;
+    assert_eq!(ended.final_output, Some(serde_json::json!("Second?")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parking_keeps_the_return_beside_an_unawaited_question() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let (state, _) = scripted_state(&storage, vec![]);
+    let Json(run) = start_inline_run(
+        State(state),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                hold({ content: "Ship?", verdicts: ["ship", "hold"] });
+                for (let i = 0; i < 50000; ++i) await Promise.resolve();
+                return "already decided";
+            "#
+            .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start");
+    let ended = crate::workflow::test_support::wait_for_run_state_in(
+        &storage,
+        run.id,
+        &["completed", "parked"],
+    )
+    .await;
+    assert_eq!(
+        ended.final_output,
+        Some(serde_json::json!("already decided"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parking_lets_a_recorded_worker_win_without_an_event() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (state, provider) = scripted_state(&storage, vec![]);
+    let (run_id, _) = interrupted_run(
+        &storage,
+        r#"
+        const worker = agent("ready");
+        const event = awaitEvent({ kinds: ["operator.decision"] });
+        for (let i = 0; i < 50000; ++i) await Promise.resolve();
+        return await Promise.race([worker, event]);
+        "#,
+        WorkflowBudget::default(),
+        vec![
+            Recorded::agent("ready", Some(Ok(()))),
+            Recorded {
+                kind: "await_event",
+                request: serde_json::json!({"action":"await", "kinds":["operator.decision"]}),
+                outcome: None,
+            },
+        ],
+        &[0],
+    )
+    .await;
+    resume_run(State(state), Path(run_id))
+        .await
+        .expect("resume");
+    let ended = crate::workflow::test_support::wait_for_run_state_in(
+        &storage,
+        run_id,
+        &["completed", "parked"],
+    )
+    .await;
+    assert_eq!(ended.final_output, Some(serde_json::json!("ready")));
+    assert!(provider.requests.lock().expect("requests").is_empty());
+}
