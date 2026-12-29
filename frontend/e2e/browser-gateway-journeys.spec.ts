@@ -1072,7 +1072,7 @@ swage.provide.hook("message_inbound", (event) =>
   const { active, revisions }: TurnGraphResponse = await response.json();
   const graph = revisions.find((revision) => revision.revision === active)!.graph;
   const revision = await page.request.post("/api/turn-graph/revisions", {
-    data: { graph: { ...graph, hooks: [...(graph.hooks ?? []), { point: "message_inbound", plugin, mode: "rewrite" }] } },
+    data: { graph: { ...graph, hooks: [...(graph.hooks ?? []), { point: "message_inbound", plugin, mode: "rewrite" }] }, replaces: active },
   });
   await expect(revision).toBeOK();
   expect(await revision.json()).toMatchObject({ activation: "active" });
@@ -2141,7 +2141,7 @@ swage.provide.hook("tool_call", (event) =>
   const { active, revisions }: TurnGraphResponse = await graphResponse.json();
   const graph = revisions.find((revision) => revision.revision === active)!.graph;
   const revision = await page.request.post("/api/turn-graph/revisions", {
-    data: { graph: { ...graph, hooks: [...(graph.hooks ?? []), { point: "tool_call", plugin, mode: "rewrite" }] } },
+    data: { graph: { ...graph, hooks: [...(graph.hooks ?? []), { point: "tool_call", plugin, mode: "rewrite" }] }, replaces: active },
   });
   await expect(revision).toBeOK();
   expect(await revision.json()).toMatchObject({ activation: "active" });

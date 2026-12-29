@@ -95,7 +95,9 @@ impl<'a> ContextProgram<'a> {
                     Some(topic_id),
                 )
                 .await;
-                match slot_for_draw(state, &draw, context, Some(topic_id)) {
+                match slot_for_draw(state, &draw, context, Some(topic_id), Some("Swage’s own"))
+                    .await
+                {
                     Ok(slot) => (Some(slot), draw.refusal),
                     Err(reason) => (None, Some(super::after_reason(draw.refusal, reason))),
                 }

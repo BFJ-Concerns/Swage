@@ -2,8 +2,15 @@
 
 /**
  * Replacements selected for this conversation, by web action name.
- * An absent name uses the built-in. A string is the selected base64
+ * An absent name uses the built-in, also while the plugin chosen for the
+ * action is switched off or removed. A string is the selected base64
  * WebAssembly module. A null entry means the action is unavailable.
  * Action inputs and results stay in the browser.
  */
-export type WebActionModules = { modules: { [key in string]: string | null }, };
+export type WebActionModules = { modules: { [key in string]: string | null },
+/**
+ * The plugin whose module serves an action, by web action name, where
+ * the person's own settings name that plugin. A module chosen by a
+ * draw has no entry.
+ */
+plugins?: { [key in string]: string }, };

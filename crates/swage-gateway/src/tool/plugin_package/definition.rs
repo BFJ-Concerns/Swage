@@ -10,7 +10,10 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      each is recorded against this conversation.\n\n\
      `list` returns each plugin's name, version and revision, whether it loads, where it is \
      enabled (`enabled_for_install`, and the topics that enable or disable it on their own), \
-     the host grants it asks for, the tools, steps and hooks it provides, the secrets it asks \
+     the host grants it asks for, the tools, steps and hooks it provides, the browser controls \
+     it can replace and the buttons it puts under a reply (`browser_controls` and \
+     `reply_controls`, each with what serves it for the install and in this \
+     conversation's topic), the secrets it asks \
      for (`secrets`: each with its `name`, its `description` and `granted_secret_id`, the id \
      of the stored secret granted to it, or null), and `placements`: \
      where it attaches itself in the turn, each with an `outcome` saying whether it serves \

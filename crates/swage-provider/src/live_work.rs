@@ -28,7 +28,13 @@ use swage_core::ProviderError;
 /// [`ProviderAccount`](swage_config::ProviderAccount).
 #[derive(Default)]
 pub struct WorkState {
-    refused: Mutex<HashMap<ProviderAccount, ProviderError>>,
+    refused: Mutex<HashMap<ProviderAccount, RefusedRequest>>,
+}
+
+/// The request on which a server refused an account's key.
+struct RefusedRequest {
+    provider: String,
+    model: Option<String>,
 }
 
 /// Clones carry the same live state across tasks.
@@ -66,6 +72,9 @@ impl LiveWork {
         self
     }
 
+    /// Why a request to this account is held back: its key was refused
+    /// earlier in the same work. The failure is this machine's own, so it
+    /// is never the server's refusal over again.
     pub fn refusal(&self) -> Option<ProviderError> {
         let account = self.account.as_ref()?;
         self.participants().iter().find_map(|root| {
@@ -73,7 +82,10 @@ impl LiveWork {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(account.as_ref())
-                .cloned()
+                .map(|refused| ProviderError::KeyRefusedBefore {
+                    provider: refused.provider.clone(),
+                    model: refused.model.clone(),
+                })
         })
     }
 
@@ -81,14 +93,17 @@ impl LiveWork {
     /// refusal to resend must never spread to another participant.
     pub fn refused(&self, error: &ProviderError) {
         if let Some(account) = &self.account
-            && matches!(error, ProviderError::Auth { .. })
+            && let ProviderError::Auth { provider, model } = error
         {
             for root in self.participants() {
                 root.refused
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .entry(account.as_ref().clone())
-                    .or_insert_with(|| error.clone());
+                    .or_insert_with(|| RefusedRequest {
+                        provider: provider.clone(),
+                        model: model.clone(),
+                    });
             }
         }
     }
@@ -109,6 +124,18 @@ impl LiveWork {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+/// `future`, for a task of its own: it goes on in the work that makes it,
+/// where there is any.
+pub fn carried<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    let work = LiveWork::current();
+    async move {
+        match work {
+            Some(work) => work.within(future).await,
+            None => future.await,
+        }
     }
 }
 
@@ -133,6 +160,12 @@ impl SharedCall {
                 participants.push(root);
             }
         }
+    }
+
+    /// The work of every caller, those still to join included, for a
+    /// further call made on their behalf.
+    pub fn callers(&self) -> LiveWork {
+        self.0.clone()
     }
 
     pub fn within<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {

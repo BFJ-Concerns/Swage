@@ -36,6 +36,7 @@ fn spec(grants: Vec<HostGrant>, args: Vec<String>, idle: Duration) -> ProcessSpe
             "call".into(),
             "log".into(),
             "progress".into(),
+            "progress_burst".into(),
             "reach".into(),
         ],
     }
@@ -787,6 +788,31 @@ async fn a_process_loses_the_network_with_the_turn_whose_call_was_stopped() {
     assert_eq!(call("count", &next).await["pid"], pid, "the same process");
     let answer = call("reach", &next).await;
     assert!(answer.as_str().unwrap().contains(" 200 "), "{answer}");
+    plugin
+        .stop_all(PluginProcessStopReason::GatewayStopping)
+        .await;
+}
+
+/// The latest report stands, so reports a process sends one after another
+/// arrive in that order however many threads the gateway runs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progress_a_process_sends_in_a_burst_arrives_in_order() {
+    let plugin = ProcessPlugin::new(
+        spec(vec![], vec![], Duration::from_secs(60)),
+        Arc::new(SilentObserver),
+    );
+    let host = Arc::new(RecordingHost::default());
+    invoke(
+        &plugin,
+        "s",
+        "progress_burst",
+        json!({ "count": 500 }),
+        &host,
+    )
+    .await
+    .expect("serves");
+    let sent: Vec<String> = (1..=500).map(|n| n.to_string()).collect();
+    assert_eq!(*host.progress.lock().unwrap(), sent);
     plugin
         .stop_all(PluginProcessStopReason::GatewayStopping)
         .await;

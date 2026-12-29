@@ -122,7 +122,10 @@
   // A message can wait for its connection after the turn it was sent behind
   // has ended, and Stop still takes it back.
   const awaitingConnection = $derived((stream?.awaitingConnection?.size ?? 0) > 0);
-  const stopping = $derived(stream?.stopRequested ?? false);
+  // A reply that is stopping needs no second Stop. A message sent since,
+  // which has not gone yet, still has one way back, and it is this button.
+  const unsentToTakeBack = $derived(awaitingConnection || Boolean(stream?.savingSend));
+  const stopping = $derived((stream?.stopRequested ?? false) && !unsentToTakeBack);
 
   // A session this composer is creating: until the creation settles, what
   // is written stays the unstarted session's, whichever session comes into
@@ -179,7 +182,9 @@
   let listingFailure = $state<string | null>(null);
   let pendingReads = $state(0);
   let sending = $state(false);
-  let refusal = $state<{ sessionId: string; threadId: string | null; reason: string; text: string } | null>(null);
+  // Why the words in the box came back, and whether anything came back with
+  // the reason: a message of pictures the browser had not kept gives none.
+  let refusal = $state<{ sessionId: string; threadId: string | null; reason: string; text: string; gaveBack: boolean } | null>(null);
   const refusedHere = $derived((stream?.refusedSends ?? []).filter((send) => send.thread_id === threadId));
 
   let restoring = $state(false);
@@ -188,10 +193,13 @@
   function restoreSend(send: RefusedSend): void {
     const session = sessionId;
     if (!session || restoring) return;
-    const notice = { sessionId: session, threadId, reason: send.reason, text: send.content };
     const pictures = (send.attachments ?? []).map(({ url }, index) => ({
       name: `Attachment ${images.length + index + 1}`, url,
     }));
+    const notice = {
+      sessionId: session, threadId, reason: send.reason, text: send.content,
+      gaveBack: Boolean(send.content) || pictures.length > 0,
+    };
     const saved = store?.takeRefusedSend?.(session, send.client_id, () => prepareAppendToDraft(
       draftKey, send.content, pictures,
       send.retry_of ? { turnId: send.retry_of, threadId: send.thread_id } : undefined,
@@ -210,6 +218,12 @@
   $effect(() => {
     const send = refusedHere[0];
     if (send && send.client_id !== restoreFailed && !restoring && !sending && !content && !images.length) restoreSend(send);
+  });
+  // The reason stands for as long as what came back is in the box. Once the
+  // box is empty, by the person's hand or because another tab sent the same
+  // draft, the message it spoke of is no longer waiting here to be sent.
+  $effect(() => {
+    if (refusal?.gaveBack && refusal.sessionId === sessionId && !content && !images.length) refusal = null;
   });
   let fileInput: HTMLInputElement | undefined = $state();
   let folderInput: HTMLInputElement | undefined = $state();
@@ -1051,7 +1065,7 @@
       {/if}
       <span class="actions">
         {#if isStreamingHere || stream?.savingSend || awaitingConnection}
-          <button type="button" class="btn small danger action stop" onclick={stop} disabled={stopping} title={isStreamingHere ? "Stop this turn" : "Take back what has not been sent"}>
+          <button type="button" class="btn small danger action stop" onclick={stop} disabled={stopping} title={isStreamingHere && !stream?.stopRequested ? "Stop this turn" : "Take back what has not been sent"}>
             <Icon name="stop" /><span>{stopping ? "Stopping…" : "Stop"}</span>
           </button>
           {#if content.trim() || images.length > 0}

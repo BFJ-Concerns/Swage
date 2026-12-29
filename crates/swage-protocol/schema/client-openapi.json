@@ -62,6 +62,21 @@
         ],
         "type": "object"
       },
+      "ActivateTurnGraphRequest": {
+        "description": "Make a recorded revision the one that serves.",
+        "properties": {
+          "replaces": {
+            "description": "The number of the revision this takes out of service, not of the one\nit puts back: `active`, as the turn graph gave it when it was read to\ndecide on this. If another revision serves by the time the request\narrives, the request is refused as a conflict and nothing changes,\nbecause accepting it would undo a change the sender had not seen.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "replaces"
+        ],
+        "type": "object"
+      },
       "AllowStoredLoginRequest": {
         "description": "Let the agent that asked for a login use one the person already has.",
         "properties": {
@@ -5869,6 +5884,25 @@
             },
             "description": "Where the install enables the plugin, in the same act. Absent: the\nwhole install."
           },
+          "shown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PluginControlPreview"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The preview the person was shown, as it was returned. Given, the\ninstall is refused where the package it takes would now be previewed\ndifferently, so that no control changes hands in a way they did not\nsee. Absent: nothing is compared."
+          },
+          "shown_topic_id": {
+            "description": "The topic chosen on the page. A preview says who serves each control\nthere as well as for the installation, whatever `enable` is.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source_path": {
             "description": "The package directory: the one holding `plugin.toml`.",
             "type": "string"
@@ -7202,6 +7236,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "refused_because": {
+            "description": "Why the turn's message was refused before it reached the agent, in\nthe words of the hook or plugin that refused it, where that is how\nthe turn failed. The full diagnostic remains in the failure message.",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "role": {
@@ -8595,10 +8636,16 @@
         "type": "string"
       },
       "PluginControlPreview": {
-        "description": "Browser controls offered by a package on disk, before installation.",
+        "description": "The controls of the page a package on disk offers, before installation:\neach with who serves it once the package is installed and enabled as\nasked.",
         "properties": {
           "name": {
             "type": "string"
+          },
+          "reply_controls": {
+            "items": {
+              "$ref": "#/components/schemas/ProvidedReplyControl"
+            },
+            "type": "array"
           },
           "web_actions": {
             "items": {
@@ -8609,7 +8656,8 @@
         },
         "required": [
           "name",
-          "web_actions"
+          "web_actions",
+          "reply_controls"
         ],
         "type": "object"
       },
@@ -8775,7 +8823,7 @@
           "reply_controls": {
             "default": [],
             "items": {
-              "$ref": "#/components/schemas/PluginReplyControl"
+              "$ref": "#/components/schemas/ProvidedReplyControl"
             },
             "type": "array"
           },
@@ -9306,10 +9354,17 @@
         "properties": {
           "graph": {
             "$ref": "#/components/schemas/TurnGraph"
+          },
+          "replaces": {
+            "description": "The number of the revision `graph` was made from: `active`, as the\nturn graph gave it when that graph was read. If another revision\nserves by the time the proposal arrives, the proposal is refused as a\nconflict and nothing is recorded, because accepting it would undo a\nchange the sender had not seen.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
-          "graph"
+          "graph",
+          "replaces"
         ],
         "type": "object"
       },
@@ -9343,6 +9398,43 @@
         "required": [
           "point",
           "mode"
+        ],
+        "type": "object"
+      },
+      "ProvidedReplyControl": {
+        "description": "A button the package puts under an assistant reply, with who serves it.\nWhere several packages share one button, a conversation gets it from one\nof them.",
+        "properties": {
+          "installation_choice": {
+            "description": "Who serves the button under installation settings, before topic and\nagent overrides.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "text_label": {
+            "description": "When present, the button comes with a text field of this label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic_choice": {
+            "description": "Who serves it in the requested topic, before agent overrides.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "label"
         ],
         "type": "object"
       },
@@ -11917,6 +12009,13 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "store_as_sent": {
+            "description": "Fields of `values` to store as sent. A value equal to the baseline's\nis otherwise taken as unchanged and follows the current section. A\ncaller names a field whose baseline may be out of date for it, as\nafter a save of its own that was never answered.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "values": {
             "$ref": "#/components/schemas/PluginSettingsEdit"
@@ -19268,7 +19367,7 @@
         "type": "object"
       },
       "WebActionModules": {
-        "description": "Replacements selected for this conversation, by web action name.\nAn absent name uses the built-in. A string is the selected base64\nWebAssembly module. A null entry means the action is unavailable.\nAction inputs and results stay in the browser.",
+        "description": "Replacements selected for this conversation, by web action name.\nAn absent name uses the built-in, also while the plugin chosen for the\naction is switched off or removed. A string is the selected base64\nWebAssembly module. A null entry means the action is unavailable.\nAction inputs and results stay in the browser.",
         "properties": {
           "modules": {
             "additionalProperties": {
@@ -19277,6 +19376,14 @@
                 "null"
               ]
             },
+            "type": "object"
+          },
+          "plugins": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "The plugin whose module serves an action, by web action name, where\nthe person's own settings name that plugin. A module chosen by a\ndraw has no entry.",
             "type": "object"
           }
         },
@@ -27488,7 +27595,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Propose a revision of the turn graph: validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving."
+        "summary": "Propose a revision of the turn graph: refused unrecorded if `replaces` is not the revision serving, otherwise validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving."
       }
     },
     "/api/turn-graph/revisions/{revision}": {
@@ -27535,6 +27642,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActivateTurnGraphRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {

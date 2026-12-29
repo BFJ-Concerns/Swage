@@ -1796,6 +1796,86 @@ describe("MessageInput", () => {
     );
   });
 
+  /** A composer on a conversation with no connection: what is sent waits, and Stop gives it back. */
+  function composerWithoutConnection() {
+    forgetDraftsForTest();
+    const stopTurn = vi.fn(async () => {});
+    const waiting: string[] = [];
+    const base = createStreamingStore({
+      stopTurn,
+      conversationStore: {
+        get activeConversation() { return { id: "conv-1", messages: [] }; },
+        appendOptimisticUserMessage: vi.fn(), appendAssistantMessage: vi.fn(),
+      },
+      connectionStore: {
+        sendMessage: (_conversation, _prompt, _model, _pictures, _thread, clientId) => {
+          waiting.push(clientId!);
+          return false;
+        },
+        takeBackMessages: (conversation, reason) => {
+          for (const clientId of waiting.splice(0)) notSent(clientId, reason, conversation);
+        },
+      },
+    });
+    function notSent(clientId: string, reason: string, conversation = "conv-1"): void {
+      base.handleServerEvent({ type: "message_refused", client_id: clientId, code: "not_connected", message: reason }, conversation);
+    }
+    mountComponent(base, { sessionId: "conv-1", modelOptions: ["model-a"], modelCatalogueReady: true });
+    flushSync();
+    return { base, stopTurn, waiting, notSent };
+  }
+
+  it("takes back on Stop a message queued after the reply was stopped, while that reply is still ending", async () => {
+    const { base, stopTurn } = composerWithoutConnection();
+    base.handleServerEvent({ type: "turn_started", turn_id: "earlier", thread_id: "root" }, "conv-1");
+    flushSync();
+    flushSync(() => button("Stop")!.click());
+    // The gateway has the Stop, and the page has yet to see the reply end.
+    await vi.waitFor(() => expect(base.streamFor("conv-1").stopRequested).toBe(true));
+    flushSync();
+
+    setTextareaValue("Not this after all");
+    flushSync(() => button("Queue")!.click());
+    expect(base.streamFor("conv-1").awaitingConnection.size).toBe(1);
+
+    const stop = button("Stop");
+    expect(stop, "a control that takes the waiting message back").toBeDefined();
+    expect(stop!.disabled).toBe(false);
+    flushSync(() => stop!.click());
+    await vi.waitFor(() => expect(textarea().value).toBe("Not this after all"));
+    expect(base.streamFor("conv-1").awaitingConnection.size).toBe(0);
+    // The reply was asked to stop once, and is not asked again.
+    expect(stopTurn).toHaveBeenCalledOnce();
+    expect(button("Stopping…")?.disabled).toBe(true);
+  });
+
+  it("stops saying why a message came back once another tab has sent it", async () => {
+    const { waiting, notSent } = composerWithoutConnection();
+    const reason = "Your message was not sent, because this conversation is open in another tab.";
+    setTextareaValue("Sent from the other tab in the end");
+    flushSync(() => button("Send")!.click());
+    notSent(waiting[0], reason);
+    await vi.waitFor(() => expect(textarea().value).toBe("Sent from the other tab in the end"));
+    flushSync();
+    expect(document.body.textContent).toContain(reason);
+
+    // The other tab has the same draft, and sends it: the box here empties.
+    flushSync(() => writeDraftText("conv-1", ""));
+    expect(textarea().value).toBe("");
+    expect(document.body.textContent).not.toContain(reason);
+  });
+
+  it("goes on saying why a message came back while the person changes it", async () => {
+    const { waiting, notSent } = composerWithoutConnection();
+    const reason = "Your message was not sent, because this page could not connect to the gateway.";
+    setTextareaValue("First wording");
+    flushSync(() => button("Send")!.click());
+    notSent(waiting[0], reason);
+    await vi.waitFor(() => expect(textarea().value).toBe("First wording"));
+    setTextareaValue("Second wording");
+    expect(document.body.textContent).toContain(reason);
+  });
+
   it("says why a refused Stop did not reach the turn and keeps Stop offered", async () => {
     const streaming = makeStreamingStore(true);
     vi.mocked(streaming.cancelTurn).mockRejectedValue(new Error("the gateway could not be reached"));

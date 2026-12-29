@@ -1633,8 +1633,15 @@ async fn coordinate_turn(
         // is removed, as a vetoed direct message is never recorded.
         Err((_, InboundRefusal::Vetoed(refusal))) => {
             *unrecorded_input = None;
-            record_inbound_refusal(state, session_id, prepared_turn_id, &refusal.to_string())
-                .await?;
+            let sent_direct = awaiting_admission.is_empty().then_some(client_id).flatten();
+            record_inbound_refusal(
+                state,
+                session_id,
+                prepared_turn_id,
+                &refusal.to_string(),
+                sent_direct,
+            )
+            .await?;
             return Err(refusal);
         }
     };
@@ -2530,7 +2537,9 @@ async fn coordinate_turn(
                 }
             }
         }
-        Ok(Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut))) => {
+        Ok(Err(
+            error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut { .. }),
+        )) => {
             let message = error.to_string();
             if let Some(reason) = projection::record_failure_explanation(
                 state,
@@ -3046,7 +3055,15 @@ async fn summariser_for(
                 topic_id,
             )
             .await;
-            match crate::plugin::slot::slot_for_draw(state, &draw, context, topic_id) {
+            match crate::plugin::slot::slot_for_draw(
+                state,
+                &draw,
+                context,
+                topic_id,
+                Some("Swage’s own"),
+            )
+            .await
+            {
                 Ok(slot) => (succession::Summariser::Plugin(slot), draw.refusal),
                 Err(reason) => (
                     succession::Summariser::Builtin,

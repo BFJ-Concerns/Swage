@@ -690,6 +690,7 @@ impl CallRecord {
         CallStopped {
             provider: self.scope.provider.clone(),
             reason,
+            address_refused: false,
         }
     }
 }
@@ -712,6 +713,7 @@ impl CallWrapper for InstallCallWrapper {
             return Err(CallStopped {
                 provider: call.provider,
                 reason: "the wrappers placed around provider calls are not loaded yet".to_owned(),
+                address_refused: false,
             });
         };
         let mut request = ProviderCallRequest {
@@ -1138,6 +1140,7 @@ impl AttemptWatch for CallWatch {
             Err(CallStopped {
                 provider: self.record.scope.provider.clone(),
                 reason: audit_failure(),
+                address_refused: false,
             })
         }
     }
@@ -1776,6 +1779,7 @@ impl ReplyReader for WrappedCallState {
             Err(CallStopped {
                 provider: self.record.scope.provider.clone(),
                 reason: audit_failure(),
+                address_refused: false,
             })
         }
     }

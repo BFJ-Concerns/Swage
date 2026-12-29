@@ -268,6 +268,11 @@ export function createConnectionStore(
       clientId?: string,
       answeringApprovalId?: string | null,
     ): boolean {
+      // A message can be for a conversation that was never in view here: the
+      // first message of a session the person left while it was being made.
+      // Nothing has dialled for it, so this does, and the message waits for
+      // that connection as any other would.
+      if (!clients.has(conversationId)) clientFor(conversationId).connect(conversationId);
       return clientFor(conversationId).send({
         type: "send_message",
         content: typeof prompt === "string" ? prompt : prompt.content,

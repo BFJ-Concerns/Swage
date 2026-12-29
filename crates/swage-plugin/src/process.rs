@@ -39,7 +39,9 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::manifest::{HostGrant, PluginManifest};
-use crate::runtime::{InvocationContext, PluginError, PluginHost, answer_host_call};
+use crate::runtime::{
+    InvocationContext, PluginError, PluginHost, answer_at_once, answer_host_call,
+};
 
 /// How long a process has to connect and announce its tools.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -855,6 +857,12 @@ impl ServingProcess {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get(&invocation)
                     .cloned();
+                let payload = payload.to_string();
+                // Taken in here, where messages arrive in the order they
+                // were sent; the tasks below run in any.
+                let answered = host
+                    .as_deref()
+                    .and_then(|host| answer_at_once(host, &name, &payload));
                 let process = Arc::clone(self);
                 let mut calls = self
                     .calls
@@ -865,13 +873,18 @@ impl ServingProcess {
                 calls.spawn(async move {
                     let reply = match host {
                         Some(host) => {
-                            let envelope = answer_host_call(
-                                &process.grants,
-                                host.as_ref(),
-                                &name,
-                                &payload.to_string(),
-                            )
-                            .await;
+                            let envelope = match answered {
+                                Some(envelope) => envelope,
+                                None => {
+                                    answer_host_call(
+                                        &process.grants,
+                                        host.as_ref(),
+                                        &name,
+                                        &payload,
+                                    )
+                                    .await
+                                }
+                            };
                             serde_json::from_str::<PluginHostReply>(&envelope).unwrap_or_else(
                                 |error| PluginHostReply {
                                     ok: false,

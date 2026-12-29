@@ -18,6 +18,7 @@ mod completion;
 mod composition;
 #[cfg(test)]
 pub(crate) mod context_contract;
+pub(crate) mod control_account;
 pub(crate) mod conversation_position;
 pub(crate) mod curation;
 pub(crate) mod function;
@@ -242,7 +243,13 @@ impl InstalledPlugin {
             provides: manifest
                 .map(|manifest| PluginProvides {
                     web_actions: web_action::offers(manifest),
-                    reply_controls: manifest.provides.reply_controls.clone(),
+                    reply_controls: manifest
+                        .provides
+                        .reply_controls
+                        .iter()
+                        .cloned()
+                        .map(Into::into)
+                        .collect(),
                     settings_sections: manifest.provides.settings_sections.clone(),
                     tools: manifest
                         .provides
@@ -783,6 +790,30 @@ impl PluginService {
         provenance: PluginProvenance,
         enable: PluginInstallEnablement,
     ) -> Result<PluginSummary, PluginServiceError> {
+        self.install_checked(
+            source,
+            reserved_tool_names,
+            session_id,
+            provenance,
+            enable,
+            &|_| Ok(()),
+        )
+        .await
+    }
+
+    /// Install the package at `source` where `agreed` passes its manifest.
+    /// What `agreed` sees is the manifest of the copy taken for this
+    /// install, which is the one that serves, whatever the directory held
+    /// before the copy or holds after it.
+    async fn install_checked(
+        &self,
+        source: &Path,
+        reserved_tool_names: &[String],
+        session_id: Option<Uuid>,
+        provenance: PluginProvenance,
+        enable: PluginInstallEnablement,
+        agreed: &(dyn Fn(&swage_plugin::PluginManifest) -> Result<(), PluginServiceError> + Sync),
+    ) -> Result<PluginSummary, PluginServiceError> {
         let package =
             read_package(source).map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         let enable = if package.manifest.provides.provider_wrappers.is_empty() {
@@ -831,6 +862,7 @@ impl PluginService {
         }
         .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         let mut pending = PendingPackage(Some(installed_package.root.clone()));
+        agreed(&installed_package.manifest)?;
         let manifest_json = serde_json::to_value(&installed_package.manifest)
             .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         let execution = self
@@ -1395,6 +1427,7 @@ mod tests {
                     baseline: None,
                     revision: 1,
                     values: Set(values(Value::Integer(3), Value::Boolean(true))),
+                    store_as_sent: Vec::new(),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )
@@ -1412,6 +1445,7 @@ mod tests {
                     baseline: None,
                     revision: 1,
                     values: Set(BTreeMap::from([("loud".to_owned(), Value::Boolean(true))])),
+                    store_as_sent: Vec::new(),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )
@@ -1429,7 +1463,8 @@ mod tests {
                     Values {
                         baseline: None,
                         revision: 2,
-                        values: Set(values(Value::Text("b.md".into()), Value::Boolean(true)))
+                        values: Set(values(Value::Text("b.md".into()), Value::Boolean(true))),
+                        store_as_sent: Vec::new(),
                     },
                     ConfigChangeCaller::OPERATOR_HTTP,
                 )
@@ -1456,6 +1491,7 @@ mod tests {
                     baseline: None,
                     revision: 1,
                     values: Set(values(Value::Text("b.md".into()), Value::Boolean(true))),
+                    store_as_sent: Vec::new(),
                 },
                 ConfigChangeCaller::from_tool(PLUGIN_SETTINGS, &context).unwrap(),
             )
@@ -1486,6 +1522,7 @@ mod tests {
                         "path".into(),
                         Value::Text("c.md".into()),
                     )])),
+                    store_as_sent: Vec::new(),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )
@@ -1807,6 +1844,7 @@ mod tests {
                         values: swage_protocol::client::plugin::PluginSettingsEdit::Set(
                             BTreeMap::new()
                         ),
+                        store_as_sent: Vec::new(),
                     },
                     crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
                 )

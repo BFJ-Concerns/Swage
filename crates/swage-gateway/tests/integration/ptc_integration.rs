@@ -1136,7 +1136,12 @@ async fn ptc_nested_call_meets_the_turns_tool_call_hook() {
         placed_by: None,
     }];
     state.turn_graph.load().await.unwrap();
-    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    let serving = state.turn_graph.active().revision;
+    let revision = state
+        .turn_graph
+        .propose_replacing(graph, serving, None)
+        .await
+        .unwrap();
     assert_eq!(
         revision.activation,
         RevisionActivation::Active,

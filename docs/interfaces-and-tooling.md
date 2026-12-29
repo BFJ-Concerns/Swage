@@ -767,7 +767,8 @@ agent has it:
   by itself.
 - A message that comes back returns to the message box with the reason
   beneath it. Where you have typed something else since, it is shown by
-  the box with **Add to draft**.
+  the box with **Add to draft**. A message a plugin refuses comes back this
+  way, and the conversation says why in the plugin's own words.
 - **not sent** beside a message means it was written to a connection that
   was lost (including during a gateway shutdown), or that its turn was
   stopped or failed before Swage had stored it, and Swage has no record of
@@ -786,11 +787,22 @@ agent has it:
   the queue got a reply.
 - Where this happens in a session or branch you have since left, a notice
   says that a message there did not go, and **Open session** or **Open
-  branch** takes you to it. Each given-back message has its own notice,
-  so dismissing one does not hide another.
+  branch** takes you to it. The notice names the session as the list of
+  sessions does, by the words that opened it. Where the session has no
+  messages yet, it gives the opening words of the message instead. Each
+  given-back message has its own notice, so dismissing one does not hide
+  another.
 - Where the session itself has been deleted, in another window or by an
   agent, a message that did not go there and anything you had written in its
   message box move to the message box of a new session, and a notice says so.
+
+The first message of a new session goes to that session, whatever you open
+next. If you choose **New session** or another session before the new one has
+been made, the message still starts it, and the session appears in the list
+of sessions; nothing of it is shown where you have gone. **Stop**, pressed
+before the session has been made, keeps the message in the message box. If
+the session could not be made, a notice says so, and the message is still in
+the message box of the new session that has not started.
 
 After a reload or a lost connection, **checking delivery** means Swage is
 looking for your message in the session. This includes a message that was
@@ -1615,7 +1627,9 @@ where its key comes from: **Key refused**, **Key needed** where it has none,
 Reading a listing and sending a message both count. Many servers list their
 models to anyone, so a key refused for a message is called good again only once
 a message is answered or the key is replaced, whatever happens to the server
-meanwhile. A listing that is slow, stopped by a plugin or not open to your key
+meanwhile. A server that forbids a new key's messages without saying why has
+refused it. Replacing the key, or putting right the file it is kept in and
+saving, clears what was said of the one before. A listing that is slow, stopped by a plugin or not open to your key
 says nothing against the provider, as it may still answer messages. Open the
 provider to read what went wrong. Swage starts afresh each time the gateway
 does.
@@ -3285,6 +3299,9 @@ about at the end are:
   depends on. A failed turn keeps its explanation and any tool calls it
   made, visible in the conversation after a reload. **Try again** resends
   the original request on the same thread. Each attempt stays visible.
+  Once the request has been sent again and answered, the failure stops
+  offering **Try again**. If it failed again, only the latest failure
+  offers it.
   If the earlier attempt produced no reply or tool call, the model sees
   the request once. A partial reply or tool call keeps the request that
   prompted it in the model's history.
@@ -3977,12 +3994,12 @@ swage.progress("Read 20 of 40 pages");
 The conversation shows the message against the running call, and each message
 takes the place of the last. Report as often as suits the tool: messages
 closer together than half a second are shown as the latest of them, and one
-longer than 300 characters is cut, after any stored secret in it is masked. The
-model is not told of them, unless the
-call is stopped before it returns: the call's record, and the model, are then
-told the last thing it said. Progress needs no grant, and only a tool's
-handler can report it. A process plugin reports it by sending a `call` named
-`progress`, with the message as its payload.
+longer than 300 characters is cut, after any stored secret in it is masked.
+The model is not told of them, unless the call is stopped, or a question it
+asked runs out of time, before it returns: the call's record, and the model,
+are then told the last thing it said. Progress needs no grant, and only a
+tool's handler can report it. A process plugin reports it by sending a `call`
+named `progress`, with the message as its payload.
 
 Install a package by its path on the gateway host under **Settings →
 Plugins**, through `POST /api/plugins`, or by asking an agent in a conversation
@@ -4146,15 +4163,43 @@ label with the prior and new saved decisions. A null decision means the
 scope has no saved answer. Deleting a topic records a
 `plugin_enablement_cleared` event for each saved plugin decision it clears.
 
-When you choose a package directory, Settings → Plugins shows which browser
-controls the package offers to replace. It reads the package with
-`POST /api/plugins/package/controls` and a body of `{"source_path": "…"}`.
-The response gives the plugin's `name` and its `web_actions`. Installed
-plugins show the same information in `provides.web_actions`. Each entry
-gives the action's name, its label and the installation's choice. To see
-the topic's choice too, pass `topic_id` to `GET /api/plugins` or include
-the topic in the preview's `enable` field as you would for installation.
-If Swage cannot read the topic settings, `topic_choice` is null.
+When you choose a package directory, Settings → Plugins shows the controls of
+the page the package touches before anything is installed: the browser
+controls it offers to replace, and the buttons it puts under a reply. Each
+comes with who will serve it once the package is installed and enabled as
+you asked, under the installation's settings and, where a topic is selected
+in Settings, in that topic. The topic is answered for whichever way you
+choose to enable the plugin.
+
+A button under a reply has nothing of Swage's behind it. A button that only
+one package provides is that package's own. Where several packages share
+one, a conversation gets it from one of them: the plugin your settings
+name, or one drawn for the conversation, or the first by name where no
+choice is to be made there. If the plugin named is switched off there, not
+installed or no longer offers the button, no button is shown until it can
+serve, and the page says so.
+
+The page reads the package with `POST /api/plugins/package/controls` and a
+body of `{"source_path": "…", "enable": …, "shown_topic_id": "…"}`. The
+response gives the plugin's `name`, its `web_actions` and its
+`reply_controls`. Installed plugins show the same information in
+`provides.web_actions` and `provides.reply_controls`. Each entry gives the
+control's name, its label, the installation's choice and the topic's. To
+see the topic's choice for installed plugins, pass `topic_id` to
+`GET /api/plugins`. If Swage cannot read the topic settings, `topic_choice`
+is null. A choice that names a plugin which is switched off there, not
+installed or no longer offers the control says so, and that Swage's built-in
+control serves a browser control until the plugin can.
+
+The package is read again when it is installed, so the page sends the
+preview it showed as `shown`, and the topic it was made for as
+`shown_topic_id`, with `POST /api/plugins`. If the package taken for the
+install would now be previewed differently, the install is refused with a
+conflict that names the difference, nothing is installed, and the page shows
+what the install would change now for you to install again. That covers a
+package that offers other controls, one that has come to serve a control
+under another name or by sharing a button it kept to itself, and settings or
+other plugins that changed meanwhile.
 Enabling a plugin makes it eligible. An agent can have its own settings,
 and a conversation keeps a choice it has already made.
 
@@ -4196,7 +4241,7 @@ An agent installs, enables, removes and grants secrets to plugins through the
 
 | Action | Arguments | Does |
 |---|---|---|
-| `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, the secrets it asks for with the `id` of the stored secret granted to each, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
+| `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, the browser controls it can replace and the buttons it puts under a reply with what serves each for the install and in the conversation's topic, the secrets it asks for with the `id` of the stored secret granted to each, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
 | `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 | `remove` | `plugin` | Takes the plugin out of the whole install and clears its enablement, secret grants and settings. A plugin Swage ships cannot be removed, only disabled |
@@ -4231,12 +4276,16 @@ enablement names what the call would bring in, read from the package or the
 installed plugin at that moment: the plugin's name, version and description,
 whether it is new or replaces a serving revision, how it runs, its grants,
 tools and hooks, the steps and hooks it places in the turn, the browser
-controls it can replace and the setting for each in that scope, the secrets
-it asks for, and the scope it would be enabled for. A disable question names the
-scope, and says so where topics that enable the plugin themselves keep it. A
-question about a grant names the plugin and the secret. A person who rejects
-the call leaves nothing changed. The tool is outside the `configuration`
-bundle, so an agent granted that bundle does not receive it.
+controls it can replace and the buttons it puts under a reply with what
+serves each afterwards, the secrets it asks for, and the scope it would be
+enabled for. A disable question names the scope, says so where topics that
+enable the plugin themselves keep it, and lists the same controls with what
+serves each once the plugin is off there, as a removal's question does. A
+change to one topic is answered for that topic. Any other is answered under
+the installation's settings, with the topic the conversation is in beside
+them. A question about a grant names the plugin and the secret. A person who
+rejects the call leaves nothing changed. The tool is outside the
+`configuration` bundle, so an agent granted that bundle does not receive it.
 
 Some of the gateway's own parts are plugins it ships: a package compiled
 into the binary (`shipped/plugins/<name>/`) that the gateway installs at
@@ -4327,6 +4376,7 @@ the gateway's functions, under the same grants as in a script:
 | `context` | What `swage.context` takes | `context` |
 | `model` | `null`, which has to be there: a `call` without `payload` ends the process | None needed |
 | `log` | A string | None needed |
+| `progress` | A string: how far the tool call has got | None needed |
 
 A process cannot read the plugin's declared secrets: only a script can. The
 messages are also published as the `plugin-process` schema under
@@ -4717,6 +4767,27 @@ that differs from the active list, the page offers **Restart Swage** (see
 file and the wrappers in force, with the paths each reads from the provider
 and how long it keeps the answers.
 
+You can edit the file by hand while Swage runs, and a save from Settings
+does not write over an edit it can see. Swage reads the file again just
+before it writes, and checks it once more afterwards. If the file has
+changed, or your editor has put a new file in its place, your edit stays as
+you made it and the save is refused with a message that says what the file
+now lists. The page keeps the change you were making, combined with the
+file's list, for you to check and save again.
+
+One case is not caught. Swage has to write this file in place, so an editor
+that also writes it in place can land its text in the instant between
+Swage's last look and its write. Swage then writes over that edit and
+reports the save as made. An editor that saves by putting a new file at the
+path cannot lose an edit this way. To rule the case out with any editor,
+hold the file's lock while you edit, for example with
+`flock ~/.swage/provider-calls.toml nano ~/.swage/provider-calls.toml`.
+Swage takes the same lock to save, and for as long as another program holds
+it Swage saves nothing and says the file is locked. The lock covers the file
+it was taken on: where your editor saves by putting a new file at the path,
+that new file is not locked, and a save from Settings made from what the
+editor saved goes through.
+
 If Swage cannot read the list, finish or repair the file and choose
 **Reload list**. To discard its contents instead, check the list on the
 page and choose **Replace unreadable file**. Even an empty list will replace
@@ -4858,17 +4929,23 @@ The same settings apply independently to `web_actions.download_transcript`. An
 action without a configured location keeps its built-in behaviour. With a
 location but no pin, the session can draw the built-in or an enabled
 candidate. A conversation keeps the choice it has made, whatever you later do
-to the location or the pin. If the plugin it chose is no longer enabled, a pin
-names one that is not, or the record of the choice cannot be read, the action
-is unavailable there; the built-in does not take its place, nor does it when a
-module fails. Reopen the conversation to load its choices again.
+to the location or the pin. If the plugin it chose is switched off for its
+topic or removed, or a pin names a plugin that is not installed or not switched
+on, Swage's own control serves until that plugin can, and the conversation
+takes the plugin up again when it next opens after that. Settings → Plugins
+says so beside the control, and the conversation's record has a
+`variant_not_served` event naming the plugin, with a `variant_served_again`
+event once it is back. Only where the record of the choice cannot be read is
+the action unavailable. Reopen the conversation to load its choices again.
 
 The module has no imports. It exports `memory`, `alloc(length: i32) -> i32`
 and `run(address: i32, length: i32) -> i64`. The page writes UTF-8 input at
 the address returned by `alloc`. The high 32 bits of the result of `run` give
 the output address and the low 32 bits give its length in bytes. Each press
 has 30 seconds. One that runs out of time, traps or returns something unusable
-fails, and the built-in action is not run in its place.
+fails. Nothing runs in its place by itself: the control says that the failure
+was the plugin's, names the plugin where your settings chose it, and offers
+Swage's own for that press.
 
 - `copy_message` receives only the source text of the message or partial
   reply and returns UTF-8 clipboard text.
@@ -4922,9 +4999,12 @@ in the installation's catalogue its own values. Settings → Plugins shows
 the section default and the key of each offered model with its effective
 values and whether it overrides the default. **Save override** saves
 that model's whole section as its override. **Use default**, shown
-where the model has an override, clears it. If a refresh brings in a change
-hidden by your draft, Swage keeps the override and your draft. Choose
-**Discard edits and reload** to see the saved values before trying again.
+where the model has an override, clears it. If a refresh or a save's answer
+brings in a change hidden by your draft, Swage keeps the override and your
+draft. Choose **Discard edits and reload** to see the saved values before
+trying again. A save that gets no answer may or may not have been stored.
+What it carried stays on screen and goes again with your next save, so a
+field you put back afterwards is stored as you left it.
 Changing **Showing** to another topic keeps your unfinished plugin settings.
 A model switched off is not shown and its key cannot be set, but its override is
 kept and applies again once the model is switched back on. An override is
@@ -4946,6 +5026,11 @@ keep their latest values. Without a baseline a values object replaces the
 section and must include every declared field. With a catalogue key, send
 `"values": null` and the original baseline to clear an override.
 
+`PUT` also takes `store_as_sent`, a list of fields in `values` to store even
+where the value equals the baseline's. Use it when the reading may be out of
+date for a field you set, as it is after a save of yours that got no answer.
+Settings names each field it sends at the value it first read there.
+
 A different plugin revision, an override removed since the baseline or a
 reset of values changed since that reading causes a conflict (HTTP 409).
 Read again and reapply the changes you still want. An invalid target or
@@ -4958,9 +5043,12 @@ plugin upgrade, even when the displayed values stay the same. An identical
 repeat adds no entry. The entity ID is `{name}/{section}` for the default and
 `{name}/{section}/{dimension}/{key}` for an override. The audit event holds
 the plugin revision, the labels and values before and after, and their
-sources. A later plugin revision keeps saved field values that match its
-declaration. A field with no compatible override takes a compatible saved
-default or the manifest default.
+sources. Its `value_is` says of each field whether it followed a default
+or was fixed in place by a save. A save that fixes an inherited value
+therefore lists the field among its changes though the value is the same,
+and the event's summary names it. A later plugin revision keeps saved
+field values that match its declaration. A field with no compatible
+override takes a compatible saved default or the manifest default.
 
 Isolate handlers get the resolved scalar values in
 `context.settings[section][field]`. For a turn, the model is the catalogue
@@ -5237,21 +5325,24 @@ The hooks and branches in a revision follow these rules:
 above them the steps and hooks installed plugins place themselves, with what
 became of each. **Use this revision** puts an earlier revision back into
 service. **Who does each step** at the top hands a step to an installed plugin
-that provides it, or back to Swage: assembling the context, summarising earlier
-messages, or tidying memories. The change is saved as a new revision and serves
-from the next turn. A choice that does not validate changes nothing, and the
-page says why. A plugin that is switched off or not running is listed as such
-and cannot be chosen, and one that is on or off in some topics says in how many:
-where it is off, Swage does the step itself, or for memories leaves them
-untidied. The API offers these operations:
+that provides it, or back to Swage: assembling the context, summarising
+earlier messages, or tidying memories. The change is saved as a new revision
+and serves from the next turn. A choice that does not validate changes
+nothing, and the page says why. Nor does one made while somebody else changed
+the steps, in another tab or through an agent: the page then shows what serves
+now, with your choice beside the step to use or leave. A plugin that is
+switched off or not running is listed as such and cannot be chosen, and one
+that is on or off in some topics says in how many: where it is off, Swage does
+the step itself, or for memories leaves them untidied. The API offers these
+operations:
 
 | Request | Operation |
 |---|---|
 | `GET /api/turn-graph` | List the active revision, the revision history, the placements serving plugins declare (`placements`) and the graph they compose with the active revision (`composed`). |
 | `GET /api/turn-graph/revisions/{n}` | Read one revision. |
-| `POST /api/turn-graph/revisions` | Propose a revision. A valid revision becomes active. A failed proposal is recorded with its reason. |
+| `POST /api/turn-graph/revisions` | Propose a revision: the `graph`, and in `replaces` the number of the revision it was made from. Where another serves by now, the answer is 409 and nothing is recorded. A valid revision becomes active. A failed proposal is recorded with its reason. |
 | `GET /api/turn-graph/diff/{from}/{to}` | Compare revisions, including step and hook order. |
-| `POST /api/turn-graph/revisions/{n}/activate` | Revalidate a recorded revision before making it active. A refusal creates a failed revision and leaves the current revision active. |
+| `POST /api/turn-graph/revisions/{n}/activate` | Revalidate a recorded revision before making it active. `replaces` gives the number of the revision serving when you chose, and is held to as in a proposal. A failed validation creates a failed revision and leaves the current revision active. |
 
 Around the succession body, a revision may declare steps with
 `position: "before"` or `position: "after"`. Each side runs in declaration

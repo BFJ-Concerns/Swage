@@ -198,6 +198,19 @@ export interface StreamingStore {
     attachments?: MessageAttachment[],
     source?: SendSource,
   ): void | Promise<string | null>;
+  /**
+   * Send a message to a conversation that is not the one in view, on its
+   * main thread: the first message of a session the person left while it
+   * was being made. Nothing of it is drawn here; it goes, or comes back,
+   * as a message sent from a conversation since left does.
+   */
+  sendTo?(
+    conversationId: string,
+    prompt: TurnPrompt,
+    selectedModelId?: string | null,
+    attachments?: MessageAttachment[],
+    source?: SendSource,
+  ): void | Promise<string | null>;
   /** Resolve or create the session needed to register composer files. */
   ensureConversation?(
     selectedModelId?: string | null,
@@ -617,6 +630,112 @@ export function createStreamingStore(
   }
 
   const runningStates = new Set(["pending", "processing", "delegating", "awaiting_approval"]);
+
+  // Sends a message to a conversation on one of its threads: the one in
+  // view, as the composer does, or one the person has left.
+  function sendMessageIn(
+    conversationId: string | null,
+    threadId: string | null,
+    prompt: TurnPrompt,
+    selectedModelId?: string | null,
+    attachments?: MessageAttachment[],
+    source?: SendSource,
+  ): void | Promise<string | null> {
+    const stream = streamStateFor(conversationId);
+    const clientId = randomUuid();
+    const content = typeof prompt === "string" ? prompt : prompt.content;
+    const retryOf = typeof prompt === "string" ? undefined : prompt.retry_of;
+    const answeringApprovalId = retryOf
+      ? undefined
+      : nextToAnswer(get(stream.pendingApprovalsStore))?.approval_id;
+    const timestamp = new Date().toISOString();
+    const inView = conversationId === currentConversationId();
+    const target = inView ? options?.conversationStore?.activeConversation : undefined;
+    stream.sendError.current = null;
+    const saved = conversationId ? ledger.record({
+      client_id: clientId, conversation_id: conversationId, thread_id: threadId, content, timestamp,
+      ...(attachments?.length ? { attachments } : {}),
+      ...(retryOf ? { retry_of: retryOf } : {}),
+    }, source) : true;
+
+    // Do not show the optimistic row, start a turn or write to the
+    // socket until the message has a single recoverable owner.
+    const dispatch = () => {
+      const waiting = conversationId !== null && ledger.snapshotFor(conversationId).some(
+        (send) => send.client_id !== clientId && send.thread_id === threadId &&
+          (send.state === "waiting" || send.state === "written"),
+      );
+      if (!stream.isStreamingState.current && !hasProcessingRequest(conversationId) &&
+        !hasQueuedOnThread(conversationId, threadId) && !waiting) {
+        // Clear state from any previous turn.
+        stream.partsStore.set([]);
+        stream.turnErrorStore.set(null);
+        stream.providerRetryStore.set(null);
+        stream.activeTurnGeneration += 1;
+        stream.turnStartedAtStore.set(timestamp);
+        setStreamActive(conversationId, stream, true);
+
+        // Keep the original input until the stream or a recovered record
+        // accounts for it. Recovery can replace the optimistic transcript.
+        const recordedThread = threadId ?? target?.root_thread_id;
+        const message = {
+          ...(attachments?.length ? { attachments } : {}),
+          ...(retryOf ? { retry_of: retryOf } : {}),
+          client_id: clientId,
+          content,
+          timestamp,
+        };
+        stream.threadId = threadId;
+        if (conversationId && (target || !inView)) {
+          stream.pendingRequest = {
+            message: { ...message, ...(recordedThread ? { thread_id: recordedThread } : {}) },
+          };
+        }
+        if (inView && conversationId === currentConversationId() && threadId === (options?.conversationStore?.activeThreadId ?? null)) {
+          options?.conversationStore?.appendOptimisticUserMessage(message);
+        }
+      }
+      if (!conversationId) return;
+      const written = answeringApprovalId
+        ? options?.connectionStore?.sendMessage(
+          conversationId,
+          prompt,
+          selectedModelId,
+          attachments,
+          threadId,
+          clientId,
+          answeringApprovalId,
+        )
+        : options?.connectionStore?.sendMessage(
+          conversationId,
+          prompt,
+          selectedModelId,
+          attachments,
+          threadId,
+          clientId,
+        );
+      if (written === false) ledger.markWaiting(conversationId, clientId);
+    };
+    if (typeof saved === "boolean") {
+      if (saved) dispatch();
+      return;
+    }
+    // Stop can arrive before the transfer commits. Let it finish so
+    // there is still just one copy, then give that copy back locally.
+    stream.saving.current = new Set(stream.saving.current).add(clientId);
+    return saved.then((ok) => {
+      const saving = new Set(stream.saving.current);
+      const withdrawn = !saving.delete(clientId);
+      stream.saving.current = saving;
+      if (!ok) {
+        stream.sendError.current = "Message not sent. Your browser could not save it. Free some space and try again.";
+        return null;
+      }
+      if (withdrawn && conversationId) ledger.refuse(conversationId, clientId, NOT_SENT_STOPPED);
+      else dispatch();
+      return conversationId;
+    });
+  }
 
   function hasProcessingRequest(conversationId: string | null): boolean {
     const conversation = options?.conversationStore?.activeConversation;
@@ -1137,16 +1256,24 @@ export function createStreamingStore(
 
           case "message_refused": {
             const pending = stream.pendingRequest;
+            // A refusal that names the message is that message's, whether or
+            // not its turn was announced first: a plugin refuses a message
+            // once the turn that carries it has begun. One that names none
+            // is the message's only while no turn has taken it.
             const matchesPending = Boolean(
-              pending && !pending.queued && !stream.runningTurnId &&
-              (event.client_id == null || event.client_id === pending.message.client_id),
+              pending && !pending.queued &&
+              (event.client_id == null ? !stream.runningTurnId : event.client_id === pending.message.client_id),
             );
             const targetClientId = event.client_id ?? (matchesPending ? pending?.message.client_id : null);
-            if (matchesPending && ownerId && pending) {
-              options?.conversationStore?.discardOptimisticRequest?.(pending.message.client_id, ownerId);
-              setStreamActive(ownerId, stream, false);
-              stream.turnStartedAtStore.set(null);
+            if (ownerId && targetClientId) {
+              // The conversation does not hold the message, so nothing drawn
+              // of it as sent stays, whether or not the account of its turn
+              // came first and ended the turn here.
+              options?.conversationStore?.discardOptimisticRequest?.(targetClientId, ownerId);
             }
+            // The turn's failure follows, and the record's own account of it
+            // says why: with no request here, none of it is drawn twice.
+            if (matchesPending && ownerId) finishStream(ownerId, stream);
             if (ownerId && targetClientId) {
               ledger.refuse(ownerId, targetClientId, event.message);
             }
@@ -1756,92 +1883,14 @@ export function createStreamingStore(
       attachments?: MessageAttachment[],
       source?: SendSource,
     ): void | Promise<string | null> {
-      const conversationId = currentConversationId();
-      const stream = streamStateFor(conversationId);
-      const clientId = randomUuid();
-      const content = typeof prompt === "string" ? prompt : prompt.content;
-      const retryOf = typeof prompt === "string" ? undefined : prompt.retry_of;
-      const answeringApprovalId = retryOf
-        ? undefined
-        : nextToAnswer(get(stream.pendingApprovalsStore))?.approval_id;
-      const threadId = options?.conversationStore?.activeThreadId ?? null;
-      const timestamp = new Date().toISOString();
-      const target = options?.conversationStore?.activeConversation;
-      stream.sendError.current = null;
-      const saved = conversationId ? ledger.record({
-        client_id: clientId, conversation_id: conversationId, thread_id: threadId, content, timestamp,
-        ...(attachments?.length ? { attachments } : {}),
-        ...(retryOf ? { retry_of: retryOf } : {}),
-      }, source) : true;
+      return sendMessageIn(
+        currentConversationId(), options?.conversationStore?.activeThreadId ?? null,
+        prompt, selectedModelId, attachments, source,
+      );
+    },
 
-      // Do not show the optimistic row, start a turn or write to the
-      // socket until the message has a single recoverable owner.
-      const dispatch = () => {
-        const waiting = conversationId !== null && ledger.snapshotFor(conversationId).some(
-          (send) => send.client_id !== clientId && send.thread_id === threadId &&
-            (send.state === "waiting" || send.state === "written"),
-        );
-        if (!stream.isStreamingState.current && !hasProcessingRequest(conversationId) &&
-          !hasQueuedOnThread(conversationId, threadId) && !waiting) {
-          // Clear state from any previous turn.
-          stream.partsStore.set([]);
-          stream.turnErrorStore.set(null);
-          stream.providerRetryStore.set(null);
-          stream.activeTurnGeneration += 1;
-          stream.turnStartedAtStore.set(timestamp);
-          setStreamActive(conversationId, stream, true);
-
-          // Keep the original input until the stream or a recovered record
-          // accounts for it. Recovery can replace the optimistic transcript.
-          const recordedThread = threadId ?? target?.root_thread_id;
-          const message = {
-            ...(attachments?.length ? { attachments } : {}),
-            ...(retryOf ? { retry_of: retryOf } : {}),
-            client_id: clientId,
-            content,
-            timestamp,
-          };
-          stream.threadId = threadId;
-          if (conversationId && target) {
-            stream.pendingRequest = {
-              message: { ...message, ...(recordedThread ? { thread_id: recordedThread } : {}) },
-            };
-          }
-          if (conversationId === currentConversationId() && threadId === (options?.conversationStore?.activeThreadId ?? null)) {
-            options?.conversationStore?.appendOptimisticUserMessage(message);
-          }
-        }
-        if (!conversationId) return;
-        const written = options?.connectionStore?.sendMessage(
-          conversationId,
-          prompt,
-          selectedModelId,
-          attachments,
-          threadId,
-          clientId,
-          answeringApprovalId,
-        );
-        if (written === false) ledger.markWaiting(conversationId, clientId);
-      };
-      if (typeof saved === "boolean") {
-        if (saved) dispatch();
-        return;
-      }
-      // Stop can arrive before the transfer commits. Let it finish so
-      // there is still just one copy, then give that copy back locally.
-      stream.saving.current = new Set(stream.saving.current).add(clientId);
-      return saved.then((ok) => {
-        const saving = new Set(stream.saving.current);
-        const withdrawn = !saving.delete(clientId);
-        stream.saving.current = saving;
-        if (!ok) {
-          stream.sendError.current = "Message not sent. Your browser could not save it. Free some space and try again.";
-          return null;
-        }
-        if (withdrawn && conversationId) ledger.refuse(conversationId, clientId, NOT_SENT_STOPPED);
-        else dispatch();
-        return conversationId;
-      });
+    sendTo(conversationId, prompt, selectedModelId, attachments, source) {
+      return sendMessageIn(conversationId, null, prompt, selectedModelId, attachments, source);
     },
 
     async cancelTurn(): Promise<void> {
@@ -1854,6 +1903,8 @@ export function createStreamingStore(
       // stop: the turn it was sent behind can end while nothing is connected.
       options?.connectionStore?.takeBackMessages?.(conversationId, NOT_SENT_STOPPED);
       if (!stream?.isStreamingState.current && !hasProcessingRequest(conversationId)) return;
+      // The reply already has its Stop: this one was for what was sent since.
+      if (stream?.stopRequestedState.current) return;
       const generation = stream?.activeTurnGeneration;
       await (options?.stopTurn ?? stopConversationTurn)(conversationId);
       // The ending and the next queued turn can both arrive before the HTTP response.
@@ -1870,6 +1921,8 @@ export function createStreamingStore(
 
 export type ConversationCreation =
   | { status: "created"; id: string }
+  /** Made, though the person has gone elsewhere since and it is not in view. */
+  | { status: "left"; id: string }
   | { status: "failed" }
   | { status: "superseded" };
 
@@ -1877,6 +1930,11 @@ export interface ConversationAutoCreateOptions {
   activeConversationId(): string | null;
   /** Create and connect to a conversation while its composer is still in view. */
   createConversation(selectedModelId?: string | null, agentId?: string | null, effort?: Effort | null): Promise<ConversationCreation>;
+  /**
+   * No session could be made for a message. It has not gone, and is still
+   * in the message box of a session not yet begun, wherever the person is.
+   */
+  messageLeftUnsent?(): void;
 }
 
 // Wraps a streaming store so the composer works in a topic with no
@@ -1893,12 +1951,16 @@ export function withConversationAutoCreate(
   const isCreatingState = fromStore(isCreatingStore);
 
   let creating: Promise<ConversationCreation> | null = null;
+  // Stop was pressed on a message whose session was still being made, after
+  // the person had left it: the message stays unsent, in the box it is in.
+  let stoppedBeforeMade = false;
   function createConversation(
     selectedModelId?: string | null,
     agentId?: string | null,
     effort?: Effort | null,
   ): Promise<ConversationCreation> {
     if (!creating) {
+      stoppedBeforeMade = false;
       isCreatingStore.set(true);
       creating = options.createConversation(selectedModelId, agentId, effort)
         .catch((): ConversationCreation => ({ status: "failed" }))
@@ -1985,6 +2047,7 @@ export function withConversationAutoCreate(
       // whose conversation is still being created is sent the moment there
       // is one, ahead of this, and is taken back from there.
       if (creating && options.activeConversationId() === null) {
+        stoppedBeforeMade = true;
         const creation = await creating;
         if (creation.status !== "created" || options.activeConversationId() !== creation.id) return;
       }
@@ -2012,12 +2075,22 @@ export function withConversationAutoCreate(
 
       return (async () => {
         const creation = await createConversation(selectedModelId, agentId, effort);
-        if (creation.status === "created") {
-          if (options.activeConversationId() !== creation.id) return null;
+        if (creation.status === "created" && options.activeConversationId() === creation.id) {
           await base.startTurn(prompt, selectedModelId, undefined, undefined, attachments, source);
           return creation.id;
         }
-        if (creation.status === "superseded" || options.activeConversationId() !== null) return null;
+        if (creation.status === "created" || creation.status === "left") {
+          // The person went elsewhere while the session was being made.
+          // Send was pressed in that session, so the message goes there,
+          // and no session comes into view for it.
+          if (!stoppedBeforeMade) await base.sendTo?.(creation.id, prompt, selectedModelId, attachments, source);
+          return null;
+        }
+        // No session was made. The message is still in the box of a session
+        // not yet begun, and is spoken of there, never in a session the
+        // person has opened since.
+        options.messageLeftUnsent?.();
+        if (options.activeConversationId() !== null) return null;
         const imageCount = attachments?.length ?? 0;
         const content = typeof prompt === "string" ? prompt : prompt.content;
         const unsent = [content, imageCount ? `${imageCount} image${imageCount === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
