@@ -364,6 +364,19 @@ async fn administrator_commands_use_each_containers_own_login_once() {
     }
 }
 
+async fn read_marker(host: Option<&str>, marker: &str) -> Vec<u8> {
+    if let Some(host) = host {
+        tokio::process::Command::new("ssh")
+            .args([host, "cat", marker])
+            .output()
+            .await
+            .unwrap()
+            .stdout
+    } else {
+        std::fs::read(marker).unwrap_or_default()
+    }
+}
+
 /// A root-owned child that outlives its shell would still write the second
 /// line even though the caller has already seen the command stop.
 #[tokio::test(flavor = "multi_thread")]
@@ -381,18 +394,6 @@ async fn stopping_an_administrator_command_ends_its_privileged_children() {
         login(&gateway, account, value.trim()).await;
         for end in ["timed_out", "stopped", "dropped"] {
             let marker = format!("/run/swage-test/{}", uuid::Uuid::new_v4());
-            let check = async || {
-                if let Some(host) = host {
-                    tokio::process::Command::new("ssh")
-                        .args([host, "cat", &marker])
-                        .output()
-                        .await
-                        .unwrap()
-                        .stdout
-                } else {
-                    std::fs::read(&marker).unwrap_or_default()
-                }
-            };
             let mut args = json!({
                 "command":["/bin/sh", "-c",
                     r#"(umask 022; id -u > "$1"; sleep 2; echo late >> "$1") & wait"#, "update", marker],
@@ -416,7 +417,7 @@ async fn stopping_an_administrator_command_ends_its_privileged_children() {
                     tokio::select! {
                         result = &mut running => panic!("ended before Stop: {result:?}"),
                         () = async {
-                            while check().await.is_empty() {
+                            while read_marker(host, &marker).await.is_empty() {
                                 tokio::time::sleep(Duration::from_millis(25)).await;
                             }
                         } => {}
@@ -432,7 +433,7 @@ async fn stopping_an_administrator_command_ends_its_privileged_children() {
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
-            assert_eq!(check().await, b"0\n", "{account} {end}");
+            assert_eq!(read_marker(host, &marker).await, b"0\n", "{account} {end}");
         }
     }
 }
@@ -464,4 +465,150 @@ async fn one_unresponsive_computer_does_not_prevent_saving_weekly_checks() {
     let made = made.unwrap();
     assert!(made["schedule"]["id"].is_string(), "{made}");
     assert_eq!(made["asked_for"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the two password-protected sudo containers"]
+async fn updates_outlast_the_shell_limit_and_background_work_ends_with_the_command() {
+    assert!(std::path::Path::new("/.dockerenv").exists());
+    let _key = crate::secret::tests::with_secret_env().await;
+    let gateway = started().await;
+    let run = executor(&gateway);
+    let mut settings = gateway.state.config.runtime.tools.clone();
+    settings.shell_timeout_secs = 1;
+    let tool = AdministratorTool::new(&settings);
+    for (account, host) in [("local", None), ("remote", Some("remote"))] {
+        let value = std::fs::read_to_string(format!("/run/swage-test/{account}")).unwrap();
+        login(&gateway, account, value.trim()).await;
+        // The child has the output pipe and ignores INT, as a shell
+        // background job normally does. It must still be asked to end.
+        let script = r#"
+            (trap 'echo closing; exit' TERM; echo started; sleep 4; echo late) &
+            sleep 1.2
+            echo updated
+        "#;
+        let mut args =
+            json!({"command":["/bin/sh","-c",script], "login":format!("login:{account}")});
+        if let Some(host) = host {
+            args["machine"] = host.into();
+        }
+        let person = Arc::new(Person {
+            allow_first: true,
+            ..Default::default()
+        });
+        let ctx = gateway.context().with_questions(Some(person));
+        let result = run.execute(&tool, NAME, &args, &ctx).await.unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        let output = result["output"].as_str().unwrap();
+        assert!(output.contains("started\nupdated\nclosing"), "{result}");
+        assert!(!output.contains("late"), "{result}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the two password-protected sudo containers"]
+async fn a_stopped_update_can_finish_cleaning_up_after_the_reply() {
+    use swage_protocol::client::conversation::ToolCompletion;
+    use swage_tool::call_stop::CallStop;
+
+    assert!(std::path::Path::new("/.dockerenv").exists());
+    let _key = crate::secret::tests::with_secret_env().await;
+    let gateway = started().await;
+    let run = executor(&gateway);
+    let tool = AdministratorTool::new(&gateway.state.config.runtime.tools);
+    for (account, host) in [("local", None), ("remote", Some("remote"))] {
+        let value = std::fs::read_to_string(format!("/run/swage-test/{account}")).unwrap();
+        login(&gateway, account, value.trim()).await;
+        for end in ["stopped", "timed_out", "dropped"] {
+            let marker = format!("/run/swage-test/{}", uuid::Uuid::new_v4());
+            let script = r#"
+                umask 022
+                trap 'sleep 0.4; echo progress; echo closed >> "$1"; exit 0' INT
+                id -u > "$1"
+                echo installing
+                sleep 5
+                echo late >> "$1"
+            "#;
+            let mut args = json!({"command":["/bin/sh","-c",script,"update",marker],
+                "login":format!("login:{account}")});
+            if end == "timed_out" {
+                args["timeout_secs"] = json!(1);
+            }
+            if let Some(host) = host {
+                args["machine"] = host.into();
+            }
+            let person = Arc::new(Person {
+                allow_first: true,
+                ..Default::default()
+            });
+            let stop = CallStop::default();
+            let ctx = gateway
+                .context()
+                .with_questions(Some(person))
+                .with_call_stop(stop.clone());
+            let mut running = Box::pin(run.execute(&tool, NAME, &args, &ctx));
+            tokio::select! {
+                result = &mut running => panic!("ended before installation: {result:?}"),
+                () = async {
+                    while read_marker(host, &marker).await.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                } => {}
+            }
+            if end == "dropped" {
+                drop(running);
+            } else {
+                let result = if end == "stopped" {
+                    let by = stop.raise().expect("attended");
+                    tokio::time::timeout_at(by, running)
+                        .await
+                        .expect("prompt reply")
+                } else {
+                    running.await
+                }
+                .unwrap();
+                assert_eq!(result[end], true, "{account} {result}");
+                assert_eq!(result["termination"], "ending", "{account} {result}");
+                assert_eq!(result["success"], false);
+                assert_eq!(result["partial"], true);
+                assert_eq!(result["output"], "installing\n");
+                assert_eq!(
+                    tool.execution_outcome(&result).completion,
+                    ToolCompletion::Unknown
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                read_marker(host, &marker).await,
+                b"0\nclosed\n",
+                "{account} {end}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the SSH client container"]
+async fn a_lost_ssh_connection_does_not_confirm_exit() {
+    use swage_protocol::client::conversation::ToolCompletion;
+
+    assert!(std::path::Path::new("/.dockerenv").exists());
+    let gateway = started().await;
+    let person = Arc::new(Person {
+        allow_first: true,
+        ..Default::default()
+    });
+    let args = json!({"command":["/usr/bin/true"], "machine":"offline.invalid"});
+    let result = call(&gateway, &executor(&gateway), &person, &args)
+        .await
+        .unwrap();
+    assert_eq!(result["termination"], "unconfirmed", "{result}");
+    assert_eq!(result["partial"], true);
+    assert_eq!(result["success"], false);
+    assert!(result["exit_code"].is_null());
+    let tool = AdministratorTool::new(&gateway.state.config.runtime.tools);
+    assert_eq!(
+        tool.execution_outcome(&result).completion,
+        ToolCompletion::Unknown
+    );
 }

@@ -1,6 +1,6 @@
 //! Run the same fixed helper on either target. The only input stream to
-//! the helper carries an optional password line, then stays open until
-//! cancellation. The approved command inherits neither.
+//! the helper carries an optional password line, then a receipt on Stop or EOF
+//! on loss of the gateway. The approved command inherits neither.
 
 use std::io::Write;
 use std::process::Stdio;
@@ -40,6 +40,8 @@ fn helper(destination: Option<&str>, arguments: &[&str]) -> Result<Command, Tool
             ssh.args([
                 "-T",
                 "-oBatchMode=yes",
+                "-oConnectTimeout=15",
+                "-oServerAliveInterval=15",
                 "-oStrictHostKeyChecking=yes",
                 "-oClearAllForwardings=yes",
                 "-oForwardAgent=no",
@@ -155,7 +157,11 @@ pub(super) fn command(request: &Request, digest: Option<&str>) -> Result<Command
         (None, Some(path), Some(hash)) => args.extend(["script", path, hash]),
         _ => return Err(invalid("Missing command or script version.")),
     }
-    helper(request.machine.as_deref(), &args)
+    let mut process = helper(request.machine.as_deref(), &args)?;
+    // On a dropped execution, EOF starts cleanup. The local shell must
+    // survive to remove the private directory after sudo returns.
+    process.kill_on_drop(request.machine.is_some());
+    Ok(process)
 }
 
 /// One line in a fresh pipe before spawning. Keep below the POSIX minimum

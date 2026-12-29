@@ -183,36 +183,19 @@ impl Tool for ShellTool {
             .arg(command)
             .current_dir(ctx.working_directory())
             .stdin(std::process::Stdio::null());
-        run_process(
-            process,
-            self.name(),
-            timeout,
-            self.max_output_bytes,
-            ctx,
-            None,
-        )
-        .await
+        run_process(process, self.name(), timeout, self.max_output_bytes, ctx).await
     }
 }
 
-/// All foreground commands have the same Stop, timeout and output contract.
 /// The caller sets up the command's environment, input and working directory.
-pub(super) async fn run_process(
+async fn run_process(
     mut process: Command,
     name: &str,
     timeout: Duration,
     cap: usize,
     ctx: &dyn ToolContext,
-    control: Option<io::PipeWriter>,
 ) -> Result<Value, ToolError> {
-    // Attended from before the command starts, so a stop raised while it
-    // starts is answered; one raised already starts nothing.
-    let mut attended = ctx.call_stop().map(|stop| stop.attend());
-    if let Some(stop) = attended.as_mut()
-        && futures::FutureExt::now_or_never(stop.raised()).is_some()
-    {
-        return Err(stop.cut_off(swage_tool::call_stop::CutOff::NotStarted, name));
-    }
+    let mut attended = super::attend_program(ctx, name)?;
 
     process
         .stdout(std::process::Stdio::piped())
@@ -285,17 +268,6 @@ pub(super) async fn run_process(
         if matches!(end, CommandEnd::Exited(_)) {
             process_group.disarm();
         } else {
-            // A privileged target cannot be stopped by our process group
-            // alone. Closing its pipe also reaches it over SSH. Give the
-            // helper a moment to clean up before ending the local group.
-            if let Some(pipe) = control {
-                drop(pipe);
-                if let Ok(Ok(_)) =
-                    tokio::time::timeout(Duration::from_millis(50), child.wait()).await
-                {
-                    process_group.disarm();
-                }
-            }
             kill_child(&mut child, &mut process_group).await;
             if !drained {
                 // An escaped descendant can hold a pipe open. Leave

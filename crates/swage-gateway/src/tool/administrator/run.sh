@@ -106,20 +106,60 @@ else
     mode=-n
 fi
 
-# The gateway account cannot signal a root process. Bash job control
-# gives the approved command a separate group on both Linux and macOS.
-# On Stop, timeout or disconnect, the privileged watcher sees EOF and
-# ends that group, even if the gateway or the local sudo has died.
+# Only the privileged supervisor can signal the command. Job control
+# gives it a separate group on Linux and macOS. Keep the two output
+# readers outside that group. Even if SSH or the gateway disappears,
+# a package script writing its progress must not die of SIGPIPE.
 /usr/bin/sudo -k "$mode" -- /bin/bash --noprofile --norc -p -c '
     set -m
+    relay() {
+        cat 2>/dev/null || cat >/dev/null
+    }
+    exec 3> >(relay) 4> >(relay >&2)
+
     if read -r -t 0; then exit 1; fi
-    "$@" </dev/null &
+    "$@" </dev/null >&3 2>&4 3>&- 4>&- &
     job=$!
-    ( IFS= read -r _ || kill -KILL -- "-$job" ) <&0 &
+    exec 3>&- 4>&-
+    # A caught signal interrupts wait without ending the supervisor.
+    # Use it only at the deadline so a quick exit is reported at once.
+    trap : USR1
+    (
+        # Keep the timer in this watcher group. Both go away when
+        # the command returns, even if the grace period just began.
+        set +m
+        # A lost reply pipe must not take the deadline with it.
+        trap "" PIPE
+        # A dropped call or gateway gives EOF. An attended Stop sends
+        # a receipt to return only once the group was signalled.
+        IFS= read -r receipt || receipt=
+        if kill -INT -- "-$job" 2>/dev/null; then
+            if [[ -n $receipt ]]; then printf "%s\n" "$receipt" >&2; fi
+            # APT and pacman handle INT between operations, and RPM
+            # can defer it while holding its transaction lock.
+            sleep 900
+            kill -USR1 "$$"
+        fi
+    ) <&0 &
     watcher=$!
-    wait "$job"
+    wait "$job" 2>/dev/null
     status=$?
-    kill "$watcher" 2>/dev/null
+    trap "" USR1
+    kill -TERM -- "-$watcher" 2>/dev/null
     wait "$watcher" 2>/dev/null
+
+    # A shell can return while background children still hold its
+    # output. Such children often ignore INT. Ask the remaining group
+    # to terminate even on ordinary exit, then enforce the deadline.
+    if kill -TERM -- "-$job" 2>/dev/null; then
+        until_time=$((SECONDS + 60))
+        while kill -0 -- "-$job" 2>/dev/null; do
+            if (( SECONDS >= until_time )); then
+                kill -KILL -- "-$job" 2>/dev/null
+                break
+            fi
+            sleep 0.1
+        done
+    fi
     exit "$status"
 ' swage "$@"

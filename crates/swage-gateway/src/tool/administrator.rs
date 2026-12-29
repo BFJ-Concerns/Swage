@@ -2,6 +2,7 @@
 //! Their login is resolved here, outside the agent's program environment.
 
 pub(crate) mod definition;
+mod execution;
 mod target;
 
 use std::time::Duration;
@@ -20,14 +21,12 @@ use crate::state::AppState;
 use crate::turn::NamingCall;
 
 pub(crate) struct AdministratorTool {
-    timeout: Duration,
     cap: usize,
 }
 
 impl AdministratorTool {
     pub(crate) fn new(config: &swage_config::ToolConfig) -> Self {
         Self {
-            timeout: Duration::from_secs(config.shell_timeout_secs),
             cap: config.max_output_bytes,
         }
     }
@@ -167,15 +166,24 @@ impl Tool for AdministratorTool {
         &self,
         result: &Value,
     ) -> swage_protocol::client::conversation::ToolExecution {
-        super::program_outcome(result)
+        use swage_protocol::client::conversation::{ToolCompletion, ToolExecutionStage};
+        let mut outcome = super::program_outcome(result);
+        match result["termination"].as_str() {
+            Some("ending" | "unconfirmed") => {
+                outcome.stage = ToolExecutionStage::Started;
+                outcome.completion = ToolCompletion::Unknown;
+            }
+            Some("ended") => {
+                outcome.stage = ToolExecutionStage::Finished;
+                outcome.completion = ToolCompletion::Confirmed;
+            }
+            _ => {}
+        }
+        outcome
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let request = Request::read(&params)?;
-        let timeout = request
-            .timeout_secs
-            .map(Duration::from_secs)
-            .unwrap_or(self.timeout);
         let outside = "An administrator command needs a live turn.";
         let gateway = super::require_gateway_context(ctx, NAME, outside)?;
         let access = gateway.turn_access().ok_or_else(|| failed(outside))?;
@@ -244,14 +252,7 @@ impl Tool for AdministratorTool {
                 .await
                 .map_err(|_| failed("The use of the password could not be recorded."))?;
         }
-        let mut result =
-            super::shell::run_process(process, NAME, timeout, self.cap, ctx, Some(control)).await?;
-        // SSH uses 255 when the connection fails. The program could also
-        // have returned 255, so do not assume the remote work finished.
-        if request.machine.is_some() && result["exit_code"] == 255 {
-            result["partial"] = json!(true);
-        }
-        Ok(result)
+        execution::run(process, control, &request, self.cap, ctx).await
     }
 }
 
