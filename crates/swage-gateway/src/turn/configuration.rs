@@ -1304,15 +1304,30 @@ fn narrow_permissions(
     // Resolve each side's bundles before combining the rules. A tool's
     // name may itself be a bundle label on the other side.
     let allow = match (expanded_allow(worker, tools), bound_allow) {
-        // What one side names, the other may bring with a tool it names.
-        (Some(own), Some(other)) => own
-            .union(&other)
-            .filter(|tool| {
-                (own.contains(*tool) || grants_tool(worker, tool))
-                    && (other.contains(*tool) || grants_tool(bound, tool))
-            })
-            .cloned()
-            .collect(),
+        (Some(own), Some(other)) => {
+            use swage_tool::permission::brings;
+            // What one side names, the other may bring with a tool it names.
+            let on_both = |tool: &str| {
+                (own.contains(tool) || grants_tool(worker, tool))
+                    && (other.contains(tool) || grants_tool(bound, tool))
+            };
+            let mut shared: Vec<String> = own
+                .union(&other)
+                .filter(|tool| on_both(tool))
+                .cloned()
+                .collect();
+            // The sides may bring the same tool with two different ones,
+            // neither of which is left here to bring it.
+            for tool in own.iter().flat_map(|named| brings(named)) {
+                let is_there = shared
+                    .iter()
+                    .any(|kept| kept == tool || brings(kept).contains(tool));
+                if !is_there && on_both(tool) {
+                    shared.push((*tool).to_owned());
+                }
+            }
+            shared
+        }
         (Some(names), None) | (None, Some(names)) => names.into_iter().collect(),
         (None, None) => vec!["*".into()],
     };
@@ -3183,6 +3198,37 @@ mod tests {
                     "mail"
                 ])
             );
+        }
+    }
+
+    /// A worker and what bounds it can each let it look at files by a tool
+    /// the other does not name. It can look where both do, and no further.
+    #[test]
+    fn a_worker_keeps_the_looking_that_both_sides_give_it() {
+        let names = tool_names(&["file_read", "file_write", "file_edit", "shell"]);
+        for (one, other, denied, reads, lists) in [
+            ("file_read", "file_write", None, true, true),
+            ("file_edit", "file_read", None, true, true),
+            ("file_write", "file_edit", Some("file_read"), false, true),
+            ("file_list", "file_write", None, false, true),
+            ("file_read", "shell", None, false, false),
+        ] {
+            for (worker, bound) in [(one, other), (other, one)] {
+                let mut bound = allowing(&[bound]);
+                bound.runtime.tools.permissions.deny =
+                    denied.into_iter().map(str::to_owned).collect();
+                let confined = apply_dispatch_bound(allowing(&[worker]), &bound, &names);
+                let shown = record(&confined, Some(reviewing(&confined)), &[]);
+                let starting = shown["allow"].as_array().cloned().unwrap_or_default();
+                let has = |tool: &str| starting.iter().any(|name| name == tool);
+                assert_eq!(
+                    (has("shell_read_only"), has("shell_list_only")),
+                    (reads, lists),
+                    "{worker} within {bound:?}",
+                    bound = bound.runtime.tools.permissions.allow,
+                );
+                assert!(!has("file_read") && !has("file_write") && !has("file_edit"));
+            }
         }
     }
 
