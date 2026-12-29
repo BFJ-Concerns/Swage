@@ -2083,7 +2083,7 @@ async fn first_question(turn: &BrowserTurn, page: &str, button: &str) -> String 
     if !first.contains("First question") {
         first = wait_for_question(turn, "First question")
             .await
-            .unwrap()
+            .expect("read the first question")
             .output;
     }
     extract_ref_for_name(&first, "OK").expect("first answer")
