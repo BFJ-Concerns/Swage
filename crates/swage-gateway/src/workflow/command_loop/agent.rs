@@ -18,7 +18,7 @@ use super::{Outcome, Run};
 use crate::state::AppState;
 use crate::workflow::agent_call::{
     AgentCallRouteError, WorkerBudget, choose_worker_model, classify_agent_call_failure,
-    complete_agent_entry, resolve_agent_admission,
+    complete_agent_entry, resolve_agent_admission, validate_agent_call,
 };
 use crate::workflow::budget::{
     AttemptAdmission, CallReservations, CallSpend, LiveBudgetReading, RouteAdmission,
@@ -26,13 +26,105 @@ use crate::workflow::budget::{
     route_is_exhausted, route_was_winding_down_before, wind_down_reading,
 };
 use crate::workflow::handover::FailedAgentCallRef;
-use crate::workflow::held_worker::HeldWorkerTurnState;
+use crate::workflow::held_worker::{HeldWorkerTurnState, check_held_worker_turn};
 use crate::workflow::journal::{
-    is_agent_call_admission_refusal, journal_entry_at, record_agent_call_refusal,
+    is_agent_call_admission_refusal, journal_entry_at, record_agent_call_refusal, recorded_call,
     settle_agent_call_refusal,
+};
+use crate::workflow::worker_placement::{
+    classify_agent_placement_error, resolve_agent_placement_command,
 };
 
 type CallResult = Result<AgentCallResult, WorkflowHostError>;
+
+pub(super) async fn dispatch(
+    run: &mut Run,
+    mut request: AgentCallRequest,
+    cancellation: CancellationToken,
+) -> Outcome<CallResult, impl Future<Output = CallResult> + Send + 'static + use<>> {
+    let (run_id, topic_id) = (run.run_id, run.topic_id);
+    // A turn addressed to a held worker is checked against the
+    // table before anything is journalled: the worker must be one
+    // this run opened and has not closed, and the turn must not
+    // ask for a bigger model or more effort than the worker was
+    // opened with. Refusing here rather than in the shim means a
+    // direct agent() call carrying a session token cannot walk
+    // around it.
+    let session_worker = request.session.as_ref().and_then(|session| {
+        run.held_workers.iter().find_map(|(worker_id, worker)| {
+            let held_session = worker
+                .session
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (held_session.as_ref() == Some(session)).then_some(*worker_id)
+        })
+    });
+    if let (Some(explicit), Some(resolved)) = (request.worker, session_worker)
+        && explicit != resolved
+    {
+        return Outcome::Direct(Err(WorkflowHostError::Message(format!(
+            "HeldWorkerError: session token belongs to worker {resolved}, not {explicit}"
+        ))));
+    }
+    let worker_id = request.worker.or(session_worker);
+    if let Some(worker_id) = worker_id {
+        let Some(worker) = run.held_workers.get(&worker_id) else {
+            return Outcome::Direct(Err(WorkflowHostError::Message(format!(
+                "HeldWorkerError: worker {worker_id} is not an open worker of this run"
+            ))));
+        };
+        request.worker = Some(worker_id);
+        let legacy = run
+            .admission
+            .lock()
+            .expect("host command admission")
+            .replaying_legacy_worker_options();
+        if let Err(error) = check_held_worker_turn(worker, worker_id, &request, legacy) {
+            return Outcome::Direct(Err(WorkflowHostError::Message(error)));
+        }
+    }
+    // A requested placement consumes one sequence slot before the
+    // agent call. Probe the following slot without provisioning so
+    // fresh author errors are reported before any journal intent
+    // or worktree work, while an already journalled call replays
+    // from its own recorded row.
+    let agent_call_seq =
+        run.next_seq() + u64::from(request.isolation.is_some() || request.cwd.is_some());
+    let request_hash =
+        journal_args_hash(&serde_json::to_value(&request).expect("agent request serialises"));
+    if recorded_call(&run.replay, agent_call_seq, "agent_call", &request_hash).is_none()
+        && let Err(error) = validate_agent_call(&request)
+    {
+        return Outcome::Direct(Err(WorkflowHostError::Message(error)));
+    }
+    let placement_seq = run.next_seq();
+    let resolved_working_directory = match resolve_agent_placement_command(
+        &run.state,
+        run_id,
+        topic_id,
+        &run.replay,
+        &run.seq,
+        run.inherited_worker_placement.as_ref(),
+        &request,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let refusal = Err(WorkflowHostError::Message(classify_agent_placement_error(
+                error,
+            )));
+            // A placement that took a position is recorded there
+            // as failed, so its answer has a place to keep.
+            return if run.next_seq() == placement_seq {
+                Outcome::Direct(refusal)
+            } else {
+                Outcome::Ordered(placement_seq, refusal)
+            };
+        }
+    };
+    admit(run, request, resolved_working_directory, cancellation).await
+}
 
 pub(super) async fn admit(
     run: &mut Run,
