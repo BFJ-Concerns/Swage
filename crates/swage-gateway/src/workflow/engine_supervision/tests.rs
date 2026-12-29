@@ -1388,3 +1388,42 @@ async fn a_topics_deletion_waits_for_its_runs_and_reaches_what_begins_meanwhile(
             .is_none()
     );
 }
+
+/// The hold can only put the run to sleep if its sibling still waits too.
+#[tokio::test(flavor = "multi_thread")]
+async fn parking_checks_the_event_beside_a_hold_as_it_writes_the_wait() {
+    use crate::workflow::staged_pauses::{PAUSE_BEFORE_HOLD_PARK, workflow_pause_test_hook};
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let source = r#"
+        const message = awaitEvent({kinds: ["operator.decision"]});
+        const question = hold({content: "Ship?", verdicts: ["ship", "hold"]});
+        return (await Promise.race([message, question])).payload;
+    "#;
+    let run = inline_run(&storage, topic.id, source).await;
+    let parking = workflow_pause_test_hook::install(PAUSE_BEFORE_HOLD_PARK, run.id);
+    launch_existing_run(state.clone(), run.clone(), source.into(), None)
+        .await
+        .expect("launch");
+    tokio::time::timeout(std::time::Duration::from_secs(5), parking.entered.acquire())
+        .await
+        .expect("about to park")
+        .unwrap()
+        .forget();
+    let posted = post_run_event(
+        State(state),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+        Json(PostWorkflowRunEventRequest {
+            kind: "operator.decision".into(),
+            payload: serde_json::json!("ship"),
+        }),
+    )
+    .await
+    .expect("post before the park");
+    parking.release.add_permits(1);
+    assert!(!posted.0.wake_provisioned);
+    let ended = wait_for_run_state_in(&storage, run.id, &["completed", "parked"]).await;
+    assert_eq!(ended.final_output, Some(serde_json::json!("ship")));
+}

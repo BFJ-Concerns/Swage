@@ -252,6 +252,42 @@ const RUN_COLUMNS: &str = "id, topic_id, parent_run_id, parent_seq, script_versi
 const JOURNAL_COLUMNS: &str = "id, run_id, seq, completed_order, kind, status, args_hash, request_json, result_json, terminal_metadata_json, error_message, effect_kind, idempotency_key, target_kind, started_at, completed_at, dispatch_json, dispatch_attempts_json, termination_json";
 const RUN_EVENT_COLUMNS: &str = "id, run_id, journal_entry_id, seq, kind, payload_json, source_surface, source_agent_id, source_session_id, source_turn_id, posted_at, delivered_wake_seq, delivered_at";
 
+fn insert_run_event(
+    conn: &rusqlite::Connection,
+    event: NewWorkflowRunEvent,
+) -> rusqlite::Result<WorkflowRunEventRecord> {
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let payload = serde_json::to_string(&event.payload)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+
+    // Seq assignment and the idempotency key live in one statement:
+    // a replayed post (same journal entry) inserts nothing and reads
+    // back the row the original run created.
+    conn.execute(
+        "INSERT INTO workflow_run_events (id, run_id, journal_entry_id, seq, kind, payload_json, source_surface, source_agent_id, source_session_id, source_turn_id, posted_at) \
+         VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) + 1 FROM workflow_run_events WHERE run_id = ?2), ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+         ON CONFLICT(journal_entry_id) DO NOTHING",
+        params![
+            id.to_string(),
+            event.run_id.to_string(),
+            event.journal_entry_id.to_string(),
+            event.kind,
+            payload,
+            event.source_surface,
+            event.source_agent_id,
+            event.source_session_id.map(|id| id.to_string()),
+            event.source_turn_id.map(|id| id.to_string()),
+            now.to_rfc3339()
+        ],
+    )?;
+    conn.query_row(
+        &format!("SELECT {RUN_EVENT_COLUMNS} FROM workflow_run_events WHERE journal_entry_id = ?1"),
+        [event.journal_entry_id.to_string()],
+        run_event_row,
+    )
+}
+
 fn run_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunEventRecord> {
     let delivered_at: Option<String> = row.get(12)?;
     Ok(WorkflowRunEventRecord {
@@ -921,37 +957,33 @@ impl WorkflowStore for SqliteStorage {
         .await
     }
 
-    async fn park_workflow_run_if_no_matching_events(
+    async fn park_waiting_workflow_run(
         &self,
         id: Uuid,
-        wake_at: DateTime<Utc>,
+        timer: Option<DateTime<Utc>>,
         kinds: &[String],
-    ) -> Result<bool, StorageError> {
+        holds: &[Uuid],
+    ) -> Result<Option<DateTime<Utc>>, StorageError> {
+        let wake_at = timer.unwrap_or_else(|| Utc::now() + chrono::Duration::days(36500));
         let kinds = serde_json::to_string(kinds)
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        let holds = serde_json::to_string(holds)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         self.with_conn(move |conn| {
             let changed = conn.execute(
-                "UPDATE workflow_runs SET state='parked', wake_at=?2, timer_wake_at=NULL, completed_at=NULL \
-                 WHERE id=?1 AND state='running' AND NOT EXISTS (\
-                     SELECT 1 FROM workflow_run_events \
-                     WHERE run_id=?1 AND delivered_at IS NULL \
-                       AND kind IN (SELECT value FROM json_each(?3))\
-                 )",
-                params![id.to_string(), wake_at.to_rfc3339(), kinds],
+                "UPDATE workflow_runs SET state='parked', wake_at=?2, timer_wake_at=?3, completed_at=NULL
+                 WHERE id=?1 AND state='running'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM workflow_run_events
+                     WHERE run_id=?1 AND delivered_at IS NULL
+                       AND kind IN (SELECT value FROM json_each(?4))
+                   ) AND NOT EXISTS (
+                     SELECT value FROM json_each(?5)
+                     EXCEPT SELECT id FROM workflow_run_holds WHERE run_id=?1 AND state='open'
+                   )",
+                params![id.to_string(), wake_at.to_rfc3339(), timer.map(|t| t.to_rfc3339()), kinds, holds],
             )?;
-            Ok(changed == 1)
-        })
-        .await
-    }
-
-    async fn make_parked_workflow_run_due(&self, id: Uuid) -> Result<bool, StorageError> {
-        let now = Utc::now().to_rfc3339();
-        self.with_conn(move |conn| {
-            let changed = conn.execute(
-                "UPDATE workflow_runs SET wake_at=?2 WHERE id=?1 AND state='parked'",
-                params![id.to_string(), now],
-            )?;
-            Ok(changed == 1)
+            Ok((changed == 1).then_some(wake_at))
         })
         .await
     }
@@ -1200,38 +1232,34 @@ impl WorkflowStore for SqliteStorage {
         &self,
         event: NewWorkflowRunEvent,
     ) -> Result<WorkflowRunEventRecord, StorageError> {
-        let id = Uuid::new_v4();
-        let now = Utc::now();
-        let payload = serde_json::to_string(&event.payload)
-            .map_err(|e| StorageError::QueryFailed(e.to_string()))?;
+        self.with_conn(move |conn| insert_run_event(conn, event))
+            .await
+    }
+
+    async fn post_external_workflow_run_event(
+        &self,
+        event: NewWorkflowRunEvent,
+    ) -> Result<Option<(WorkflowRunEventRecord, bool)>, StorageError> {
         self.with_conn(move |conn| {
-            // Seq assignment and the idempotency key live in one statement:
-            // a replayed post (same journal entry) inserts nothing and reads
-            // back the row the original run created.
-            conn.execute(
-                "INSERT INTO workflow_run_events (id, run_id, journal_entry_id, seq, kind, payload_json, source_surface, source_agent_id, source_session_id, source_turn_id, posted_at) \
-                 VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) + 1 FROM workflow_run_events WHERE run_id = ?2), ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-                 ON CONFLICT(journal_entry_id) DO NOTHING",
-                params![
-                    id.to_string(),
-                    event.run_id.to_string(),
-                    event.journal_entry_id.to_string(),
-                    event.kind,
-                    payload,
-                    event.source_surface,
-                    event.source_agent_id,
-                    event.source_session_id.map(|id| id.to_string()),
-                    event.source_turn_id.map(|id| id.to_string()),
-                    now.to_rfc3339()
-                ],
+            let tx = conn.unchecked_transaction()?;
+            let id = event.run_id.to_string();
+            let state: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM workflow_runs WHERE id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some("running" | "parked" | "interrupted") = state.as_deref() else {
+                return Ok(None);
+            };
+            let record = insert_run_event(&tx, event)?;
+            let woken = tx.execute(
+                "UPDATE workflow_runs SET wake_at=?2 WHERE id=?1 AND state='parked'",
+                params![id, Utc::now().to_rfc3339()],
             )?;
-            conn.query_row(
-                &format!(
-                    "SELECT {RUN_EVENT_COLUMNS} FROM workflow_run_events WHERE journal_entry_id = ?1"
-                ),
-                [event.journal_entry_id.to_string()],
-                run_event_row,
-            )
+            tx.commit()?;
+            Ok(Some((record, woken == 1)))
         })
         .await
     }
@@ -1522,26 +1550,6 @@ impl WorkflowStore for SqliteStorage {
             ))?;
             stmt.query_map([hold_id.to_string()], run_hold_rejection_row)?
                 .collect()
-        })
-        .await
-    }
-
-    async fn park_workflow_run_if_hold_open(
-        &self,
-        id: Uuid,
-        wake_at: DateTime<Utc>,
-        hold_id: Uuid,
-    ) -> Result<bool, StorageError> {
-        self.with_conn(move |conn| {
-            let changed = conn.execute(
-                "UPDATE workflow_runs SET state='parked', wake_at=?2, timer_wake_at=NULL, completed_at=NULL \
-                 WHERE id=?1 AND state='running' AND EXISTS (\
-                     SELECT 1 FROM workflow_run_holds \
-                     WHERE id=?3 AND run_id=?1 AND state='open'\
-                 )",
-                params![id.to_string(), wake_at.to_rfc3339(), hold_id.to_string()],
-            )?;
-            Ok(changed == 1)
         })
         .await
     }
@@ -2035,13 +2043,10 @@ mod tests {
 
         assert!(
             storage
-                .park_workflow_run_if_hold_open(
-                    run.id,
-                    Utc::now() + chrono::Duration::hours(1),
-                    hold.id
-                )
+                .park_waiting_workflow_run(run.id, None, &[], &[hold.id])
                 .await
-                .expect("park on the open hold"),
+                .expect("park on the open hold")
+                .is_some(),
             "a run waiting on an open hold parks"
         );
         storage
@@ -2067,14 +2072,11 @@ mod tests {
             "the first answer wins"
         );
         assert!(
-            !storage
-                .park_workflow_run_if_hold_open(
-                    run.id,
-                    Utc::now() + chrono::Duration::hours(1),
-                    hold.id
-                )
+            storage
+                .park_waiting_workflow_run(run.id, None, &[], &[hold.id])
                 .await
-                .expect("park attempt after the answer"),
+                .expect("park attempt after the answer")
+                .is_none(),
             "an answer that wins the race is never slept past"
         );
         assert!(
@@ -2247,13 +2249,10 @@ mod tests {
             .expect("open the hold");
         assert!(
             storage
-                .park_workflow_run_if_hold_open(
-                    run.id,
-                    Utc::now() + chrono::Duration::days(36500),
-                    hold.id
-                )
+                .park_waiting_workflow_run(run.id, None, &[], &[hold.id])
                 .await
-                .expect("park on the open hold"),
+                .expect("park on the open hold")
+                .is_some(),
             "the run sleeps until its decision is made"
         );
 
@@ -2643,14 +2642,11 @@ mod tests {
         // matching queue predicate. A post that wins this ordering prevents
         // the distant park; an unrelated pending kind does not.
         assert!(
-            !storage
-                .park_workflow_run_if_no_matching_events(
-                    run.id,
-                    Utc::now() + chrono::Duration::days(36500),
-                    &["worker.2.completion".into()],
-                )
+            storage
+                .park_waiting_workflow_run(run.id, None, &["worker.2.completion".into()], &[])
                 .await
                 .expect("matching event blocks park")
+                .is_none()
         );
         assert_eq!(
             storage
@@ -2663,13 +2659,10 @@ mod tests {
         );
         assert!(
             storage
-                .park_workflow_run_if_no_matching_events(
-                    run.id,
-                    Utc::now() + chrono::Duration::days(36500),
-                    &["operator.decision".into()],
-                )
+                .park_waiting_workflow_run(run.id, None, &["operator.decision".into()], &[])
                 .await
                 .expect("unrelated event permits park")
+                .is_some()
         );
     }
 

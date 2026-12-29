@@ -449,15 +449,19 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<(), StorageError> {
         unimplemented!()
     }
-    async fn park_workflow_run_if_no_matching_events(
+    async fn park_waiting_workflow_run(
         &self,
         _: Uuid,
-        _: chrono::DateTime<chrono::Utc>,
+        _: Option<chrono::DateTime<chrono::Utc>>,
         _: &[String],
-    ) -> Result<bool, StorageError> {
+        _: &[Uuid],
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError> {
         unimplemented!()
     }
-    async fn make_parked_workflow_run_due(&self, _: Uuid) -> Result<bool, StorageError> {
+    async fn post_external_workflow_run_event(
+        &self,
+        _: swage_storage::NewWorkflowRunEvent,
+    ) -> Result<Option<(swage_storage::WorkflowRunEventRecord, bool)>, StorageError> {
         unimplemented!()
     }
     async fn list_due_parked_workflow_runs(
@@ -555,14 +559,6 @@ impl swage_storage::WorkflowStore for MockStorage {
         _: Uuid,
     ) -> Result<Vec<swage_storage::WorkflowRunHoldRejectionRecord>, StorageError> {
         Ok(Vec::new())
-    }
-    async fn park_workflow_run_if_hold_open(
-        &self,
-        _: Uuid,
-        _: chrono::DateTime<chrono::Utc>,
-        _: Uuid,
-    ) -> Result<bool, StorageError> {
-        unimplemented!()
     }
     async fn create_workflow_journal_intent(
         &self,
