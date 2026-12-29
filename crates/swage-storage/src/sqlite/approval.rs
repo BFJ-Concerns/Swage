@@ -2820,7 +2820,7 @@ mod tests {
             let take = async || {
                 let sessions = vec![session_id];
                 storage
-                    .use_answer(sessions, None, read_of(path), None, Vec::new())
+                    .use_answer(sessions, None, None, read_of(path), None, Vec::new())
                     .await
                     .unwrap()
             };
