@@ -199,10 +199,11 @@ also be granted one by one in **Settings → Tools**. Whatever an agent changes
 with one of them is checked and applied as the same change made on the
 Settings page is, and recorded (see [What is recorded](#what-is-recorded)).
 
-An agent with the default grants has all of them, so anything you can change
-in Swage you can also change by asking an agent. Swage asks you before
-changing how freely agents run or [what waits for your yes](#what-waits-for-your-yes)
-unless you have chosen **No limits** or [skipped questions](#skipping-questions).
+An agent with the default grants has all the tools below. Swage asks you
+before the agent changes how freely agents run or [what waits for your
+yes](#what-waits-for-your-yes) unless you have chosen **No limits** or
+[skipped questions](#skipping-questions). **Ask me before it changes
+anything** still applies with either choice.
 
 | Tool | What it reads or changes |
 |---|---|
@@ -219,8 +220,9 @@ Some of these changes widen what later work can reach, so a session that
 reviews actions asks you before each, even in a sandboxed turn: attaching,
 trusting or relinking a folder, choosing the starting agent, listing the
 machine's folders, and changing which plugins stand around provider calls,
-whose code runs outside the sandbox. It does not ask where an answer you had
-remembered already covers the call. A turn nobody attends (a helper's, a
+whose code runs outside the sandbox. A remembered answer can cover this
+review. If you ask before each change, you still have to approve the call.
+A turn nobody attends (a helper's, a
 schedule's, or one started from a linked chat) [leaves the question with
 you](#a-question-that-waits) and goes on without the change.
 
