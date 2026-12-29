@@ -5756,11 +5756,10 @@ mod tests {
         assert!(dispatcher.registry().get("python_execute").is_none());
     }
 
-    /// Where Python cannot run, `python_execute` is still offered and
-    /// refuses a call with the reason, rather than leaving the agent's
-    /// tools without it.
+    /// Where Python cannot run, a call of `python_execute` is refused with
+    /// the reason. No session is offered it there.
     #[tokio::test]
-    async fn python_that_cannot_run_is_offered_and_refuses_with_the_reason() {
+    async fn python_that_cannot_run_refuses_with_the_reason() {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let mut config = swage_config::ResolvedConfig::default();
@@ -5773,7 +5772,7 @@ mod tests {
         let tool = dispatcher
             .registry()
             .get("python_execute")
-            .expect("python_execute is offered where Python cannot run");
+            .expect("python_execute is registered where Python cannot run");
         let ctx = swage_tool::context::MockToolContext::new("gateway", "session");
         let error = tool
             .execute(serde_json::json!({"code": "print(1)"}), &ctx)

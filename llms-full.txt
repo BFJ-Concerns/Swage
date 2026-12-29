@@ -6713,7 +6713,7 @@ Find files, and text in them, from a shell with `rg`: `rg 'pattern'` searches
 with a regular expression, `rg --files -g '*.rs'` lists by name, `-l` gives
 one path per matching file, `-F` takes the pattern literally. Hidden files and
 those a `.gitignore` names are passed over without `--hidden` or
-`--no-ignore`. `rg` is ripgrep, vendored as a library (`vendor/ripgrep`) and
+`--no-ignore`, save any that a `-g` pattern matches. `rg` is ripgrep, vendored as a library (`vendor/ripgrep`) and
 run by the gateway's own executable under that name (`programs.rs`); a `rg`
 already on the command's `PATH` is used instead. A paired
 device running this release has it too.

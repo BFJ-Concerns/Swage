@@ -3679,7 +3679,8 @@ Swage runs, on its own machine or a paired one. Swage carries it, and uses the
 machine's own where there is one. `rg 'fn .*error'` searches the files beneath the working
 directory with a regular expression and `rg --files -g '*.rs'` lists files by
 name. It passes over hidden files and those a `.gitignore` names unless given
-`--hidden` or `--no-ignore`.
+`--hidden` or `--no-ignore`, but takes in any of them that a `-g` pattern
+matches.
 
 `shell_read_only` runs commands that look and change nothing, for an agent
 that isn't granted `shell`. Every agent granted a file tool has it. Its
@@ -3699,8 +3700,8 @@ To withhold either, put its name on a deny list. An agent that has
 `shell_read_only` only because you granted it a file tool also loses it where
 you deny `file_read`, or `file_list`, the tool that `shell_list_only`
 replaced. One granted every tool with `*` keeps it, so deny `shell_read_only`
-as well as `file_read` there. Where Swage is to ask you about `file_read`, it
-asks about `shell_read_only` too.
+as well as `file_read` there. Where Swage is to ask you about `file_read`,
+`file_list` or `shell_list_only`, it asks about `shell_read_only` too.
 
 The Linux kernel holds these limits through Landlock, whether or not the
 sandbox is on. On a system that can't hold a command to them, both tools
@@ -3894,19 +3895,21 @@ command. Stopping a command does not undo work it already did.
 
 ### Time and output limits
 
-File listing, file search and Python default to five minutes. A configured
+A shell command has the time limit set for commands, which `timeout_secs`
+changes for one call. Python defaults to five minutes. A configured
 `[tools.python_execute]` value of `timeout_secs` sets the Python default.
 Time spent waiting on a nested tool does not count against the program.
-Web search and URL fetch default to two minutes. Each of these five tools
+Web search and URL fetch default to two minutes. Each of these tools
 accepts `timeout_secs` from 1 to 3,600 for a single call.
 
 The default `[tools]` value of `max_output_bytes` is 100,000. For a smaller
-page, pass `max_output_bytes` to a file read, listing, file search, web search,
-URL fetch or a read of a document, reference material or stored tool result.
+page, pass `max_output_bytes` to a file read, web search, URL fetch or a read
+of a document, reference material or stored tool result.
 The setting limits the text, excluding metadata. One complete
 UTF-8 character always fits on a text page. Use the returned `follow_up`
-to continue. File searches run again and web pages are requested again,
-so results may shift if the source changes. An HTML page has no next
+to continue. A long command's output is saved, and carrying on reads the
+saved copy. Web searches and pages are requested again, so results may shift
+if the source changes. An HTML page has no next
 page: the result gives the path of the saved raw body, and where the page
 was longer than the part shown, a `raw_body_follow_up` call that reads it.
 Python saves a long printout, as the bytes the program wrote, and offers a
