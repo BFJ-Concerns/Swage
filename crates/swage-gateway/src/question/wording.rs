@@ -89,6 +89,29 @@ pub(crate) async fn in_words_for_place(
         {
             allowed_words(subject)
         }
+        QuestionSubject::ToolVersion { tool, .. } if asked.contains("\n\n") => match call {
+            Some((name, arguments)) if name == "schedule" => match arguments["action"].as_str() {
+                Some("create") => "make a schedule".to_owned(),
+                Some("update") => match id_of(&arguments["schedule_id"]) {
+                    Some(id) => match state.storage.get_schedule(id).await.ok().flatten() {
+                        Some(schedule) => {
+                            format!("change the schedule {}", quoted(&schedule.message))
+                        }
+                        None => "change a schedule".to_owned(),
+                    },
+                    None => "change a schedule".to_owned(),
+                },
+                _ => call_words(state, session_id, name, arguments).await,
+            },
+            Some((name, arguments)) if name == "workflow_save" => {
+                match arguments["action"].as_str() {
+                    Some("update") => "update a saved workflow".to_owned(),
+                    _ => "save a workflow".to_owned(),
+                }
+            }
+            Some((name, arguments)) => call_words(state, session_id, name, arguments).await,
+            None => format!("use {}", spaced(tool)),
+        },
         QuestionSubject::ToolCall { .. }
         | QuestionSubject::ToolVersion { .. }
         | QuestionSubject::Resource { .. } => match call {
@@ -1222,8 +1245,10 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
                 None => format!("change which tools {agent} may use"),
             },
             tool_lines(
-                DefinedTools(
-                    Some(arguments["tool_permissions"].clone()).filter(|tools| !tools.is_null())
+                DefinedTools::new(
+                    Value::Null,
+                    None,
+                    Some(arguments["tool_permissions"].clone()).filter(|tools| !tools.is_null()),
                 ),
                 "every tool your settings allow"
             )
@@ -1260,7 +1285,7 @@ async fn task_words(state: &AppState, arguments: &Value) -> Option<String> {
 
 /// The tools a definition would allow, or `without`, for one with no list.
 fn tool_lines(tools: DefinedTools, without: &str) -> String {
-    match tools.0 {
+    match tools.after {
         Some(tools) => setting_lines(&settings_labels::FIELD_NAMES, &tools),
         None => format!("- Allow: {without}"),
     }
@@ -1298,31 +1323,24 @@ async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
     Some(text)
 }
 
-/// Append the script and check details a `schedule` create or update call
-/// sets, so a linked chat never allows a script without seeing it.
+/// Append the full untruncated script and check details a `schedule` create
+/// or update call resolves to, including inherited script/check on partial
+/// edits.
 fn describe_schedule_call(
     text: &mut String,
     arguments: &Value,
     existing: Option<&swage_storage::Schedule>,
 ) {
-    if arguments["remove_script"] == true {
-        text.push_str("\n\nIt will no longer run a script.");
+    let removed_script = arguments["remove_script"] == true;
+    let resulting_script = if removed_script {
+        None
     } else {
         let command = arguments["script"].as_str().or_else(|| {
             existing
                 .and_then(|s| s.script.as_ref())
                 .map(|s| s.command.as_str())
         });
-        let touches_script = arguments.get("script").is_some()
-            || arguments.get("script_then").is_some()
-            || arguments.get("script_timeout_secs").is_some()
-            || arguments.get("script_needs").is_some();
-        if let Some(command) = command
-            && (existing.is_none() || touches_script)
-        {
-            text.push_str("\n\nEach run starts with this script.\n\n");
-            text.push_str(&shown_in_full(command, "script"));
-            text.push_str("\n\n");
+        command.map(|command| {
             let needs: Vec<String> = arguments
                 .get("script_needs")
                 .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
@@ -1332,9 +1350,6 @@ fn describe_schedule_call(
                         .map(|s| s.needs.clone())
                 })
                 .unwrap_or_default();
-            if !needs.is_empty() {
-                text.push_str(&format!("The script needs {}. ", needs.join(", ")));
-            }
             let timeout_secs = match arguments.get("script_timeout_secs") {
                 Some(Value::Null) => None,
                 Some(v) => v.as_u64(),
@@ -1342,36 +1357,59 @@ fn describe_schedule_call(
                     .and_then(|s| s.script.as_ref())
                     .and_then(|s| s.timeout_secs),
             };
-            if let Some(seconds) = timeout_secs {
-                let unit = if seconds == 1 { "second" } else { "seconds" };
-                text.push_str(&format!("It can run for up to {seconds} {unit}. "));
-            }
-            let then = arguments["script_then"].as_str().or_else(|| {
-                existing
+            let then = match arguments["script_then"].as_str() {
+                Some("deliver_output") => {
+                    swage_protocol::client::schedule::ScriptFollowUp::DeliverOutput
+                }
+                Some("wake_agent") => swage_protocol::client::schedule::ScriptFollowUp::WakeAgent,
+                _ => existing
                     .and_then(|s| s.script.as_ref())
-                    .map(|s| match s.then {
-                        swage_storage::ScriptFollowUp::DeliverOutput => "deliver_output",
-                        swage_storage::ScriptFollowUp::WakeAgent => "wake_agent",
+                    .map(|s| s.then)
+                    .unwrap_or(swage_protocol::client::schedule::ScriptFollowUp::WakeAgent),
+            };
+            swage_protocol::client::schedule::ScheduleScript {
+                command: command.to_owned(),
+                then,
+                timeout_secs,
+                needs,
+            }
+        })
+    };
+    let cleared_gate = arguments["gate_action"].as_str() == Some("clear");
+    let resulting_gate = if cleared_gate {
+        None
+    } else if arguments["gate_action"].as_str() == Some("set")
+        || (existing.is_none() && arguments["gate_model"].as_str().is_some())
+    {
+        arguments["gate_model"]
+            .as_str()
+            .filter(|m| !m.trim().is_empty())
+            .map(|model| GateConfig {
+                model: model.to_owned(),
+                criteria: arguments["gate_criteria"]
+                    .as_str()
+                    .filter(|c| !c.trim().is_empty())
+                    .map(str::to_owned),
+                observations: arguments["gate_observe_files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|path| GateObservation::File {
+                        path: path.trim().to_owned(),
                     })
-            });
-            text.push_str(match then {
-                Some("deliver_output") => "Swage delivers the output directly.",
-                _ => "The script can wake the agent with its output.",
-            });
-        }
-    }
-    match arguments["gate_action"].as_str() {
-        Some("clear") => {
-            text.push_str("\n\nIt will no longer check whether the agent needs to wake.");
-        }
-        Some("set") => {
-            text.push_str("\n\nA check decides whether to wake the agent.");
-        }
-        _ if existing.is_none() && arguments["gate_model"].as_str().is_some() => {
-            text.push_str("\n\nA check decides whether to wake the agent.");
-        }
-        _ => {}
-    }
+                    .collect(),
+            })
+    } else {
+        existing.and_then(|s| s.gate.clone())
+    };
+    crate::tool::schedule::append_resolved_work(
+        text,
+        resulting_script.as_ref(),
+        removed_script,
+        resulting_gate.as_ref(),
+        cleared_gate,
+    );
 }
 
 /// `act`, then the things the call's ids and names point at.
@@ -1517,7 +1555,7 @@ fn setting_lines(labels: &SettingLabels, change: &Value) -> String {
 }
 
 fn id_of(value: &Value) -> Option<Uuid> {
-    value.as_str()?.parse().ok()
+    value.as_str()?.trim().parse().ok()
 }
 
 fn spaced(name: &str) -> String {

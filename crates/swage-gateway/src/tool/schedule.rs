@@ -23,6 +23,7 @@ use swage_protocol::client::delivery::DeliveryRoutingRequest;
 use swage_protocol::client::resource::{Resource, UnreadableName};
 use swage_protocol::client::schedule as wire;
 use swage_storage::{ScheduleCreator, Storage, TopicStore};
+use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
 
 use crate::config_change::AgentCaller;
@@ -199,6 +200,259 @@ fn nullable_delivery_target_schema() -> Value {
         .expect("delivery target variants are an array")
         .insert(0, json!({"type": "null"}));
     schema
+}
+
+/// Full untruncated description of a schedule's resulting script and check,
+/// shared between `VersionReview` and `wording::schedule_words`.
+pub(crate) fn append_resolved_work(
+    text: &mut String,
+    script: Option<&wire::ScheduleScript>,
+    removed_script: bool,
+    gate: Option<&wire::GateConfig>,
+    cleared_gate: bool,
+) {
+    if removed_script {
+        text.push_str("\n\nIt will no longer run a script.");
+    } else if let Some(script) = script {
+        text.push_str("\n\nEach run starts with this script.\n\n");
+        text.push_str(&script.command);
+        text.push_str("\n\n");
+        if !script.needs.is_empty() {
+            text.push_str(&format!("The script needs {}. ", script.needs.join(", ")));
+        }
+        if let Some(seconds) = script.timeout_secs {
+            let unit = if seconds == 1 { "second" } else { "seconds" };
+            text.push_str(&format!("It can run for up to {seconds} {unit}. "));
+        }
+        text.push_str(match script.then {
+            wire::ScriptFollowUp::DeliverOutput => "Swage delivers the output directly.",
+            wire::ScriptFollowUp::WakeAgent => "The script can wake the agent with its output.",
+        });
+    }
+    if cleared_gate {
+        text.push_str("\n\nIt will no longer check whether the agent needs to wake.");
+    } else if let Some(gate) = gate {
+        text.push_str(&format!(
+            "\n\nA check decides whether to wake the agent. It runs on “{}”.",
+            gate.model
+        ));
+        if let Some(criteria) = gate
+            .criteria
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            text.push_str(&format!("\n\nCheck criteria:\n\n{criteria}"));
+        }
+        if !gate.observations.is_empty() {
+            let files: Vec<&str> = gate
+                .observations
+                .iter()
+                .map(|wire::GateObservation::File { path }| path.as_str())
+                .collect();
+            text.push_str(&format!(
+                "\n\nCheck observes files:\n\n- {}",
+                files.join("\n- ")
+            ));
+        }
+    }
+}
+
+struct CreateSchedulePlan {
+    request: wire::CreateScheduleRequest,
+    needs: Vec<Resource>,
+    identity: Value,
+    note: String,
+}
+
+struct UpdateSchedulePlan {
+    schedule_id: Uuid,
+    request: wire::UpdateScheduleRequest,
+    needs: Vec<Resource>,
+    identity: Value,
+    note: String,
+}
+
+async fn resolve_create_plan(
+    state: &AppState,
+    params: &Value,
+    calling_session_id: Uuid,
+) -> Result<CreateSchedulePlan, ToolError> {
+    let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
+    let spec = build_spec(params)?;
+    let session = build_session(
+        state.storage.as_ref(),
+        state.topic_store.as_ref(),
+        params,
+        calling_session_id,
+    )
+    .await?;
+    let gate = build_gate(params)?;
+    let routing = build_routing(params)?;
+    let needs = runs_need(params)?;
+    let script = build_script(params, None)?;
+
+    let request = wire::CreateScheduleRequest {
+        message: message.clone(),
+        spec: spec.clone(),
+        session: session.clone(),
+        routing: routing.clone(),
+        gate: gate.clone(),
+        script: script.clone(),
+    };
+    let identity = json!({
+        "action": "create",
+        "message": message,
+        "spec": spec,
+        "session": session,
+        "routing": routing,
+        "gate": gate,
+        "script": script,
+        "runs_need": needs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    });
+    let mut note = format!("Instructions:\n\n{message}");
+    append_resolved_work(&mut note, script.as_ref(), false, gate.as_ref(), false);
+    if !needs.is_empty() {
+        note.push_str(&format!(
+            "\n\nRuns need: {}.",
+            needs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(CreateSchedulePlan {
+        request,
+        needs,
+        identity,
+        note,
+    })
+}
+
+async fn resolve_update_plan(
+    state: &AppState,
+    params: &Value,
+) -> Result<UpdateSchedulePlan, ToolError> {
+    let schedule_id = parse_uuid(
+        SCHEDULE_TOOL,
+        "schedule_id",
+        required_str(SCHEDULE_TOOL, params, "schedule_id")?,
+    )?;
+    let existing = state
+        .storage
+        .get_schedule(schedule_id)
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error.into()))?
+        .ok_or_else(|| invalid(SCHEDULE_TOOL, format!("no schedule with id {schedule_id}")))?;
+    let spec = if params.get("timing").is_some() {
+        Some(build_spec(params)?)
+    } else {
+        None
+    };
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
+    let gate = build_gate_update(params)?;
+    let routing = build_routing(params)?;
+    let needs = runs_need(params)?;
+    let script = build_script_update(state, params, schedule_id).await?;
+    let changed_agent = params
+        .get("agent_id")
+        .map(|_| required_str(SCHEDULE_TOOL, params, "agent_id").map(str::to_owned))
+        .transpose()?;
+
+    let resulting_message = message.clone().unwrap_or_else(|| existing.message.clone());
+    let (resulting_script, removed_script) = match &script {
+        Some(wire::ScheduleScriptUpdate::Set(s)) => (Some(s.clone()), false),
+        Some(wire::ScheduleScriptUpdate::Clear) => (None, true),
+        None => (existing.script.clone(), false),
+    };
+    let (resulting_gate, cleared_gate) = match &gate {
+        Some(wire::ScheduleGateUpdate::Set(g)) => (Some(g.clone()), false),
+        Some(wire::ScheduleGateUpdate::Clear) => (None, true),
+        None => (existing.gate.clone(), false),
+    };
+
+    let request = wire::UpdateScheduleRequest {
+        agent_id: changed_agent.clone(),
+        message: message.clone(),
+        spec: spec.clone(),
+        routing: routing.clone(),
+        expected_routing: None,
+        gate: gate.clone(),
+        script: script.clone(),
+    };
+    let identity = json!({
+        "action": "update",
+        "schedule_id": schedule_id,
+        "existing_work": swage_storage::model::schedule_work_digest(&existing),
+        "existing_expression": existing.expression,
+        "existing_routing": existing.delivery_routing,
+        "agent_id": changed_agent,
+        "resulting_message": resulting_message,
+        "spec": spec,
+        "routing": routing,
+        "resulting_gate": resulting_gate,
+        "resulting_script": resulting_script,
+        "runs_need": needs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    });
+    let mut note = String::new();
+    if let Some(new_msg) = &message
+        && new_msg != &existing.message
+    {
+        note.push_str(&format!("New instructions:\n\n{new_msg}"));
+    } else {
+        note.push_str(&format!("Instructions:\n\n{}", existing.message));
+    }
+    append_resolved_work(
+        &mut note,
+        resulting_script.as_ref(),
+        removed_script,
+        resulting_gate.as_ref(),
+        cleared_gate,
+    );
+    if !needs.is_empty() {
+        note.push_str(&format!(
+            "\n\nRuns need: {}.",
+            needs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(UpdateSchedulePlan {
+        schedule_id,
+        request,
+        needs,
+        identity,
+        note,
+    })
+}
+
+#[async_trait]
+impl VersionReview for ScheduleTool {
+    async fn inspect(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        let state = gateway_state(SCHEDULE_TOOL, ctx)?;
+        match params.get("action").and_then(Value::as_str) {
+            Some("create") => {
+                let session_id = parse_uuid(SCHEDULE_TOOL, "session", ctx.session_id())?;
+                let plan = resolve_create_plan(state, params, session_id).await?;
+                Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
+            }
+            Some("update") => {
+                let plan = resolve_update_plan(state, params).await?;
+                Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 #[async_trait]
@@ -607,6 +861,10 @@ impl Tool for ScheduleTool {
         true
     }
 
+    fn version_review(&self) -> Option<&dyn VersionReview> {
+        Some(self)
+    }
+
     fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
         if params["action"] == "update" {
             crate::schedule::validate_schedule_agent_update(params.get("agent_id").is_some())
@@ -623,19 +881,36 @@ impl Tool for ScheduleTool {
             session_id,
             asker: Asker::of_tool(ctx),
         };
+        let reviewed = ctx.reviewed_version();
         match action {
             "create" => {
                 let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
                 let turn_id = ctx.turn_id();
-                self.create(state, &params, ctx.agent_id(), asked_in, limits, turn_id)
-                    .await
+                self.create(
+                    state,
+                    &params,
+                    ctx.agent_id(),
+                    asked_in,
+                    limits,
+                    turn_id,
+                    reviewed.as_deref(),
+                )
+                .await
             }
             "list" => self.list(state).await,
             "update" => {
                 let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
                 let turn_id = ctx.turn_id();
-                self.update(state, &params, ctx.agent_id(), asked_in, limits, turn_id)
-                    .await
+                self.update(
+                    state,
+                    &params,
+                    ctx.agent_id(),
+                    asked_in,
+                    limits,
+                    turn_id,
+                    reviewed.as_deref(),
+                )
+                .await
             }
             "pause" => self.pause(state, &params, session_id).await,
             "resume" => {
@@ -681,34 +956,24 @@ impl ScheduleTool {
         asked_in: AskedIn,
         limits: Limits,
         turn_id: Option<Uuid>,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
-        let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
-        let spec = build_spec(params)?;
-        let session = build_session(
-            state.storage.as_ref(),
-            state.topic_store.as_ref(),
-            params,
-            asked_in.session_id,
-        )
-        .await?;
-        let gate = build_gate(params)?;
-        let routing = build_routing(params)?;
-        let needs = runs_need(params)?;
-
-        let request = wire::CreateScheduleRequest {
-            message,
-            spec,
-            session,
-            routing,
-            gate,
-            script: build_script(params, None)?,
-        };
+        let plan = resolve_create_plan(state, params, asked_in.session_id).await?;
+        if let Some(reviewed) = reviewed
+            && swage_core::canonical_json_hash(&plan.identity) != reviewed
+        {
+            return Err(invalid(
+                SCHEDULE_TOOL,
+                "this schedule changed while waiting for your answer, so nothing was saved. \
+                 Review it again before retrying.",
+            ));
+        }
         let creator = ScheduleCreator::Agent {
             agent_id: agent_id.to_owned(),
         };
         let schedule = crate::schedule::create_schedule_change(
             state,
-            request,
+            plan.request,
             creator,
             SCHEDULE_TOOL,
             Some(asked_in),
@@ -723,7 +988,7 @@ impl ScheduleTool {
             asked_in.session_id,
             turn_id,
             schedule,
-            &needs,
+            &plan.needs,
         )
         .await
     }
@@ -765,45 +1030,22 @@ impl ScheduleTool {
         asked_in: AskedIn,
         limits: Limits,
         turn_id: Option<Uuid>,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
-        let schedule_id = parse_uuid(
-            SCHEDULE_TOOL,
-            "schedule_id",
-            required_str(SCHEDULE_TOOL, params, "schedule_id")?,
-        )?;
-        // A spec is optional on update — only rebuild one when a timing was given.
-        let spec = if params.get("timing").is_some() {
-            Some(build_spec(params)?)
-        } else {
-            None
-        };
-        let message = params
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned);
-        let gate = build_gate_update(params)?;
-        let routing = build_routing(params)?;
-        let needs = runs_need(params)?;
-        let script = build_script_update(state, params, schedule_id).await?;
-
-        let changed_agent = params
-            .get("agent_id")
-            .map(|_| required_str(SCHEDULE_TOOL, params, "agent_id").map(str::to_owned))
-            .transpose()?;
-        let request = wire::UpdateScheduleRequest {
-            agent_id: changed_agent,
-            message,
-            spec,
-            routing,
-            expected_routing: None,
-            gate,
-            script,
-        };
+        let plan = resolve_update_plan(state, params).await?;
+        if let Some(reviewed) = reviewed
+            && swage_core::canonical_json_hash(&plan.identity) != reviewed
+        {
+            return Err(invalid(
+                SCHEDULE_TOOL,
+                "this schedule changed while waiting for your answer, so nothing was saved. \
+                 Review the schedule again before retrying.",
+            ));
+        }
         let schedule = crate::schedule::update_schedule_change(
             state,
-            schedule_id,
-            request,
+            plan.schedule_id,
+            plan.request,
             SCHEDULE_TOOL,
             Some(asked_in),
             limits,
@@ -817,7 +1059,7 @@ impl ScheduleTool {
             asked_in.session_id,
             turn_id,
             schedule,
-            &needs,
+            &plan.needs,
         )
         .await
     }

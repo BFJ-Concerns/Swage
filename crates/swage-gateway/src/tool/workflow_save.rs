@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use swage_core::{GatewayError, ToolError};
+use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
 
 use crate::config_change::AgentCaller;
@@ -58,6 +59,209 @@ fn gateway_state(ctx: &dyn ToolContext) -> Result<&AppState, ToolError> {
         WORKFLOW_SAVE_TOOL,
         "workflow_save runs only inside a gateway host turn",
     )
+}
+
+struct WorkflowSavePlan {
+    action: String,
+    topic_id: Uuid,
+    resolved_name: String,
+    existing_id: Option<Uuid>,
+    source: Option<String>,
+    description: Option<String>,
+    identity: Value,
+    note: String,
+}
+
+struct ParsedWorkflowParams {
+    action: String,
+    given_name: String,
+    source: Option<String>,
+    description: Option<String>,
+}
+
+fn parse_workflow_params(params: &Value) -> Result<ParsedWorkflowParams, ToolError> {
+    let action = params
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("'action' is required: one of 'save' or 'update'"))?;
+    let given_name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| invalid("'name' is required"))?
+        .to_owned();
+    let source = params
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let description = params
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if action == "save" && source.is_none() {
+        return Err(invalid("saving a workflow needs its 'source'"));
+    }
+    if action == "update" && source.is_none() && description.is_none() {
+        return Err(invalid(
+            "updating a workflow needs a new 'source' or 'description'",
+        ));
+    }
+    if !matches!(action, "save" | "update") {
+        return Err(invalid(format!(
+            "unknown action '{action}': use 'save' or 'update'"
+        )));
+    }
+    Ok(ParsedWorkflowParams {
+        action: action.to_owned(),
+        given_name,
+        source,
+        description,
+    })
+}
+
+/// Resolve a `workflow_save` call once, reading the script's `meta` header and
+/// any existing topic script identically for both `VersionReview` and `execute`.
+async fn resolve_plan(
+    state: &AppState,
+    session_id: Uuid,
+    params: &Value,
+) -> Result<WorkflowSavePlan, ToolError> {
+    let ParsedWorkflowParams {
+        action,
+        given_name,
+        source,
+        description,
+    } = parse_workflow_params(params)?;
+    let action = action.as_str();
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| failed("the calling session no longer exists"))?;
+
+    let meta = match source.as_deref() {
+        Some(text) => {
+            if text.trim().is_empty() {
+                return Err(invalid("a workflow script needs source"));
+            }
+            Some(swage_workflow::script_meta(text).map_err(invalid)?)
+        }
+        None => None,
+    };
+
+    let (resolved_name, existing, resulting_source, resulting_description) = match action {
+        "save" => {
+            let resolved_name = meta
+                .as_ref()
+                .and_then(|m| m.name.clone())
+                .unwrap_or_else(|| given_name.clone());
+            let resulting_description = meta
+                .as_ref()
+                .and_then(|m| m.description.clone())
+                .or_else(|| description.clone())
+                .unwrap_or_default();
+            let existing = state
+                .storage
+                .list_workflow_scripts(session.topic_id)
+                .await
+                .map_err(failed)?
+                .into_iter()
+                .find(|script| script.name == resolved_name);
+            (
+                resolved_name,
+                existing,
+                source.clone().expect("save validates its source"),
+                resulting_description,
+            )
+        }
+        _ => {
+            let existing = state
+                .storage
+                .list_workflow_scripts(session.topic_id)
+                .await
+                .map_err(failed)?
+                .into_iter()
+                .find(|script| script.name == given_name)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "this topic keeps no workflow named '{given_name}'; save it first"
+                    ))
+                })?;
+            let resulting_source = source
+                .clone()
+                .unwrap_or_else(|| existing.head.source.clone());
+            let resulting_description = meta
+                .as_ref()
+                .and_then(|m| m.description.clone())
+                .or_else(|| description.clone())
+                .unwrap_or_else(|| existing.description.clone());
+            (
+                existing.name.clone(),
+                Some(existing),
+                resulting_source,
+                resulting_description,
+            )
+        }
+    };
+
+    let existing_id = existing.as_ref().map(|script| script.id);
+    let identity = json!({
+        "action": action,
+        "topic_id": session.topic_id,
+        "resolved_name": resolved_name,
+        "existing_id": existing_id,
+        "existing_version": existing.as_ref().map(|script| script.head.version),
+        "existing_source": existing.as_ref().map(|script| &script.head.source),
+        "existing_description": existing.as_ref().map(|script| &script.description),
+        "resulting_source": resulting_source,
+        "resulting_description": resulting_description,
+    });
+
+    let mut note = match &existing {
+        Some(prev) => format!(
+            "Update the workflow “{resolved_name}” (currently version {}).",
+            prev.head.version
+        ),
+        None => format!("Create a new workflow named “{resolved_name}”."),
+    };
+    if action == "save" && resolved_name != given_name {
+        note.push_str(&format!(
+            " The script’s meta header names it “{resolved_name}” rather than “{given_name}”."
+        ));
+    }
+    if !resulting_description.trim().is_empty() {
+        note.push_str(&format!("\n\nDescription: {resulting_description}"));
+    }
+    note.push_str(&format!("\n\nWorkflow script:\n\n{resulting_source}"));
+
+    Ok(WorkflowSavePlan {
+        action: action.to_owned(),
+        topic_id: session.topic_id,
+        resolved_name,
+        existing_id,
+        source,
+        description,
+        identity,
+        note,
+    })
+}
+
+#[async_trait]
+impl VersionReview for WorkflowSaveTool {
+    async fn inspect(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        let session_id = ctx
+            .session_id()
+            .parse::<Uuid>()
+            .map_err(|_| failed("the calling session has no usable id"))?;
+        let state = gateway_state(ctx)?;
+        let plan = resolve_plan(state, session_id, params).await?;
+        Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
+    }
 }
 
 #[async_trait]
@@ -114,39 +318,12 @@ impl Tool for WorkflowSaveTool {
         true
     }
 
-    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let action = params
-            .get("action")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid("'action' is required: one of 'save' or 'update'"))?;
-        let name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|name| !name.trim().is_empty())
-            .ok_or_else(|| invalid("'name' is required"))?
-            .to_owned();
-        let source = params
-            .get("source")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let description = params
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if action == "save" && source.is_none() {
-            return Err(invalid("saving a workflow needs its 'source'"));
-        }
-        if action == "update" && source.is_none() && description.is_none() {
-            return Err(invalid(
-                "updating a workflow needs a new 'source' or 'description'",
-            ));
-        }
-        if !matches!(action, "save" | "update") {
-            return Err(invalid(format!(
-                "unknown action '{action}': use 'save' or 'update'"
-            )));
-        }
+    fn version_review(&self) -> Option<&dyn VersionReview> {
+        Some(self)
+    }
 
+    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        let _ = parse_workflow_params(&params)?;
         // The authoring session is the turn's own, never a parameter: the
         // record of who wrote this workflow is not the model's to state.
         let session_id = ctx
@@ -154,25 +331,30 @@ impl Tool for WorkflowSaveTool {
             .parse::<Uuid>()
             .map_err(|_| failed("the calling session has no usable id"))?;
         let state = gateway_state(ctx)?;
-        let session = state
-            .storage
-            .get_session(session_id)
-            .await
-            .map_err(failed)?
-            .ok_or_else(|| failed("the calling session no longer exists"))?;
-
         let limits = AgentCaller::from_tool(WORKFLOW_SAVE_TOOL, ctx)?
             .limits()
             .await;
-        let change = match action {
+
+        let _write = state.workflow_script_writes.lock().await;
+        let plan = resolve_plan(state, session_id, &params).await?;
+        if let Some(reviewed) = ctx.reviewed_version()
+            && swage_core::canonical_json_hash(&plan.identity) != reviewed
+        {
+            return Err(invalid(
+                "this workflow changed while waiting for your answer, so nothing was saved. \
+                 Review the workflow again before retrying.",
+            ));
+        }
+
+        let change = match plan.action.as_str() {
             "save" => {
                 crate::service::save_workflow_script(
                     state,
                     WorkflowScriptDraft {
-                        topic_id: session.topic_id,
-                        name,
-                        description: description.unwrap_or_default(),
-                        source: source.expect("save validates its source"),
+                        topic_id: plan.topic_id,
+                        name: plan.resolved_name,
+                        description: plan.description.unwrap_or_default(),
+                        source: plan.source.expect("save validates its source"),
                         delivery_grant: None,
                         captured_sources_grant: Default::default(),
                         authoring_session_id: Some(session_id),
@@ -184,24 +366,18 @@ impl Tool for WorkflowSaveTool {
                 .await
             }
             _ => {
-                let existing = state
-                    .storage
-                    .list_workflow_scripts(session.topic_id)
-                    .await
-                    .map_err(failed)?
-                    .into_iter()
-                    .find(|script| script.name == name)
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "this topic keeps no workflow named '{name}'; save it first"
-                        ))
-                    })?;
+                let existing_id = plan.existing_id.ok_or_else(|| {
+                    invalid(format!(
+                        "this topic keeps no workflow named '{}'; save it first",
+                        plan.resolved_name
+                    ))
+                })?;
                 crate::service::update_workflow_script(
                     state,
-                    existing.id,
+                    existing_id,
                     WorkflowScriptEdit {
-                        description,
-                        source,
+                        description: plan.description,
+                        source: plan.source,
                         delivery_grant: None,
                         captured_sources_grant: Some(false),
                         authoring_session_id: Some(session_id),

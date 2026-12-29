@@ -14,6 +14,7 @@ use swage_core::{GatewayError, ToolError};
 use swage_protocol::client::context::ToolWithoutEffect;
 use swage_protocol::client::settings_labels::SETTINGS_DOCUMENT;
 use swage_storage::{AgentDefinition, NewAgentDefinition};
+use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
 use swage_tool::normalisation::{IgnoredArguments, without_ignored_arguments};
 use swage_tool::tool::ToolDisplayHints;
@@ -203,23 +204,13 @@ fn scope_phrase(topic_id: Option<Uuid>) -> &'static str {
     }
 }
 
-/// What an agent that exists may call once a call with `params`, made in
-/// `session_id`, has added or removed a definition of it, where that is not
-/// what it may call now. A topic's definition stands in front of the general
-/// one of the same id, so adding or removing one can put other tools in the
-/// hands of conversations under way with nothing said about tools. So can
-/// making an agent again under the id of a deleted one, whose conversations
-/// have gone on with what the settings alone allow. An `update` says so
-/// itself ([`Tool::changes_limits`]).
-pub(crate) async fn changed_tools(
+async fn scope_for_session(
+    params: &Value,
     state: &AppState,
     session_id: Uuid,
-    params: &Value,
-) -> Result<Option<DefinedTools>, ToolError> {
-    let Some(id) = params["id"].as_str() else {
-        return Ok(None);
-    };
-    let topic_id = match params["scope"].as_str() {
+) -> Result<Option<Uuid>, ToolError> {
+    match params.get("scope").and_then(Value::as_str) {
+        None | Some("global") => Ok(None),
         Some("topic") => {
             let session = state
                 .storage
@@ -227,18 +218,45 @@ pub(crate) async fn changed_tools(
                 .await
                 .map_err(failed)?
                 .ok_or_else(|| failed("the calling session no longer exists"))?;
-            Some(session.topic_id)
+            Ok(Some(session.topic_id))
         }
-        _ => None,
+        Some(other) => Err(invalid(format!(
+            "unknown scope '{other}'; use one of {}",
+            SCOPES.join(", ")
+        ))),
+    }
+}
+
+/// What an agent that exists may call once a call with `params`, made in
+/// `session_id`, has added, updated, or removed a definition of it, where that
+/// is not what it may call now. Uses the exact same identifier and scope
+/// resolution as `execute` so review and save can never disagree.
+pub(crate) async fn changed_tools(
+    state: &AppState,
+    session_id: Uuid,
+    params: &Value,
+) -> Result<Option<DefinedTools>, ToolError> {
+    let action = match params.get("action").and_then(Value::as_str) {
+        Some(action @ ("create" | "update" | "delete")) => action,
+        _ => return Ok(None),
     };
+    let Some(id) = params.get("id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let topic_id = scope_for_session(params, state, session_id).await?;
     let here = stored(state, id, topic_id).await?;
     let general = match topic_id {
         Some(_) => stored(state, id, None).await?,
         None => None,
     }
     .map(|definition| definition.tool_permissions);
-    let (now, then) = match (params["action"].as_str(), here) {
-        (Some("create"), None) => {
+    let target = json!({
+        "kind": "agent",
+        "id": id,
+        "scope": topic_id.map(|id| id.to_string()),
+    });
+    let (now, then, force_review) = match (action, here) {
+        ("create", None) => {
             let now = match general {
                 Some(now) => now,
                 None if left_behind(state, id, topic_id).await? => None,
@@ -246,14 +264,68 @@ pub(crate) async fn changed_tools(
                 // its own there is no agent yet.
                 None => return Ok(None),
             };
-            (now, params.get("tool_permissions").cloned())
+            let then = given_object(params, "tool_permissions")?.into_option();
+            (now, then, false)
+        }
+        ("update", Some(here)) => {
+            let given = given_object(params, "tool_permissions")?;
+            let after = revised(given, here.tool_permissions.clone());
+            (
+                here.tool_permissions,
+                after,
+                params.get("tool_permissions").is_some(),
+            )
         }
         // With none left, the settings alone decide.
-        (Some("delete"), Some(here)) => (here.tool_permissions, general.flatten()),
+        ("delete", Some(here)) => (here.tool_permissions, general.flatten(), false),
         _ => return Ok(None),
     };
-    let then = then.filter(|tools| !tools.is_null());
-    Ok((now != then).then_some(DefinedTools(then)))
+    Ok((force_review || now != then).then_some(DefinedTools::new(target, now, then)))
+}
+
+/// Snapshot of a non-limits `agent_definition` mutation for [`VersionReview`],
+/// binding both the stored definition (if any) and the proposed fields.
+async fn version_identity(
+    state: &AppState,
+    params: &Value,
+    ctx: &dyn ToolContext,
+) -> Result<Option<(Value, String)>, ToolError> {
+    let action = match params.get("action").and_then(Value::as_str) {
+        Some(action @ ("create" | "update" | "delete")) => action,
+        _ => return Ok(None),
+    };
+    let id = agent_id(params)?;
+    let topic_id = scope(params, state, ctx).await?;
+    let existing = stored(state, &id, topic_id).await?;
+    let identity = json!({
+        "action": action,
+        "id": id,
+        "topic_id": topic_id,
+        "existing": existing,
+        "params": params,
+    });
+    let scope_text = scope_phrase(topic_id);
+    let note = match action {
+        "create" => format!("Create agent definition '{id}' {scope_text}."),
+        "update" => format!("Update agent definition '{id}' {scope_text}."),
+        "delete" => format!("Delete agent definition '{id}' {scope_text}."),
+        _ => unreachable!(),
+    };
+    Ok(Some((identity, note)))
+}
+
+#[async_trait]
+impl VersionReview for AgentDefinitionTool {
+    async fn inspect(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        let gateway = state(ctx)?;
+        Ok(version_identity(gateway, params, ctx)
+            .await?
+            .map(|(identity, note)| ReviewedVersion::new(&identity, note)))
+    }
 }
 
 /// Whether a session goes on under `id` with no definition of it, which one
@@ -440,6 +512,10 @@ impl Tool for AgentDefinitionTool {
     /// things to allow, so each action is asked about apart.
     fn approval_action_argument(&self) -> Option<&str> {
         Some("action")
+    }
+
+    fn version_review(&self) -> Option<&dyn VersionReview> {
+        Some(self)
     }
 
     fn name(&self) -> &str {
@@ -709,7 +785,17 @@ impl Tool for AgentDefinitionTool {
                 tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
-                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref())?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
+                if let Some(reviewed) = ctx.reviewed_version() {
+                    let current = version_identity(gateway, &params, ctx)
+                        .await?
+                        .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
+                    if current.as_deref() != Some(reviewed.as_str()) {
+                        return Err(invalid(
+                            "another change to this definition was saved meanwhile, so nothing was done",
+                        ));
+                    }
+                }
                 let notice =
                     tools_question::notice(gateway, ctx, now.is_some(), NAME, &params).await;
                 let id = agent_id(&params)?;
@@ -745,7 +831,20 @@ impl Tool for AgentDefinitionTool {
                 result
             }
             "update" => {
+                let asked = changed_tools_in(gateway, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
+                let now = changed_tools_in(gateway, &params, ctx).await?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
+                if let Some(reviewed) = ctx.reviewed_version() {
+                    let current = version_identity(gateway, &params, ctx)
+                        .await?
+                        .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
+                    if current.as_deref() != Some(reviewed.as_str()) {
+                        return Err(invalid(
+                            "another change to this definition was saved meanwhile, so nothing was done",
+                        ));
+                    }
+                }
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
                 let guard = gateway.config_updates.lock().await;
@@ -818,7 +917,17 @@ impl Tool for AgentDefinitionTool {
                 tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
-                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref())?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
+                if let Some(reviewed) = ctx.reviewed_version() {
+                    let current = version_identity(gateway, &params, ctx)
+                        .await?
+                        .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
+                    if current.as_deref() != Some(reviewed.as_str()) {
+                        return Err(invalid(
+                            "another change to this definition was saved meanwhile, so nothing was done",
+                        ));
+                    }
+                }
                 let notice =
                     tools_question::notice(gateway, ctx, now.is_some(), NAME, &params).await;
                 let id = agent_id(&params)?;
