@@ -758,6 +758,137 @@ async fn a_limit_outlives_the_conversation_it_came_from() {
     let limit = async |work: &Behind| limit_of(&on.state, work).await.unwrap();
     assert_eq!(limit(&work).await, Some(ASKS_BEFORE_CHANGES));
     assert_eq!(limit(&as_0_2_0_recorded).await, Some(ASKS_BEFORE_CHANGES));
+/// A schedule restored from a recovery bundle still follows the conversation
+/// that made it, restored beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_schedule_follows_the_conversation_that_made_it() {
+    let bundle = {
+        let on = Gateway::new(vec![]).await;
+        let conversation = on.conversation(Unrestricted).await;
+        on.schedule(
+            conversation,
+            SessionPolicy::Fresh {
+                topic_id: Some(on.topic),
+                agent_id: "gateway".into(),
+            },
+        )
+        .await;
+        let exported =
+            crate::onboarding::capture_gateway_recovery_export(&on.state, &RouteCaller::default())
+                .await
+                .unwrap();
+        crate::onboarding::get_gateway_recovery_export(&on.state, exported.id)
+            .await
+            .unwrap()
+    };
+
+    let on = Gateway::new(acting_turns(2)).await;
+    crate::onboarding::import_gateway_recovery_bundle(&on.state, bundle)
+        .await
+        .unwrap();
+    let conversation = on.only_session_of("gateway").await;
+    let schedule = on.state.storage.list_schedules().await.unwrap()[0].id;
+    let opened = on.fires(schedule).await;
+    on.finishes(opened, 1).await;
+    assert_eq!(on.acted_in(opened), 1);
+
+    on.person_switches(conversation, ASKS_BEFORE_CHANGES).await;
+    let opened = on.fires(schedule).await;
+    on.finishes(opened, 1).await;
+    assert_eq!(on.acted_in(opened), 0);
+    assert_eq!(on.stored(opened).await, Some(ASKS_BEFORE_CHANGES));
+}
+
+impl Gateway {
+    /// The agent in `author` saves a workflow whose one worker is told to act.
+    async fn saves_workflow(&self, name: &str, source: &str, author: Uuid) -> Uuid {
+        crate::service::save_workflow_script(
+            &self.state,
+            crate::service::WorkflowScriptDraft {
+                topic_id: self.topic,
+                name: name.into(),
+                description: String::new(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: false,
+                authoring_session_id: Some(author),
+                limits: self.agent_in(author).await.limits().await,
+            },
+            "workflow_save",
+            Some(author),
+        )
+        .await
+        .expect("saved")
+        .script_id
+    }
+
+    /// The person starts the workflow. Whether its worker acted, or was made
+    /// to wait for their yes.
+    async fn workflow_acts(&self, script: Uuid) -> bool {
+        let acted = self.acted.lock().unwrap().len();
+        let waiting = self.state.storage.list_all_pending().await.unwrap().len();
+        crate::workflow::start_saved_run(
+            State(self.state.clone()),
+            crate::error::Path(script),
+            crate::error::Json(swage_protocol::client::workflow::StartWorkflowRunRequest {
+                args: serde_json::Value::Null,
+                budget: None,
+            }),
+        )
+        .await
+        .expect("the run starts");
+        tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+            loop {
+                if self.acted.lock().unwrap().len() > acted {
+                    return true;
+                }
+                if self.state.storage.list_all_pending().await.unwrap().len() > waiting {
+                    return false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the worker acts or asks")
+    }
+}
+
+/// A workflow an agent saved runs no more freely than that agent's
+/// conversation does as the person starts it, whether it is started itself or
+/// composed by a workflow of the person's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_workflow_follows_the_conversation_that_saved_it() {
+    let on = Gateway::new(acting_turns(4)).await;
+    let author = on.conversation(Unrestricted).await;
+    let saved = on
+        .saves_workflow("acts", "return await agent('Do it.');", author)
+        .await;
+    let composing = crate::service::create_workflow_script(
+        &on.state,
+        crate::service::WorkflowScriptDraft {
+            topic_id: on.topic,
+            name: "composes".into(),
+            description: String::new(),
+            source: "return await workflow('acts');".into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: None,
+            limits: crate::turn::Limits::NONE,
+        },
+        "operator_http",
+        None,
+    )
+    .await
+    .unwrap()
+    .script_id;
+    assert!(on.workflow_acts(saved).await);
+    assert!(on.workflow_acts(composing).await);
+
+    on.person_switches(author, ASKS_BEFORE_CHANGES).await;
+    assert!(!on.workflow_acts(saved).await, "started itself");
+    assert!(!on.workflow_acts(composing).await, "composed");
+}
+
 
     on.set(starter, Workspace).await;
     assert_eq!(

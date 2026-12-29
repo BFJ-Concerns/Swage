@@ -129,8 +129,9 @@ pub struct RunAccess {
     /// the run hands on is held to what the run had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Uuid>,
-    /// The remembered answers this run could use when it saved work
-    /// for later. Each new run checks that they still apply there.
+    /// The remembered answers this run could use when it handed on work.
+    /// Work kept for later, and each worker of a saved workflow, checks that
+    /// they still stand and apply to it as it starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier_answers: Vec<Uuid>,
     /// What remains open without any answers. A worker can go on to
@@ -654,7 +655,11 @@ impl RunAccess {
             logins_unread: self.logins_unread || other.logins_unread,
             agents: both(self.agents, &other.agents),
             login_marks,
-            earlier_answers: Vec::new(),
+            earlier_answers: {
+                let mut had_by_both = self.earlier_answers;
+                had_by_both.retain(|id| other.earlier_answers.contains(id));
+                had_by_both
+            },
             independent: None,
             handed_on: None,
             // A yes is newer than both once it is newer than the later.

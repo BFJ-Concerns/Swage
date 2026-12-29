@@ -448,25 +448,36 @@ pub(crate) async fn update_schedule_change(
     if let Some(wire::ScheduleScriptUpdate::Set(script)) = &request.script {
         script::refuse_stored_secret(state, script)?;
     }
-    let (intended, mut update) =
-        resolve_update_schedule(state, schedule_id, request, limits).await?;
-    validate_schedule_shape(&intended)?;
-    validate_resolved_schedule(state, &intended).await?;
+    let by_a_person = asked_in.is_none() && limits == Limits::NONE;
+    let (intended, before, prior) = loop {
+        let (intended, mut update) =
+            resolve_update_schedule(state, schedule_id, request.clone(), limits.clone()).await?;
+        validate_schedule_shape(&intended)?;
+        validate_resolved_schedule(state, &intended).await?;
 
-    let prior = schedule_snapshot(state, schedule_id).await?;
+        let before = get_schedule(state, schedule_id).await?;
+        // Sending a schedule back as it is makes nothing in it the person's
+        // own. A timing sent again starts it afresh.
+        if by_a_person && request.spec.is_none() && does_the_same(&intended, &before) {
+            return Ok(get_schedule_wire(state, schedule_id).await?);
+        }
+        let prior = schedule_snapshot(state, schedule_id).await?;
+        update.beside = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
+        let replacing_destinations = update.expected_delivery_routing.is_some();
+        match state.storage.update_schedule(schedule_id, update).await {
+            // Another agent changed it since the limits were worked out.
+            Err(StorageError::Superseded { .. }) => {}
+            Err(StorageError::ConstraintViolation(_)) if replacing_destinations => {
+                return Err(GatewayError::ValidationError(DESTINATIONS_CHANGED.into()).into());
+            }
+            result => {
+                result?;
+                break (intended, before, prior);
+            }
+        }
+    };
     let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
-    let before = get_schedule(state, schedule_id).await?;
-    update.beside = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
-    let replacing_destinations = update.expected_delivery_routing.is_some();
-    match state.storage.update_schedule(schedule_id, update).await {
-        Err(StorageError::ConstraintViolation(_)) if replacing_destinations => {
-            return Err(GatewayError::ValidationError(DESTINATIONS_CHANGED.into()).into());
-        }
-        result => {
-            result?;
-        }
-    }
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
@@ -497,6 +508,16 @@ pub(crate) async fn update_schedule_change(
     get_schedule_wire(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)
+}
+
+/// Whether a schedule as `intended` does what it does now, when it does now.
+fn does_the_same(intended: &NewSchedule, now: &Schedule) -> bool {
+    intended.message == now.message
+        && intended.kind == now.kind
+        && intended.expression == now.expression
+        && intended.delivery_routing == now.delivery_routing
+        && intended.gate == now.gate
+        && intended.script == now.script
 }
 
 const DESTINATIONS_CHANGED: &str = "The destinations changed while you were editing. Reopen the schedule to review them before saving.";
@@ -562,7 +583,7 @@ async fn resolve_update_schedule(
             .as_ref()
             .map(|_| existing.delivery_routing.clone()),
         gate,
-        limits_handed_on: Some(limits.clone()),
+        limits_handed_on: Some(limits),
         script,
         next_run_at: armed.map(|(_, next)| next),
         last_run_at: None,
@@ -584,7 +605,7 @@ async fn resolve_update_schedule(
         script: update.script.clone().unwrap_or(existing.script),
         next_run_at: update.next_run_at.unwrap_or(existing.next_run_at),
         last_run_at: existing.last_run_at,
-        limits_handed_on: limits,
+        limits_handed_on: None,
     };
     Ok((intended, update))
 }
@@ -677,20 +698,38 @@ pub(crate) async fn resume_schedule_change(
     limits: Limits,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
     let session_id = asked_in.map(|asked_in| asked_in.session_id);
-    let mut intended = resolve_resume_schedule(state, schedule_id).await?;
-    if limits != Limits::NONE {
-        let existing = get_schedule(state, schedule_id).await?;
-        intended.limits_handed_on =
-            crate::question::for_schedule::keep_limits(state, &existing, limits).await?;
-    }
+    let intended = resolve_resume_schedule(state, schedule_id).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
     let prior = schedule_snapshot(state, schedule_id).await?;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("resumed schedule '{}'", intended.message);
-    let behind = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
-    apply_schedule_resume(state, &intended, behind).await?;
+    loop {
+        let kept = if limits == Limits::NONE {
+            None
+        } else {
+            let existing = get_schedule(state, schedule_id).await?;
+            Some(
+                crate::question::for_schedule::keep_limits(state, &existing, limits.clone())
+                    .await?,
+            )
+        };
+        let resume = UpdateSchedule {
+            status: Some(intended.status),
+            next_run_at: Some(intended.next_run_at),
+            limits_handed_on: kept,
+            beside: crate::work_behind::for_schedule(state, schedule_id, asked_in).await?,
+            ..Default::default()
+        };
+        match state.storage.update_schedule(schedule_id, resume).await {
+            Err(StorageError::Superseded { .. }) => {}
+            result => {
+                result?;
+                break;
+            }
+        }
+    }
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
@@ -868,27 +907,6 @@ async fn apply_schedule_pause(
             schedule.id,
             UpdateSchedule {
                 status: Some(schedule.status),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(Into::into)
-}
-
-async fn apply_schedule_resume(
-    state: &AppState,
-    schedule: &NewSchedule,
-    beside: Option<swage_storage::NewAuditEvent>,
-) -> Result<Schedule, GatewayError> {
-    state
-        .storage
-        .update_schedule(
-            schedule.id,
-            UpdateSchedule {
-                status: Some(schedule.status),
-                next_run_at: Some(schedule.next_run_at),
-                limits_handed_on: Some(schedule.limits_handed_on.clone()),
-                beside,
                 ..Default::default()
             },
         )

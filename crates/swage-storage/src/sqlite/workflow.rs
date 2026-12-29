@@ -6,11 +6,12 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use crate::model::{
-    GatewayInterruptionCounts, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
-    NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, OpenWorkflowQuestion,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunFinalisation,
-    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
-    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
+    GatewayInterruptionCounts, LimitsChange, NewAuditEvent, NewWorkflowJournalIntent,
+    NewWorkflowRun, NewWorkflowRunEvent, NewWorkflowRunHold, NewWorkflowRunHoldRejection,
+    NewWorkflowScript, OpenWorkflowQuestion, UpdateWorkflowScript, WorkflowHoldSettlement,
+    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunFinalisation, WorkflowRunHoldAnswer,
+    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptLimits,
+    WorkflowScriptRecord, WorkflowScriptVersion,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::WorkflowStore;
@@ -34,28 +35,35 @@ fn time(value: String) -> rusqlite::Result<DateTime<Utc>> {
 }
 
 fn script_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowScriptRecord> {
-    let grant: Option<String> = row.get(4)?;
+    let id = uuid(row.get(0)?)?;
     Ok(WorkflowScriptRecord {
-        id: uuid(row.get(0)?)?,
+        id,
         topic_id: uuid(row.get(1)?)?,
         name: row.get(2)?,
         description: row.get(3)?,
-        delivery_grant: grant
-            .map(|value| serde_json::from_str(&value))
-            .transpose()
-            .map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    4,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?,
+        delivery_grant: super::optional_json(row, 4)?,
         captured_sources_grant: row.get(5)?,
         authoring_session_id: row.get::<_, Option<String>>(6)?.map(uuid).transpose()?,
         created_at: time(row.get(7)?)?,
         updated_at: time(row.get(8)?)?,
         limits_handed_on: super::optional_json(row, 9)?,
+        held_by: super::optional_json(row, 10)?,
+        head: WorkflowScriptVersion {
+            id: uuid(row.get(11)?)?,
+            script_id: id,
+            version: row.get(12)?,
+            source: row.get(13)?,
+            created_at: time(row.get(14)?)?,
+        },
     })
+}
+
+fn read_script(conn: &rusqlite::Connection, id: Uuid) -> rusqlite::Result<WorkflowScriptRecord> {
+    conn.query_row(
+        &format!("{SELECT_SCRIPTS} WHERE s.id = ?1"),
+        [id.to_string()],
+        script_row,
+    )
 }
 
 fn version_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowScriptVersion> {
@@ -242,7 +250,15 @@ fn write_call_attempts(
     Ok(())
 }
 
-const SCRIPT_COLUMNS: &str = "id, topic_id, name, description, delivery_grant_json, captured_sources_grant, authoring_session_id, created_at, updated_at, limits_handed_on_json";
+/// Every script with its newest version, read together: what a run runs and
+/// what holds it are then of one saving.
+const SELECT_SCRIPTS: &str =
+    "SELECT s.id, s.topic_id, s.name, s.description, s.delivery_grant_json,
+        s.captured_sources_grant, s.authoring_session_id, s.created_at, s.updated_at,
+        s.limits_handed_on_json, s.held_by_json, v.id, v.version, v.source, v.created_at
+    FROM workflow_scripts s
+    LEFT JOIN workflow_script_versions v ON v.script_id = s.id
+        AND v.version = (SELECT max(version) FROM workflow_script_versions WHERE script_id = s.id)";
 const VERSION_COLUMNS: &str = "id, script_id, version, source, created_at";
 const RUN_COLUMNS: &str = "id, topic_id, parent_run_id, parent_seq, script_version_id, \
     COALESCE((SELECT script_id FROM workflow_script_versions WHERE id = workflow_runs.script_version_id), inline_workflow_id), \
@@ -489,58 +505,23 @@ impl WorkflowStore for SqliteStorage {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
-        let created = self.with_conn(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            tx.execute("INSERT INTO workflow_scripts (id, topic_id, name, description, delivery_grant_json, captured_sources_grant, authoring_session_id, created_at, updated_at, limits_handed_on_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)", params![id.to_string(), script.topic_id.to_string(), script.name, script.description, grant, script.captured_sources_grant, script.authoring_session_id.map(|id| id.to_string()), now.to_rfc3339(), super::json_text(script.limits_handed_on.as_ref())])?;
-            tx.execute("INSERT INTO workflow_script_versions (id, script_id, version, source, created_at) VALUES (?1, ?2, 1, ?3, ?4)", params![version_id.to_string(), id.to_string(), script.source, now.to_rfc3339()])?;
-            tx.commit()?;
-            Ok((id, version_id))
-        }).await?;
-        let record = self
-            .get_workflow_script(created.0)
-            .await?
-            .expect("created script exists");
-        let version = self
-            .get_workflow_script_head(created.0)
-            .await?
-            .expect("created version exists");
-        Ok((record, version))
-    }
-
-    async fn append_workflow_script_version(
-        &self,
-        script_id: Uuid,
-        source: &str,
-    ) -> Result<WorkflowScriptVersion, StorageError> {
-        let id = Uuid::new_v4();
-        let source = source.to_string();
-        let now = Utc::now();
         self.with_conn(move |conn| {
-            conn.execute("INSERT INTO workflow_script_versions (id, script_id, version, source, created_at) SELECT ?1, ?2, COALESCE(MAX(version), 0) + 1, ?3, ?4 FROM workflow_script_versions WHERE script_id = ?2", params![id.to_string(), script_id.to_string(), source, now.to_rfc3339()])?;
-            conn.query_row(&format!("SELECT {VERSION_COLUMNS} FROM workflow_script_versions WHERE id = ?1"), [id.to_string()], version_row)
-        }).await
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("INSERT INTO workflow_scripts (id, topic_id, name, description, delivery_grant_json, captured_sources_grant, authoring_session_id, created_at, updated_at, limits_handed_on_json, held_by_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)", params![id.to_string(), script.topic_id.to_string(), script.name, script.description, grant, script.captured_sources_grant, script.authoring_session_id.map(|id| id.to_string()), now.to_rfc3339(), super::json_text(script.limits_handed_on.as_ref()), super::json_text(script.held_by.as_ref())])?;
+            tx.execute("INSERT INTO workflow_script_versions (id, script_id, version, source, created_at) VALUES (?1, ?2, 1, ?3, ?4)", params![version_id.to_string(), id.to_string(), script.source, now.to_rfc3339()])?;
+            let record = read_script(&tx, id)?;
+            tx.commit()?;
+            Ok((record.clone(), record.head))
+        })
+        .await
     }
 
     async fn get_workflow_script(
         &self,
         id: Uuid,
     ) -> Result<Option<WorkflowScriptRecord>, StorageError> {
-        self.with_conn(move |conn| {
-            conn.query_row(
-                &format!("SELECT {SCRIPT_COLUMNS} FROM workflow_scripts WHERE id = ?1"),
-                [id.to_string()],
-                script_row,
-            )
-            .optional()
-        })
-        .await
-    }
-
-    async fn get_workflow_script_head(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<WorkflowScriptVersion>, StorageError> {
-        self.with_conn(move |conn| conn.query_row(&format!("SELECT {VERSION_COLUMNS} FROM workflow_script_versions WHERE script_id = ?1 ORDER BY version DESC LIMIT 1"), [id.to_string()], version_row).optional()).await
+        self.with_conn(move |conn| read_script(conn, id).optional())
+            .await
     }
 
     async fn get_workflow_script_version(
@@ -561,22 +542,58 @@ impl WorkflowStore for SqliteStorage {
     async fn update_workflow_script(
         &self,
         id: Uuid,
-        description: Option<&str>,
-        delivery_grant: Option<serde_json::Value>,
-        captured_sources_grant: Option<bool>,
-        authoring_session_id: Option<Uuid>,
-        limits_handed_on: Option<Option<serde_json::Value>>,
+        update: UpdateWorkflowScript,
     ) -> Result<WorkflowScriptRecord, StorageError> {
-        let description = description.map(str::to_string);
-        let grant = delivery_grant
-            .map(|value| serde_json::to_string(&value))
-            .transpose()
-            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
-        let authoring_session_id = authoring_session_id.map(|id| id.to_string());
-        let limits_set = limits_handed_on.is_some();
-        let limits = super::json_text(limits_handed_on.flatten().as_ref());
         let now = Utc::now().to_rfc3339();
-        self.with_conn(move |conn| { conn.execute("UPDATE workflow_scripts SET description=COALESCE(?2,description), delivery_grant_json=COALESCE(?3,delivery_grant_json), captured_sources_grant=COALESCE(?4,captured_sources_grant), authoring_session_id=COALESCE(?5,authoring_session_id), updated_at=?6, limits_handed_on_json=CASE WHEN ?7 THEN ?8 ELSE limits_handed_on_json END WHERE id=?1",params![id.to_string(),description,grant,captured_sources_grant,authoring_session_id,now,limits_set,limits])?; conn.query_row(&format!("SELECT {SCRIPT_COLUMNS} FROM workflow_scripts WHERE id=?1"),[id.to_string()],script_row) }).await
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let limits = match update.limits {
+                LimitsChange::Lift => WorkflowScriptLimits::default(),
+                LimitsChange::Hold {
+                    to,
+                    worked_out_from,
+                } => {
+                    if Some(read_script(&tx, id)?.limits()) != worked_out_from {
+                        return Ok(None);
+                    }
+                    to
+                }
+            };
+            tx.execute(
+                "UPDATE workflow_scripts
+                 SET description = COALESCE(?2, description),
+                     delivery_grant_json = COALESCE(?3, delivery_grant_json),
+                     captured_sources_grant = COALESCE(?4, captured_sources_grant),
+                     authoring_session_id = COALESCE(?5, authoring_session_id),
+                     limits_handed_on_json = ?6, held_by_json = ?7, updated_at = ?8
+                 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    update.description,
+                    super::json_text(update.delivery_grant.as_ref()),
+                    update.captured_sources_grant,
+                    update.authoring_session_id.map(|id| id.to_string()),
+                    super::json_text(limits.limits_handed_on.as_ref()),
+                    super::json_text(limits.held_by.as_ref()),
+                    now,
+                ],
+            )?;
+            if let Some(source) = update.source {
+                tx.execute(
+                    "INSERT INTO workflow_script_versions (id, script_id, version, source, created_at)
+                     SELECT ?1, ?2, COALESCE(MAX(version), 0) + 1, ?3, ?4
+                     FROM workflow_script_versions WHERE script_id = ?2",
+                    params![Uuid::new_v4().to_string(), id.to_string(), source, now],
+                )?;
+            }
+            let record = read_script(&tx, id)?;
+            tx.commit()?;
+            Ok(Some(record))
+        })
+        .await?
+        .ok_or_else(|| StorageError::Superseded {
+            entity: "workflow script".into(),
+        })
     }
 
     async fn list_workflow_scripts(
@@ -584,19 +601,20 @@ impl WorkflowStore for SqliteStorage {
         topic_id: Uuid,
     ) -> Result<Vec<WorkflowScriptRecord>, StorageError> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {SCRIPT_COLUMNS} FROM workflow_scripts WHERE topic_id = ?1 ORDER BY name"
-            ))?;
-            stmt.query_map([topic_id.to_string()], script_row)?
-                .collect()
+            conn.prepare(&format!(
+                "{SELECT_SCRIPTS} WHERE s.topic_id = ?1 ORDER BY s.name"
+            ))?
+            .query_map([topic_id.to_string()], script_row)?
+            .collect()
         })
         .await
     }
 
-    async fn create_workflow_run_for_turn(
+    async fn record_workflow_run(
         &self,
         run: NewWorkflowRun,
         turn_id: Option<Uuid>,
+        beside: Option<NewAuditEvent>,
     ) -> Result<WorkflowRunRecord, StorageError> {
         let id = Uuid::new_v4();
         let now = Utc::now();
@@ -621,7 +639,9 @@ impl WorkflowStore for SqliteStorage {
             .map_err(|e| StorageError::QueryFailed(e.to_string()))?;
         let models = serde_json::to_string(&run.models)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
-        self.with_conn(move |conn| { conn.execute("INSERT INTO workflow_runs (id, topic_id, parent_run_id, parent_seq, script_version_id, inline_workflow_id, inline_workflow_name, inline_workflow_version, carrying_skill, task, source, source_hash, args_json, budget_json, state, engine_version, dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json, inherited_worker_placement_json, workflow_call_tools_json, created_at, dispatching_session_id, models_json, dispatching_turn_id, limits_handed_on_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'running', ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)", params![id.to_string(), run.topic_id.to_string(), run.parent_run_id.map(|v| v.to_string()), run.parent_seq.map(|v| v as i64), run.script_version_id.map(|v| v.to_string()), run.inline_workflow_id.map(|v| v.to_string()), run.inline_workflow_name, run.inline_workflow_version, run.carrying_skill, run.task, run.source, run.source_hash, args, budget, run.engine_version, dispatch_bound_agent_ids, dispatch_bound_task_definition_ids, inherited_worker_placement, workflow_call_tools, now.to_rfc3339(), run.dispatching_session_id.map(|v| v.to_string()), models, turn_id.map(|v| v.to_string()), super::json_text(run.limits_handed_on.as_ref())])?; conn.query_row(&format!("SELECT {RUN_COLUMNS} FROM workflow_runs WHERE id = ?1"), [id.to_string()], run_row) }).await
+        self.with_conn(move |conn| { let tx = conn.unchecked_transaction()?; tx.execute("INSERT INTO workflow_runs (id, topic_id, parent_run_id, parent_seq, script_version_id, inline_workflow_id, inline_workflow_name, inline_workflow_version, carrying_skill, task, source, source_hash, args_json, budget_json, state, engine_version, dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json, inherited_worker_placement_json, workflow_call_tools_json, created_at, dispatching_session_id, models_json, dispatching_turn_id, limits_handed_on_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'running', ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)", params![id.to_string(), run.topic_id.to_string(), run.parent_run_id.map(|v| v.to_string()), run.parent_seq.map(|v| v as i64), run.script_version_id.map(|v| v.to_string()), run.inline_workflow_id.map(|v| v.to_string()), run.inline_workflow_name, run.inline_workflow_version, run.carrying_skill, run.task, run.source, run.source_hash, args, budget, run.engine_version, dispatch_bound_agent_ids, dispatch_bound_task_definition_ids, inherited_worker_placement, workflow_call_tools, now.to_rfc3339(), run.dispatching_session_id.map(|v| v.to_string()), models, turn_id.map(|v| v.to_string()), super::json_text(run.limits_handed_on.as_ref())])?; let record = tx.query_row(&format!("SELECT {RUN_COLUMNS} FROM workflow_runs WHERE id = ?1"), [id.to_string()], run_row)?;
+            if let Some(event) = beside { super::audit::insert_audit_event(&tx, NewAuditEvent { entity_id: id.to_string(), ..event })?; }
+            tx.commit()?; Ok(record) }).await
     }
 
     async fn pending_workflow_notices(
@@ -2405,13 +2425,21 @@ mod tests {
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
                 limits_handed_on: None,
+                held_by: None,
             })
             .await
             .expect("script");
         let second = storage
-            .append_workflow_script_version(script.id, "return 2")
+            .update_workflow_script(
+                script.id,
+                UpdateWorkflowScript {
+                    source: Some("return 2".into()),
+                    ..UpdateWorkflowScript::BY_A_PERSON
+                },
+            )
             .await
-            .expect("version");
+            .expect("version")
+            .head;
         assert_eq!(first.version, 1);
         assert_eq!(second.version, 2);
         let run = storage

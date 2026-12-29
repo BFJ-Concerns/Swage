@@ -16,7 +16,7 @@ use swage_protocol::client::question::{
 };
 use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
 use swage_protocol::client::schedule::SessionPolicy;
-use swage_storage::{ApprovalRequest, NewApprovalRequest, Schedule};
+use swage_storage::{ApprovalRequest, LimitsChange, NewApprovalRequest, Schedule};
 use swage_tool::run_access::RunAccess;
 use uuid::Uuid;
 
@@ -354,10 +354,10 @@ pub(crate) async fn keep_limits(
     state: &AppState,
     schedule: &Schedule,
     limits: Limits,
-) -> Result<Option<Value>, GatewayError> {
+) -> Result<LimitsChange<Value>, GatewayError> {
     limits
-        .kept_for_later(state, schedule.limits_handed_on.as_ref(), async {
-            Ok(runs_in(state, schedule).await?.place)
+        .kept_for_later(schedule.limits_handed_on.as_ref(), async {
+            super::SessionAnswers::read_at(state, &runs_in(state, schedule).await?.place).await
         })
         .await
 }

@@ -1031,7 +1031,10 @@ or as recorded for a session since deleted. Work that 0.2.0 or an earlier
 release recorded names no holder: its nearest session holds it, under the
 choice that session had at the upgrade once it is deleted
 (`release_steps/from_0_2_0.rs`, and `from_0_3_0.rs` for a preset since
-retired). Loosening a session gives nothing more to
+retired). A saved workflow keeps the sessions whose agents wrote it
+(`workflow_scripts.held_by_json`), and they hold every worker of its runs,
+whoever starts them (`Dispatch::of_script`, `of_workers_run`). A recovery
+bundle carries what holds a schedule (`work_behind::exported`). Loosening a session gives nothing more to
 work it has already handed on.
 
 | Work | Choice |
@@ -1443,7 +1446,13 @@ not held by them, and queued messages are drained into one turn only where
 their limits are the same. `Limits` (`swage-gateway/src/turn/handed_on.rs`) is
 the stored form and says how two accounts meet: the smaller of the two holds
 where more than one agent had a hand in the work, and a person who changes a
-schedule or a saved workflow lifts what it kept.
+schedule or a saved workflow lifts what it kept. A person's change that leaves
+it as it was, and their resume of a schedule, lift nothing.
+
+Limits are written with the thing they limit, in one transaction, and only over
+the ones they were worked out from (`LimitsChange::Hold`). The store refuses any
+other write as `StorageError::Superseded`, and the change is worked out again,
+so two agents changing one schedule at once leave both their limits.
 
 `HandedWork::take_up` is the one place a turn takes them up, and there they
 meet what the sessions that hold the work are set to now
@@ -1977,11 +1986,14 @@ given: `Limits::for_schedule` names the schedule in the limits a run takes up,
 and `RunAccess::hand_on` leaves the name out, so work the run hands on, or an
 agent's message into the same conversation, has only what its sender had
 (`question::Given::reaches`). When a new run starts, `for_schedule::limits_now`
-and `EffectiveWorkflow::limits` use `Limits::start_kept_work` to apply
-remembered answers still in force where the run works, including those
-that reached the maker and those given later. Forget takes an answer away
+and `EffectiveWorkflow::hold` apply remembered answers still in force where the
+run works, including those that reached the maker and those given later. A
+workflow's workers can each be another agent on another task, so an answer for
+one of those is looked up as the worker starts (`Limits::for_worker`). Remembered
+answers that cannot be read start nothing and change no stored limits
+(`SessionAnswers::read_at`). Forget takes an answer away
 from future runs. A run already under way, even one parked, keeps the
-limits it started with.
+limits it started with, and asks again for what it had only by that answer.
 
 A schedule has one open `schedule_needs` question at most. `for_schedule::ask`
 replaces it, in one write, by one with everything still asked for whenever the
@@ -5665,7 +5677,8 @@ or import one.
 A bundle holds topics, attached folders (path, permissions, trust), sessions
 (agent, metadata, `permission_preset` and `ask_before_changes`, without
 messages), secrets, channel links, devices and schedules (with
-`limits_handed_on`). A `managed` secret carries its value in clear; an `env`, `file` or
+`limits_handed_on` and `work_behind`, whose sessions the import renames to the
+ones it makes). A `managed` secret carries its value in clear; an `env`, `file` or
 `command` secret, a login in the person's own password store included, carries
 its reference alone. Messages, memory, the knowledge base,
 `config.toml` and the audit trail are not in it.

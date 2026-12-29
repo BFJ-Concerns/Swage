@@ -20,10 +20,11 @@ use swage_protocol::client::{
     question::{QuestionPlace, QuestionSubject},
     resource::{Resource, ResourceItem, Standing},
 };
-use swage_storage::Session;
+use swage_storage::{LimitsChange, Session};
 use swage_tool::run_access::RunAccess;
 
 use crate::permission_preset::{self, holding, narrowest};
+use crate::question::SessionAnswers;
 use crate::state::AppState;
 use crate::work_behind::Behind;
 
@@ -104,27 +105,36 @@ impl Limits {
 
     /// An edit by the person makes the work their own. An agent leaves
     /// both sets of limits in force. Combine handovers where the same live
-    /// answers reach both.
+    /// answers reach both. What is kept says what it was worked out from, so
+    /// that it is never written over limits another change has since left.
     pub(crate) async fn kept_for_later(
         self,
-        state: &AppState,
         stored: Option<&Value>,
-        place: impl Future<Output = Result<QuestionPlace, GatewayError>>,
-    ) -> Result<Option<Value>, GatewayError> {
+        standing: impl Future<Output = Result<SessionAnswers, GatewayError>>,
+    ) -> Result<LimitsChange<Value>, GatewayError> {
+        if self == Self::NONE {
+            return Ok(LimitsChange::Lift);
+        }
         // Only an agent editing work that already has limits needs to
-        // resolve the destination and compare the answers reaching it.
-        let answers = if self != Self::NONE && stored.is_some() {
-            crate::question::SessionAnswers::load_at(state, &place.await?).await
+        // compare the answers that still stand for it.
+        let answers = if stored.is_some() {
+            standing.await?
         } else {
-            crate::question::SessionAnswers::default()
+            SessionAnswers::default()
         };
-        self.after_changing(stored, &answers)
+        Ok(match self.after_changing(stored, &answers)? {
+            Some(to) => LimitsChange::Hold {
+                to,
+                worked_out_from: stored.cloned(),
+            },
+            None => LimitsChange::Lift,
+        })
     }
 
     fn after_changing(
         self,
         stored: Option<&Value>,
-        answers: &crate::question::SessionAnswers,
+        answers: &SessionAnswers,
     ) -> Result<Option<Value>, GatewayError> {
         if self == Self::NONE || stored.is_none() {
             return Ok(self.stored_for_later());
@@ -168,13 +178,63 @@ impl Limits {
         stored: Option<&Value>,
         place: &QuestionPlace,
     ) -> Result<Self, GatewayError> {
-        let answers = crate::question::SessionAnswers::load_at(state, place).await;
+        let answers = SessionAnswers::read_at(state, place).await?;
+        Self::start_under(state, stored, place.schedule_id, &answers).await
+    }
+
+    /// As [`Self::start_kept_work`], for a workflow run in the topic of
+    /// `place`. What was allowed `starter`, the run that asks for it, reaches
+    /// the workflow too where whoever saved it had it by the same answer. The
+    /// workers can each be another agent on another task, so an answer for
+    /// one of those is looked up as the worker starts ([`Self::for_worker`]).
+    pub(crate) async fn start_workflow(
+        state: &AppState,
+        stored: Option<&Value>,
+        place: &QuestionPlace,
+        starter: &Self,
+    ) -> Result<Self, GatewayError> {
+        let had = (starter.0.as_ref()).map_or(&[][..], |access| &access.earlier_answers);
+        let answers = SessionAnswers::read_at(state, place)
+            .await?
+            .and_standing(state, had)
+            .await?;
+        let kept = Self::start_under(state, stored, None, &answers).await?;
+        // Which answers its workers may still have by who they are.
+        let for_workers = Self::from_stored(stored)?;
+        Ok(match (kept.0, for_workers.0) {
+            (Some(mut kept), Some(for_workers)) => {
+                kept.earlier_answers = for_workers.earlier_answers;
+                Self::of(*kept)
+            }
+            (kept, _) => Self(kept),
+        })
+    }
+
+    /// These limits of a workflow run, for its worker at `place`.
+    pub(crate) async fn for_worker(
+        self,
+        state: &AppState,
+        place: &QuestionPlace,
+    ) -> Result<Self, GatewayError> {
+        if (self.0.as_ref()).is_none_or(|access| access.earlier_answers.is_empty()) {
+            return Ok(self);
+        }
+        let answers = SessionAnswers::read_at(state, place).await?;
+        self.with_live_answers(state, &answers).await
+    }
+
+    async fn start_under(
+        state: &AppState,
+        stored: Option<&Value>,
+        schedule: Option<uuid::Uuid>,
+        answers: &SessionAnswers,
+    ) -> Result<Self, GatewayError> {
         let mut limits = Self::NONE;
         for mut account in Self::accounts(stored)? {
-            if let Some(id) = place.schedule_id {
+            if let Some(id) = schedule {
                 account = account.for_schedule(id);
             }
-            limits = limits.within(account.with_live_answers(state, &answers).await?);
+            limits = limits.within(account.with_live_answers(state, answers).await?);
         }
         Ok(limits)
     }
@@ -231,7 +291,7 @@ impl Limits {
     async fn with_live_answers(
         mut self,
         state: &AppState,
-        answers: &crate::question::SessionAnswers,
+        answers: &SessionAnswers,
     ) -> Result<Self, GatewayError> {
         let Some(access) = &mut self.0 else {
             return Ok(self);

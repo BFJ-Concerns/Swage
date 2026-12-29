@@ -313,3 +313,110 @@ async fn only_a_standing_answer_opens_work_kept_for_later() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// A saved workflow keeps an answer for as long as it stands, for whichever of
+/// its runs and workers the answer is for: what the person allowed the
+/// conversation or the agent reaches a run that the same work starts, and
+/// what they allowed an agent reaches a worker of that agent's, whoever
+/// starts the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_workflow_has_each_answer_where_it_applies() {
+    use crate::workflow::{GatewayWorkflowLauncher, WorkflowLauncher as _};
+
+    let mail = tool_named("mail");
+    let mut wrong = Vec::new();
+    for (remembered_for, whoever_runs_it) in [
+        (None, false),
+        (
+            Some(RememberedFor::Agent {
+                agent_id: "gateway".into(),
+            }),
+            true,
+        ),
+    ] {
+        // Neither the settings nor the conversation give mail here, so it is had
+        // by an answer or not at all.
+        let Some(turn) = Box::pin(turn_with(
+            PermissionPreset::Workspace,
+            None,
+            None,
+            |config| {
+                config.runtime.tools.permissions.allow = vec!["shell".into(), "file_read".into()];
+            },
+        ))
+        .await
+        else {
+            return;
+        };
+        let state = &turn.state;
+        let session_id = turn.ctx.session_id().parse().unwrap();
+        remember_for_test(
+            state,
+            QuestionSubject::for_resource(&mail),
+            remembered_for
+                .clone()
+                .unwrap_or(RememberedFor::Session { session_id }),
+        )
+        .await;
+        let access = turn.reach.as_ref().unwrap().access();
+        let Saved::Workflow(script) =
+            save(&turn, Change::EditWorkflow, access.hand_on().await).await
+        else {
+            unreachable!()
+        };
+        let name = state
+            .storage
+            .get_workflow_script(script)
+            .await
+            .unwrap()
+            .unwrap()
+            .name;
+        for stands in [true, false] {
+            if !stands {
+                forget_what_is_remembered(state).await;
+            }
+            let started = GatewayWorkflowLauncher::new(state.clone())
+                .within(access.hand_on().await)
+                .start_by_name(session_id, &name, json!({}), None, false)
+                .await
+                .unwrap();
+            let by_the_agent = state
+                .storage
+                .get_workflow_run(serde_json::from_value(started["id"].clone()).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let by_the_person = run_saved(state, script).await;
+            for (run, agent, expected) in [
+                (&by_the_agent, "gateway", stands),
+                (&by_the_agent, "another", stands),
+                (&by_the_person, "gateway", stands && whoever_runs_it),
+                (&by_the_person, "another", false),
+            ] {
+                let place = QuestionPlace {
+                    session_id: Uuid::new_v4(),
+                    agent_id: Some(agent.into()),
+                    ..Default::default()
+                };
+                let has = Limits::from_stored(run.limits_handed_on.as_ref())
+                    .unwrap()
+                    .for_worker(state, &place)
+                    .await
+                    .unwrap()
+                    .hold(&mut sandboxed_turn_config())
+                    .unwrap()
+                    .standing(&mail)
+                    == Standing::Has;
+                if has != expected {
+                    wrong.push(format!(
+                        "{remembered_for:?}, still standing: {stands}, {agent}'s worker, started \
+                         by the person: {}: {has}",
+                        run.id == by_the_person.id
+                    ));
+                }
+            }
+        }
+        turn.end().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

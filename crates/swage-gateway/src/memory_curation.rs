@@ -2754,6 +2754,7 @@ mod tests {
                     captured_sources_grant: false,
                     authoring_session_id: None,
                     limits_handed_on: None,
+                    held_by: None,
                 })
                 .await
                 .unwrap();
@@ -3093,6 +3094,7 @@ mod tests {
                     captured_sources_grant: false,
                     authoring_session_id: None,
                     limits_handed_on: None,
+                    held_by: None,
                 })
                 .await
                 .unwrap();

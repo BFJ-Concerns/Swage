@@ -3327,14 +3327,26 @@ pub struct UpdateSchedule {
     pub expected_delivery_routing: Option<serde_json::Value>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
-    /// `Some(None)` lifts the limits its runs are held to.
-    pub limits_handed_on: Option<Option<serde_json::Value>>,
+    pub limits_handed_on: Option<LimitsChange<serde_json::Value>>,
     /// `Some(None)` removes the script; `Some(Some(_))` replaces it.
     pub script: Option<Option<ScheduleScript>>,
     pub next_run_at: Option<Option<DateTime<Utc>>>,
     pub last_run_at: Option<Option<DateTime<Utc>>>,
     /// An event written with the update, and only where it is made.
     pub beside: Option<NewAuditEvent>,
+}
+
+/// What a change to work kept for later does to the limits its runs are held
+/// to. They are written with the change, in one transaction, so nothing runs
+/// what one maker left under the limits of another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimitsChange<T> {
+    /// A person made the work their own.
+    Lift,
+    /// An agent changed it. The change is refused as
+    /// [`StorageError::Superseded`](swage_core::StorageError::Superseded)
+    /// unless the work is still held to `worked_out_from`.
+    Hold { to: T, worked_out_from: Option<T> },
 }
 
 /// Input for recording a schedule run.
@@ -3661,11 +3673,56 @@ pub struct WorkflowScriptRecord {
     /// `RunAccess`, which every run of it is held to; `None` where a person
     /// did.
     pub limits_handed_on: Option<serde_json::Value>,
+    /// The conversations whose agents last wrote the script, as the gateway's
+    /// list of `HeldBy`. Every run of it is as free as they are at most.
+    /// `None` where a person wrote it.
+    pub held_by: Option<serde_json::Value>,
+    /// The script a run started now runs.
+    pub head: WorkflowScriptVersion,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
+/// What every run of a saved workflow is held to, as
+/// [`WorkflowScriptRecord`] keeps it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkflowScriptLimits {
+    pub limits_handed_on: Option<serde_json::Value>,
+    pub held_by: Option<serde_json::Value>,
+}
+
+/// What a change to a saved workflow writes. A field left out stays as it is.
+#[derive(Clone, Debug)]
+pub struct UpdateWorkflowScript {
+    pub description: Option<String>,
+    /// The script of a new version.
+    pub source: Option<String>,
+    pub delivery_grant: Option<serde_json::Value>,
+    pub captured_sources_grant: Option<bool>,
+    pub authoring_session_id: Option<Uuid>,
+    pub limits: LimitsChange<WorkflowScriptLimits>,
+}
+
+impl UpdateWorkflowScript {
+    /// A person's change, with nothing changed yet.
+    pub const BY_A_PERSON: Self = Self {
+        description: None,
+        source: None,
+        delivery_grant: None,
+        captured_sources_grant: None,
+        authoring_session_id: None,
+        limits: LimitsChange::Lift,
+    };
+}
+
 impl WorkflowScriptRecord {
+    pub fn limits(&self) -> WorkflowScriptLimits {
+        WorkflowScriptLimits {
+            limits_handed_on: self.limits_handed_on.clone(),
+            held_by: self.held_by.clone(),
+        }
+    }
+
     /// The delivery grant a run resolved from this script may actually use.
     ///
     /// Delivery is how a run's effects leave the machine, so a script a model
@@ -3695,6 +3752,8 @@ pub struct NewWorkflowScript {
     pub authoring_session_id: Option<Uuid>,
     /// See [`WorkflowScriptRecord::limits_handed_on`].
     pub limits_handed_on: Option<serde_json::Value>,
+    /// See [`WorkflowScriptRecord::held_by`].
+    pub held_by: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

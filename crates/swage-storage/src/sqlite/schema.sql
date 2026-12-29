@@ -565,6 +565,9 @@ CREATE TABLE workflow_scripts (
     captured_sources_grant INTEGER NOT NULL DEFAULT 0,
     authoring_session_id TEXT,
     limits_handed_on_json TEXT,
+    -- The conversations whose agents last wrote it, each with the preset it
+    -- had then. No run of it is freer than any of them is now.
+    held_by_json        TEXT,
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     UNIQUE (topic_id, name)

@@ -33,9 +33,10 @@ use crate::model::{
     StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
     ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnCost,
     TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
-    VetoedMessage, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
-    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
-    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
+    UpdateWorkflowScript, VetoedMessage, WorkflowHoldSettlement, WorkflowJournalRecord,
+    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
+    WorkspaceAttachment,
 };
 use crate::model::{
     ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
@@ -2524,37 +2525,23 @@ pub trait WorkflowStore: Send + Sync {
         &self,
         script: NewWorkflowScript,
     ) -> Result<(WorkflowScriptRecord, WorkflowScriptVersion), StorageError>;
-    async fn append_workflow_script_version(
-        &self,
-        script_id: Uuid,
-        source: &str,
-    ) -> Result<WorkflowScriptVersion, StorageError>;
     async fn get_workflow_script(
         &self,
         id: Uuid,
     ) -> Result<Option<WorkflowScriptRecord>, StorageError>;
-    async fn get_workflow_script_head(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<WorkflowScriptVersion>, StorageError>;
     async fn get_workflow_script_version(
         &self,
         id: Uuid,
     ) -> Result<Option<WorkflowScriptVersion>, StorageError>;
-    /// Change a script row's mutable fields; every argument left `None`
-    /// leaves its column alone. Setting `authoring_session_id` marks the row
-    /// as a conversation's own work, which
+    /// Change a saved workflow: its row, its new version and what holds its
+    /// runs, all at once. Setting `authoring_session_id` marks the row as a
+    /// conversation's own work, which
     /// [`WorkflowScriptRecord::effective_delivery_grant`] reads as "this
-    /// script never delivers". `Some(None)` for `limits_handed_on` lifts the
-    /// limits its runs are held to.
+    /// script never delivers".
     async fn update_workflow_script(
         &self,
         id: Uuid,
-        description: Option<&str>,
-        delivery_grant: Option<serde_json::Value>,
-        captured_sources_grant: Option<bool>,
-        authoring_session_id: Option<Uuid>,
-        limits_handed_on: Option<Option<serde_json::Value>>,
+        update: UpdateWorkflowScript,
     ) -> Result<WorkflowScriptRecord, StorageError>;
     async fn list_workflow_scripts(
         &self,
@@ -2591,6 +2578,17 @@ pub trait WorkflowStore: Send + Sync {
     /// none.
     async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError>;
     /// What a conversation card needs, without loading worker instructions or results.
+    ) -> Result<WorkflowRunRecord, StorageError> {
+        self.record_workflow_run(run, turn_id, None).await
+    }
+    /// Record a run that starts, for the turn `turn_id` where one starts it,
+    /// and with it `beside`, an event about the run, whose id the event is
+    /// given.
+    async fn record_workflow_run(
+        &self,
+        run: NewWorkflowRun,
+        turn_id: Option<Uuid>,
+        beside: Option<NewAuditEvent>,
     async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
     /// The questions `workflow_run_standing` counts, first asked first,
     /// whichever way the script asked each.
@@ -5215,23 +5213,10 @@ mod tests {
         ) -> Result<(WorkflowScriptRecord, WorkflowScriptVersion), StorageError> {
             unimplemented!()
         }
-        async fn append_workflow_script_version(
-            &self,
-            _: Uuid,
-            _: &str,
-        ) -> Result<WorkflowScriptVersion, StorageError> {
-            unimplemented!()
-        }
         async fn get_workflow_script(
             &self,
             _: Uuid,
         ) -> Result<Option<WorkflowScriptRecord>, StorageError> {
-            unimplemented!()
-        }
-        async fn get_workflow_script_head(
-            &self,
-            _: Uuid,
-        ) -> Result<Option<WorkflowScriptVersion>, StorageError> {
             unimplemented!()
         }
         async fn get_workflow_script_version(
@@ -5243,11 +5228,7 @@ mod tests {
         async fn update_workflow_script(
             &self,
             _: Uuid,
-            _: Option<&str>,
-            _: Option<serde_json::Value>,
-            _: Option<bool>,
-            _: Option<Uuid>,
-            _: Option<Option<serde_json::Value>>,
+            _: UpdateWorkflowScript,
         ) -> Result<WorkflowScriptRecord, StorageError> {
             unimplemented!()
         }
@@ -5257,7 +5238,7 @@ mod tests {
         ) -> Result<Vec<WorkflowScriptRecord>, StorageError> {
             unimplemented!()
         }
-        async fn create_workflow_run_for_turn(
+        async fn record_workflow_run(
             &self,
             _: NewWorkflowRun,
             _: Option<Uuid>,
@@ -5281,6 +5262,7 @@ mod tests {
         async fn answered_workflow_questions(&self, _: Uuid) -> Result<Vec<u64>, StorageError> {
             Ok(Vec::new())
         }
+            _: Option<NewAuditEvent>,
         async fn workflow_run_standing(
             &self,
             _: Uuid,

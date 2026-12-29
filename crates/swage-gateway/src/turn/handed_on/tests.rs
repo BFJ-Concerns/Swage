@@ -373,12 +373,12 @@ async fn a_schedule_keeps_the_limits_of_the_agent_that_made_it() {
             .await
             .expect("the run ends");
     };
-    let change = async |limits| {
+    let change = async |message: &str, limits| {
         crate::schedule::update_schedule_change(
             &gateway.state,
             schedule.id,
             swage_protocol::client::schedule::UpdateScheduleRequest {
-                message: Some("Write it again".into()),
+                message: Some(message.into()),
                 ..Default::default()
             },
             "schedule",
@@ -396,14 +396,14 @@ async fn a_schedule_keeps_the_limits_of_the_agent_that_made_it() {
         preset: PermissionPreset::Unrestricted,
         ..RunAccess::default()
     };
-    change(Limits::of(free)).await;
+    change("Write it again", Limits::of(free)).await;
     run().await;
     assert!(!gateway.wrote("changed-by-a-free-agent"));
     let refused = gateway.refused().await;
     assert_eq!(refused.len(), 2, "{refused:?}");
     assert!(refused.iter().all(|(_, handed_on)| *handed_on));
 
-    change(Limits::NONE).await;
+    change("Write it for me", Limits::NONE).await;
     run().await;
     assert!(gateway.wrote("persons"));
 }
@@ -710,6 +710,220 @@ fn folder(path: &str) -> Resource {
 
 fn tool(name: &str) -> Resource {
     Resource::here(ResourceItem::Tool { name: name.into() })
+}
+
+/// Work a person made, and two agents each kept from a tool of its own.
+async fn saved_and_two_agents() -> (AppState, Uuid, [(Uuid, Limits); 2]) {
+    let (state, first) = crate::test_support::sqlite_state_with_session().await;
+    let topic = state.topic_store.general_scope().await.unwrap();
+    let second = state
+        .storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    let kept_from = |name: &str| {
+        Limits::of(RunAccess {
+            refused: vec![tool(name)],
+            ..RunAccess::default()
+        })
+    };
+    let agents = [(first, kept_from("one")), (second, kept_from("two"))];
+    (state, topic.id, agents)
+}
+
+fn kept_from_both(stored: Option<&Value>) -> bool {
+    let limits = Limits::from_stored(stored).unwrap();
+    let kept_from = |name: &str| {
+        (limits.0.as_ref())
+            .is_some_and(|access| access.standing(&tool(name)) == Standing::CannotHave)
+    };
+    kept_from("one") && kept_from("two")
+}
+
+/// Whichever of two agents and the person gets there first, the work keeps
+/// what each agent was held to: both changes stay, so both limits do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_made_at_once_each_leave_their_limits() {
+    use swage_protocol::client::schedule as wire;
+    let (state, topic_id, agents) = saved_and_two_agents().await;
+    for round in 0..20 {
+        let schedule = crate::schedule::create_schedule(
+            &state,
+            wire::CreateScheduleRequest {
+                message: "Read".into(),
+                spec: wire::ScheduleSpec::Interval {
+                    every: "every 1 hour".into(),
+                },
+                session: wire::SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: "gateway".into(),
+                },
+                routing: None,
+                gate: None,
+                script: None,
+            },
+            swage_storage::ScheduleCreator::User,
+        )
+        .await
+        .unwrap()
+        .id;
+        let edits = |(author, limits): &(Uuid, Limits)| {
+            let request = wire::UpdateScheduleRequest {
+                message: Some(format!("Read for {author}")),
+                ..Default::default()
+            };
+            let asked_in = crate::work_behind::AskedIn::session(*author);
+            let (state, limits) = (state.clone(), limits.clone());
+            tokio::spawn(async move {
+                crate::schedule::update_schedule_change(
+                    &state,
+                    schedule,
+                    request,
+                    "schedule",
+                    Some(asked_in),
+                    limits,
+                )
+                .await
+                .map_err(GatewayError::from)
+            })
+        };
+        let resumes = tokio::spawn({
+            let state = state.clone();
+            async move { crate::schedule::resume_schedule(&state, schedule).await }
+        });
+        let (one, two, resumed) = tokio::join!(edits(&agents[0]), edits(&agents[1]), resumes);
+        one.unwrap().unwrap();
+        two.unwrap().unwrap();
+        resumed.unwrap().unwrap();
+        let saved = state.storage.get_schedule(schedule).await.unwrap().unwrap();
+        assert!(kept_from_both(saved.limits_handed_on.as_ref()), "{round}");
+
+        let name = format!("saved-{round}");
+        let saves = |(author, limits): &(Uuid, Limits)| {
+            let draft = crate::service::WorkflowScriptDraft {
+                topic_id,
+                name: name.clone(),
+                description: String::new(),
+                source: format!("return '{author}';"),
+                delivery_grant: None,
+                captured_sources_grant: false,
+                authoring_session_id: Some(*author),
+                limits: limits.clone(),
+            };
+            let (state, author) = (state.clone(), *author);
+            tokio::spawn(async move {
+                crate::service::save_workflow_script(&state, draft, "workflow_save", Some(author))
+                    .await
+            })
+        };
+        saves(&(agents[0].0, Limits::of(RunAccess::default())))
+            .await
+            .unwrap()
+            .unwrap();
+        let (one, two) = tokio::join!(saves(&agents[0]), saves(&agents[1]));
+        one.unwrap().unwrap();
+        two.unwrap().unwrap();
+        let scripts = state.storage.list_workflow_scripts(topic_id).await.unwrap();
+        let saved = scripts.iter().find(|script| script.name == name).unwrap();
+        assert!(kept_from_both(saved.limits_handed_on.as_ref()), "{round}");
+        assert_eq!(saved.head.version, 3);
+    }
+}
+
+/// A person who sends an agent's work back as it is has made none of it
+/// their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_changes_nothing_leaves_the_limits() {
+    use swage_protocol::client::schedule as wire;
+    let (state, topic_id, agents) = saved_and_two_agents().await;
+    let (author, limits) = agents[0].clone();
+    let script = crate::service::create_workflow_script(
+        &state,
+        crate::service::WorkflowScriptDraft {
+            topic_id,
+            name: "saved".into(),
+            description: "Reads.".into(),
+            source: "return 1;".into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: Some(author),
+            limits: limits.clone(),
+        },
+        "workflow_save",
+        Some(author),
+    )
+    .await
+    .unwrap()
+    .script_id;
+    let schedule = crate::schedule::create_schedule_change(
+        &state,
+        wire::CreateScheduleRequest {
+            message: "Read".into(),
+            spec: wire::ScheduleSpec::Interval {
+                every: "every 1 hour".into(),
+            },
+            session: wire::SessionPolicy::Continuation { session_id: author },
+            routing: None,
+            gate: None,
+            script: None,
+        },
+        swage_storage::ScheduleCreator::Agent {
+            agent_id: "gateway".into(),
+        },
+        "schedule",
+        Some(crate::work_behind::AskedIn::session(author)),
+        limits,
+    )
+    .await
+    .map_err(GatewayError::from)
+    .unwrap()
+    .id;
+    let held = async || {
+        let script = state
+            .storage
+            .get_workflow_script(script)
+            .await
+            .unwrap()
+            .unwrap();
+        let schedule = state.storage.get_schedule(schedule).await.unwrap().unwrap();
+        let behind = crate::work_behind::of_schedule(&state, &schedule)
+            .await
+            .unwrap();
+        (
+            script.limits_handed_on.is_some() && script.held_by.is_some(),
+            schedule.limits_handed_on.is_some() && !behind.held_by().is_empty(),
+        )
+    };
+    for (description, message, still) in [
+        (None, None, true),
+        (Some("Reads."), Some("Read"), true),
+        (Some("Reads all."), Some("Read all"), false),
+    ] {
+        crate::service::update_workflow_script(
+            &state,
+            script,
+            crate::service::WorkflowScriptEdit {
+                description: description.map(str::to_owned),
+                ..Default::default()
+            },
+            "operator_http",
+            None,
+        )
+        .await
+        .unwrap();
+        crate::schedule::update_schedule(
+            &state,
+            schedule,
+            wire::UpdateScheduleRequest {
+                message: message.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(held().await, (still, still), "{description:?}");
+    }
 }
 
 /// The turn's gates read its configuration, so the limits are in it.
