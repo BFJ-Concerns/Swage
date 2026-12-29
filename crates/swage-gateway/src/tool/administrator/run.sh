@@ -54,7 +54,8 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
 mode=$1
-shift
+incomplete=$2
+shift 2
 if [ "$1" = script ]; then
     test -f "$2" && cat "$2" > "$work/script" || exit 1
     current=$(digest "$work/script")
@@ -106,20 +107,83 @@ else
     mode=-n
 fi
 
-# The gateway account cannot signal a root process. Bash job control
-# gives the approved command a separate group on both Linux and macOS.
-# On Stop, timeout or disconnect, the privileged watcher sees EOF and
-# ends that group, even if the gateway or the local sudo has died.
+# Only the privileged supervisor can signal the command. Job control
+# gives it a separate group on Linux and macOS. Keep the two output
+# readers outside that group. Even if SSH or the gateway disappears,
+# a package script writing its progress must not die of SIGPIPE.
 /usr/bin/sudo -k "$mode" -- /bin/bash --noprofile --norc -p -c '
     set -m
+    incomplete=$1
+    shift
+    # SSH waits for EOF on both streams before returning a status.
+    # Use named jobs for the relays so they can be stopped separately
+    # if a service in another session inherits an output descriptor.
+    relay() {
+        set +m
+        cat 2>/dev/null || exec cat >/dev/null
+    }
+    pipes=$(mktemp -d /tmp/swage-output.XXXXXXXX) || exit 1
+    mkfifo "$pipes/out" "$pipes/err" || { rm -rf "$pipes"; exit 1; }
+    relay < "$pipes/out" &
+    out=$!
+    relay < "$pipes/err" >&2 &
+    err=$!
+    exec 3>"$pipes/out" 4>"$pipes/err"
+    rm -rf "$pipes"
+
     if read -r -t 0; then exit 1; fi
-    "$@" </dev/null &
+    "$@" </dev/null >&3 2>&4 3>&- 4>&- &
     job=$!
-    ( IFS= read -r _ || kill -KILL -- "-$job" ) <&0 &
+    # A caught signal interrupts wait without ending the supervisor.
+    # Use it only at the deadline so a quick exit is reported at once.
+    trap : USR1
+    (
+        # Keep the timer in this watcher group. Both go away when
+        # the command returns, even if the grace period just began.
+        set +m
+        # A lost reply pipe must not take the deadline with it.
+        trap "" PIPE
+        # A dropped call or gateway gives EOF. An attended Stop sends
+        # a receipt to return only once the group was signalled.
+        IFS= read -r receipt || receipt=
+        if kill -INT -- "-$job" 2>/dev/null; then
+            if [[ -n $receipt ]]; then printf "%s\n" "$receipt" >&2; fi
+            # APT and pacman handle INT between operations, and RPM
+            # can defer it while holding its transaction lock.
+            sleep 900
+            kill -USR1 "$$"
+        fi
+    ) <&0 &
     watcher=$!
-    wait "$job"
+    wait "$job" 2>/dev/null
     status=$?
-    kill "$watcher" 2>/dev/null
+    trap "" USR1
+    kill -TERM -- "-$watcher" 2>/dev/null
     wait "$watcher" 2>/dev/null
+
+    # A shell can return while background children still hold its
+    # output. Such children often ignore INT. Ask the remaining group
+    # to terminate even on ordinary exit, then enforce the deadline.
+    if kill -TERM -- "-$job" 2>/dev/null; then
+        until_time=$((SECONDS + 60))
+        while kill -0 -- "-$job" 2>/dev/null; do
+            if (( SECONDS >= until_time )); then
+                kill -KILL -- "-$job" 2>/dev/null
+                break
+            fi
+            sleep 0.1
+        done
+    fi
+    # Keep both relays alive until the command group has finished.
+    # Allow a second for buffered output, then close just the relays.
+    exec 3>&- 4>&-
+    for ((i=0; i<20; i++)); do
+        kill -0 "$out" 2>/dev/null || kill -0 "$err" 2>/dev/null || break
+        sleep 0.05
+    done
+    if kill -TERM -- "-$out" "-$err" 2>/dev/null; then
+        printf "%s" "$incomplete" >&2
+    fi
+    wait "$out" "$err" 2>/dev/null
     exit "$status"
-' swage "$@"
+' swage "$incomplete" "$@"
