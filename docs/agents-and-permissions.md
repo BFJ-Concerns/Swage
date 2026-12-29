@@ -719,7 +719,7 @@ denied however it runs. The name in brackets is the value `permission_preset`
 takes in a configuration file.
 
 - **Only what you gave it** (`workspace`, the default). A file tool asks
-  before it uses a file outside the folders you gave the agent. A command
+  before it uses a file outside the folders you gave the agent. A sandboxed command
   can write only in those folders, and can read the rest of the machine
   except private places: keys, stored logins and Swage's own data. The
   browser asks before it opens a site it has not been allowed, including one
@@ -751,7 +751,8 @@ folder, a website or a local service of your own on it. The tools you marked to
 ask first (`require_approval`) and the logins you marked wait for your yes in
 the same way.
 
-These limits on commands are the sandbox's. Where the sandbox is off, or
+[Administrator commands](guides/run-administrator-commands.md) always run
+outside the sandbox. These limits on ordinary commands are the sandbox's. Where the sandbox is off, or
 this machine cannot run it or cannot refuse a command everything it should,
 Swage says so beside each place you choose, and marks the **Permissions**
 menu *Not fully in force*. Turning the sandbox off in Security changes only
@@ -966,10 +967,20 @@ These are the initial entries.
 - a change to how freely an agent runs, to the tools that an agent or a task
   you already have may use, or to this list. This entry stays on the list.
 
-Move anything on or off by asking an agent, as in "you need not ask about
-administrator rights any more". Where the list applies, Swage asks you
-before making the change. You can also change the list under **Settings →
-Security → What waits for your yes**, for the installation or for one topic. In `config.toml` it is `waits_for_yes`, a list of names:
+Change the list under **Settings → Security → What waits for your yes**,
+for the installation or for one topic. You can also ask an agent to change
+it. Where the list applies, Swage asks you before making the change.
+
+> [!WARNING]
+> Under **Gets what it needs** and **No limits, but asks about the short
+> list**, removing **Run commands as an administrator** lets an agent run
+> [administrator commands](guides/run-administrator-commands.md) without
+> asking you. Keeping **Run something outside Swage's limits**, private
+> places or individual folders and sites on the list won’t confine those
+> commands. A login marked to ask first, a separate tool review or **Ask me
+> before it changes anything** can still require your approval.
+
+In `config.toml` it is `waits_for_yes`, a list of names:
 
 ```toml
 waits_for_yes = ["administrator", "unconfined", "private"]
@@ -1677,6 +1688,7 @@ chat.
 | Running without the sandbox | The sandbox could not start (see above) |
 | A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
+| An administrator command | The agent wants to run a command or script with `sudo`. Check the computer and login before [choosing what to allow](guides/run-administrator-commands.md#ask-for-the-work). |
 | A login | The agent wants to use a login you marked to be asked about first or, under **Only what you gave it**, any login that names no agents. Choose the agent by name [under the login](interfaces-and-tooling.md#logins) and it has the login without this question, unless you marked it |
 | Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked however the session runs, since nobody else can do it |
 | Something on the list | An agent needs something that [waits for your yes](#what-waits-for-your-yes) |
@@ -1770,6 +1782,12 @@ asks you for what of that waits for your yes, once, as the schedule is made. The
 question shows the script the runs start with, where there is one. If the
 schedule changes before you answer, the question changes with it, and it goes
 when the schedule is deleted.
+
+For [administrator commands](guides/run-administrator-commands.md), the
+agent can declare several commands and computers together. The question
+covers the listed actions or, if you choose, any administrator command
+for each computer and login shown. Other permissions in the question stay
+the same.
 
 Your yes covers the schedule's runs and the work they start. It does not
 extend to a message you send later in the same conversation. **Forget**

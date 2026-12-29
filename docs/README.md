@@ -21,4 +21,8 @@ platform and inspecting its behaviour.
 - **[Interfaces and tooling](interfaces-and-tooling.md)** — Provider setup and credentials, protocol selection, network access, Settings, turn inspection, conversations, surfaces, devices, schedules, Telegram, gateway lifecycle, recovery exports, API reference, voice, tools and plugins
 - **[Run in a container](run-in-a-container.md)** — Run a gateway inside a container — the data volume, the published port, pairing clients, keeping the per-turn sandbox working, and what to deny where it cannot work
 - **[Workflow engine](workflow-engine.md)** — How Swage runs workflow scripts — lifecycle, journalling, budget management (including per-route), run detail, terminal account (how a run ended, worker standings, partial results), durable parking, and failure handling
+
+## Guides
+
+- **[Run administrator commands](guides/run-administrator-commands.md)** — Let an agent use sudo on the gateway or over SSH, choose which commands to allow and check what happened after a stop
 <!-- doc-index:end -->

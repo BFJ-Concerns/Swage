@@ -451,6 +451,9 @@ a separate **Error** paragraph.
 
 ### Schedule scripts
 
+To request approval for the scheduled agent’s `sudo` calls, see
+[`administrator_commands`](guides/run-administrator-commands.md).
+
 A schedule's `script` (`ScheduleScript`: `command`, `then` one of
 `wake_agent` and `deliver_output`, optional `timeout_secs` and `needs`) runs in `run_body`
 (`crates/swage-gateway/src/schedule.rs`) after the session policy is
@@ -3229,7 +3232,10 @@ An `approval_required` frame (`approval_id`, `subject`, `offered`, `prompt`,
 `timeout_at` where the question has a timer) asks the person a question.
 Answer it with `approval_decision` (`approval_id`, `decision` `approved` or
 `rejected`, `scope` one of `offered`, `once` when omitted, optional
-`reason`). The gateway answers:
+`reason`). Show any `alternatives` with the original subject. For a remembered
+approval only, send `alternative` as the zero-based index the person chose.
+Omit it for the original request, a one-off answer or a refusal. The same
+fields apply to HTTP approval summaries and decisions. The gateway answers:
 
 | Frame | When |
 |---|---|
@@ -3872,6 +3878,10 @@ turn's grants and installed capabilities.
 
 ### Filesystem
 
+Gateway paths beginning `~/` resolve under `HOME` when set. Use `./~/`
+for a literal directory called `~` in the working directory. Supply absolute
+paths on paired devices. Device writes using `~/` are refused.
+
 | Tool | Use |
 |---|---|
 | `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. |
@@ -4306,6 +4316,9 @@ the `images` of a process's `result` value
   message's text, tool calls (name and arguments) and tool results.
 
 ### Shell commands
+
+Use [`administrator_command`](guides/run-administrator-commands.md) for
+`sudo` locally or over SSH. The following limits apply to `shell`.
 
 `shell` takes `command`, an optional `timeout_secs` (1–3,600 whole
 seconds), and an optional `needs`, the names of what the command needs that is

@@ -2308,6 +2308,9 @@ conversation. For each you can say:
   and Swage checks for entries to remove every minute. It does not come
   back if you open the conversation again or run the schedule again by hand.
 
+For a password that `sudo` needs, see [Run administrator commands](guides/run-administrator-commands.md).
+A login’s user name doesn’t choose the SSH account.
+
 Give each login a different name. If two older logins have the same name,
 programs cannot fetch either by name until you rename one in **Settings →
 Logins**. Capital letters alone don't distinguish them.
@@ -2887,6 +2890,10 @@ where the schedule sends its output. Restore the agent where it was deleted, or
 delete the schedule and make one that runs as another agent. An agent that
 deletes another is told which schedules used it. A global agent with the same
 id cannot take over after you delete a topic’s agent.
+
+For scheduled [administrator commands](guides/run-administrator-commands.md),
+ask the agent to request permission for the computers and commands together
+at setup. The script that runs before the agent cannot call this tool.
 
 ### Where a schedule's output goes
 
@@ -3665,7 +3672,13 @@ none while the session's folders lie outside the device's workspace; plugin
 tools are left out.
 
 **Filesystem and shell** — `file_read`, `file_write`, `file_edit`, `file_list`,
-`file_search`, `shell`, and `python_execute`.
+`file_search`, `shell`, `python_execute` and
+[`administrator_command`](guides/run-administrator-commands.md).
+
+On the gateway, a file path starting with `~/` uses the gateway account’s
+home folder when `HOME` is set. Use `./~/` for a folder named `~` in the
+working directory. For a file on a paired device, give the full path from
+`/`. Swage refuses writes there using `~/`.
 
 To find a file by name, use `file_list` with a `glob`. To find text, use
 `file_search` with a literal `pattern`. Add `files_only` for one path per
@@ -3846,6 +3859,9 @@ and never Swage's own address.
 documentation (see [Hosted documentation](#hosted-documentation)).
 
 ### Shell commands
+
+For work that needs `sudo`, see [Run administrator commands](guides/run-administrator-commands.md).
+The time limit below applies to `shell`.
 
 The agent can run a non-interactive command in a fresh `sh` shell in the
 session’s working directory. Commands have five minutes by default. Change

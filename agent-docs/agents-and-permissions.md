@@ -1448,8 +1448,13 @@ the tool alone.
 | `login:` | In `needs`, of `shell` and `python_execute`, for a login that waits for the person's yes; one the run already has is fetched without naming it | `TurnAccess::admit_fetch`, for a program that fetches it, and the browser as it types one |
 | `unconfined` | In `needs`, for the one command or program | The execution strategy, which runs that call on the host |
 
-`setting:` and `administrator` can be named, and are answered that nothing
-opens them yet.
+In `needs`, `setting:` and `administrator` return `not_offered`. For
+`sudo`, use [administrator_command](guides/run-administrator-commands.md).
+It checks the specific command against `administrator` and any login
+restriction, then runs outside the sandbox. Keeping `unconfined` or
+`private` in `waits_for_yes` does not hold it back. Without `administrator`,
+`takes_what_it_needs` and `unrestricted_but_asks` allow it unasked unless
+another check applies, such as a marked login or a tool review.
 
 A run starts with its workspaces, the answers the person gave, the tools its
 configuration grants, and the entries of `tools.browser.allow_hosts`,
@@ -1873,6 +1878,12 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `sign_in { site, session_id }` | The person using a page of the agent's browser themselves (`browser_hand_over`). `session_id` is the session whose page it is. Raised under every preset, answered by closing the page ([Pages the person uses](interfaces-and-tooling.md#pages-the-person-uses)), never remembered. Timed by the `site` table | `once` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to **No limits** | `once`, `everywhere` |
+
+For an administrator command, the subject is `resource` with item kind
+`administrator_command`. A remembered answer can select the wider subject
+from `alternatives`. For `schedule_needs` that widens each command to any
+command for its destination and login, preserving other needs. See
+[approval decisions](interfaces-and-tooling.md#stream-a-conversations-events).
 
 `tool_call` and `location` are raised by the agent's gates
 (`handle_approval_gate`), `secret` or `skill` in place of `tool_call` where

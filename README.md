@@ -160,6 +160,11 @@ choice before relying on it. See [Permission
 presets](docs/agents-and-permissions.md#permission-presets) for the limits
 of each choice.
 
+[Administrator commands](docs/guides/run-administrator-commands.md) run
+outside the sandbox, locally or over SSH. Keep **Run commands as an
+administrator** on the short list if you want to approve them. **No limits**
+skips that question even when the command uses a stored password.
+
 ### Connect a model
 
 Open **Settings → Providers**.

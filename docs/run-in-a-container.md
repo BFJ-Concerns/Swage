@@ -106,7 +106,7 @@ network.
 ## Why the sandbox still matters
 
 A container shields the host. It does not shield the gateway's own data root,
-where its secret key, store and configuration live: an agent's commands run as
+where its secret key, store and configuration live: ordinary commands run as
 the gateway's user, beside the mounted volume. The per-turn sandbox hides the
 data root from them, apart from what a turn is given there, such as its
 session's scratch folder and, to read only, the shipped skills' files and the
@@ -125,21 +125,22 @@ to start a sandbox by default. If that fails, [an attended session can ask
 to continue](agents-and-permissions.md#a-machine-that-cannot-sandbox).
 **No limits** runs commands without the sandbox from the start.
 
-If you must switch the sandbox off, also deny the shell and Python tools
-to keep them from running commands beside the data root.
+[Administrator commands](guides/run-administrator-commands.md) run outside
+the sandbox even when it is on. If you must switch it off, deny all three
+command tools to keep them from running beside the data root.
 
 ```toml
 [sandbox]
 enabled = false
 
 [tools]
-deny = ["shell", "python_execute"]
+deny = ["shell", "python_execute", "administrator_command"]
 ```
 
 The install's `deny` list holds for every turn, whatever a topic or an agent
 sets, and each turn's record says the sandbox was off (`sandbox_disabled`).
 
-Do both. With the sandbox off and the tools still granted, commands can read
+Do both. With the sandbox off and the tools still granted, ordinary commands can read
 and change everything in the data root, and by default nothing asks before
 they run, so a web page or a repository an agent reads could steer them.
 Neither of these takes the place of the denial:
@@ -147,6 +148,6 @@ Neither of these takes the place of the denial:
 - **Asking before changes by default** (`ask_before_changes = true`). The
   person in the conversation can switch it off without a question, or allow
   the command, and a topic's own `permission_preset` replaces it.
-- **A review** (`require_approval = ["shell", "python_execute"]`). You can
+- **A review** (`require_approval = ["shell", "python_execute", "administrator_command"]`). You can
   allow the call. **No limits** and skipping questions both bypass this
   review. **Ask me before it changes anything** still applies if selected.
