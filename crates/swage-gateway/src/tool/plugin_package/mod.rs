@@ -522,9 +522,9 @@ async fn readable_source(
         Ok(_) => format!("{requested} is not in a place this conversation may already read"),
     };
     Err(format!(
-        "{reason}. install reads a package only from a place this conversation may \
-         already read: list the package directory from a shell first, naming it as \
-         `folder.read:<path>` in that call's `needs`, which asks the person about that place, and install from it once they allow it for this \
+        "{reason}. install reads a package only from a place this conversation may already \
+         read. List the package directory from a shell first, with `folder.read:<path>` in \
+         that call's `needs`, and install from it once the person allows it for this \
          conversation."
     ))
 }

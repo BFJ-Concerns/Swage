@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_sandbox::{MAX_SHELL_TIMEOUT_SECS, shell_timeout};
 use swage_tool::context::ToolContext;
+use swage_tool::tool::AboutOtherTools;
 use tokio::process::{Child, Command};
 
 use super::Tool;
@@ -77,55 +78,55 @@ impl Tool for ShellTool {
     }
 
     fn description(&self) -> &str {
-        "Run a non-interactive command with `sh -c` in the session's working directory. \
-         Each call starts a fresh shell. Use the file tools for reading, editing and searching files. \
-         Set `timeout_secs` for a shorter or longer run.\n\n\
-         A sandbox can hold the command to what you have. It then writes only in the session's \
-         own folders and those named in `needs`, and reads the rest of the machine, with network \
-         access as far as the settings allow. Private places, such as keys, stored logins and \
-         Swage's own data, look empty or missing to it, so do not conclude that they are. Naming \
-         the home folder opens for writing only what programs keep there: the files directly in \
-         it and the folders whose names start with a dot, which is what a change to a program's \
-         own settings needs. Name any other folder in it by itself.\n\n\
-         `output` holds what the command wrote: stdout, then stderr labelled `stderr:`. Check \
-         `success` and `exit_code`, and on failure read `diagnostic` for what ended the command. \
-         A command still running at its time limit, or stopped before it finishes, is ended \
-         with the shell's whole process group. Its result still carries what it had written, \
-         marked `partial`, with `timed_out` set where the limit ended it. A stopped command \
-         has only a moment to answer, and where that passes first its result carries none of \
-         its output. `partial` also marks output that could not all be collected, with \
-         `output_incomplete` saying why. Whatever a failed or unfinished command changed \
-         stays changed, so check that before running it again.\n\n\
-         A stream too long to return whole keeps its beginning and end in `output`, with the \
-         cut marked between them. `stdout_artifact_path` or `stderr_artifact_path`, when \
-         present, names the file holding everything that stream wrote. Where that file is \
-         text, `stdout_follow_up` or `stderr_follow_up` gives the `file_read` call that reads \
-         it: use it to see what was left out, without running the command again. A saved \
-         stream with no follow-up is not plain text: it holds bytes that are not UTF-8 or a \
-         NUL byte, or is not text as `file_read` judges one. It stays at its path for a later command to examine. A \
-         stream holding bytes that are not UTF-8 shows them replaced in `output` and is \
-         marked `stdout_not_utf8` or `stderr_not_utf8`, however short it is; its exact bytes \
-         are saved at its artifact path.\n\n\
-         A program that signs in somewhere can fetch a stored login as it runs. `swage-login \
-         NAME` prints the password, token or key, or the one-time code valid now, and \
-         `swage-login --username NAME` prints the user name kept with it. NAME is what `login` \
-         lists including `login:`, in quotes where it holds a space. Have the program call it, as \
-         its password command or as `$(swage-login NAME)` where it takes the value, so that no \
-         copy is written to a file or printed. A printed password, token, key or code is blanked \
-         before you read it. It works in programs that `shell` and `python_execute` start on the \
-         machine Swage runs on, until your turn ends, and not on \
-         another device. A login kept for one website is given to no program: the browser types \
-         it from its reference. The fetch asks nobody, so name a login that waits for the \
-         person's yes in the `needs` of the command that fetches it, and they are asked before \
-         that command starts. A program the command leaves running may be refused that login \
-         once the command has ended.\n\n\
-         `refused` in a result says that Swage, and not the machine, kept something from the \
-         command. `lacks` names each thing, with your `standing` towards it, and is empty where \
-         the command's own output does not say what it was. Where the standing is `can_take` or \
-         `must_ask` with no `because`, name the thing in `needs` and run the command again. \
-         Where it is `cannot_have`, naming it does not help. `because` says why where there is \
-         more to say, and `open` names what you do have of the same kind. A refused login is \
-         reported there only if the program passes on the error `swage-login` wrote."
+        "Run a command with `sh -c` in the session's working directory. Each call is a \
+         fresh shell, with nobody to type at it. Find files and search in them with `rg` \
+         (ripgrep), which every shell here has, and use the other ordinary commands as you \
+         need them. Read a file you know with `file_read`. Change one with `file_edit` or \
+         `file_write`, where the shell's quoting cannot spoil the text.\n\n\
+         Unless the person has lifted the sandbox, the command writes only in the \
+         session's own folders and those named in `needs`, reads the rest of the machine, \
+         and reaches the network as far as the settings allow. Private places, such as \
+         keys, stored logins and Swage's own data, look empty or missing to it, so do not \
+         conclude that they are. Naming the home folder opens for writing only what \
+         programs keep there: the files directly in it and the folders whose names start \
+         with a dot. Name any other folder in it by itself.\n\n\
+         `output` holds stdout, then stderr under `stderr:`. Check `success`, and where it \
+         is false `diagnostic`, which says what ended the command. One ended at its time \
+         limit (`timed_out`), or stopped before it finished, comes back `partial`, with \
+         what it had written where that could be collected. Whatever it changed stays \
+         changed, so check that before you run it again. A stream too long to return is \
+         cut in the middle, and one that is not UTF-8 shows the wrong bytes replaced. Its \
+         `stdout_artifact_path` or `stderr_artifact_path` then names a file holding all of \
+         it, and where that is text `stdout_follow_up` or `stderr_follow_up` gives the \
+         `file_read` call that reads it: use that to see the rest, not the command again.\n\n\
+         A program can fetch a stored login as it runs. `swage-login NAME` prints the \
+         password, token or key, or the one-time code valid now, and `swage-login \
+         --username NAME` the user name kept with it. NAME is the name `login` lists, with \
+         its `login:`, in quotes where it holds a space. Have the program call it, as its \
+         password command or as `$(swage-login NAME)`, so that no copy is written to a \
+         file. A value it prints is blanked before you read it. The fetch asks nobody, so \
+         name a login that waits for the person's yes in the `needs` of the command that \
+         fetches it. A login kept for one website is given to no program. `swage-login` \
+         works on the machine Swage runs on alone, until your turn ends, and a program \
+         left running after its command may be refused.\n\n\
+         `refused` in a result means that Swage, and not the machine, kept something from \
+         the command, whatever the output blames, and `about_refused` says what to do \
+         next. A refused login is there only if the program passes on the error \
+         `swage-login` wrote."
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[
+            AboutOtherTools {
+                tools: &["file_read"],
+                text: " Read a file you know with `file_read`.",
+            },
+            AboutOtherTools {
+                tools: &["file_edit", "file_write"],
+                text: " Change one with `file_edit` or `file_write`, where the shell's \
+                    quoting cannot spoil the text.",
+            },
+        ]
     }
 
     fn execution_outcome(
@@ -141,13 +142,13 @@ impl Tool for ShellTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell source for sh. Pipes, redirections and compound commands are supported. Standard input reads EOF unless redirected."
+                    "description": "Shell source for `sh`. Standard input is empty unless redirected."
                 },
                 "timeout_secs": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_SHELL_TIMEOUT_SECS,
-                    "description": format!("Time limit for this call in whole seconds, from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit for the configured default ({}s locally, device settings apply remotely).", self.timeout.as_secs())
+                    "description": format!("Time limit in whole seconds, from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit for {} seconds here, or a paired device's own setting.", self.timeout.as_secs())
                 },
                 (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },

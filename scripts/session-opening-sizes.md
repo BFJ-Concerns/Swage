@@ -23,59 +23,59 @@ which each count the start of a request.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,190 | 2,150 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,198 | 2,154 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 54 tools, or 61, each below | 55,071 | 58,914 |
-| **everything** | | 56,940 | 61,743 |
+| tool definitions | 54 tools, or 61, each below | 37,907 | 41,232 |
+| **everything** | | 39,784 | 44,065 |
 
 ## The tools
 
 | Tool | Fresh install | Everything on |
 |---|---:|---:|
-| `model_provider` | 5,407 | 5,407 |
-| `schedule` | 4,234 | 4,234 |
-| `security_settings` | 3,331 | 3,331 |
-| `conversation` | 2,693 | 2,693 |
-| `topic` | 2,594 | 2,594 |
-| `agent_definition` | 2,417 | 2,417 |
-| `secret` | 2,345 | 2,345 |
-| `settings` | 2,309 | 2,309 |
-| `surface` | 1,589 | 1,589 |
-| `conversation_turn` | 1,563 | 1,563 |
-| `plugin_package` | 1,486 | 1,486 |
-| `turn_graph` | 1,480 | 1,480 |
-| `shell` | 1,381 | 1,381 |
-| `workflow_question` | — | 1,226 |
-| `login` | 1,199 | 1,199 |
-| `pending_question` | 1,119 | 1,119 |
-| `session_effort` | 1,097 | 1,097 |
-| `browser_act` | 1,077 | 1,077 |
-| `surface_write` | 1,060 | 1,060 |
-| `remembered_answer` | 1,044 | 1,044 |
-| `workflow` | — | 1,042 |
-| `python_execute` | 968 | 968 |
-| `channel` | 922 | 922 |
-| `recovery_export` | 918 | 918 |
-| `skill` | 908 | 908 |
+| `schedule` | 3,031 | 3,031 |
+| `security_settings` | 2,406 | 2,406 |
+| `model_provider` | 2,257 | 2,257 |
+| `conversation` | 1,745 | 1,745 |
+| `topic` | 1,446 | 1,446 |
+| `agent_definition` | 1,375 | 1,375 |
+| `surface` | 1,243 | 1,243 |
+| `secret` | 1,067 | 1,067 |
+| `shell` | 1,050 | 1,050 |
+| `plugin_package` | 1,038 | 1,038 |
+| `login` | 1,022 | 1,022 |
+| `settings` | 989 | 989 |
+| `workflow_question` | — | 967 |
 | `task_definition` | 891 | 891 |
-| `workflow_run_status` | 886 | 886 |
+| `turn_graph` | 872 | 872 |
 | `delegate` | 849 | 849 |
-| `file_edit` | 807 | 807 |
+| `conversation_turn` | 844 | 844 |
+| `file_edit` | 833 | 833 |
+| `pending_question` | 790 | 790 |
+| `workflow` | — | 783 |
 | `workflow_save` | — | 744 |
+| `workflow_run_status` | 743 | 743 |
+| `browser_act` | 739 | 739 |
 | `plugin_settings` | 735 | 735 |
-| `workflow_run` | 684 | 684 |
+| `surface_write` | 734 | 734 |
+| `workflow_run` | 627 | 627 |
+| `python_execute` | 623 | 623 |
+| `remembered_answer` | 619 | 619 |
+| `channel` | 572 | 572 |
+| `recovery_export` | 572 | 572 |
+| `skill` | 571 | 571 |
 | `browser_hand_over` | 545 | 545 |
+| `session_effort` | 520 | 520 |
 | `url_fetch` | 491 | 491 |
 | `model_list` | 435 | 435 |
 | `memory_save` | 405 | 405 |
+| `file_write` | 401 | 401 |
 | `file_read` | 400 | 400 |
 | `surface_library` | 384 | 384 |
 | `browser_navigate` | 383 | 383 |
-| `file_write` | 375 | 375 |
 | `knowledge_record` | 369 | 369 |
 | `memory_edit` | 355 | 355 |
 | `tool_result_read` | 319 | 319 |

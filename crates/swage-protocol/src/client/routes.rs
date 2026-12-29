@@ -380,12 +380,11 @@ fn ordered_query_parameters<T: JsonSchema>(order: &[&str]) -> Vec<QueryParameter
 }
 
 pub const SEARCH_CONVERSATIONS_SUMMARY: &str = "Find `query.text` (required, literal, \
-    case-insensitive) in messages from people and agents and in tool results across all topics \
-    and general conversations, including archived conversations and branches. Excludes copies \
-    inherited by branches and results of earlier conversation searches. Each match shows a \
-    masked excerpt, time and speaker. Identify the conversation by its opening words in \
-    `opening_message` when available. Open a match with `get_thread`. For the next page, repeat \
-    the search with `next_cursor` unchanged as `query.cursor`.";
+    case-insensitive) in what people, agents and tools said in every conversation, archived \
+    ones and branches included, but not in the results of earlier searches. Each match gives a \
+    masked excerpt, its time and speaker, and the conversation's opening words in \
+    `opening_message`. Open one with `get_thread`. For the next page, repeat the search with \
+    `next_cursor` as `query.cursor`.";
 
 /// Every route on the client surface, in registration order.
 ///
@@ -884,7 +883,8 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Read the effort a conversation's next turn asks for.",
+            summary: "Read the effort chosen for a conversation. Where none is, each turn takes \
+                      its model's default.",
             request_optional: false,
 
             request: None,
@@ -973,11 +973,11 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: query_parameters::<ThreadQuery>(),
-            summary: "Read the whole thread and its branch lineage with `thread_id` as `path.id`. \
-                      Add `message_id` as `query.around_message_id` to read just that message and \
-                      its neighbours. For a match in a tool result, also pass the match's \
-                      `call_id` as `query.around_call_id` and the original search text as \
-                      `query.text` to open the matching passage.",
+            summary: "Read a whole thread and its branch lineage, by its `thread_id` as \
+                      `path.id`. With a `message_id` as `query.around_message_id`, read just \
+                      that message and its neighbours. For a match in a tool result, add its \
+                      `call_id` as `query.around_call_id` and the text searched for as \
+                      `query.text`.",
             request_optional: false,
 
             request: None,
@@ -1250,7 +1250,8 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Remove attached material from the conversation it was attached to.",
+            summary: "Take attached material out of later turns. The file it came from is left \
+                      as it is.",
             request_optional: false,
             request: None,
             response: Response {
@@ -1264,11 +1265,9 @@ pub fn routes() -> Vec<Route> {
             path: "/api/turns",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Send a message to a conversation, on its branch `thread_id` or, without one, \
-                      the first branch it began on, starting a reply or waiting behind the one \
-                      running. `retry_of` names a failed turn whose request this sends again, \
-                      and counts only with that request's exact text and attachments; otherwise \
-                      the message is a new request.",
+            summary: "Send a message to a conversation, on its branch `thread_id` or, without \
+                      one, the first branch it began on, starting a reply or waiting behind the \
+                      one running.",
             request_optional: false,
             request: schema::<SubmitTurnRequest>(),
             response: Response {
@@ -1422,7 +1421,8 @@ pub fn routes() -> Vec<Route> {
             path: "/api/turn-graph/revisions",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Propose a revision of the turn graph: refused unrecorded if `replaces` is not the revision serving, otherwise validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving.",
+            summary: "Propose a revision of the turn graph: validated, recorded, and activated \
+                      if valid; refused unrecorded if `replaces` is not the revision serving.",
             request_optional: false,
 
             request: schema::<ProposeTurnGraphRequest>(),
@@ -2119,7 +2119,9 @@ pub fn routes() -> Vec<Route> {
             path: "/api/secrets",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Store a secret, whose value the gateway keeps, or saves in the person's own password store where the settings name one, or reads from its environment, a file on its host or a command. With the header `x-swage-separate-login`, one that would answer an agent's waiting request for a login is refused.",
+            summary: "Store a secret, whose value the gateway keeps, or saves in the person's \
+                      own password store where the settings name one, or reads from its \
+                      environment, a file on its host or a command.",
             request_optional: false,
             request: schema::<CreateSecretRequest>(),
             response: Response {
@@ -2167,7 +2169,8 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these. With the `updated_at` it was read with in the header `x-swage-secret-version`, the change of a secret that has changed since is refused.",
+            summary: "Change what a stored secret is listed as and what is kept with it. \
+                      `details` replaces all that is kept.",
             request_optional: false,
             request: schema::<ChangeSecretRequest>(),
             response: Response {
@@ -2201,7 +2204,9 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Replace a stored secret's value, or where an environment, file or command secret is read from; whatever uses the secret reads the new value from then on. The new value of a login saved in the person's own password store is saved there.",
+            summary: "Replace a stored secret's value, or where an environment, file or command \
+                      secret is read from; whatever uses the secret reads the new value from \
+                      then on.",
             request_optional: false,
             request: schema::<RotateSecretRequest>(),
             response: Response {

@@ -6,13 +6,22 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-/// Set a topic's starting agent, or the installation choice when topic_id is absent.
-/// A null agent_id clears this scope's choice.
+/// Choose the agent that new sessions start with where none is named for them.
+/// Sessions already started keep theirs. Where the chosen agent is later
+/// deleted or can no longer be selected, sessions start with the built-in
+/// assistant until another is chosen.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct SetDefaultAgentRequest {
+    /// The topic the choice is for, which takes any agent that can be selected
+    /// in it. Absent or null, the choice is the installation's: sessions in no
+    /// topic follow it, and so does every topic without a choice of its own. It
+    /// takes a global agent or the built-in assistant.
     pub topic_id: Option<Uuid>,
+    /// The `id` of an agent listed as `selectable`. Null clears the choice, so
+    /// that a topic follows the installation's and the installation starts
+    /// sessions with the built-in assistant.
     pub agent_id: Option<String>,
 }
 
@@ -53,6 +62,8 @@ pub struct CreateTopicRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct UpdateTopicRequest {
+    /// The name people see. The topic's directory keeps its `slug`, whatever
+    /// the name.
     pub name: Option<String>,
     pub description: Option<String>,
     /// Replace the topic's tags — the labels whose entries in the surface
@@ -140,6 +151,9 @@ pub struct TopicListResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct CreateWorkspaceAttachmentRequest {
+    /// The folder's own full path. One that leads to another folder by a link,
+    /// at its end or anywhere above, is refused to an agent with the place it
+    /// leads to.
     pub path: String,
     pub label: Option<String>,
     #[serde(default)]
@@ -163,6 +177,9 @@ pub struct UpdateWorkspaceTrustRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 pub struct RelinkWorkspaceAttachmentRequest {
+    /// The own full path of the folder the attachment is to point at from now
+    /// on. One that leads to another folder by a link is refused to an agent
+    /// with the place it leads to.
     pub path: String,
 }
 

@@ -1285,15 +1285,19 @@ pub struct LoginDetails {
     pub kept_until: Option<KeptUntil>,
 }
 
-/// Change what a secret is listed as and what is kept with it. Its value
-/// stays as it is.
+/// Change what a secret is listed as and what is kept with it. Its value stays
+/// as it is. With the `updated_at` it was read with in the header
+/// `x-swage-secret-version`, the change of a secret that has changed since is
+/// refused.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ChangeSecretRequest {
-    /// What the secret is listed as from now on, which is also the name a
-    /// program asks for it by.
+    /// What the secret is listed as from now on. Programs fetch a login by this
+    /// name, and stop finding it under the old one.
     pub name: String,
-    /// All that is kept with it from now on: a detail left out is cleared.
+    /// All that is kept with it from now on: a detail left out is cleared. An
+    /// agent changes `purpose` and `username` alone, and sends the others as
+    /// they stand, because they are the person's to change.
     pub details: LoginDetails,
 }
 
@@ -1450,6 +1454,21 @@ pub struct StoreRequestedLoginRequest {
     pub details: LoginDetails,
 }
 
+/// Store a secret.
+///
+/// A secret is a login unless its kind is `provider_key`, `channel_token`,
+/// `device_credential`, `shared_token`, `plugin_secret`, `oauth_access_token`
+/// or `oauth_refresh_token`. The gateway or a plugin uses those directly, and
+/// they are never typed on a website or fetched by a program. A login goes
+/// where its scope says: `global`, on any website and to any program that
+/// fetches it; `site`, on that one site and no other, not even a subdomain of
+/// it, and to no program; any other scope, neither. A `totp_secret` is given
+/// out as the code valid at that moment, never as the key.
+///
+/// No two logins can have the same name, however it is capitalised.
+///
+/// With the header `x-swage-separate-login`, one that would answer an agent's
+/// waiting request for a login is refused.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct CreateSecretRequest {
@@ -1467,7 +1486,8 @@ pub struct CreateSecretRequest {
     /// `value`; or `env`, `file` or `command`, read from the gateway's
     /// environment, from a file on its host or from what a command prints
     /// there, which needs `external_reference`. An agent stores only a
-    /// `managed` secret.
+    /// `managed` secret, which becomes a `command` one where a login is saved
+    /// in the person's own password store.
     pub backend_kind: String,
     /// What the secret is for: `global` for anything in the installation,
     /// `plugin` for the one plugin `scope_id` names, `site` for the one
@@ -1477,7 +1497,8 @@ pub struct CreateSecretRequest {
     /// configuration points at the key sends it.
     pub scope_kind: String,
     /// The plugin or provider the scope names, or for `site` the website's
-    /// address alone, such as `https://example.org`. Left out for `global`.
+    /// address alone: its scheme, host and any port, such as
+    /// `https://example.org`, with no page. Left out for `global`.
     pub scope_id: Option<String>,
     /// Notes kept with the secret and shown with it. For `file`, a
     /// `json_pointer` here names the JSON field of the file to read.
@@ -1510,7 +1531,9 @@ pub const SECRET_VERSION_HEADER: &str = "x-swage-secret-version";
 pub struct RotateSecretRequest {
     /// The new value, for a `managed` secret and for a login that was saved in
     /// the person's own password store. That login's value is saved there
-    /// again, in an entry of its own, and the secret is read from it.
+    /// again, in an entry of its own, and the secret is read from it. A value
+    /// that is empty, or that does not suit the secret's kind, is refused and
+    /// the stored one stays.
     pub value: Option<String>,
     /// Where an `env`, `file` or `command` secret is read from now on. An
     /// agent cannot change it, and it is refused for a login that was saved in
@@ -1523,6 +1546,9 @@ pub struct RotateSecretRequest {
 
 pub const MAX_GENERATED_SECRET_LENGTH: usize = 1024;
 
+/// Make a secret's value and store it. The value is shown to nobody. A password
+/// for one website has `material_kind` `password`, `scope_kind` `site` and the
+/// site's address in `scope_id`, and is typed on that site and no other.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct GenerateSecretRequest {
@@ -1543,7 +1569,8 @@ pub struct GenerateSecretRequest {
     /// configuration points at the key sends it.
     pub scope_kind: String,
     /// The plugin or provider the scope names, or for `site` the website's
-    /// address alone, such as `https://example.org`. Left out for `global`.
+    /// address alone: its scheme, host and any port, such as
+    /// `https://example.org`, with no page. Left out for `global`.
     pub scope_id: Option<String>,
     /// Requested total length. Shorter values are raised to the minimum for
     /// the material kind. The default is 32 characters.

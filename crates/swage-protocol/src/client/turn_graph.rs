@@ -505,6 +505,12 @@ pub struct TurnGraphResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ProposeTurnGraphRequest {
+    /// The whole graph to serve: the `graph` of the revision serving now, with
+    /// the change made. `composed` is not that graph, since it also holds the
+    /// steps and hooks that plugins place for themselves, each marked
+    /// `placed_by`, and a proposal carrying one is refused. A plugin named here
+    /// has to be installed and switched on, and a workflow saved in the general
+    /// scope.
     pub graph: TurnGraph,
     /// The number of the revision `graph` was made from: `active`, as the
     /// turn graph gave it when that graph was read. If another revision

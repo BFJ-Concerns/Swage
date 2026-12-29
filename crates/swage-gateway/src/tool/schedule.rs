@@ -220,36 +220,27 @@ impl Tool for ScheduleTool {
     }
 
     fn description(&self) -> &str {
-        "Create and manage standing schedules — recurring or one-off background work the \
-         gateway runs on its own clock, whether or not this conversation is still open. Set \
-         `action` to create, list, update, pause, resume, remove, run_now, stop_script, \
-         send_again or runs.\n\n\
-         You choose where each run executes with `session` (required on create). Almost always \
-         set it to `fresh`: every run gets its own new session, opened with just the task and the \
-         previous run's outcome — a clean, minimal context each time, not the entire history of \
-         the conversation that set it up. Do not reach for a running session to carry a repeating \
-         job; a fresh schedule is how repeating work stays isolated and cheap. Set `session` to \
-         `continuation` only when the job genuinely must build on one specific ongoing thread. To \
-         make THIS session resume once after a wait, use `wake_me_later` instead — that is a \
-         self-continuation, not a standing schedule.\n\n\
-         Give the schedule a `script` whenever a cheap command can tell whether there is \
-         anything to do, or can do the whole job. Each run starts with the script, and a model \
-         is called only when the script leaves something for one. New mail, a changed page, a \
-         failed job or a figure past its limit can be looked for this way every minute at no \
-         model cost, and a reading or a listing the person wants as it stands needs no model at \
-         all. People ask for the result and seldom mention a script, so see the chance yourself, \
-         write the script, and tell them what it checks. Where telling takes judgement, use \
-         `gate_model` instead, or after a script that rules out the runs with nothing new.\n\n\
-         Creating a schedule writes a durable record attributed to you (the calling agent) and \
-         starts the clock immediately; each run is recorded in the schedule's run history. \
-         Removing one is permanent. Cron expressions are evaluated in UTC.\n\n\
-         Nobody is there to answer while a run works. So before you create a schedule, think \
-         through what its runs will do and name in `runs_need` everything they will use that \
-         waits for the person's yes. Swage then asks the person about all of it once, for every \
-         run from then on. Tell them, as a statement beside Swage's own question, what they are \
-         being asked to allow and what the runs use it for. Something you leave out is asked \
-         about when a run comes to it, and that part of the run is left undone until they \
-         answer."
+        "Create and manage standing schedules: recurring or one-off work the gateway does \
+         on its own clock, whether or not this conversation is still open. To have this \
+         conversation itself resume once after a wait, use `wake_me_later`.\n\n\
+         Give a schedule `fresh` sessions unless its runs must build on one particular \
+         thread. A fresh one opens with only the task and the last run's outcome, which \
+         keeps repeating work cheap and apart from this conversation.\n\n\
+         Give it a `script` whenever a cheap command can tell whether there is anything to \
+         do, or can do the whole job. New mail, a changed page, a failed job or a figure \
+         past its limit can be looked for every minute with no model called, and a reading \
+         or a listing the person wants as it stands needs none at all. People ask for the \
+         result and seldom mention a script, so see the chance yourself, write the script, \
+         and tell them what it checks. Where telling takes judgement, use `gate_model`, \
+         alone or after a script that rules out the runs with nothing new.\n\n\
+         Nobody is there to answer while a run works. So before you create a schedule, \
+         think through what its runs will do, and name in `runs_need` everything they will \
+         use that waits for the person's yes. Swage then asks about all of it once, for \
+         every run from then on. Tell the person, beside Swage's own question, what they \
+         are being asked to allow and what the runs use it for. What you leave out is \
+         asked about when a run comes to it, and that part of the run is left undone until \
+         they answer.\n\n\
+         A schedule's clock starts as soon as it is created. Removing one is permanent."
     }
 
     fn parameters(&self) -> Value {
@@ -259,331 +250,217 @@ impl Tool for ScheduleTool {
                 "action": {
                     "type": "string",
                     "enum": ["create", "list", "update", "pause", "resume", "remove", "run_now", "stop_script", "send_again", "runs"],
-                    "description": "create: define a new schedule. list: return every schedule \
-                                    with its status, next run time, and creator, and the \
-                                    chats the person has linked to Swage. update: change an \
-                                    existing schedule's task, timing, script, or gate (a gate may name files under the session's workspace to look at before deciding). pause: stop future \
-                                    runs without deleting the schedule. resume: re-arm a paused \
-                                    schedule from its stored timing. remove: delete a schedule \
-                                    permanently. run_now: start one run at once, outside the \
-                                    schedule's timing, and return that run once it is under way, \
-                                    or skipped, stopped or failed, without waiting for it to end. Where the \
-                                    schedule has a script, that is once the script has ended, \
-                                    and the run shows its exit status and what it wrote; a \
-                                    script still going after 10 seconds goes on, and `runs` \
-                                    shows how it ended. \
-                                    stop_script: stop the script the schedule is running now, \
-                                    with everything the script started. That run ends there, \
-                                    recorded as stopped by an agent: no agent is woken and \
-                                    nothing is sent. What the script had already changed stays \
-                                    changed. The schedule and its timing stay as they are, so \
-                                    any later run starts the script again unless you pause or \
-                                    change the schedule. Returns `status` (`stopped`), `schedule_id` \
-                                    and `run_id`; refused when the schedule is running no \
-                                    script, which may have just ended. send_again: send what the \
-                                    run named by `run_id` kept to each destination it did not \
-                                    reach, or only to the one `destination` names, without \
-                                    running the agent or the script again, as run_now would. It \
-                                    goes where that run was to send it, so a change made to \
-                                    `routing` since then does not redirect it. Returns the run; \
-                                    refused when nothing that run sent is still waiting to \
-                                    arrive. Where a destination it sends to still cannot be \
-                                    reached, the call fails with the reason. With no \
-                                    `destination`, any other has been sent to all the same, and \
-                                    another send_again goes only to what is left; one that may \
-                                    have received it already is sent to again only once nothing \
-                                    else is left. The run's `deliveries` mark with \
-                                    `next_to_send` each one such a call would go to. runs: return the \
-                                    schedule's recorded runs with their outcomes, and in each one's `deliveries` whether what it sent \
-                                    reached each destination, with the `problem` where it did not."
+                    "description": "`create` needs `message`, `timing` and `session`. `list` gives \
+                        every schedule with its status, next run and creator, and the chats linked \
+                        to Swage. Every other action needs `schedule_id`. `update` changes what it \
+                        is given. `pause` stops future runs, and `resume` starts them again from \
+                        the stored timing. `remove` deletes. `run_now` starts one run outside the \
+                        timing and returns it once it is under way, or, with a script, once the \
+                        script has ended or 10 seconds have passed, with its exit status and what \
+                        it wrote. `runs` gives the recorded runs with their outcomes, and in \
+                        `deliveries` whether each destination was reached. `stop_script` stops the \
+                        script now running and ends that run, with no agent woken and nothing \
+                        sent; what it changed stays changed, and later runs start it again. \
+                        `send_again` sends what the run `run_id` kept to each destination it did \
+                        not reach, running nothing again. It goes where that run was to send it, \
+                        whatever `routing` says since."
                 },
                 "schedule_id": {
                     "type": "string",
-                    "description": "The schedule's UUID, from a create result or a list entry. \
-                                    Required for update, pause, resume, remove, run_now, \
-                                    stop_script, send_again and runs; ignored otherwise."
+                    "description": "The schedule's `id`, from `list` or the result of `create`."
                 },
                 "run_id": {
                     "type": "string",
-                    "description": "The UUID of the run whose output to send again: a run's `id` \
-                                    from `runs`, or `undelivered.run_id` on a schedule from \
-                                    `list`, which is there while the latest run with anything to \
-                                    send has not reached every destination. Required for send_again; ignored otherwise."
+                    "description": "For `send_again`: the run's `id` from `runs`, or `undelivered.run_id` on a schedule in `list`."
                 },
                 "destination": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "For send_again only, and ignored otherwise: the one \
-                                    destination to send to. Where a schedule's runs send is set \
-                                    in `routing`. Give the `position` of an entry in the run's \
-                                    `deliveries` from `runs`, or in `undelivered.deliveries` on \
-                                    a schedule from `list`. Read it from the entry and do not \
-                                    count entries, because `list` leaves out destinations that \
-                                    lack nothing and those no longer in `routing`. Name a \
-                                    destination to try it whatever else is outstanding, for \
-                                    example while another address keeps refusing. No other is \
-                                    sent to, and the schedule is not changed. It is sent to even \
-                                    where it may already have the message (`status` is \
-                                    `uncertain`), so the message can arrive there twice. The \
-                                    call succeeds or fails on this destination alone, and is \
-                                    refused, with nothing sent, where the run has no such \
-                                    destination or this one lacks nothing. Omit it to send to \
-                                    every delivery marked `next_to_send`."
+                    "description": "For `send_again`: the one destination to send to, by the \
+                        `position` its entry gives in the run's `deliveries`, or in \
+                        `undelivered.deliveries` in `list`. Read the number and do not count \
+                        entries, since some are left out. It is sent to even where it may already \
+                        have the message (`status` `uncertain`), which can then arrive twice. \
+                        Leave it out to send to every delivery marked `next_to_send`, which takes \
+                        in an uncertain one only once nothing else is left."
                 },
                 "message": {
                     "type": "string",
-                    "description": "The task each run asks the agent to do, written as a \
-                                    self-contained brief — the run's session will not have this \
-                                    conversation's context. Required for create; on update, \
-                                    replaces the existing task."
+                    "description": "The task each run does, as a self-contained brief, since a fresh session has nothing of this conversation."
                 },
                 "timing": {
                     "type": "string",
                     "enum": ["once", "every", "cron"],
-                    "description": "How the schedule fires. once: a single moment (set `at`). \
-                                    every: a fixed interval (set `every`). cron: a cron pattern \
-                                    (set `cron`). Required for create; on update, changing it \
-                                    re-arms the schedule from now."
+                    "description": "`once`, at `at`; `every`, at the interval in `every`; or \
+                        `cron`, by the pattern in `cron`. Changing it on `update` starts the \
+                        schedule afresh from now."
                 },
                 "at": {
                     "type": "string",
-                    "description": "For timing=once: the RFC 3339 instant to fire at, as an \
-                                    absolute UTC timestamp. A future instant fires then; an instant \
-                                    already in the past is accepted and runs at the next tick — set \
-                                    it in the past deliberately to run once, right away."
+                    "description": "For `once`: an RFC 3339 instant in UTC. One already past runs at once."
                 },
                 "every": {
                     "type": "string",
-                    "description": "For timing=every: a recurrence of the form 'every N seconds', \
-                                    'every N minutes', 'every N hours', or 'every N days' (the \
-                                    literal word 'every' is required). The first run happens one \
-                                    interval from now."
+                    "description": "For `every`: `every N seconds`, `every N minutes`, `every N hours` or `every N days`. The first run is one interval from now."
                 },
                 "cron": {
                     "type": "string",
-                    "description": "For timing=cron: a cron expression evaluated in UTC. Fires at \
-                                    every matching instant."
+                    "description": "For `cron`: a cron expression, read in UTC."
                 },
                 "session": {
                     "type": "string",
                     "enum": ["fresh", "continuation"],
-                    "description": "Which session each run executes in, fixed at creation. fresh: \
-                                    a new session in the selected topic, or the general scope, \
-                                    for `agent_id`, opened with only \
-                                    the task and the last run's outcome — the isolated, recommended \
-                                    choice for recurring work. continuation: reuse the existing \
-                                    `continuation_session_id`, running as whatever agent it \
-                                    currently holds — pick this only when runs must build on one \
-                                    specific thread. Required for create (there is no default); \
-                                    cannot be changed after (remove and recreate to move a \
-                                    schedule)."
+                    "description": "Where each run works, fixed once created. `fresh`: a new \
+                        session for `agent_id` in `topic_id`. `continuation`: the existing session \
+                        `continuation_session_id`, as whatever agent it then has."
                 },
                 "topic_id": {
                     "type": ["string", "null"],
-                    "description": "For session=fresh: the UUID of the topic each new run's \
-                                    session is created in. Omit it to use this conversation's \
-                                    scope; set null for the general scope."
+                    "description": "For `fresh`: the topic each run's session is created in. Leave it out for this conversation's scope, or give null for the general scope."
                 },
                 "agent_id": {
                     "type": "string",
-                    "description": "For session=fresh: the id of the agent each new run executes \
-                                    as. Fixed when the schedule is created; to change it, create \
-                                    a new schedule with that agent."
+                    "description": "For `fresh`: the id of the agent each run works as, fixed once created."
                 },
                 "continuation_session_id": {
                     "type": "string",
-                    "description": "For session=continuation: the UUID of the existing session \
-                                    every run continues."
+                    "description": "For `continuation`: the id of the session every run continues."
                 },
                 "runs_need": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "For create and update: everything the runs will use that may \
-                                    wait for the person's yes, each by its name. \
-                                    `administrator`: administrator rights, as `sudo` \
-                                    gives. `unconfined`: running something outside Swage's \
-                                    limits. `login:<name>`: a stored login, by the name the \
-                                    person gave it. `folder:<absolute path>`: a folder to \
-                                    change files in, or `folder.read:<absolute path>` to read \
-                                    alone; private keys go by the folder they are in. \
-                                    `site:<host>`: a site in the browser. \
-                                    `service:<socket path>`: a service on this machine, \
-                                    Docker's among them. \
-                                    `tool:<name>`: a tool the person is asked about. Name only \
-                                    what the runs will use. Where you cannot tell whether one \
-                                    of those waits, name it: what needs no yes, or already has \
-                                    one, is not asked about.\n\n\
-                                    The result's `asked_for` lists what the person has just \
-                                    been asked for, and is absent where nothing had to be \
-                                    asked. The schedule is already running on its clock then, \
-                                    and goes without those things until they say yes. The \
-                                    schedule's `allowed` is what they have said yes to. It \
-                                    stays when the instructions change, and Swage tells the \
-                                    person so. On update, name here whatever the new \
-                                    instructions need besides."
+                    "description": "For `create` and `update`: everything the runs will use that \
+                        may wait for the person's yes, each thing by its name.\n\
+                        - `administrator`: administrator rights, as `sudo` gives.\n\
+                        - `unconfined`: running something outside Swage's limits.\n\
+                        - `login:<name>`: a stored login.\n\
+                        - `folder:<absolute path>`: a folder to change files in, or \
+                        `folder.read:<absolute path>` to read alone. Private keys go by the folder \
+                        they are in.\n\
+                        - `site:<host>`: a site in the browser.\n\
+                        - `service:<socket path>`: a service on this machine, such as Docker's.\n\
+                        - `tool:<name>`: a tool the person is asked about.\n\
+                        Name only what the runs will use. Where you cannot tell whether a thing \
+                        waits, name it: nothing is asked about that needs no yes or already has \
+                        one.\n\n\
+                        `asked_for` in the result is what the person has just been asked for, and \
+                        the schedule runs without it until they say yes. `allowed` is what they \
+                        have said yes to, which stays when the instructions change, so on `update` \
+                        name what the new ones need besides."
                 },
                 "gate_model": {
                     "type": "string",
-                    "description": "Optional. A cheap model (a catalogue id or alias) that checks \
-                                    before each clock-triggered run whether the work is actually \
-                                    needed, skipping the run when nothing has changed. On create, \
-                                    supplying it installs the gate; omit for no gate. On update it \
-                                    takes effect only together with gate_action=set — gate_model \
-                                    alone changes nothing."
+                    "description": "A cheap model, by catalogue id or alias, that checks before \
+                        each timed run whether there is work to do, and skips the run where there \
+                        is none. On `update` it takes effect only with `gate_action` `set`."
                 },
                 "gate_criteria": {
                     "type": "string",
-                    "description": "Optional, only meaningful with gate_model: a sentence telling \
-                                    the gate what counts as work needed. Omitted, the gate judges \
-                                    from the task and the previous outcome alone. A criterion \
-                                    about a file or other workspace state needs that state \
-                                    declared in gate_observe_files or printed by `script`: with \
-                                    neither, the schedule is created with a gate_warnings flag, \
-                                    and the gate skips such a criterion rather than guess."
+                    "description": "With `gate_model`: a sentence saying what counts as work to \
+                        do. Left out, the gate judges from the task and the last outcome. It can \
+                        judge a file or anything else in the workspace only from what `script` \
+                        prints or `gate_observe_files` shows it. It passes over a criterion it \
+                        cannot judge, and `gate_warnings` in the result says so."
                 },
                 "gate_observe_files": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional, with gate_model: paths, relative to the session's \
-                                    workspace, whose presence, size and opening lines the gate is \
-                                    shown before it decides — what makes a criterion like 'only \
-                                    when inbox/todo.txt is non-empty' decidable rather than \
-                                    guessed. The schedule's session must have a trusted \
-                                    workspace to read them from, or the gate is refused."
+                    "description": "With `gate_model`: files, by their paths in the session's \
+                        workspace, whose presence, size and opening lines the gate is shown. The \
+                        session needs a trusted workspace, or the gate is refused."
                 },
                 "gate_action": {
                     "type": "string",
                     "enum": ["set", "clear"],
-                    "description": "For update only: set installs or replaces the gate from \
-                                    gate_model/gate_criteria; clear removes any existing gate. \
-                                    Omit to leave the gate unchanged."
+                    "description": "For `update`: `set` puts in the gate that `gate_model` and `gate_criteria` describe, and `clear` takes the gate out."
                 },
                 "script": {
                     "type": "string",
-                    "description": "Optional. Shell text, read by `sh`, that each run starts with, \
-                                    before any gate or model. It runs as a shell command of the \
-                                    run's own agent, in that agent's working folder and under its \
-                                    permissions. A folder, a website or a local service that the \
-                                    script uses and that agent was not given has to be named in \
-                                    `script_needs`. Nobody is there to approve anything: whatever \
-                                    that agent would have to ask for, and the person has not \
-                                    allowed this schedule, fails the run.\n\n\
-                                    Exit status 0 says the check worked, whether or not it found \
-                                    anything, and `script_then` says what follows. Any other \
-                                    status, running out of time or being refused fails the run: no \
-                                    model is called, and the failure is reported. So let a check \
-                                    that broke end the script with a non-zero status, because a \
-                                    hidden error looks like nothing to do; left to itself, `sh` \
-                                    gives only the status of the last command, or of the last one \
-                                    in a pipe. And end with 0 when nothing was found: `grep`, for \
-                                    one, exits 1 when it matches nothing.\n\n\
-                                    Standard output is what is passed on; standard error is \
-                                    kept with the run, and when the script fails its opening is \
-                                    quoted in the message sent to `routing`. A woken agent is given all of the output, \
-                                    and a gate its first 2,000 characters, so print what they need \
-                                    and no more. To remember something between runs, such as the \
-                                    last item seen, keep it in a file in the working folder. With \
-                                    session=fresh and no workspace, that folder is the schedule's \
-                                    own and lasts between runs, but the woken agent works in a \
-                                    different one, so print what a file holds and not its relative \
-                                    path.\n\n\
-                                    Try a new script out with run_now, which makes a real run: it \
-                                    wakes the agent or delivers where the script leads to that. On \
-                                    update, this replaces the script's text, and any script \
-                                    parameter you omit keeps its present value."
+                    "description": "Shell text for `sh` that each run starts with, before any gate \
+                        or model, as a shell command of the run's own agent, in its working folder \
+                        and under its permissions. Name in `script_needs` anything it uses that \
+                        the agent was not given.\n\n\
+                        Exit status 0 says that the check worked, whether or not it found \
+                        anything, and `script_then` says what follows. Any other status, a \
+                        time-out or a refusal fails the run, which is reported with no model \
+                        called. A hidden error looks like nothing to do, and `sh` gives only the \
+                        status of its last command, so have a check that broke end the script with \
+                        another status. End with 0 where nothing was found: `grep` exits 1 when it \
+                        matches nothing.\n\n\
+                        Standard output is what is passed on, all of it to the agent and its first \
+                        2,000 characters to a gate, so print what they need and no more. Standard \
+                        error is kept with the run, and its opening is quoted in the message about \
+                        a failure. Keep what has to last between runs, such as the last item seen, \
+                        in a file in the working folder. With `fresh` and no workspace the woken \
+                        agent works in another folder, so print what a file holds and not its \
+                        path.\n\n\
+                        Try a new script with `run_now`, which is a real run and wakes the agent \
+                        or delivers as any other."
                 },
                 "script_then": {
                     "type": "string",
                     "enum": ["wake_agent", "deliver_output"],
-                    "description": "What follows a script that exits 0. wake_agent, the default: \
-                                    the agent is given `message` and what the script printed, so \
-                                    write `message` as the work to do with that output. A script \
-                                    that finds nothing to do prints {\"wakeAgent\": false} as its \
-                                    last line, with nothing else in it, and the run ends with no \
-                                    model called. Otherwise the run continues even when nothing \
-                                    was printed, but a gate can still skip it before the agent wakes. \
-                                    deliver_output: the script is the whole job. What it printed \
-                                    goes to `routing` as it stands, with no model called, and \
-                                    printing nothing sends nothing, as does ending with the \
-                                    line {\"wakeAgent\": false}. `message` is then only the \
-                                    schedule's name to the person. deliver_output cannot be \
-                                    combined with a gate: to change a gated schedule to it, send \
-                                    gate_action=clear in the same update."
+                    "description": "What follows a script that exits 0. `wake_agent`, the default, \
+                        gives the agent `message` and what the script printed, even where that is \
+                        nothing, so write `message` as the work to do with that output. \
+                        `deliver_output` sends what it printed to `routing` as it stands, with no \
+                        model called, and sends nothing where it printed nothing. `message` is \
+                        then only the schedule's name to the person, and there can be no gate, so \
+                        clear one in the same `update`. With either, a script whose last line is \
+                        {\"wakeAgent\": false}, alone on it, ends the run there."
                 },
                 "script_timeout_secs": {
                     "type": ["integer", "null"],
                     "minimum": 1,
                     "maximum": wire::MAX_SCRIPT_TIMEOUT_SECS,
-                    "description": "How long the script may run, in whole seconds, before it is \
-                                    stopped and the run fails. If never set, it is the agent's \
-                                    usual limit for a shell command; on update, null goes back \
-                                    to that limit."
+                    "description": "Whole seconds the script may run before it is stopped and the \
+                        run fails. Left unset, or set back with null, it is the agent's usual \
+                        limit for a shell command."
                 },
                 "script_needs": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "What the script uses that the run's agent was not given, each \
-                                    thing by its name, as in a call's `needs`. The runs are held to \
-                                    your limits as well as that agent's, so name too what that agent \
-                                    has and you were not given.\n\
-                                    - `folder:<path>`: write in a folder and everything inside it. \
-                                    `folder.read:<path>`: only read there. The path is absolute or \
-                                    starts with `~/`, and the folder has to exist before the run.\n\
-                                    - `site:<host>`: a website, by its host name alone.\n\
-                                    - `service:<path>`: a local service, by the path of its socket or \
-                                    of a folder of sockets.\n\
-                                    - `unconfined`: run the script outside Swage's sandbox, where it \
-                                    cannot work inside it.\n\
-                                    The names stay with the schedule, and each run settles them \
-                                    before the script starts, as that agent's own call would. Nobody \
-                                    is there to say yes. So where one waits for the person's yes, as \
-                                    `unconfined` and private folders such as those holding keys \
-                                    usually do, or cannot be had at all, none of the script runs, \
-                                    and the run fails and says which. Name only what the script \
-                                    uses: the folder it is in, and not a wider one.\n\n\
-                                    On update, a list replaces the names the schedule has, an empty \
-                                    list removes them, and leaving this out keeps them."
+                    "description": "What the script uses that the run's agent, or you, were not \
+                        given, by these names of `runs_need`: `folder:`, `folder.read:`, `site:`, \
+                        `service:` and `unconfined`. A folder's path can also start with `~/`, and \
+                        the folder has to exist before the run. A service can be named by a folder \
+                        of sockets.\n\n\
+                        Each run settles them before the script starts. Where one cannot be had, \
+                        or waits for a yes the person has not given this schedule, none of the \
+                        script runs, and the run fails and says which. So name what may wait in \
+                        `runs_need` too. Name only what the script uses: the folder it is in, and \
+                        not a wider one. On `update` the list replaces the one there."
                 },
                 "remove_script": {
                     "type": "boolean",
-                    "description": "For update only: true removes the schedule's script, so that \
-                                    each run goes straight to the gate, if there is one, and the \
-                                    agent. Any other script parameter in the same call is ignored."
+                    "description": "For `update`: true removes the script, so that each run goes \
+                        straight to the gate, if there is one, and the agent. Any other script \
+                        parameter in the call is ignored."
                 },
                 "routing": {
                     "type": "object",
-                    "description": "Where each completed run's output should go. Use channel for \
-                                    a chat, local_storage to retain output locally, or webhook to \
-                                    send it to an HTTPS endpoint. The action `list` returns the \
-                                    chats the person has linked under `linked_chats`, and the \
-                                    `target` of each can be given as a destination as it stands, \
-                                    so look there before asking the person for a chat id. One \
-                                    whose integration is dev_dm or dev_thread is for development, \
-                                    and nothing sent to it reaches anybody. Schedules have no \
-                                    originating channel, so deliver_to_origin defaults to false. \
-                                    home_target names one primary destination; explicit_targets \
-                                    is an object whose freely chosen labels name additional \
-                                    destinations; store_local_output also retains a local copy. On \
-                                    create, omit routing for the existing local-only default. On \
-                                    update, omit it to leave delivery unchanged.",
+                    "description": "Where each run's output goes: to `home_target`, to each of \
+                        `explicit_targets`, and with `store_local_output` to a copy kept here. A \
+                        target is a chat (`channel`), `local_storage` or an HTTPS `webhook`. \
+                        `list` gives the chats the person has linked in `linked_chats`, whose \
+                        `target` can be used as it stands, so look there before asking for a chat \
+                        id. Nothing sent to the integrations `dev_dm` and `dev_thread` reaches \
+                        anybody. Left out on `create`, output is kept here alone; left out on \
+                        `update`, it goes where it went.",
                     "properties": {
                         "deliver_to_origin": {
                             "type": "boolean",
-                            "description": "Whether to deliver back to the initiating channel. \
-                                            Optional and defaults to false for schedules because \
-                                            their runs have no channel origin."
+                            "description": "Leave this out: a schedule's runs come from no channel."
                         },
                         "home_target": nullable_delivery_target_schema(),
                         "explicit_targets": {
                             "type": "object",
-                            "description": "Additional destinations that should each receive the \
-                                            completed output, keyed by any short unique label. The \
-                                            labels identify entries only and are not persisted.",
+                            "description": "Further targets, each under any short label.",
                             "additionalProperties": delivery_target_schema()
                         },
                         "store_local_output": {
                             "type": "boolean",
-                            "description": "Also retain each completed output in local storage."
+                            "description": "True also keeps each run's output here."
                         }
                     },
                     "additionalProperties": false

@@ -68,53 +68,33 @@ impl Tool for PythonExecuteTool {
     }
 
     fn description(&self) -> &str {
-        "Run a Python program and return what it printed, as `output`. It is for \
-         computation: arithmetic, parsing, working over data, anything a few lines of code \
-         settle more surely than reasoning does. Each call is a new interpreter, so nothing \
-         defined in one call exists in the next, and only what the program prints comes \
-         back. The standard library can be imported and third-party packages cannot.\n\n\
-         `success` says whether the program ran to its end. A program that raises returns \
-         `success` false with its `traceback`, and `output` still holds what it printed before \
-         the exception. A program still running at the call's time limit, or stopped before it \
-         finishes, is ended with every process it started, and what it had printed comes back \
-         marked `partial`, with `timed_out` set where the limit ended it. A stopped program \
-         has only a moment to answer, and where that passes first its result carries none of \
-         its printout. `partial` also marks a printout that could not all be collected, with \
-         `output_incomplete` saying why. Whatever a failed or unfinished program changed \
-         stays changed, so read `output` for how far it got before running it again. \
-         Use `timeout_secs` for a longer run; time the program spends waiting on a tool it \
-         called is not counted.\n\n\
-         Printed output too long to return whole is cut and marked `truncated`, and \
-         `stdout_artifact_path`, when present, names the file holding all of it. Where that \
-         file is text, `follow_up` is the `file_read` call that carries on from the cut: use \
-         it for the rest, and do not run the program again to get it. A saved printout with \
-         no `follow_up` is not plain text: it holds bytes that are not UTF-8 or a NUL byte, \
-         or is not text as `file_read` judges one. It is saved as the bytes the program wrote and stays at its path for a \
-         `shell` command to examine. A printout holding bytes that are not UTF-8 shows them \
-         replaced in `output` and is marked `stdout_not_utf8`, however short it is; its exact \
-         bytes are saved at `stdout_artifact_path`.\n\n\
-         The program starts in the session's working directory \
-         and runs as a `shell` command would: unless the operator has lifted the sandbox, it \
-         can change files only in the session's own folders and those named in `needs`, and it \
-         reaches the network only as far as the operator lets sandboxed commands reach it. A command \
-         it starts can fetch a stored login with `swage-login NAME`, as `shell` describes, and \
-         `refused` in the result says which login was not given and why. The \
-         `swage` module, already in scope, calls the session's other tools from inside the \
-         program. Each of its functions makes one call to the tool it is named for and returns \
-         that tool's result object, the same fields a direct call gives: \
+        "Run a Python program and return what it prints, as `output`: for arithmetic, \
+         parsing, working over data, and work that takes several tool calls in one \
+         program. Where one tool call is all that is wanted, make it directly. Each call \
+         is a new interpreter in the session's working directory, with the standard \
+         library and no third-party packages.\n\n\
+         `success` is false where the program raised, with its `traceback`. One ended at \
+         its time limit (`timed_out`), or stopped before it finished, comes back \
+         `partial`, with what it had printed where that could be collected. Whatever it \
+         changed stays changed, so read how far it got before you run it again. A printout \
+         too long to return is cut and marked `truncated`, and one that is not UTF-8 shows \
+         the wrong bytes replaced. `stdout_artifact_path` then names a file holding all of \
+         it, and where that is text `follow_up` is the `file_read` call that carries on \
+         from the cut: use that, and do not run the program again.\n\n\
+         The program is held to what a `shell` command is: unless the person has lifted \
+         the sandbox, it writes only in the session's own folders and those named in \
+         `needs`, and reaches the network as far as the settings allow. A command it \
+         starts can fetch a stored login with `swage-login NAME`, as `shell` describes.\n\n\
+         The `swage` module, already in scope, calls the session's other tools: \
          `swage.read_file(path)`, `swage.write_file(path, content)`, \
          `swage.edit_files(changes)`, `swage.shell(command, timeout_secs=None)`, \
-         `swage.fetch_url(url)` and `swage.web_search(query)`. Each also takes its tool's \
-         optional arguments as keyword arguments of the same names, `justification` among \
-         them where the tool has one. They take no `needs`: name what the program's tool calls \
-         need in this call's own `needs`, which gives it to them too, except that `unconfined`, \
-         and a login that waits for the person's yes, are for the program and the commands it \
-         starts itself and not for a command it runs with `swage.shell`. A tool call that \
-         fails raises `swage.ToolError`. Its \
-         `result` holds what the tool returned with the failure, which for a `shell` command \
-         that failed or was cut off is the command's result with the output it had written, \
-         and is `None` where the tool returned nothing. Where one tool call is all that is \
-         wanted, calling the tool directly is simpler."
+         `swage.fetch_url(url)` and `swage.web_search(query)`. Each returns the result \
+         object a direct call gives and takes that tool's optional arguments by name, \
+         except `needs`. Name what those calls need in this call's own `needs`, which \
+         covers them too, but for `unconfined` and a login that waits for the person's \
+         yes: those reach the program and the commands it starts itself, and not \
+         `swage.shell`. A tool call that fails raises `swage.ToolError`, whose `result` \
+         holds what the tool returned, or `None`."
     }
 
     fn execution_outcome(
@@ -131,7 +111,7 @@ impl Tool for PythonExecuteTool {
                 "timeout_secs": call_limits::timeout_schema(None),
                 "code": {
                     "type": "string",
-                    "description": "The program's source. It prints whatever should come back."
+                    "description": "The program's source. Only what it prints comes back."
                 },
                 (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },

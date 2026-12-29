@@ -553,15 +553,31 @@ pub struct ProviderWrapperSettings {
     pub offered: Vec<ProviderWrapperChoice>,
 }
 
-/// Replaces the list of wrappers around the install's provider calls.
+/// Replaces the list of wrappers around the install's provider calls, from the
+/// gateway's next start. A conversation that runs in a maker's installed
+/// program, such as Codex, passes through none.
+///
+/// The save is refused where the saved list has changed or can no longer be
+/// read, or where a file that could not be read has been edited or repaired.
+/// Read the list again, and make only the wanted change to what it holds now.
+/// Where that would undo somebody else's edit, the person chooses which to
+/// keep.
+///
+/// An entry whose reading carries a `problem` can be kept, moved to an offered
+/// revision or left out. Leaving it out lets calls go without what it was there
+/// to do, so that is the person's to choose, and so is overwriting a file that
+/// could not be read, which may still hold wrappers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SaveProviderWrappersRequest {
-    /// The wrappers in the order a request passes them; its reply passes
-    /// them in reverse. An empty list places none.
+    /// The complete list wanted, every entry to keep included, in the order a
+    /// request passes them; its reply passes them in reverse. An empty list
+    /// places none.
     pub wrappers: Vec<ProviderWrapperChoice>,
-    /// The saved list this one was made from, as it was read. Given, the
-    /// save is refused where another list has been saved since.
+    /// The saved list this one was made from: every entry of `saved`, in its
+    /// order, or `[]` where it was empty or could not be read. The save is
+    /// refused where another list has been saved since. An agent always gives
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub replaces: Option<Vec<ProviderWrapperChoice>>,

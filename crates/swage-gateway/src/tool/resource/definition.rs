@@ -12,23 +12,13 @@ use swage_protocol::client::routes::{ParameterType, Route};
 use super::{OPERATION, reads};
 
 /// How any resource's tool is called, and what a call does.
-const CALLING: &str = "Each call runs one operation, named in `operation`. The operations are \
-     listed below. One marked as a reading returns what is stored and changes nothing. Every \
-     other operation makes its change when it is called. The tool itself does not ask the \
-     person first; a conversation whose permissions have it ask before it acts puts the call to \
-     them, and the change is made once they allow it. The change is made as the person's own \
-     screen makes it: the same checks decide whether it is accepted, it takes effect as theirs \
-     would, and it is recorded in the audit trail against this session.\n\n\
-     An operation can take three things. `path` holds the values that say which item it \
-     acts on, under the names its line below gives. `query` holds values that narrow a \
-     reading, also under the names its line gives. `body` holds what a change sets. To learn what an operation takes, call it \
-     with `explain` set to true: that runs nothing, and returns the names and types of its \
-     `path` and `query` values and the JSON Schema of its `body`. Do that before the first \
-     call of an operation that takes a body, since nothing else gives the body's shape, and \
-     use a reading to see what stands before changing it.\n\n\
-     A call returns what the operation answered: for a reading, what is stored; for a \
-     change, usually the item as it now stands, or `status` alone where the operation \
-     answers nothing. An operation that refuses a request says why and has changed nothing.";
+const CALLING: &str = "Each call runs one `operation` from the list below. A reading \
+     changes nothing. Any other makes its change when it runs, as the person's own screen \
+     would, and is recorded against this session; where it waits for the person's yes, \
+     Swage asks them itself. Before the first call of an operation that takes a body, call \
+     it with `explain` true, which runs nothing and returns the body's schema with what \
+     each field does. Before you change something, read how it stands. A refusal says why, \
+     and nothing has changed.";
 
 /// A resource tool's description: its own account, how it is called, and
 /// its operations.
@@ -78,25 +68,25 @@ pub(super) fn parameters(operations: &[Route]) -> Value {
             OPERATION: {
                 "type": "string",
                 "enum": names,
-                "description": "The operation to run, by its name in the tool's description."
+                "description": "The operation to run."
             },
             "explain": {
                 "type": "boolean",
-                "description": "True returns what the operation takes, with the schema of its body, and runs nothing. Left out or false, the operation runs."
+                "description": "True returns what the operation takes, with the schema of its body, and runs nothing."
             },
             "path": {
                 "type": "object",
                 "additionalProperties": { "type": ["string", "integer", "boolean"] },
-                "description": "The values that say which item the operation acts on, each under the name the operation's line in the description gives it. An id comes from an earlier reading. Leave it out for an operation whose line names none."
+                "description": "The values the operation's line gives after `Path`, each under its name there. An id comes from an earlier reading."
             },
             "query": {
                 "type": "object",
                 "additionalProperties": { "type": ["string", "integer", "boolean"] },
-                "description": "Values that narrow what a reading returns, each under the name the operation's line in the description gives it. Leave it out to read without narrowing, unless `explain` marks a value as required."
+                "description": "The values the operation's line gives after `Query`, each under its name there. They narrow a reading, and can be left out unless `explain` marks one as required."
             },
             "body": {
                 "type": "object",
-                "description": "What the operation is sent: for a change, the change itself, in the shape `explain` returns for the operation. Leave it out for an operation that takes no body."
+                "description": "What an operation that takes a body is sent, in the shape `explain` returns."
             }
         },
         "required": [OPERATION],

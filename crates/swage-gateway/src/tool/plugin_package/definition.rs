@@ -1,52 +1,32 @@
 use serde_json::{Value, json};
 use swage_tool::normalisation::IgnoredArguments;
 
-pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plugin package from a \
-     directory on the gateway's host, enable or disable an installed plugin for the whole \
-     install or one topic, remove one, or grant a plugin a stored secret it asks for and take \
-     the grant away. A plugin runs its own code: it can add tools, steps of the turn and \
-     hooks that see messages and tool calls, and these serve in every conversation where the \
-     plugin is enabled. So the person may be asked to approve a change before it is made, and \
-     each is recorded against this conversation.\n\n\
-     `list` returns each plugin's name, version and revision, whether it loads, where it is \
-     enabled (`enabled_for_install`, and the topics that enable or disable it on their own), \
-     the host grants it asks for, the tools, steps and hooks it provides, the browser controls \
-     it can replace and the buttons it puts under a reply (`browser_controls` and \
-     `reply_controls`, each with what serves it for the install and in this \
-     conversation's topic), the secrets it asks \
-     for (`secrets`: each with its `name`, its `description` and `granted_secret_id`, the id \
-     of the stored secret granted to it, or null), and `placements`: \
-     where it attaches itself in the turn, each with an `outcome` saying whether it serves \
-     (`placed`), is placed by the turn's own configuration instead (`taken_by_revision`), is \
-     declined or refused (with the reason), or is `inactive` because the plugin is enabled \
-     nowhere or does not load.\n\n\
-     `install` reads the package, checks it, installs it and enables it in the same call. A \
-     package whose name is already installed becomes that plugin's new revision. `enable` and \
-     `disable` change one scope's answer; a topic's own answer overrides the install's for \
-     that topic. Each returns the plugin as `list` shows it, after the change. A wrapper \
-     around provider calls that a plugin offers does nothing until it is placed through \
-     `settings`.\n\n\
-     `remove` takes an installed plugin out of the whole install: its tools, steps and hooks \
-     stop serving everywhere, and its enablement, its secret grants and its saved settings \
-     are cleared. A plugin shipped with Swage cannot be removed, only disabled.\n\n\
-     A plugin's code reads a credential only through a secret it asks for, once a stored \
-     secret has been granted to it. `grant_secret` grants the stored secret `secret_id` to \
-     the secret the plugin asks for as `secret_name`, and the plugin's code can read its \
-     value from then on; `revoke_secret` takes the grant away. You may grant only a \
-     secret owned by \"agent\", which is one an agent stored with `secret`, until \
-     the person gives it a value themselves: from then it is theirs. Any other is the \
-     person's to grant on the Plugins page. A grant an agent made ends when the person gives \
-     the secret a value of their own, so a `granted_secret_id` that has become null may mean \
-     that, and the secret is then the person's to grant again. The secret you grant must also \
-     be active, and scoped `global` or to this plugin. A grant belongs to one revision of the \
-     plugin: both actions name the `revision` that `list` gives and are refused for any other, \
-     and a new revision starts with nothing granted. Each returns the plugin as `list` shows \
-     it, after the change.\n\n\
-     It applies when the person asks to install, add, enable, switch on, disable, switch \
-     off or remove a plugin, to give a plugin a credential it needs or take one away, or \
-     asks which plugins are installed or where one attaches. A plugin's own \
-     settings are read and saved with `plugin_settings`, and a secret is stored with \
-     `secret`.";
+pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plugin package \
+     from a directory on the gateway's host, enable or disable a plugin for the whole \
+     install or one topic, remove one, or grant it a stored secret and take the grant \
+     away. A plugin runs its own code wherever it is enabled: tools, steps of the turn, \
+     and hooks that see messages and tool calls. Use it when the person asks for one of \
+     these, or which plugins are installed or where one attaches. A plugin's own settings \
+     are `plugin_settings`'s, and a secret is stored with `secret`.\n\n\
+     `list` gives each plugin's version and `revision`, whether it loads, where it is \
+     enabled, the host grants it asks for, and what it provides: tools, steps, hooks, \
+     browser controls and buttons under a reply, with what serves each control. \
+     `placements` says where it attaches in the turn, each with an `outcome`: `placed`, \
+     `taken_by_revision` where the turn graph places it instead, declined or refused with \
+     the reason, or `inactive`. `secrets` are those it asks for, each with the \
+     `granted_secret_id` or null. Every change returns the plugin as `list` shows it.\n\n\
+     `install` checks the package, installs it and enables it in one call. Under a name \
+     already installed, it becomes that plugin's new revision. A topic's own `enable` or \
+     `disable` overrides the install's there. A wrapper around provider calls does nothing \
+     until it is placed with `settings`. `remove` takes a plugin out everywhere, with its \
+     enablement, its grants and its saved settings. One shipped with Swage can only be \
+     disabled.\n\n\
+     A plugin's code reads a credential only once a stored secret is granted to the name \
+     it asks for. You may grant only an active secret owned by \"agent\", which is one an \
+     agent stored with `secret`, scoped `global` or to this plugin. Once the person gives \
+     such a secret a value of their own it is theirs and the grant ends, which may be why \
+     a `granted_secret_id` has become null. Any other secret is theirs to grant, on the \
+     Plugins page. A grant belongs to one revision, and a new one starts with none.";
 
 pub(super) const IGNORED: &[IgnoredArguments] = &[
     IgnoredArguments {
@@ -101,42 +81,53 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "install", "enable", "disable", "remove", "grant_secret", "revoke_secret"],
-                "description": "list: show the installed plugins. install: install the package at source_path and enable it. enable or disable: change where the installed plugin named by plugin serves. remove: take the installed plugin named by plugin out of the whole install. grant_secret: grant the stored secret secret_id to the secret the plugin asks for as secret_name. revoke_secret: take away what is granted to secret_name."
+                "description": "`install` needs `source_path`. `enable`, `disable` and `remove` \
+                    need `plugin`. `grant_secret` needs `plugin`, `revision`, `secret_name` and \
+                    `secret_id`, and `revoke_secret` the first three."
             },
             "source_path": {
                 "type": "string",
                 "minLength": 1,
-                "description": "For install, the path on the gateway's host of the package directory: the directory holding the package's plugin.toml. It must be a place this conversation may already read; for one outside them, list the directory from a shell first, naming it as `folder.read:<path>` in that call's `needs`, which asks the person about that place, and install from it once they allow it for this conversation."
+                "description": "The package's directory on the gateway's host, the one that holds \
+                    its plugin.toml. This conversation has to be able to read it already. For one \
+                    outside its folders, first list the directory from a shell with \
+                    `folder.read:<path>` in that call's `needs`, and install from it once the \
+                    person allows it for this conversation."
             },
             "plugin": {
                 "type": "string",
                 "minLength": 1,
-                "description": "For enable, disable, remove, grant_secret and revoke_secret, the installed plugin's name as list returns it."
+                "description": "The installed plugin's name, as `list` gives it."
             },
             "revision": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "For grant_secret and revoke_secret, the plugin's revision as list returns it. A call naming any other revision is refused: a grant belongs to the revision it was made for, and a new revision starts with none."
+                "description": "The plugin's `revision`, as `list` gives it now. Any other is refused."
             },
             "secret_name": {
                 "type": "string",
                 "minLength": 1,
-                "description": "For grant_secret and revoke_secret, the name of a secret the plugin asks for, from its `secrets` in list."
+                "description": "The name of one of the plugin's `secrets` in `list`."
             },
             "secret_id": {
                 "type": "string",
                 "format": "uuid",
-                "description": "For grant_secret, the id of the stored secret to grant, as the secret tool lists it: an active secret owned by \"agent\", scoped global or to this plugin."
+                "description": "The `id` of the stored secret to grant, as `secret` lists it."
             },
             "scope": {
                 "type": "string",
                 "enum": ["topic", "install", "none"],
-                "description": "Where the change applies. topic: one topic, this conversation's unless topic_id names another. install: the whole install, every topic that has not switched the plugin off. none, for install only: install without enabling; a plugin installed for the first time is then enabled nowhere, and a new revision serves where the plugin is enabled already. Omitted: the topic topic_id names; without topic_id, this conversation's topic, or the whole install when the conversation has no topic."
+                "description": "Where the change applies: `topic`, for `topic_id` or else this \
+                    conversation's topic; `install`, for every topic that has not switched the \
+                    plugin off; or, for `install` only, `none`, which leaves a new plugin enabled \
+                    nowhere and has a new revision serve where the plugin is enabled already. Left \
+                    out: the topic `topic_id` names, else this conversation's topic, else the \
+                    whole install."
             },
             "topic_id": {
                 "type": "string",
                 "format": "uuid",
-                "description": "The ID of the topic to change, from the topic list. Given without scope, it means scope topic; with scope install or none it is refused. Omitted with scope topic: this conversation's topic."
+                "description": "The topic to change, by its id. Refused with `scope` `install` or `none`."
             }
         },
         "required": ["action"],

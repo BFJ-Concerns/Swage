@@ -883,23 +883,23 @@ pub fn about_refused(refusal: &ResourceRefusal, ran: bool) -> String {
 /// [`NEEDS`]. It names the kinds of thing the gateway's `TurnAccess::settle`
 /// opens, so a kind added there is added here. It says nothing of a setting or
 /// administrator rights, which have names that open nothing yet.
-const NEEDS_DESCRIPTION: &str = "What this call needs that you do not have yet, each thing by its \
-    name. Name it before you are refused it, where you can tell.\n\
-    - `folder:<path>`: write in a folder and everything inside it. `folder.read:<path>`: only read \
-    there. The path is absolute or starts with `~/`.\n\
+const NEEDS_DESCRIPTION: &str = "What this call needs that you do not have yet, each \
+    thing by its name. Name it before you are refused it, where you can tell.\n\
+    - `folder:<path>`: write in a folder and everything inside it. `folder.read:<path>`: \
+    only read there. The path is absolute or starts with `~/`.\n\
     - `site:<host>`: a website, by its host name alone.\n\
-    - `service:<path>`: a local service, by the path of its socket or of a folder of sockets.\n\
+    - `service:<path>`: a local service, by the path of its socket or of a folder of \
+    sockets.\n\
     - `tool:<name>`: one of Swage's tools that you were not given, to call afterwards.\n\
     - `login:<name>`: a stored login that a program in this call fetches.\n\
-    - `unconfined`: run this command or program outside Swage's sandbox, where it cannot work \
-    inside it.\n\
-    You have the thing at once, or, where it waits for the person's yes, as `unconfined` and \
-    private folders such as those holding keys usually do, Swage asks them and the call waits for \
-    the answer. You keep it for the rest of this turn, except `unconfined`, which is for this call \
-    alone, and a login that waits for the person's yes, which may be: name that login in every call \
-    that uses it, and the person is asked again only where you no longer have it. If any of them cannot be had, none of the call runs and the error says why. So name only \
-    what the work needs: the folder it is in, and not a wider one. Nothing can be named \
-    for a call that runs on another device.";
+    - `unconfined`: run outside Swage's sandbox, for what cannot work inside it.\n\
+    You have the thing at once or, where it waits for the person's yes, as `unconfined` \
+    and private folders usually do, Swage asks them and the call waits. It is yours for \
+    the rest of this turn, except that `unconfined` is for this call alone, and a login \
+    that waits for their yes is named in every call that uses it. If one of them cannot be \
+    had, none of the call runs and the error says why, so name only what the work needs: \
+    the folder it is in, and not a wider one. Nothing can be named for a call that runs on \
+    another device.";
 
 /// The tools that take [`NEEDS`], in the order in which one of those a request
 /// lists is given all of [`NEEDS_DESCRIPTION`] to carry. The rest point to it.
@@ -940,8 +940,9 @@ pub(crate) fn explain_needs_once(
         && names_needs(tool)
     {
         parameters["properties"][NEEDS]["description"] = json!(format!(
-            "What this call needs that you do not have yet, each thing by its name, as `{NEEDS}` \
-             of `{explained_by}` explains."
+            "What this call needs that you do not have yet, each thing by its name, such as \
+             `folder:<path>` to write in a folder. `{NEEDS}` of `{explained_by}` gives the names \
+             and what naming one does: read it before you name anything."
         ));
     }
 }

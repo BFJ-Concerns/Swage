@@ -179,12 +179,11 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web and return the results as text in `output`: for each, its title, its \
-         address and a short excerpt. The results come from the search service the operator \
-         has configured, and where none is configured the call fails saying so. An excerpt \
-         is the search service's own and seldom the whole of what a page says; `url_fetch` \
-         reads a result's page. Request a later page with `page`. For a cut page, `follow_up` \
-         repeats the request to read the next part."
+        "Search the web and return the results as text in `output`: for each, its title, \
+         its address and a short excerpt. An excerpt is the search service's own and \
+         seldom the whole of what a page says; `url_fetch` reads a result's page. Request \
+         a later page with `page`. For a cut page, `follow_up` repeats the request to read \
+         the next part."
     }
 
     fn parameters(&self) -> Value {

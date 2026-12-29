@@ -161,8 +161,9 @@ impl PermissionChoice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct SwitchPermissionPresetRequest {
     pub preset: PermissionPreset,
-    /// Whether what the agent would change waits for the person's yes after
-    /// the switch. Absent means it does not.
+    /// Whether what the agent would change waits for the person's yes after the
+    /// switch, whichever the preset. Absent means it does not, so a switch that
+    /// is to keep it on sends true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub ask_before_changes: Option<bool>,
