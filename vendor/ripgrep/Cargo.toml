@@ -15,7 +15,7 @@ rust-version = "1.96"
 name = "ripgrep"
 version = "16.0.0"
 authors = ["Andrew Gallant <jamslam@gmail.com>"]
-build = "build.rs"
+build = false
 exclude = [
     "HomebrewFormula",
     "/.github/",
@@ -119,14 +119,12 @@ files/directories and binary files.
 [features]
 pcre2 = ["grep/pcre2"]
 
-[[bin]]
-name = "rg"
+[lib]
+name = "ripgrep"
 path = "crates/core/main.rs"
 bench = false
-
-[[test]]
-name = "integration"
-path = "tests/tests.rs"
+test = false
+doctest = false
 
 [dependencies.anyhow]
 version = "1.0.75"
@@ -164,9 +162,6 @@ version = "1.0.77"
 
 [dev-dependencies.walkdir]
 version = "2"
-
-[target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies.tikv-jemallocator]
-version = "0.7.0"
 
 [profile.deb]
 inherits = "release-lto"
