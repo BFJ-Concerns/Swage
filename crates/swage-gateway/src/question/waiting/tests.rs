@@ -615,3 +615,213 @@ async fn let_go_only_releases_the_holding_turn_and_closes_unsandboxed_and_sign_i
         );
     }
 }
+
+/// A schedule's pending or refused folder or site question applies to later
+/// runs of the schedule even when those runs pass different call arguments.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedules_pending_or_refused_folder_or_site_is_not_asked_again_for_other_arguments() {
+    use swage_storage::model::{NewSchedule, NewScheduleRun, NewTurn, ScheduleRunUpdate};
+    use swage_storage::{
+        ScheduleCreator, ScheduleKind, ScheduleRunState, ScheduleRunTrigger, ScheduleStatus,
+        ScheduleStore, SessionPolicy, SessionStore, ThreadStore, TurnState, TurnStore,
+    };
+
+    let gateway = started().await;
+    let general = gateway.state.topic_store.general_scope().await.unwrap();
+    let schedule = gateway
+        .storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "check notes".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "3600".into(),
+            session_policy: SessionPolicy::Fresh {
+                topic_id: Some(general.id),
+                agent_id: gateway.agent_id.clone(),
+            },
+            creator: ScheduleCreator::User,
+            delivery_routing: json!({}),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+    let make_run = async || {
+        let session = gateway
+            .storage
+            .create_session(swage_storage::NewSession {
+                origin: swage_storage::SessionOrigin::ScheduleRun {
+                    schedule_id: schedule.id,
+                },
+                ..swage_storage::fixtures::new_session(general.id)
+            })
+            .await
+            .unwrap();
+        let thread = ThreadStore::create(
+            gateway.storage.as_ref(),
+            swage_storage::model::NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn = gateway
+            .storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: session.agent_id.clone(),
+                state: TurnState::Completed,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let run = gateway
+            .storage
+            .create_schedule_run(NewScheduleRun::pending(
+                schedule.id,
+                ScheduleRunTrigger::Tick,
+                None,
+            ))
+            .await
+            .unwrap();
+        gateway
+            .storage
+            .update_schedule_run(
+                run.id,
+                ScheduleRunUpdate {
+                    turn_id: Some(turn.id),
+                    state: Some(ScheduleRunState::Completed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        (session.id, turn.id)
+    };
+    let (first_session, first_turn) = make_run().await;
+    let (second_session, second_turn) = make_run().await;
+
+    for (subject, tool_name, first_args, second_args) in [
+        (
+            folder(),
+            "file_write",
+            json!({"path": "/srv/notes/one.md"}),
+            json!({"path": "/srv/notes/two.md"}),
+        ),
+        (
+            QuestionSubject::Site {
+                host: "example.org".into(),
+            },
+            "browser_navigate",
+            json!({"url": "https://example.org/a"}),
+            json!({"url": "https://example.org/b"}),
+        ),
+    ] {
+        let make = |args: serde_json::Value| ToolQuestion {
+            subject: subject.clone(),
+            prompt: "Allow schedule access?".into(),
+            tool_name: tool_name.into(),
+            arguments: args,
+            context: None,
+            timeout_secs: None,
+            timeout_policy: None,
+            hook_name: None,
+            under_way: None,
+        };
+        assert!(matches!(
+            leave(
+                &gateway.state,
+                first_session,
+                &gateway.agent_id,
+                Some(first_turn),
+                make(first_args)
+            )
+            .await
+            .unwrap(),
+            QuestionError::Waiting
+        ));
+        let pending_before = gateway
+            .state
+            .storage
+            .list_approvals()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|q| q.state == ApprovalState::Pending)
+            .count();
+        // A second run asking for the same folder/site with different arguments
+        // sees the pending question and puts no second one.
+        assert!(matches!(
+            leave(
+                &gateway.state,
+                second_session,
+                &gateway.agent_id,
+                Some(second_turn),
+                make(second_args.clone())
+            )
+            .await
+            .unwrap(),
+            QuestionError::Waiting
+        ));
+        let pending_after = gateway
+            .state
+            .storage
+            .list_approvals()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|q| q.state == ApprovalState::Pending)
+            .count();
+        assert_eq!(pending_after, pending_before);
+
+        // Once refused, another run with different arguments sees Rejected and
+        // puts no new question.
+        let asked = gateway
+            .state
+            .storage
+            .list_approvals()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|q| q.state == ApprovalState::Pending && q.subject == subject)
+            .unwrap();
+        gateway
+            .state
+            .storage
+            .decide_session_question(
+                first_session,
+                asked.id,
+                SessionQuestionDecision::Reject { reason: None },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            leave(
+                &gateway.state,
+                second_session,
+                &gateway.agent_id,
+                Some(second_turn),
+                make(second_args)
+            )
+            .await
+            .unwrap(),
+            QuestionError::Rejected
+        ));
+        assert!(
+            gateway
+                .state
+                .storage
+                .list_approvals()
+                .await
+                .unwrap()
+                .into_iter()
+                .all(|q| !(q.state == ApprovalState::Pending && q.subject == subject))
+        );
+    }
+}

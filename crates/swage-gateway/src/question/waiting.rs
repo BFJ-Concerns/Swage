@@ -103,23 +103,6 @@ pub(crate) async fn leave(
     };
     let call = (question.tool_name, question.arguments);
     let also_opens = AlsoOpens::told_in(question.context.as_ref());
-    let same = |asked: &ApprovalRequest| match &asked.subject {
-        together @ QuestionSubject::ScheduleNeeds { .. } => {
-            let refused = asked.state == ApprovalState::Rejected;
-            together.allows().iter().any(|part| {
-                part.covers(&question.subject) || refused && takes_in(part, &question.subject)
-            })
-        }
-        subject => {
-            *subject == question.subject
-                && asked.allows_once(
-                    &question.subject,
-                    Some(&call),
-                    &also_opens,
-                    place.schedule_id,
-                )
-        }
-    };
     let earlier = match place.schedule_id {
         Some(schedule_id) => state
             .storage
@@ -132,13 +115,44 @@ pub(crate) async fn leave(
                     .as_ref()
                     .is_some_and(|place| place.schedule_id == Some(schedule_id))
             })
-            .find(&same),
+            .find(|asked| {
+                let refused = asked.state == ApprovalState::Rejected;
+                let pending = asked.state == ApprovalState::Pending
+                    && matches!(asked.owner, QuestionOwner::Session(_));
+                if !refused && !pending {
+                    return false;
+                }
+                match &asked.subject {
+                    together @ QuestionSubject::ScheduleNeeds { .. } => {
+                        together.allows().iter().any(|part| {
+                            part.covers(&question.subject)
+                                || (refused && takes_in(part, &question.subject))
+                        })
+                    }
+                    subject => {
+                        let matches_subject = subject.covers(&question.subject)
+                            || (refused && takes_in(subject, &question.subject));
+                        if !matches_subject {
+                            return false;
+                        }
+                        refused || {
+                            let told = AlsoOpens::told_in(asked.context.as_ref());
+                            also_opens
+                                .iter()
+                                .all(|needed| told.iter().any(|opens| opens.allows(needed)))
+                        }
+                    }
+                }
+            }),
         None => state
             .storage
             .list_pending_by_session(conversation)
             .await?
             .into_iter()
-            .find(&same),
+            .find(|asked| {
+                asked.subject == question.subject
+                    && asked.allows_once(&question.subject, Some(&call), &also_opens, None)
+            }),
     };
     match earlier.map(|asked| (asked.state, asked.owner)) {
         Some((ApprovalState::Pending, QuestionOwner::Session(_))) => {
