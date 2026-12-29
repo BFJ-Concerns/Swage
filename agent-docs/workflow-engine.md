@@ -254,7 +254,7 @@ What the header gives a worker is settled as the worker opens:
 | `postEvent(kind, payload?)` | `Promise<Value>` | Appends to the run's durable pending-event queue and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is any namespaced name — two or more non-empty segments joined by `.`, `:` or `/`, each made of ASCII letters, digits, `_` and `-` (`worker.report`, `decision.needed`); a bare word such as `escalation` is refused with `RunEventError`, and so is `worker-report`, which is one segment. |
 | `awaitEvent({ kinds })` | `Promise<Value>` | Parks the run until an undelivered event whose `kind` is in `kinds` (each namespaced) arrives, and resolves to the earliest such event in the same `{ seq, kind, payload, source }` shape, marking it delivered. Replay returns the recorded event. |
 | `hold({ content, verdicts })` | `Promise<{ hold_id, content, verdict, note, answered_by }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once the hold is answered; see [Decision holds](#decision-holds). |
-| `gate(options?)` | `Promise<Value>` | Wake-gate evaluation. Options: `criteria` (string, required), `model` (optional override). A gate with no `criteria`, or blank ones, throws `RunEventError` and journals nothing; one already in a run's journal replays. |
+| `gate({ criteria, model? })` | `Promise<Value>` | Evaluate pending events against a non-blank `criteria` string, optionally overriding the model. Missing or blank criteria raise `RunEventError` without a journal entry. An existing entry still replays. |
 | `deliverEvents(upToSeq)` | `Promise<{ delivered }>` | Stamps pending events as delivered up to a sequence number. `{ up_to_seq: n }` is the same; `{ event_seq: n }` stamps that one alone. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` in which a thunk that throws, a budget refusal or the script's own error included, collapses its slot to `null` and logs why. A pre-spawn author error propagates and fails the run. |
 | `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain, each called as `stage(previous, item, index)` (`previous` is the item for the first); a stage that throws collapses that item to `null` there and logs why. A pre-spawn author error propagates and fails the run. |
@@ -562,7 +562,7 @@ waiting answer goes.
 | `hold` | `hold()` | Records a decision hold and its resolved verdict. |
 | `worker` | `session()`, `staleness()`, `close()` | Held-worker operations and readings. |
 | `terminal_budget` | Run finalisation | Records the run's final budget reading. |
-| `gate` | `gate()` | Wake-gate evaluations. Model calls run outside agent-call accounting. |
+| `gate` | `gate({ criteria, model? })` | Wake-gate evaluations. Model calls run outside agent-call accounting. |
 | `worker_placement` | Worker placement and `workerPlacements()` | Records placement operations and the run's worktree listing. |
 | `captured_sources` | `capturedSources()` | Records the source-list reading. |
 | `budget` | `budgetSnapshot()` | Recorded reading replayed, not re-read, to preserve branch determinism. |
@@ -573,11 +573,14 @@ waiting answer goes.
 When a `deliver` entry is found in status `started` during replay, the
 recovery strategy depends on `EffectKind`:
 
-- `IdempotencyKey` — resend directly without probing. Re-delivery is
-  only safe when the receiver implements duplicate suppression keyed on
-  the idempotency key; the strategy assumes this, it does not provide it.
-- `CheckBeforeRedo` — probe first; if evidence of prior delivery exists,
-  use it; otherwise resend.
+- `webhook` uses `IdempotencyKey`. Swage repeats the POST without probing.
+  The `Idempotency-Key` header and JSON `effect_id` contain the same UUID
+  on each attempt. The receiver must suppress duplicate effects by that
+  key and return success for a delivery it already accepted.
+- `surface` uses `CheckBeforeRedo`. Swage checks the surface for a module
+  whose delivery matches both the run ID and the effect key. A match supplies
+  the receipt. Swage delivers again only if the check succeeds and finds
+  no match. A failed check returns an error.
 
 ## Budget partitions
 

@@ -53,7 +53,7 @@ A run progresses through these states:
 | `completed` | The script returned a value. |
 | `failed` | The script threw an error. A handover record preserves diagnostic context. |
 | `cancelled` | An external cancellation stopped the run. |
-| `interrupted` | The gateway shut down mid-run. Relaunched automatically on restart. |
+| `interrupted` | The gateway tries to resume the run automatically. If the [terminal account](#terminal-account) reports `interrupted_without_resume`, read `run.terminal_account.ending.reason`. Restarting alone will not help. |
 | `parked` | The run is waiting with nothing else in it live, so its engine was torn down. It waits on one of three things: a timer of a minute or more, relaunched when due (the run detail's `timer_wake_at` gives when); an event, relaunched when one is posted to the run; or a decision hold, relaunched when the hold is answered (the run page shows each open hold and takes its answer). See [Durable run parking](#durable-run-parking), [Waiting for an event](#waiting-for-an-event) and [Decision holds](#decision-holds). |
 
 Start a run over HTTP with inline source (`POST
@@ -72,17 +72,15 @@ its output; a failed run exposes its error and handover.
 
 ### Starting a first run
 
-The shortest route is inline source against a topic. A run belongs to a
-topic, so first find the topic's ID in `GET /api/topics`: General, the
-default scope, is `general.id` in the response, and each other topic is an
-entry under `topics` with its own `id`.
-
-Then start the run. From the gateway's machine, with the gateway at its
-default address (another machine also sends the gateway's token; see
-[Pairing beyond loopback](interfaces-and-tooling.md#pairing-beyond-loopback)):
+This example uses `curl` and `jq` on the gateway's machine at the default
+address. From another machine, send the gateway's token too (see
+[Pairing beyond loopback](interfaces-and-tooling.md#pairing-beyond-loopback)).
+It selects General from the topic listing. For another topic, use its
+`id` from the response's `topics` array instead.
 
 ```sh
-curl -X POST http://127.0.0.1:3000/api/topics/<topic-id>/workflow-runs \
+topic_id=$(curl -fsS http://127.0.0.1:3000/api/topics | jq -er '.general.id') &&
+curl -fsS -X POST "http://127.0.0.1:3000/api/topics/${topic_id}/workflow-runs" \
   -H 'Content-Type: application/json' \
   -d '{"source": "export const meta = { name: \"hello\" };\nreturn { greeting: `hello ${args.who}` };", "args": {"who": "world"}}'
 ```
@@ -838,14 +836,29 @@ have been sent. If the question is still open, answer again. An answer the
 gateway refused, such as one that came too late, is still said plainly to
 have been refused.
 
-The same answer can be sent over HTTP, with the hold's ID and one of its
-verdicts; `GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`,
-and `note` is optional:
+To answer over HTTP, copy the ID of a run waiting on a decision from its
+page address. In a terminal with `curl` and `jq`, enter that ID when asked
+to list the open holds.
 
 ```sh
-curl -X POST http://127.0.0.1:3000/api/workflow-runs/<run-id>/holds \
-  -H 'Content-Type: application/json' \
-  -d '{"hold_id": "<hold-id>", "verdict": "approve", "note": "after the release"}'
+printf 'Run ID: '
+read -r run_id
+curl -fsS "http://127.0.0.1:3000/api/workflow-runs/${run_id}" |
+  jq '.holds[] | select(.state == "open") | {id, content, verdicts}'
+```
+
+Check the question. In the same terminal enter its hold ID and one of
+the listed verdicts. To include a note, add a `note` string to the JSON
+object.
+
+```sh
+printf 'Hold ID: '
+read -r hold_id
+printf 'Verdict: '
+read -r verdict
+jq -n --arg id "$hold_id" --arg verdict "$verdict" '{hold_id: $id, verdict: $verdict}' |
+  curl -fsS -X POST "http://127.0.0.1:3000/api/workflow-runs/${run_id}/holds" \
+    -H 'Content-Type: application/json' --data-binary @-
 ```
 
 An agent can answer with one of two tools:
