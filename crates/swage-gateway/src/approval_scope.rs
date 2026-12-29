@@ -433,11 +433,11 @@ async fn settle(
         ApiError::conflict("approval request expired; retry the operation".to_string())
     })?;
     if kept && let Some(remembered) = kept_for_siblings {
-        crate::question::validity::settle_covered_open_questions(
+        Box::pin(crate::question::validity::settle_covered_open_questions(
             state,
             Some(approval.id),
             &[remembered],
-        )
+        ))
         .await;
     }
     if let Some(error) = unkept {

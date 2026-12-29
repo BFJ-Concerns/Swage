@@ -166,7 +166,7 @@ pub(crate) async fn check_schedule_currency(
 
     if question.state == ApprovalState::Pending {
         if matches!(question.subject, QuestionSubject::ScheduleNeeds { .. }) {
-            for_schedule::ask_as_it_now_is(state, &schedule).await?;
+            Box::pin(for_schedule::ask_as_it_now_is(state, &schedule)).await?;
             return Ok(ScheduleCurrency::StaleReasked);
         }
         if let Some(asked_in) = question.session_id
@@ -195,13 +195,13 @@ pub(crate) async fn check_schedule_currency(
             }
             let target_conversation =
                 super::notice::conversation(state, Some(conversation), Some(&schedule)).await?;
-            for_schedule::reask_schedule_needs(
+            Box::pin(for_schedule::reask_schedule_needs(
                 state,
                 target_conversation,
                 &schedule,
                 question,
                 needs,
-            )
+            ))
             .await?;
             Ok(ScheduleCurrency::StaleReasked)
         }
@@ -260,7 +260,7 @@ pub(crate) async fn on_schedule_changed(
     schedule: &Schedule,
 ) -> Result<(), GatewayError> {
     // 1. Refresh pending `ScheduleNeeds` (if any) with the schedule's present work.
-    for_schedule::ask_as_it_now_is(state, schedule).await?;
+    Box::pin(for_schedule::ask_as_it_now_is(state, schedule)).await?;
 
     // 2. Withdraw stale pending run questions for this schedule.
     for question in state.storage.list_all_pending().await? {
@@ -371,7 +371,7 @@ pub(crate) async fn settle_covered_open_questions(
         let work = lineage
             .as_deref()
             .map_or(AskingWork::Unread, AskingWork::Lineage);
-        let run_access = match run_access_for_question(state, &sibling).await {
+        let run_access = match Box::pin(run_access_for_question(state, &sibling)).await {
             Ok(access) => access,
             Err(error) => {
                 tracing::warn!(approval_id = %sibling.id, %error, "could not read access rules for sibling question");
@@ -413,7 +413,7 @@ pub(crate) async fn settle_covered_open_questions(
             }
         };
 
-        settle_one_covered_sibling(state, &sibling, covering_scope).await;
+        Box::pin(settle_one_covered_sibling(state, &sibling, covering_scope)).await;
     }
 }
 
@@ -527,11 +527,13 @@ async fn settle_one_covered_sibling(
             {
                 crate::service::announce_session_updated(&state.broadcast, helper_session);
             }
-            waiting::follow_up(state, sibling.id).await;
+            Box::pin(waiting::follow_up(state, sibling.id)).await;
         }
         QuestionOwner::Turn(_) | QuestionOwner::ReplyAction(_) => {
-            if let Err(error) =
-                crate::approval_scope::settle_covered_waiter(state, sibling, scope).await
+            if let Err(error) = Box::pin(crate::approval_scope::settle_covered_waiter(
+                state, sibling, scope,
+            ))
+            .await
             {
                 tracing::debug!(approval_id = %sibling.id, %error, "covered waiting question could not be woken");
             }
@@ -562,7 +564,7 @@ pub(crate) async fn reconcile_on_startup(state: &AppState) {
     }
     for schedule_id in schedules_to_check {
         if let Ok(Some(schedule)) = state.storage.get_schedule(schedule_id).await
-            && let Err(error) = on_schedule_changed(state, &schedule).await
+            && let Err(error) = Box::pin(on_schedule_changed(state, &schedule)).await
         {
             tracing::warn!(%schedule_id, %error, "could not reconcile schedule questions on startup");
         }
@@ -572,7 +574,7 @@ pub(crate) async fn reconcile_on_startup(state: &AppState) {
     //    remembered answer.
     if let Ok(stored) = state.storage.every_remembered_answer().await {
         let answers: Vec<RememberedAnswer> = stored.into_iter().map(|entry| entry.answer).collect();
-        settle_covered_open_questions(state, None, &answers).await;
+        Box::pin(settle_covered_open_questions(state, None, &answers)).await;
     }
 }
 

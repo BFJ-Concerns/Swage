@@ -611,11 +611,11 @@ async fn decide_and_follow(
     }
     let keep_change_undone = follow_up_with_outcome(state, question.id).await;
     if approved && !remembered_for_siblings.is_empty() {
-        super::validity::settle_covered_open_questions(
+        Box::pin(super::validity::settle_covered_open_questions(
             state,
             Some(question.id),
             &remembered_for_siblings,
-        )
+        ))
         .await;
     }
     Ok(keep_change_undone)
