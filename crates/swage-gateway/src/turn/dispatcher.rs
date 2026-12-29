@@ -2,6 +2,7 @@ use swage_protocol::client::question::LocationAccess;
 use swage_protocol::plugin::ConversationPosition;
 use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
 
+use super::access::JudgeSlot;
 use super::sandbox_policy::{PolicySource, TurnSandbox};
 use super::{
     AgentConfig, AppState, Arc, GatewayExecutionStrategy, LeakDetector, Mutex, Path, PathBuf,
@@ -147,6 +148,7 @@ pub(crate) async fn record_turn_isolation(
 
 #[derive(Clone)]
 pub(crate) struct SessionToolSurface {
+    judge: Option<JudgeSlot>,
     pub(super) skill_files: crate::skill::TurnSkillFiles,
     pub(super) registry: Arc<swage_tool::registry::ToolRegistry>,
     pub(super) device: Option<crate::device::RegisteredDevice>,
@@ -164,6 +166,7 @@ pub(super) async fn session_tool_surface(
     conversation_position: Option<ConversationPosition>,
     remembered_answers: &crate::question::SessionAnswers,
     browser: Option<Arc<crate::browser::BrowserTurn>>,
+    judge: Option<JudgeSlot>,
 ) -> SessionToolSurface {
     let device = crate::device::resolve_device(state, session_metadata).await;
     let active = state.active_config();
@@ -200,6 +203,7 @@ pub(super) async fn session_tool_surface(
             .await;
     }
     SessionToolSurface {
+        judge,
         skill_files: Default::default(),
         registry: Arc::new(registry),
         device,
@@ -1704,6 +1708,7 @@ pub(crate) async fn build_gateway_dispatcher(
     let install_config = state.active_config();
 
     let SessionToolSurface {
+        judge,
         skill_files,
         registry,
         device,
@@ -1729,6 +1734,7 @@ pub(crate) async fn build_gateway_dispatcher(
                 conversation_position,
                 &remembered_answers,
                 browser,
+                JudgeSlot::selected(state, topic_id, &state.turn_graph.active()),
             )
             .await
         }
@@ -1770,7 +1776,7 @@ pub(crate) async fn build_gateway_dispatcher(
         session_id,
         place: place.cloned(),
         handed_on,
-        taken: super::access::SinceItBegan::with_unreviewed(unreviewed),
+        taken: super::access::SinceItBegan::new(judge, unreviewed),
         logins: Default::default(),
     });
     // Where the person has put sandboxed commands behind the recording
@@ -1780,9 +1786,6 @@ pub(crate) async fn build_gateway_dispatcher(
     let egress = (config.sandbox.network == swage_config::SandboxNetwork::Proxy).then(|| {
         crate::egress::turn_egress_setup(
             &config.sandbox.egress_hosts,
-            Some(Arc::new(crate::request_judge::GatewayRequestJudge::new(
-                state.clone(),
-            ))),
             state.storage.clone(),
             session_id,
             turn_id,

@@ -53,8 +53,7 @@ questions_skipped: boolean,
  */
 local_sockets: Array<string>,
 /**
- * The hosts a sandboxed command reaches without the request judge being
- * asked, each an exact host or `*.suffix`. Read only while
+ * The hosts a sandboxed command reaches without asking, each an exact host or `*.suffix`. Read only while
  * `sandbox_network` is `proxy`.
  */
 egress_hosts: Array<string>,

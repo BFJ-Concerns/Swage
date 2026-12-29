@@ -1680,7 +1680,7 @@ impl Default for SchedulingConfig {
 // type are one definition, with the partial, schema and semantics beside it.
 pub use swage_protocol::client::access::AccessGateMode;
 pub use swage_protocol::client::settings::{
-    AttachmentsConfig, JudgeConfig, MemoryConfig, SessionsConfig, VoiceConfig,
+    AttachmentsConfig, MemoryConfig, SessionsConfig, VoiceConfig,
 };
 
 /// Named generation parameters that can be applied to provider requests.
@@ -1813,7 +1813,7 @@ pub struct ResolvedConfig {
     pub narrowed_tool_bundles: Option<std::collections::BTreeMap<String, Vec<String>>>,
     /// Scheduler settings, including local run-history retention.
     pub scheduling: SchedulingConfig,
-    /// The declared runtime sections, such as `[judge]`, `[voice]` and
+    /// The declared runtime sections, such as `[voice]` and
     /// `[sessions]`, collected in `swage_protocol::client::runtime_settings`.
     #[serde(flatten)]
     pub runtime: swage_protocol::client::runtime_settings::RuntimeSettings,

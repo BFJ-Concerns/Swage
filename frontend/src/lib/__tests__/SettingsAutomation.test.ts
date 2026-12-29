@@ -674,11 +674,11 @@ describe("SettingsPage: automation", () => {
     type(idle, "20000");
     const delay = document.querySelector<HTMLInputElement>('input[aria-label="Archive sessions after days"]')!;
     type(delay, "5000");
-    const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
-    type(judge, "haiku");
+    const limit = document.querySelector<HTMLInputElement>('input[aria-label="Shell command time limit in seconds"]')!;
+    type(limit, "45");
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
-    expect(payload.judge).toEqual({ model: "haiku" });
+    expect(payload.tools?.shell_timeout_secs).toBe(45);
     expect(payload).not.toHaveProperty("memory");
     expect(payload).not.toHaveProperty("sessions");
     expect(fieldError(delay)?.textContent)
@@ -711,11 +711,11 @@ describe("SettingsPage: automation", () => {
     expect(assembly.getAttribute("aria-invalid")).toBeNull();
     expect(saveState()).toBe("Changes not saved yet");
 
-    const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
-    type(judge, "haiku");
+    const limit = document.querySelector<HTMLInputElement>('input[aria-label="Shell command time limit in seconds"]')!;
+    type(limit, "45");
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
-    expect(payload.judge?.model).toBe("haiku");
+    expect(payload.tools?.shell_timeout_secs).toBe(45);
     expect(payload).not.toHaveProperty("context");
     expect(payload).not.toHaveProperty("hitl");
   });
@@ -742,16 +742,6 @@ describe("SettingsPage: automation", () => {
     pick("Add to Accepted image reference schemes", "custom+image");
     await waitForSaveCall();
     expect(settingsApi.saveSettings).toHaveBeenCalledWith(expect.objectContaining({ attachments: { accepted_schemes: ["https", "http", "custom+image"] } }));
-  });
-
-  it("autosaves the judge model edited on its own from Automation", async () => {
-    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
-    await flushUi();
-    const field = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]');
-    if (!field) throw new Error("Judge model input was not rendered");
-    type(field, "haiku");
-    await waitForSaveCall();
-    expect(settingsApi.saveSettings).toHaveBeenCalledWith(expect.objectContaining({ judge: { model: "haiku" } }));
   });
 
   it("saves the session archive delay from the automation tab", async () => {

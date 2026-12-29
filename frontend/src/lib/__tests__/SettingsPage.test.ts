@@ -275,7 +275,7 @@ describe("SettingsPage", () => {
     const currentTab = fromStore(tab);
     component = mount(SettingsPage, { target: document.body, props: { get tab() { return currentTab.current; } } });
     await flushUi();
-    keyIn(finder("Judge model"), "haiku");
+    keyIn(finder("Context assembly"), "haiku");
     await flushUi();
     // Nothing is taken, and so nothing saved, while the person is still typing.
     expect(saveState()).toBe("Changes not saved yet");
@@ -285,25 +285,25 @@ describe("SettingsPage", () => {
     tab.set("generation");
     await waitForSaveCall();
     await flushUi();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].judge).toEqual({ model: "haiku" });
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].context?.assembly).toBe("haiku");
     expect(saveState()).toBe("All changes saved");
   });
 
   it("reads what the installation offers, and reads it again once a change is saved", async () => {
     const offer = (models: string[]) => ({ catalogues: [{
-      catalogue: "offered_model" as const,
+      catalogue: "context_assembly" as const,
       choices: models.map((value) => ({ value, description: `${value} on local`, group: "local" })),
     }] });
     vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue(offer(["local/first"]));
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
     expect(settingsApi.fetchSettingsChoices).toHaveBeenCalledTimes(1);
-    const judge = finder("Judge model");
+    const assembly = finder("Context assembly");
     const offered = () => {
-      judge.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      assembly.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
       flushSync();
       const names = [...document.querySelectorAll('[role="option"] strong')].map((name) => name.textContent);
-      judge.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      assembly.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       flushSync();
       return names;
     };
@@ -311,13 +311,13 @@ describe("SettingsPage", () => {
 
     // What a save changes can change what is offered, so the offer is read again after it.
     vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue(offer(["local/first", "local/second"]));
-    pick("Judge model", "first");
+    pick("Context assembly", "first");
     await waitForSaveCall();
     await flushUi();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].judge).toEqual({ model: "local/first" });
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].context?.assembly).toBe("local/first");
     expect(settingsApi.fetchSettingsChoices).toHaveBeenCalledTimes(2);
     expect(offered()).toEqual(["local/first", "local/second"]);
-    expect(descriptionOf(judge)).toContain("local/first on local");
+    expect(descriptionOf(assembly)).toContain("local/first on local");
   });
 
   it("says when what the installation offers could not be read, still takes a typed name, and reads it when asked", async () => {
@@ -327,14 +327,14 @@ describe("SettingsPage", () => {
     const notice = () => [...document.querySelectorAll(".notice.warning")].find((note) => note.textContent?.includes("Could not load available options"));
     expect(notice()?.textContent).toContain("option lists show nothing. You can still type a name. The gateway is restarting.");
 
-    type(finder("Judge model"), "local/typed");
+    type(finder("Context assembly"), "local/typed");
     await waitForSaveCall();
     await flushUi();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].judge).toEqual({ model: "local/typed" });
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].context?.assembly).toBe("local/typed");
     // Nothing is said against a name while the offer it would be checked against is unread.
     expect(document.body.textContent).not.toContain("not among what is offered");
 
-    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [{ catalogue: "offered_model", choices: [{ value: "local/first" }] }] });
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [{ catalogue: "context_assembly", choices: [{ value: "local/first" }] }] });
     notice()!.querySelector("button")!.click();
     await flushUi();
     expect(notice()).toBeUndefined();
