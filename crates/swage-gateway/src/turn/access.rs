@@ -1264,8 +1264,9 @@ impl TurnAccess {
                 let action = crate::question::wording::resource_words(resource);
                 let prompt = format!(
                     "Let the agent {action}?\n\nThis runs outside Swage’s sandbox. \
-                     Allowing it once covers just this call. A remembered answer covers \
-                     this exact command unless you choose any command for this computer and login."
+                     Allowing it once covers just this call. If Swage offers to remember \
+                     your answer, it covers this exact command unless you choose any command \
+                     for this computer and login."
                 );
                 self.ask(QuestionSubject::for_resource(resource), prompt, call)
                     .await
