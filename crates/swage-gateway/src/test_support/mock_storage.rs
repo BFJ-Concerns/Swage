@@ -2264,34 +2264,19 @@ impl ScheduleStore for MockStorage {
         update: UpdateSchedule,
     ) -> Result<Schedule, StorageError> {
         let mut db = self.db.lock().await;
-        let schedule = db
+        let before = db
             .schedules
-            .get_mut(&id)
+            .get(&id)
             .ok_or_else(|| StorageError::NotFound {
                 entity: "Schedule".into(),
                 id: id.to_string(),
             })?;
-        if let Some(expected) = update.expected_delivery_routing
-            && schedule.delivery_routing != expected
-        {
-            return Err(StorageError::ConstraintViolation(
-                "schedule destinations changed".into(),
-            ));
-        }
+        let mut schedule = before.clone();
+        let updated_at = update.next_revision(before)?;
         match update.limits_handed_on {
             None => {}
             Some(LimitsChange::Lift) => schedule.limits_handed_on = None,
-            Some(LimitsChange::Hold {
-                to,
-                worked_out_from,
-            }) => {
-                if schedule.limits_handed_on != worked_out_from {
-                    return Err(StorageError::Superseded {
-                        entity: "schedule".into(),
-                    });
-                }
-                schedule.limits_handed_on = Some(to);
-            }
+            Some(LimitsChange::Hold { to, .. }) => schedule.limits_handed_on = Some(to),
         }
         if let Some(message) = update.message {
             schedule.message = message;
@@ -2320,13 +2305,16 @@ impl ScheduleStore for MockStorage {
         if let Some(last_run_at) = update.last_run_at {
             schedule.last_run_at = last_run_at;
         }
-        schedule.updated_at = chrono::Utc::now();
-        let updated = schedule.clone();
-        drop(db);
-        if let Some(event) = update.beside {
-            swage_storage::AuditStore::create_audit_event(self, event).await?;
-        }
-        Ok(updated)
+        schedule.updated_at = updated_at;
+        let events = update
+            .beside
+            .into_iter()
+            .chain(update.audit.map(|audit| audit(before, &schedule)))
+            .map(|event| self.prepare_audit_event(event, updated_at))
+            .collect::<Result<Vec<_>, _>>()?;
+        db.audit_events.extend(events);
+        db.schedules.insert(id, schedule.clone());
+        Ok(schedule)
     }
 
     async fn delete_schedule(&self, id: Uuid) -> Result<bool, StorageError> {
@@ -5446,11 +5434,11 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
     }
 }
 
-#[async_trait]
-impl swage_storage::store::AuditStore for MockStorage {
-    async fn create_audit_event(
+impl MockStorage {
+    fn prepare_audit_event(
         &self,
         event: swage_storage::NewAuditEvent,
+        created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<swage_storage::AuditEvent, StorageError> {
         if self.fail_audit_writes.load(Ordering::SeqCst)
             || *self.fail_audit_writes_of_kind.lock().unwrap() == Some(event.event_kind.as_str())
@@ -5467,8 +5455,19 @@ impl swage_storage::store::AuditStore for MockStorage {
             event_kind: event.event_kind,
             summary: event.summary,
             metadata: event.metadata,
-            created_at: chrono::Utc::now(),
+            created_at,
         };
+        Ok(event)
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::AuditStore for MockStorage {
+    async fn create_audit_event(
+        &self,
+        event: swage_storage::NewAuditEvent,
+    ) -> Result<swage_storage::AuditEvent, StorageError> {
+        let event = self.prepare_audit_event(event, chrono::Utc::now())?;
         self.db.lock().await.audit_events.push(event.clone());
         Ok(event)
     }

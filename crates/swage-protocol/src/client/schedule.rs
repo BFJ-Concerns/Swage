@@ -484,6 +484,10 @@ pub struct CreateScheduleRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct UpdateScheduleRequest {
+    /// Refuse the edit if the schedule changed since the caller read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub expected_updated_at: Option<DateTime<Utc>>,
     /// Recognised so an attempted agent change receives an actionable refusal.
     /// The agent is fixed when the schedule is created.
     #[serde(default)]
@@ -524,6 +528,9 @@ pub struct Schedule {
     pub session: SessionPolicy,
     /// Where this schedule came from — a person or an agent.
     pub creator: ScheduleCreator,
+    /// The agent's name in the conversation that made the schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_display_name: Option<String>,
     pub routing: DeliveryRoutingRequest,
     pub gate: Option<GateConfig>,
     /// Declaration-time flags on the gate, derived from it as stored; empty
