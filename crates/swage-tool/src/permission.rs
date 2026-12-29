@@ -263,9 +263,12 @@ pub fn check_permission(
     }
 
     // Rule 3: require_approval — check direct match and bundle expansion.
+    // The gateway expands these entries before they come here, which leaves
+    // the current name of a tool in place of one that is gone.
     for entry in &config.require_approval {
+        let work = also_does(tool_name).iter();
         if names_of(tool_name)
-            .chain(also_does(tool_name).iter().copied())
+            .chain(work.flat_map(|name| [*name, current_name(name)]))
             .any(|name| entry.tool_name == name || in_bundle(&entry.tool_name, name))
         {
             return Ok(PermissionCheckResult::RequiresApproval {
