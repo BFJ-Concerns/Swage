@@ -534,15 +534,8 @@ pub(crate) async fn append_session_policy(
             };
             let agent =
                 crate::question::wording::agent_name_in(state, agent_id, lookup_topic).await;
-            let agent_label = if agent_id == crate::service::BUILTIN_ASSISTANT_ID
-                || agent == format!("the agent {agent_id}")
-            {
-                agent
-            } else {
-                format!("{agent} ({agent_id})")
-            };
             text.push_str(&format!(
-                "\n\nRuns as: a fresh session for {agent_label} in {topic_label}."
+                "\n\nRuns as: a fresh session for {agent} in {topic_label}."
             ));
         }
         wire::SessionPolicy::Continuation { session_id } => {
@@ -588,7 +581,10 @@ async fn resolve_existing_action_plan(
         "schedule_id": schedule_id,
         "work_digest": work_digest,
     });
-    let mut note = format!("Instructions:\n\n{}", existing.message);
+    let mut note = format!(
+        "Schedule: {schedule_id}\n\nInstructions:\n\n{}",
+        existing.message
+    );
     note.push_str(&format!(
         "\n\nTiming: {}.",
         describe_timing(existing.kind, &existing.expression)
@@ -639,7 +635,10 @@ async fn resolve_stop_script_plan(
         "schedule_id": schedule_id,
         "run_id": run_id,
     });
-    let mut note = format!("Run: {run_id}\n\nInstructions:\n\n{}", existing.message);
+    let mut note = format!(
+        "Schedule: {schedule_id}\nRun: {run_id}\n\nInstructions:\n\n{}",
+        existing.message
+    );
     append_resolved_work(
         &mut note,
         run_script.as_ref().or(existing.script.as_ref()),
@@ -738,7 +737,7 @@ async fn resolve_send_again_plan(
         })
         .collect();
     let note = format!(
-        "Run: {run_id}\n\nSchedule: {}\n\nWill send again to:\n\n{}",
+        "Schedule: {schedule_id}\nRun: {run_id}\n\nInstructions:\n\n{}\n\nWill send again to:\n\n{}",
         schedule.message,
         lines.join("\n")
     );
@@ -892,11 +891,14 @@ async fn resolve_update_plan(
         "resulting_script": resulting_script,
         "runs_need": needs.iter().map(ToString::to_string).collect::<Vec<_>>(),
     });
-    let mut note = String::new();
+    let mut note = format!("Schedule: {schedule_id}\n\n");
     if let Some(new_msg) = &message
         && new_msg != &existing.message
     {
-        note.push_str(&format!("New instructions:\n\n{new_msg}"));
+        note.push_str(&format!(
+            "Current instructions:\n\n{}\n\nNew instructions:\n\n{new_msg}",
+            existing.message
+        ));
     } else {
         note.push_str(&format!("Instructions:\n\n{}", existing.message));
     }

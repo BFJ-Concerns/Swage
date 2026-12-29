@@ -4373,5 +4373,292 @@ mod tests {
             cont_prompt(conv_s.id).await,
             "continuation schedules for conversations sharing their first 80 chars must differ"
         );
+
+        // Sibling: switching permission preset on two conversations sharing
+        // their first 80 characters must also produce distinct questions.
+        let conv_preset_q = |id: uuid::Uuid| {
+            let state = &gateway.state;
+            let session_id = gateway.session_id;
+            let limits = &limits_subject;
+            async move {
+                crate::question::wording::in_words_for_schedule(
+                    state,
+                    session_id,
+                    agent_id,
+                    None,
+                    limits,
+                    Some(&(
+                        "conversation".into(),
+                        json!({
+                            "operation": "switch_permission_preset",
+                            "path": {"id": id},
+                            "body": {"preset": "unrestricted"},
+                        }),
+                    )),
+                    String::new(),
+                )
+                .await
+            }
+        };
+        assert_ne!(
+            conv_preset_q(conv_n.id).await,
+            conv_preset_q(conv_s.id).await,
+            "conversation preset questions for conversations sharing their first 80 chars must differ"
+        );
+
+        // 5. Two global agent definitions sharing the same display name ("Bookkeeper")
+        //    under different IDs ("north" vs "south") must produce distinct limits
+        //    questions for update, create, delete, set_default, and topic default.
+        for id in ["north", "south"] {
+            gateway
+                .storage
+                .upsert_agent_definition(NewAgentDefinition {
+                    id: id.into(),
+                    topic_id: None,
+                    display_name: "Bookkeeper".into(),
+                    description: "Keeps ledgers.".into(),
+                    instructions: "Keep ledgers.".into(),
+                    model_id: None,
+                    tool_permissions: Some(
+                        json!({"allow": ["file_read"], "deny": [], "bundles": {}}),
+                    ),
+                    skills: vec![],
+                    output_schema: None,
+                    output_max_retries: None,
+                    light_work: false,
+                })
+                .await
+                .unwrap();
+        }
+        let bk_update = |id: &str| {
+            json!({
+                "action": "update",
+                "id": id,
+                "scope": "global",
+                "tool_permissions": {"allow": ["shell"], "deny": [], "bundles": {}},
+            })
+        };
+        let north_update = bk_update("north");
+        let south_update = bk_update("south");
+        assert!(
+            super::changed_by(
+                &gateway.state,
+                &gateway.session_id.to_string(),
+                "agent_definition",
+                &north_update
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        let q_north = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            agent_id,
+            None,
+            &limits_subject,
+            Some(&("agent_definition".into(), north_update)),
+            String::new(),
+        )
+        .await;
+        let q_south = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            agent_id,
+            None,
+            &limits_subject,
+            Some(&("agent_definition".into(), south_update)),
+            String::new(),
+        )
+        .await;
+        assert_ne!(
+            q_north, q_south,
+            "same-display-name agents with different ids must produce distinct limits questions"
+        );
+        assert!(q_north.contains("Bookkeeper (north)"), "{q_north}");
+        assert!(q_south.contains("Bookkeeper (south)"), "{q_south}");
+
+        // Sibling actions with the same display name: create, delete, set_default,
+        // and topic.set_default_agent.
+        for (tool_name, args_n, args_s) in [
+            (
+                "agent_definition",
+                json!({
+                    "action": "create",
+                    "id": "east",
+                    "scope": "global",
+                    "display_name": "Bookkeeper",
+                    "description": "Same",
+                    "instructions": "Same",
+                }),
+                json!({
+                    "action": "create",
+                    "id": "west",
+                    "scope": "global",
+                    "display_name": "Bookkeeper",
+                    "description": "Same",
+                    "instructions": "Same",
+                }),
+            ),
+            (
+                "agent_definition",
+                json!({"action": "delete", "id": "north", "scope": "global"}),
+                json!({"action": "delete", "id": "south", "scope": "global"}),
+            ),
+            (
+                "agent_definition",
+                json!({"action": "set_default", "id": "north", "scope": "global"}),
+                json!({"action": "set_default", "id": "south", "scope": "global"}),
+            ),
+            (
+                "topic",
+                json!({"operation": "set_default_agent", "body": {"agent_id": "north", "topic_id": null}}),
+                json!({"operation": "set_default_agent", "body": {"agent_id": "south", "topic_id": null}}),
+            ),
+        ] {
+            let subj = QuestionSubject::ToolCall {
+                tool: tool_name.into(),
+                action: None,
+            };
+            let qn = crate::question::wording::in_words_for_schedule(
+                &gateway.state,
+                gateway.session_id,
+                agent_id,
+                None,
+                &subj,
+                Some(&(tool_name.into(), args_n)),
+                String::new(),
+            )
+            .await;
+            let qs = crate::question::wording::in_words_for_schedule(
+                &gateway.state,
+                gateway.session_id,
+                agent_id,
+                None,
+                &subj,
+                Some(&(tool_name.into(), args_s)),
+                String::new(),
+            )
+            .await;
+            assert_ne!(
+                qn, qs,
+                "{tool_name} must distinguish same-display-name agents by id"
+            );
+        }
+
+        // 6. Two schedules with identical timing, session policy, routing,
+        //    script, and check whose instructions differ only after character 80
+        //    must produce distinct questions on update (with the same replacement
+        //    message), pause, resume, run_now, remove, and in-run questions.
+        let sched_n = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: format!("{long_prefix}weekly reconciliation for North."),
+                spec: ScheduleSpec::Interval {
+                    every: "every 1 hours".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: gateway.agent_id.clone(),
+                },
+                routing: None,
+                gate: None,
+                script: None,
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+        let sched_s = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: format!("{long_prefix}weekly reconciliation for South."),
+                spec: ScheduleSpec::Interval {
+                    every: "every 1 hours".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: gateway.agent_id.clone(),
+                },
+                routing: None,
+                gate: None,
+                script: None,
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+        let sched_chat_prompt = |params: serde_json::Value| {
+            let dispatcher = &dispatcher;
+            let ctx = &ctx;
+            let state = &gateway.state;
+            let session_id = gateway.session_id;
+            async move {
+                let c = ctx.clone().with_call_admission(Admission::default());
+                let _ = dispatcher
+                    .dispatch("schedule", params.clone(), &c, agent_id)
+                    .await
+                    .unwrap_err();
+                let raw = dispatcher
+                    .approval_prompt("schedule", None, &params, &c)
+                    .await;
+                let subject = dispatcher
+                    .review_subject("schedule", &params, &c)
+                    .await
+                    .unwrap();
+                crate::question::wording::in_words_for_schedule(
+                    state,
+                    session_id,
+                    agent_id,
+                    None,
+                    &subject,
+                    Some(&("schedule".into(), params)),
+                    raw,
+                )
+                .await
+            }
+        };
+        let upd_n = sched_chat_prompt(json!({
+            "action": "update",
+            "schedule_id": sched_n.id.to_string(),
+            "message": "Run the unified weekly reconciliation.",
+        }))
+        .await;
+        let upd_s = sched_chat_prompt(json!({
+            "action": "update",
+            "schedule_id": sched_s.id.to_string(),
+            "message": "Run the unified weekly reconciliation.",
+        }))
+        .await;
+        assert_ne!(
+            upd_n, upd_s,
+            "schedule update must distinguish schedules sharing their first 80 chars"
+        );
+        assert!(
+            upd_n.contains(&sched_n.id.to_string()) && upd_n.contains("North."),
+            "update question should identify schedule id and full current instructions: {upd_n}"
+        );
+        assert!(
+            upd_s.contains(&sched_s.id.to_string()) && upd_s.contains("South."),
+            "update question should identify schedule id and full current instructions: {upd_s}"
+        );
+        for action in ["pause", "resume", "run_now", "remove"] {
+            let pn = sched_chat_prompt(json!({
+                "action": action,
+                "schedule_id": sched_n.id.to_string(),
+            }))
+            .await;
+            let ps = sched_chat_prompt(json!({
+                "action": action,
+                "schedule_id": sched_s.id.to_string(),
+            }))
+            .await;
+            assert_ne!(
+                pn, ps,
+                "schedule {action} must distinguish schedules sharing their first 80 chars"
+            );
+            assert!(pn.contains(&sched_n.id.to_string()), "{pn}");
+            assert!(ps.contains(&sched_s.id.to_string()), "{ps}");
+        }
     }
 }

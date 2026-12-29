@@ -89,7 +89,7 @@ pub(crate) async fn in_words_for_schedule(
     asked: String,
 ) -> String {
     let who = agent_name(state, agent_id, session_id).await;
-    let schedule = schedule.map(|schedule| schedule_name(&schedule.message));
+    let schedule = schedule.map(schedule_name);
     let act = match subject {
         QuestionSubject::Location { path, access } => folder_words(path, *access),
         QuestionSubject::Site { host } => format!("contact {host}"),
@@ -114,9 +114,11 @@ pub(crate) async fn in_words_for_schedule(
                 Some("create") => "make a schedule".to_owned(),
                 Some("update") => match id_of(&arguments["schedule_id"]) {
                     Some(id) => match state.storage.get_schedule(id).await.ok().flatten() {
-                        Some(schedule) => {
-                            format!("change the schedule {}", quoted(&schedule.message))
-                        }
+                        Some(schedule) => format!(
+                            "change the schedule {} ({})",
+                            quoted(&schedule.message),
+                            short_uuid(schedule.id)
+                        ),
                         None => "change a schedule".to_owned(),
                     },
                     None => "change a schedule".to_owned(),
@@ -148,15 +150,17 @@ pub(crate) async fn in_words_for_schedule(
                 let agent = match (
                     arguments["action"].as_str(),
                     arguments["display_name"].as_str(),
+                    arguments["id"].as_str(),
                 ) {
-                    (Some("create"), Some(display)) => quoted(display),
-                    _ => match arguments["id"].as_str() {
-                        Some(id) if arguments["scope"] != "topic" => {
-                            agent_name_in(state, id, Uuid::nil()).await
-                        }
-                        Some(id) => agent_name(state, id, session_id).await,
-                        None => "an agent".to_owned(),
-                    },
+                    (Some("create"), Some(display), Some(id)) => {
+                        agent_label_with_id(quoted(display), id)
+                    }
+                    (Some("create"), Some(display), None) => quoted(display),
+                    (_, _, Some(id)) if arguments["scope"] != "topic" => {
+                        agent_name_in(state, id, Uuid::nil()).await
+                    }
+                    (_, _, Some(id)) => agent_name(state, id, session_id).await,
+                    _ => "an agent".to_owned(),
                 };
                 match arguments["action"].as_str() {
                     Some("create") => format!("create the agent {agent}"),
@@ -211,17 +215,18 @@ pub(crate) async fn in_words_for_schedule(
 }
 
 /// A short name is enough only where the person knows where to read the rest.
-fn schedule_name(instructions: &str) -> String {
-    let name = quoted(instructions);
-    if name == format!("“{instructions}”") {
-        name
+fn schedule_name(schedule: &swage_storage::Schedule) -> String {
+    let name = quoted(&schedule.message);
+    let short = short_uuid(schedule.id);
+    if name == format!("“{}”", schedule.message) {
+        format!("{name} ({short})")
     } else {
-        format!("{name} (full instructions on the Schedules page)")
+        format!("{name} ({short}; full instructions on the Schedules page)")
     }
 }
 
 pub(crate) fn schedule_needs(schedule: &swage_storage::Schedule, needs: &[Resource]) -> String {
-    let name = schedule_name(&schedule.message);
+    let name = schedule_name(schedule);
     let mut question = match needs {
         [one] => format!(
             "Let the schedule {name} {}, every time it runs?",
@@ -417,7 +422,7 @@ pub(crate) fn schedule_keeps(
     schedule: &swage_storage::Schedule,
     allowed: &[QuestionSubject],
 ) -> String {
-    let name = schedule_name(&schedule.message);
+    let name = schedule_name(schedule);
     let changed = if schedule.message != before.message {
         format!("This schedule has new instructions, and keeps what you allowed it: {name}")
     } else if schedule.script.as_ref().is_some_and(|script| {
@@ -938,14 +943,16 @@ async fn operation_words(
 ) -> String {
     let (path, body) = (&arguments["path"], &arguments["body"]);
     let topic = async |id: &Value| match id_of(id) {
-        Some(id) => topic_name(state, id).await,
+        Some(id) => topic_name(state, id)
+            .await
+            .map(|name| format!("{name} ({})", short_uuid(id))),
         None => None,
     };
     let conversation = async |id: &Value| match id_of(id) {
         Some(id) if id == session_id => "this conversation".to_owned(),
         Some(id) => conversation_name(state, id).await.map_or_else(
-            || "a conversation".to_owned(),
-            |name| format!("the conversation {name}"),
+            || format!("conversation {}", short_uuid(id)),
+            |name| format!("the conversation {name} ({})", short_uuid(id)),
         ),
         None => "a conversation".to_owned(),
     };
@@ -1418,17 +1425,16 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
             "start {place} with the agent they would otherwise have"
         ));
     }
+    let id = arguments["id"].as_str()?;
     let given = arguments["display_name"].as_str().map(quoted);
     let agent = match &given {
         // An agent that is not there yet has the name it is made with. Every
         // other action takes the one that is there, whatever name comes along.
-        Some(name) if action == "create" => name.clone(),
+        Some(name) if action == "create" => agent_label_with_id(name.clone(), id),
         // The definition the call is about, which the topic may have one of
         // its own in front of.
-        _ if arguments["scope"] != "topic" => {
-            agent_name_in(state, arguments["id"].as_str()?, Uuid::nil()).await
-        }
-        _ => agent_name(state, arguments["id"].as_str()?, session_id).await,
+        _ if arguments["scope"] != "topic" => agent_name_in(state, id, Uuid::nil()).await,
+        _ => agent_name(state, id, session_id).await,
     };
     let renamed = given.filter(|_| action == "update");
     let scope_line = if arguments["scope"] == "topic" {
@@ -1585,11 +1591,17 @@ async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
         "send_again" => "send the output again for",
         action => action,
     };
-    let mut text = format!("{act} the schedule {}", quoted(&schedule.message));
+    let mut text = format!(
+        "{act} the schedule {} ({})",
+        quoted(&schedule.message),
+        short_uuid(schedule.id)
+    );
     if action == "update" {
         if let Some(message) = arguments["message"].as_str()
             && message != schedule.message
         {
+            text.push_str("\n\nCurrent instructions:\n\n");
+            text.push_str(&schedule.message);
             text.push_str("\n\nNew instructions:\n\n");
             text.push_str(message);
         }
@@ -1717,23 +1729,27 @@ async fn with_names(state: &AppState, act: String, arguments: &Value) -> String 
 
 /// What the person calls the thing `id` is, whichever kind it is.
 async fn name_of(state: &AppState, id: Uuid) -> Option<String> {
+    let short = short_uuid(id);
     if let Some(name) = topic_name(state, id).await {
-        return Some(format!("the topic {name}"));
+        return Some(format!("the topic {name} ({short})"));
     }
     if let Some(name) = conversation_name(state, id).await {
-        return Some(format!("the conversation {name}"));
+        return Some(format!("the conversation {name} ({short})"));
     }
     if let Ok(Some(secret)) = state.storage.get_secret(id).await {
         return Some(format!("the secret {}", quoted(&secret.name)));
     }
     if let Ok(Some(schedule)) = state.storage.get_schedule(id).await {
-        return Some(format!("the schedule {}", quoted(&schedule.message)));
+        return Some(format!(
+            "the schedule {} ({short})",
+            quoted(&schedule.message)
+        ));
     }
     if let Some(path) = attached_folder(state, id).await {
         return Some(format!("the folder {path}"));
     }
     if let Ok(Some(page)) = state.storage.get_page(id).await {
-        return Some(quoted(&page.title));
+        return Some(format!("{} ({short})", quoted(&page.title)));
     }
     None
 }
@@ -1793,8 +1809,25 @@ pub(crate) async fn agent_name_in(state: &AppState, agent_id: &str, topic_id: Uu
                     format!("the agent {agent_id}")
                 }
             },
-            |known| known.definition.display_name,
+            |known| agent_label_with_id(known.definition.display_name, agent_id),
         )
+}
+
+fn agent_label_with_id(label: String, agent_id: &str) -> String {
+    if agent_id == crate::service::BUILTIN_ASSISTANT_ID
+        || label == agent_id
+        || label == format!("“{agent_id}”")
+        || label == format!("the agent {agent_id}")
+        || label.ends_with(&format!("({agent_id})"))
+    {
+        label
+    } else {
+        format!("{label} ({agent_id})")
+    }
+}
+
+fn short_uuid(id: Uuid) -> String {
+    id.simple().to_string()[..8].to_owned()
 }
 
 /// Each setting in `change` on a line of its own, named as `labels` names
