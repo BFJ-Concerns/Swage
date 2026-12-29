@@ -228,6 +228,7 @@ async fn stored_call_names_act(
         "url_fetch" => has_text("url"),
         "web_search" => has_text("query"),
         "schedule" => schedule_words(state, arguments).await.is_some(),
+        "wake_me_later" => has_text("delay") && has_text("message"),
         "workflow_run" => has_text("name") || has_text("source"),
         "workflow_save" => matches!(
             arguments.get("action").and_then(Value::as_str),
@@ -850,12 +851,31 @@ pub(crate) async fn call_words(
                 return words;
             }
         }
-        "workflow_run" => {
-            if let Some(name) = text("name") {
-                return format!("run the workflow {}", quoted(name));
+        "wake_me_later" => {
+            if let (Some(delay), Some(message)) = (text("delay"), text("message")) {
+                return format!("wake this conversation in {delay}\n\n{message}");
             }
-            if let Some(source) = text("source") {
-                return format!("run an inline workflow\n\nInline workflow script:\n\n{source}");
+        }
+        "workflow_run" => {
+            let mut words = if let Some(name) = text("name") {
+                format!("run the workflow {}", quoted(name))
+            } else if let Some(source) = text("source") {
+                format!("run an inline workflow\n\nInline workflow script:\n\n{source}")
+            } else {
+                String::new()
+            };
+            if !words.is_empty() {
+                if let Some(args) = arguments.get("args").filter(|v| !v.is_null()) {
+                    let formatted =
+                        serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+                    words.push_str(&format!("\n\nArguments:\n\n{formatted}"));
+                }
+                if let Some(budget) = arguments.get("budget").filter(|v| !v.is_null()) {
+                    let formatted =
+                        serde_json::to_string_pretty(budget).unwrap_or_else(|_| budget.to_string());
+                    words.push_str(&format!("\n\nBudget:\n\n{formatted}"));
+                }
+                return words;
             }
         }
         _ => {}
@@ -1449,6 +1469,8 @@ async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
         "update" => "change",
         "remove" => "delete",
         "run_now" => "run",
+        "stop_script" => "stop the running script of",
+        "send_again" => "send the output again for",
         action => action,
     };
     let mut text = format!("{act} the schedule {}", quoted(&schedule.message));
@@ -1544,6 +1566,7 @@ fn describe_schedule_call(
     } else {
         existing.and_then(|s| s.gate.clone())
     };
+    crate::tool::schedule::append_call_timing(text, arguments, existing);
     crate::tool::schedule::append_resolved_work(
         text,
         resulting_script.as_ref(),

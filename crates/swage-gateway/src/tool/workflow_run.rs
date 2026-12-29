@@ -18,6 +18,18 @@ use crate::tool_executor::GatewayToolContext;
 
 pub struct WorkflowRunTool;
 
+fn append_workflow_inputs(note: &mut String, args: &Value, budget: Option<&WorkflowBudget>) {
+    if !args.is_null() {
+        let formatted = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+        note.push_str(&format!("\n\nArguments:\n\n{formatted}"));
+    }
+    if let Some(budget) = budget
+        && let Ok(formatted) = serde_json::to_string_pretty(budget)
+    {
+        note.push_str(&format!("\n\nBudget:\n\n{formatted}"));
+    }
+}
+
 #[async_trait]
 impl VersionReview for WorkflowRunTool {
     async fn inspect(
@@ -39,9 +51,24 @@ impl VersionReview for WorkflowRunTool {
                 message: "provide either `name` or `source`, not both".into(),
             });
         }
+        let args = params.get("args").cloned().unwrap_or(Value::Null);
+        let budget = params
+            .get("budget")
+            .cloned()
+            .map(serde_json::from_value::<WorkflowBudget>)
+            .transpose()
+            .map_err(|error| ToolError::InvalidParameters {
+                name: self.name().into(),
+                message: error.to_string(),
+            })?;
         if let Some(source) = source {
-            let identity = json!({ "source": source });
-            let note = format!("Inline workflow script:\n\n{source}");
+            let identity = json!({
+                "source": source,
+                "args": args,
+                "budget": budget,
+            });
+            let mut note = format!("Inline workflow script:\n\n{source}");
+            append_workflow_inputs(&mut note, &args, budget.as_ref());
             return Ok(Some(ReviewedVersion::new(&identity, note)));
         }
         let Some(name) = name else {
@@ -115,8 +142,11 @@ impl VersionReview for WorkflowRunTool {
             "name": name,
             "script_version_id": script.script_version_id,
             "source": script.source,
+            "args": args,
+            "budget": budget,
         });
-        let note = format!("Workflow “{name}”:\n\n{}", script.source);
+        let mut note = format!("Workflow “{name}”:\n\n{}", script.source);
+        append_workflow_inputs(&mut note, &args, budget.as_ref());
         Ok(Some(ReviewedVersion::new(&identity, note)))
     }
 }
@@ -297,7 +327,11 @@ impl Tool for WorkflowRunTool {
             }
             (None, Some(source)) => {
                 if let Some(expected) = reviewed.as_deref()
-                    && swage_core::canonical_json_hash(&json!({ "source": source })) != expected
+                    && swage_core::canonical_json_hash(&json!({
+                        "source": source,
+                        "args": &args,
+                        "budget": &budget,
+                    })) != expected
                 {
                     return Err(ToolError::ExecutionFailed {
                         name: self.name().into(),

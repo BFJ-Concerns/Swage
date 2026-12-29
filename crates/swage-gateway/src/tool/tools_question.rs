@@ -1777,4 +1777,706 @@ mod tests {
             "create review note must show external destination: {create_prompt}"
         );
     }
+
+    /// Changing a schedule's timing while a `resume` question waits invalidates
+    /// the reviewed version, and review notes for `create`, timing-only
+    /// `update`, and existing-schedule actions show the timing clearly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn schedule_timing_changes_invalidate_resume_and_show_in_review_notes() {
+        use std::sync::Arc;
+
+        use crate::tool::schedule::ScheduleTool;
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_protocol::client::schedule::{
+            CreateScheduleRequest, ScheduleSpec, ScheduleStatus, SessionPolicy,
+            UpdateScheduleRequest,
+        };
+        use swage_storage::{ScheduleCreator, ScheduleStore};
+        use swage_tool::admission::Admission;
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        let created = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: "Daily audit".into(),
+                spec: ScheduleSpec::Interval {
+                    every: "every 1 days".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: gateway.agent_id.clone(),
+                },
+                routing: None,
+                gate: None,
+                script: None,
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+        crate::schedule::pause_schedule(&gateway.state, created.id)
+            .await
+            .unwrap();
+
+        let schedule_tool = ScheduleTool;
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        reg.register_builtin(Arc::new(ScheduleTool)).unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![swage_tool::permission::RequireApprovalEntry {
+                    tool_name: "schedule".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+
+        // 1. Inspect resume on paused daily schedule; review note names timing.
+        let resume_params = json!({"action": "resume", "schedule_id": created.id.to_string()});
+        let resume_ctx = ctx.clone().with_call_admission(Admission::default());
+        let paused = dispatcher
+            .dispatch(
+                "schedule",
+                resume_params.clone(),
+                &resume_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            paused,
+            swage_core::ToolError::RequiresApproval { ref call }
+                if matches!(call.subject, QuestionSubject::ToolVersion { .. })
+        ));
+        let resume_prompt = dispatcher
+            .approval_prompt("schedule", None, &resume_params, &resume_ctx)
+            .await;
+        assert!(
+            resume_prompt.contains("Timing: every 1 days."),
+            "resume review note must name timing: {resume_prompt}"
+        );
+
+        // Edit timing to every 1 minute while the resume question waits.
+        crate::schedule::update_schedule(
+            &gateway.state,
+            created.id,
+            UpdateScheduleRequest {
+                spec: Some(ScheduleSpec::Interval {
+                    every: "every 1 minutes".into(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let err = schedule_tool
+            .execute(resume_params, &resume_ctx)
+            .await
+            .expect_err("resume must refuse after schedule timing changed");
+        assert!(err.to_string().contains("changed while waiting"), "{err}");
+        let stored = gateway
+            .storage
+            .get_schedule(created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.status,
+            ScheduleStatus::Paused,
+            "refused resume must leave schedule paused"
+        );
+
+        // 2. Timing-only update shows New timing in its review note.
+        let timing_update_params = json!({
+            "action": "update",
+            "schedule_id": created.id.to_string(),
+            "timing": "cron",
+            "cron": "0 0 9 * * *",
+        });
+        let update_ctx = ctx.clone().with_call_admission(Admission::default());
+        let _ = dispatcher
+            .dispatch(
+                "schedule",
+                timing_update_params.clone(),
+                &update_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let update_prompt = dispatcher
+            .approval_prompt("schedule", None, &timing_update_params, &update_ctx)
+            .await;
+        assert!(
+            update_prompt.contains("New timing: on cron 0 0 9 * * *."),
+            "timing-only update must show proposed timing: {update_prompt}"
+        );
+
+        // 3. Create distinguishes one-off and recurring work in its review note.
+        for (params, expected_timing) in [
+            (
+                json!({
+                    "action": "create",
+                    "message": "One-off reminder",
+                    "timing": "once",
+                    "at": "2028-06-01T12:00:00Z",
+                    "session": "fresh",
+                    "agent_id": gateway.agent_id,
+                }),
+                "Timing: once at 2028-06-01T12:00:00Z.",
+            ),
+            (
+                json!({
+                    "action": "create",
+                    "message": "Recurring check",
+                    "timing": "every",
+                    "every": "every 15 minutes",
+                    "session": "fresh",
+                    "agent_id": gateway.agent_id,
+                }),
+                "Timing: every 15 minutes.",
+            ),
+        ] {
+            let create_ctx = ctx.clone().with_call_admission(Admission::default());
+            let _ = dispatcher
+                .dispatch("schedule", params.clone(), &create_ctx, &gateway.agent_id)
+                .await
+                .unwrap_err();
+            let create_prompt = dispatcher
+                .approval_prompt("schedule", None, &params, &create_ctx)
+                .await;
+            assert!(
+                create_prompt.contains(expected_timing),
+                "create review note must include `{expected_timing}`: {create_prompt}"
+            );
+        }
+    }
+
+    /// `schedule(action: "send_again")` binds the exact run and expected
+    /// delivery set (both implicit and explicit destination) in `VersionReview`,
+    /// names the run and destinations in the question, and refuses if the
+    /// deliveries change before execution so an uncertain destination cannot be
+    /// sent to on an approval meant for a failed one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn schedule_send_again_binds_run_and_expected_deliveries() {
+        use std::sync::Arc;
+
+        use crate::channel_gateway::{DeliveryTarget, ExternalChannelIntegration};
+        use crate::tool::schedule::ScheduleTool;
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_protocol::client::schedule::{
+            CreateScheduleRequest, RunDeliveryStatus, ScheduleRunState, ScheduleRunTrigger,
+            ScheduleSpec, SessionPolicy,
+        };
+        use swage_storage::{
+            DeliveryStore, NewScheduleDeliveries, NewScheduleRun, ScheduleCreator,
+            ScheduleRunUpdate, ScheduleStore,
+        };
+        use swage_tool::admission::Admission;
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        let created = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: "Status digest".into(),
+                spec: ScheduleSpec::Interval {
+                    every: "every 1 hours".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: gateway.agent_id.clone(),
+                },
+                routing: None,
+                gate: None,
+                script: None,
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+
+        let run = gateway
+            .storage
+            .create_schedule_run(NewScheduleRun::pending(
+                created.id,
+                ScheduleRunTrigger::Manual,
+                None,
+            ))
+            .await
+            .unwrap();
+        gateway
+            .storage
+            .update_schedule_run(
+                run.id,
+                ScheduleRunUpdate {
+                    state: Some(ScheduleRunState::Failed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let chat_target = serde_json::to_value(DeliveryTarget::Channel {
+            integration: ExternalChannelIntegration::Telegram,
+            account: "bot-7".into(),
+            conversation: "chat-99".into(),
+        })
+        .unwrap();
+        let webhook_target = serde_json::to_value(DeliveryTarget::Webhook {
+            url: "https://hooks.example.com/private-hook?key=SECRET_TOKEN".into(),
+        })
+        .unwrap();
+        let mut deliveries = gateway
+            .storage
+            .begin_schedule_deliveries(NewScheduleDeliveries {
+                run_id: run.id,
+                session_id: None,
+                turn_id: None,
+                targets: vec![chat_target, webhook_target],
+                content: "digest body".into(),
+                is_output: true,
+            })
+            .await
+            .unwrap();
+        deliveries[0].status = RunDeliveryStatus::Failed;
+        deliveries[0].error = Some("rate limited".into());
+        gateway
+            .storage
+            .record_schedule_progress(&deliveries[0], false)
+            .await
+            .unwrap();
+        deliveries[1].status = RunDeliveryStatus::Uncertain;
+        deliveries[1].error = Some("timed out".into());
+        gateway
+            .storage
+            .record_schedule_progress(&deliveries[1], false)
+            .await
+            .unwrap();
+
+        let schedule_tool = ScheduleTool;
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        reg.register_builtin(Arc::new(ScheduleTool)).unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![swage_tool::permission::RequireApprovalEntry {
+                    tool_name: "schedule".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+
+        // 1. Implicit send_again selects only the failed delivery (position 0)
+        //    and names both run_id and that destination in the worded question.
+        let implicit_params = json!({
+            "action": "send_again",
+            "schedule_id": created.id.to_string(),
+            "run_id": run.id.to_string(),
+        });
+        let implicit_ctx = ctx.clone().with_call_admission(Admission::default());
+        let paused = dispatcher
+            .dispatch(
+                "schedule",
+                implicit_params.clone(),
+                &implicit_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let swage_core::ToolError::RequiresApproval { call } = paused else {
+            panic!("send_again: expected RequiresApproval");
+        };
+        assert!(matches!(call.subject, QuestionSubject::ToolVersion { .. }));
+        let implicit_asked = dispatcher
+            .approval_prompt("schedule", None, &implicit_params, &implicit_ctx)
+            .await;
+        let implicit_worded = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            &gateway.agent_id,
+            None,
+            &call.subject,
+            Some(&("schedule".into(), implicit_params.clone())),
+            implicit_asked,
+        )
+        .await;
+        assert!(
+            implicit_worded.contains("send the output again for the schedule")
+                && implicit_worded.contains(&run.id.to_string())
+                && implicit_worded.contains("telegram chat chat-99 via bot-7")
+                && !implicit_worded.contains("hooks.example.com"),
+            "implicit send_again must show run and only the failed destination: {implicit_worded}"
+        );
+
+        // 2. Explicit destination=1 shows the webhook origin without leaking
+        //    its secret path/query.
+        let explicit_params = json!({
+            "action": "send_again",
+            "schedule_id": created.id.to_string(),
+            "run_id": run.id.to_string(),
+            "destination": 1,
+        });
+        let explicit_ctx = ctx.clone().with_call_admission(Admission::default());
+        let _ = dispatcher
+            .dispatch(
+                "schedule",
+                explicit_params.clone(),
+                &explicit_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let explicit_prompt = dispatcher
+            .approval_prompt("schedule", None, &explicit_params, &explicit_ctx)
+            .await;
+        assert!(
+            explicit_prompt.contains(&run.id.to_string())
+                && explicit_prompt.contains("Webhook (https://hooks.example.com)")
+                && explicit_prompt.contains("uncertain"),
+            "explicit send_again must name destination and state: {explicit_prompt}"
+        );
+        assert!(
+            !explicit_prompt.contains("private-hook") && !explicit_prompt.contains("SECRET_TOKEN"),
+            "webhook secret path/query must stay redacted: {explicit_prompt}"
+        );
+
+        // 3. While the implicit request waits, the failed delivery succeeds
+        //    elsewhere. Approving the original request must refuse rather than
+        //    retrying the uncertain webhook.
+        deliveries[0].status = RunDeliveryStatus::Sent;
+        deliveries[0].error = None;
+        gateway
+            .storage
+            .record_schedule_progress(&deliveries[0], false)
+            .await
+            .unwrap();
+        let err = schedule_tool
+            .execute(implicit_params, &implicit_ctx)
+            .await
+            .expect_err("send_again must refuse when deliveries changed while waiting");
+        assert!(err.to_string().contains("changed while waiting"), "{err}");
+        let after = gateway.storage.list_run_deliveries(run.id).await.unwrap();
+        assert_eq!(
+            after[1].status,
+            RunDeliveryStatus::Uncertain,
+            "uncertain destination must not have been retried"
+        );
+    }
+
+    /// A delayed approval to `stop_script` cannot stop a later run that started
+    /// after the reviewed run finished.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn schedule_stop_script_refuses_to_stop_a_subsequent_run() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use crate::tool::schedule::ScheduleTool;
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_protocol::client::schedule::{
+            CreateScheduleRequest, ScheduleScript, ScheduleSpec, ScriptFollowUp, SessionPolicy,
+        };
+        use swage_storage::ScheduleCreator;
+        use swage_tool::admission::Admission;
+        use uuid::Uuid;
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        let created = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: "Long script job".into(),
+                spec: ScheduleSpec::Interval {
+                    every: "every 1 hours".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: gateway.agent_id.clone(),
+                },
+                routing: None,
+                gate: None,
+                script: Some(ScheduleScript {
+                    command: "sleep 30".into(),
+                    timeout_secs: Some(60),
+                    then: ScriptFollowUp::DeliverOutput,
+                    needs: vec![],
+                }),
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+
+        let schedule_tool = ScheduleTool;
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        reg.register_builtin(Arc::new(ScheduleTool)).unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![swage_tool::permission::RequireApprovalEntry {
+                    tool_name: "schedule".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+
+        let wait_for_running = |expected_not: Option<Uuid>| {
+            let state = gateway.state.clone();
+            let id = created.id;
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Some(run_id) = crate::schedule::running_script_run_id(&state, id)
+                            && Some(run_id) != expected_not
+                        {
+                            return run_id;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("script enters running_scripts")
+            }
+        };
+
+        // Start run A and review stop_script against it.
+        let firing_a = crate::schedule::fire_now(
+            &gateway.state,
+            created.id,
+            crate::config_change::RouteCaller::PERSON,
+        )
+        .await
+        .unwrap();
+        let run_a = wait_for_running(None).await;
+
+        let stop_params = json!({"action": "stop_script", "schedule_id": created.id.to_string()});
+        let stop_ctx = ctx.clone().with_call_admission(Admission::default());
+        let paused = dispatcher
+            .dispatch(
+                "schedule",
+                stop_params.clone(),
+                &stop_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let swage_core::ToolError::RequiresApproval { call } = paused else {
+            panic!("stop_script: expected RequiresApproval");
+        };
+        assert!(matches!(call.subject, QuestionSubject::ToolVersion { .. }));
+        let stop_asked = dispatcher
+            .approval_prompt("schedule", None, &stop_params, &stop_ctx)
+            .await;
+        let stop_worded = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            &gateway.agent_id,
+            None,
+            &call.subject,
+            Some(&("schedule".into(), stop_params.clone())),
+            stop_asked,
+        )
+        .await;
+        assert!(
+            stop_worded.contains("stop the running script of the schedule")
+                && stop_worded.contains(&run_a.to_string())
+                && stop_worded.contains("sleep 30"),
+            "stop_script question must name run_id and script: {stop_worded}"
+        );
+
+        // End run A and start a subsequent run B while approval waits.
+        crate::schedule::stop_script(
+            &gateway.state,
+            created.id,
+            crate::config_change::RouteCaller::PERSON,
+        )
+        .await
+        .unwrap();
+        let _ = firing_a.begun(&gateway.state).await;
+        let firing_b = crate::schedule::fire_now(
+            &gateway.state,
+            created.id,
+            crate::config_change::RouteCaller::PERSON,
+        )
+        .await
+        .unwrap();
+        let run_b = wait_for_running(Some(run_a)).await;
+
+        // Executing the delayed approval for run A must refuse and leave run B active.
+        let err = schedule_tool
+            .execute(stop_params, &stop_ctx)
+            .await
+            .expect_err("delayed stop_script must refuse to stop subsequent run B");
+        assert!(err.to_string().contains("changed while waiting"), "{err}");
+        assert_eq!(
+            crate::schedule::running_script_run_id(&gateway.state, created.id),
+            Some(run_b),
+            "subsequent run B must still be running"
+        );
+
+        // Clean up run B so no background script task remains.
+        crate::schedule::stop_script(
+            &gateway.state,
+            created.id,
+            crate::config_change::RouteCaller::PERSON,
+        )
+        .await
+        .unwrap();
+        let _ = firing_b.begun(&gateway.state).await;
+    }
+
+    /// Both named and inline `workflow_run` questions show `args` and `budget`
+    /// in the worded prompt and bind them in `VersionReview`, so calls with
+    /// different inputs produce distinct questions and cannot reuse an answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workflow_run_binds_and_shows_args_and_budget_for_inline_and_named() {
+        use std::sync::Arc;
+
+        use crate::tool::workflow_run::WorkflowRunTool;
+        use crate::tool::workflow_save::WorkflowSaveTool;
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_tool::admission::Admission;
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        let script = "export const meta = { name: 'delegate-task', description: 'Run task' };\nexport default async function({ args }) { return await agent(args.task); }\n";
+        WorkflowSaveTool
+            .execute(
+                json!({"action": "save", "name": "delegate-task", "source": script}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        reg.register_builtin(Arc::new(WorkflowRunTool)).unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![swage_tool::permission::RequireApprovalEntry {
+                    tool_name: "workflow_run".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+
+        let cases = [
+            (
+                "named",
+                json!({
+                    "name": "delegate-task",
+                    "args": { "task": "audit staging" },
+                    "budget": { "max_agent_calls": 3 },
+                }),
+                json!({
+                    "name": "delegate-task",
+                    "args": { "task": "wipe production" },
+                    "budget": { "max_agent_calls": 3 },
+                }),
+            ),
+            (
+                "inline",
+                json!({
+                    "source": script,
+                    "args": { "task": "audit staging" },
+                    "budget": { "max_agent_calls": 3 },
+                }),
+                json!({
+                    "source": script,
+                    "args": { "task": "wipe production" },
+                    "budget": { "max_agent_calls": 3 },
+                }),
+            ),
+        ];
+
+        for (label, params_a, params_b) in cases {
+            let ctx_a = ctx.clone().with_call_admission(Admission::default());
+            let paused_a = dispatcher
+                .dispatch("workflow_run", params_a.clone(), &ctx_a, &gateway.agent_id)
+                .await
+                .unwrap_err();
+            let swage_core::ToolError::RequiresApproval { call: call_a } = paused_a else {
+                panic!("{label}: expected RequiresApproval");
+            };
+            let QuestionSubject::ToolVersion {
+                digest: digest_a, ..
+            } = &call_a.subject
+            else {
+                panic!("{label}: expected ToolVersion");
+            };
+            let asked_a = dispatcher
+                .approval_prompt("workflow_run", None, &params_a, &ctx_a)
+                .await;
+            let worded_a = crate::question::wording::in_words_for_schedule(
+                &gateway.state,
+                gateway.session_id,
+                &gateway.agent_id,
+                None,
+                &call_a.subject,
+                Some(&("workflow_run".into(), params_a.clone())),
+                asked_a,
+            )
+            .await;
+            assert!(
+                worded_a.contains("audit staging") && worded_a.contains("max_agent_calls"),
+                "{label}: worded prompt must include args and budget: {worded_a}"
+            );
+
+            let ctx_b = ctx.clone().with_call_admission(Admission::default());
+            let paused_b = dispatcher
+                .dispatch("workflow_run", params_b.clone(), &ctx_b, &gateway.agent_id)
+                .await
+                .unwrap_err();
+            let swage_core::ToolError::RequiresApproval { call: call_b } = paused_b else {
+                panic!("{label}: expected RequiresApproval for params_b");
+            };
+            let QuestionSubject::ToolVersion {
+                digest: digest_b, ..
+            } = &call_b.subject
+            else {
+                panic!("{label}: expected ToolVersion for params_b");
+            };
+            assert_ne!(
+                digest_a, digest_b,
+                "{label}: distinct workflow args must produce distinct reviewed digests"
+            );
+
+            // Executing params_b with ctx_a's reviewed version must refuse.
+            let err = WorkflowRunTool
+                .execute(params_b, &ctx_a)
+                .await
+                .expect_err(&format!(
+                    "{label}: workflow_run must refuse different args than reviewed"
+                ));
+            assert!(
+                err.to_string().contains("changed while waiting"),
+                "{label}: {err}"
+            );
+        }
+    }
 }

@@ -1154,6 +1154,11 @@ pub(crate) async fn fire_now_expecting(
     .await
 }
 
+/// The run currently executing a script for `schedule_id`, if any.
+pub(crate) fn running_script_run_id(state: &AppState, schedule_id: Uuid) -> Option<Uuid> {
+    state.running_scripts.running_run_id(schedule_id)
+}
+
 /// Stop the script a schedule is running, for `caller`, and leave the
 /// schedule as it is. Its run ends unfinished and wakes no agent. Answers
 /// with the run as it stands, which is recorded as ended a moment later.
@@ -1162,14 +1167,30 @@ pub(crate) async fn stop_script(
     schedule_id: Uuid,
     caller: RouteCaller,
 ) -> Result<wire::ScheduleRun, GatewayError> {
+    stop_script_expecting(state, schedule_id, None, caller).await
+}
+
+/// Like [`stop_script`], refusing to cancel if a different run is active than
+/// `expected_run_id`.
+pub(crate) async fn stop_script_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    expected_run_id: Option<Uuid>,
+    caller: RouteCaller,
+) -> Result<wire::ScheduleRun, GatewayError> {
     let schedule = get_schedule(state, schedule_id).await?;
     let run_id = state
         .running_scripts
-        .stop(schedule_id, &caller)
-        .ok_or_else(|| {
-            GatewayError::ValidationError(
+        .stop_expecting(schedule_id, expected_run_id, &caller)
+        .map_err(|error| match error {
+            script::StopScriptError::NotRunning => GatewayError::ValidationError(
                 "This schedule is running no script now. It may have just ended.".into(),
-            )
+            ),
+            script::StopScriptError::DifferentRun => GatewayError::ValidationError(
+                "this schedule's running script changed while waiting for your answer, so \
+                 nothing was stopped. Review the active run before retrying."
+                    .into(),
+            ),
         })?;
     let run = fetch_run(state, run_id).await?;
     record_act(
@@ -1183,6 +1204,74 @@ pub(crate) async fn stop_script(
     )
     .await;
     run_with_deliveries(state, run).await
+}
+
+/// Resolve the schedule, run, and exact deliveries that `send_run_again`
+/// would resend right now, so callers reviewing a `send_again` action can
+/// bind their approval to the exact destinations and attempts.
+pub(crate) async fn resolve_send_again_targets(
+    state: &AppState,
+    schedule_id: Uuid,
+    run_id: Uuid,
+    destination: Option<u32>,
+) -> Result<(Schedule, ScheduleRun, Vec<swage_storage::ScheduleDelivery>), GatewayError> {
+    let schedule = get_schedule(state, schedule_id).await?;
+    let run = state
+        .storage
+        .get_schedule_run(run_id)
+        .await?
+        .filter(|run| run.schedule_id == schedule_id)
+        .ok_or_else(|| {
+            GatewayError::ValidationError(format!("This schedule has no run {run_id}."))
+        })?;
+    if !run.state.is_terminal() {
+        return Err(GatewayError::ValidationError(
+            "This run is still in progress. Wait for it to finish before sending again.".into(),
+        ));
+    }
+    if delivery::is_sending(state, run_id) {
+        return Err(GatewayError::ValidationError(
+            "This run is already sending its output.".into(),
+        ));
+    }
+    let deliveries =
+        delivery::as_they_stand(state.storage.list_run_deliveries(run_id).await?, false);
+    let again = pick_send_again_deliveries(deliveries, destination)?;
+    if again.is_empty() {
+        return Err(GatewayError::ValidationError(
+            "No failed delivery is on record to retry, so nothing was sent again.".into(),
+        ));
+    }
+    Ok((schedule, run, again))
+}
+
+fn pick_send_again_deliveries(
+    deliveries: Vec<swage_storage::ScheduleDelivery>,
+    destination: Option<u32>,
+) -> Result<Vec<swage_storage::ScheduleDelivery>, GatewayError> {
+    match destination {
+        None => {
+            let next = delivery::goes_next(&deliveries);
+            Ok(deliveries.into_iter().filter(next).collect())
+        }
+        Some(position) => {
+            let chosen = deliveries
+                .into_iter()
+                .find(|one| one.position == position)
+                .ok_or_else(|| {
+                    GatewayError::ValidationError(format!(
+                        "This run has no destination {position}, so nothing was sent again."
+                    ))
+                })?;
+            if !chosen.is_unsent() && chosen.status != wire::RunDeliveryStatus::Uncertain {
+                return Err(GatewayError::ValidationError(
+                    "That destination lacks nothing from this run, so nothing was sent again."
+                        .into(),
+                ));
+            }
+            Ok(vec![chosen])
+        }
+    }
 }
 
 /// Send again, for `caller`, what a run's destinations have not received: to
@@ -1240,29 +1329,7 @@ async fn retry_deliveries(
     let deliveries =
         delivery::as_they_stand(state.storage.list_run_deliveries(run_id).await?, false);
     let destination = request.destination;
-    let again: Vec<_> = match destination {
-        None => {
-            let next = delivery::goes_next(&deliveries);
-            deliveries.into_iter().filter(next).collect()
-        }
-        Some(position) => {
-            let chosen = deliveries
-                .into_iter()
-                .find(|one| one.position == position)
-                .ok_or_else(|| {
-                    GatewayError::ValidationError(format!(
-                        "This run has no destination {position}, so nothing was sent again."
-                    ))
-                })?;
-            if !chosen.is_unsent() && chosen.status != wire::RunDeliveryStatus::Uncertain {
-                return Err(GatewayError::ValidationError(
-                    "That destination lacks nothing from this run, so nothing was sent again."
-                        .into(),
-                ));
-            }
-            vec![chosen]
-        }
-    };
+    let again = pick_send_again_deliveries(deliveries, destination)?;
     // Compare under the sending claim. Even the same address could now
     // have the message if another page retried it and got no answer.
     if let Some(expected) = request.expected

@@ -103,6 +103,8 @@ impl GatewayWorkflowLauncher {
                 "name": name,
                 "script_version_id": script.script_version_id,
                 "source": script.source,
+                "args": &args,
+                "budget": &budget,
             });
             if swage_core::canonical_json_hash(&identity) != expected {
                 return Err(

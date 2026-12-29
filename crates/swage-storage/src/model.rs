@@ -3122,18 +3122,20 @@ pub fn with_tool_call_id(
     Some(serde_json::Value::Object(map))
 }
 
-/// The SHA-384 digest of a schedule's work (instructions, script, check and
-/// delivery routing), kept on questions about that schedule so an edit
-/// invalidates an earlier card's yes.
+/// The SHA-384 digest of a schedule's work (timing, instructions, script,
+/// check and delivery routing), kept on questions about that schedule so an
+/// edit invalidates an earlier card's yes.
 pub fn schedule_work_digest(schedule: &Schedule) -> serde_json::Value {
     use sha2::{Digest, Sha384};
     let definition = serde_json::to_vec(&(
+        &schedule.kind,
+        &schedule.expression,
         &schedule.message,
         &schedule.script,
         &schedule.gate,
         &schedule.delivery_routing,
     ))
-    .expect("schedule instructions, script, check and routing serialise as JSON");
+    .expect("schedule timing, instructions, script, check and routing serialise as JSON");
     serde_json::json!(Sha384::digest(definition).as_slice())
 }
 
