@@ -134,25 +134,30 @@ const READS: &str = "Look at files with a command that can read and can change n
      the network.\n\n\
      Find files with `rg --files` and text in them with `rg` (ripgrep), which takes \
      regular expressions and passes over hidden and git-ignored files unless given \
-     `-uu`. The machine's other installed programs are there too. A system that cannot hold a \
-     command to looking runs one `rg` command and nothing else.\n\n\
+     `-uu`. The machine's other installed programs are there too.\n\n\
      The command reads the session's folders and the machine's own programs and \
-     settings, as in `/usr` and `/etc`. Anywhere else answers \"Permission denied\", \
-     which says nothing of what is there. To look in another folder, name it in \
-     `needs` as `folder.read:<path>` and make the call again.\n\n\
+     settings, as in `/usr` and `/etc`. Anywhere else is refused, usually with \
+     \"Permission denied\", which says nothing of what is there. To look in another \
+     folder, name it in `needs` as `folder.read:<path>` and make the call again.\n\n\
      It cannot write anywhere, in the working directory and `/tmp` included, or reach \
      the network, a local service or another running program. Nothing named in `needs` \
      changes that, so where one of these is refused, do the work without it. Pipes and \
      `/dev/null` work, so pass data through a pipe where you would have used a \
      temporary file.\n\n\
+     Some systems cannot hold a whole shell to this. A call there is one `rg` command by \
+     itself, without pipes or other shell syntax, and does not see the machine's own \
+     files. A call that asks for more is refused there and the refusal says why, so write \
+     ordinary commands until you meet one.\n\n\
      `output` holds stdout, then stderr under `stderr:`. Check `success`, and where it \
      is false `diagnostic`, which says what ended the command. One ended at its time \
      limit (`timed_out`), or stopped before it finished, comes back `partial`, with \
      what it had written where that could be collected. A stream too long to return is \
      cut in the middle, and one that is not UTF-8 shows the wrong bytes replaced. Its \
      `stdout_artifact_path` or `stderr_artifact_path` then names a file holding all of \
-     it, and where that is text `stdout_follow_up` or `stderr_follow_up` gives the \
-     call that reads it: use that to see the rest, not the command again.";
+     it, and `stdout_follow_up` or `stderr_follow_up`, where there is one, the call that \
+     reads it: use that to see the rest, not the command again. Where that call is a \
+     `tail` and `head` command, it reads one stretch of the file, so move its start on \
+     for the next. Where output was cut and there is no such call, narrow the command.";
 
 /// The stretch of [`READS`] about the ordinary shell.
 const BESIDE_A_SHELL: &str = " A `shell` call can have to wait for the person's yes where \
@@ -160,16 +165,29 @@ const BESIDE_A_SHELL: &str = " A `shell` call can have to wait for the person's 
     needs the network.";
 
 /// What a model is told of the shell that lists files.
-const LISTS: &str = "List files with a command that can see what they are called and not what is in them. It \
-     runs with `sh -c`, as a fresh shell in the session's working directory. Use `ls` or \
-     `find`, or `rg --files --no-ignore`. A system that cannot hold a command to looking runs \
-     one `rg --files` command and nothing else.\n\n\
-     It sees the session's folders and no others: to list another, name it in `needs` as \
-     `folder.read:<path>` and make the call again. It changes nothing and does not reach the \
-     network.\n\n\
-     `output` holds stdout, then stderr under `stderr:`. Check `success`, and where it is \
-     false `diagnostic`. Output too long to return is cut in the middle and all of it saved, \
-     and `stdout_follow_up` gives the call that reads it.";
+const LISTS: &str = "Find files by name, with a command that can list the session's folders and cannot read \
+     the files in them. It runs with `sh -c`, as a fresh shell in the session's working \
+     directory with nothing on its standard input. `ls`, `find` and pipes work as usual. \
+     `rg --files` (ripgrep) needs `--no-ignore`, since it may not read the ignore files.\n\n\
+     Opening a file in those folders, as `cat` or a search for text does, answers \
+     \"Permission denied\". The machine's own programs and settings, as in `/usr` and \
+     `/etc`, can be both listed and read. To list another folder, name it in `needs` as \
+     `folder.read:<path>` and make the call again. Nothing named in `needs` lets the \
+     command read the files there, write anywhere or reach the network, so where one of \
+     these is refused, do the work without it.\n\n\
+     Some systems cannot hold a whole shell to this. A call there is one `rg --files` \
+     command by itself, without pipes or other shell syntax, and does not see the \
+     machine's own files. A call that asks for more is refused there and the refusal says \
+     why, so write ordinary commands until you meet one.\n\n\
+     `output` holds stdout, then stderr under `stderr:`. Check `success`, and where it \
+     is false `diagnostic`, which says what ended the command. One ended at its time \
+     limit (`timed_out`), or stopped before it finished, comes back `partial`, with \
+     what it had written where that could be collected. A list too long to return is cut \
+     in the middle. `stdout_artifact_path` then names a file holding all of it, and \
+     `stdout_follow_up`, where there is one, the call that reads it, which this tool is \
+     allowed to do: use that to see the rest, not the command again. Where that call is \
+     a `tail` and `head` command, it reads one stretch of the file, so move its start on \
+     for the next. Where there is no such call, narrow the command.";
 
 #[async_trait]
 impl Tool for LookingShellTool {
