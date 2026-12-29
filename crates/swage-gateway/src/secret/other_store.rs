@@ -19,7 +19,9 @@
 //! refused. A locked store and an empty place both fail to be read, so a read
 //! that fails refuses the save as well, unless the commands go by the id and
 //! there is nothing to write over. An entry is removed after a replacement only
-//! where it is known to be another than the one in use.
+//! where it is known to be another than the one in use. The name an entry was
+//! saved under is kept with it, and goes with it to every command, whatever the
+//! login has been renamed to since.
 //!
 //! A login is read when it is used, and otherwise only as the gateway starts
 //! and as a revoked one is restored, so that it is blanked from what Swage
@@ -52,11 +54,21 @@ pub(super) fn is_set(store: &LoginsConfig) -> bool {
 /// remove it in the store it was saved in.
 const KEPT_WITH: &str = "kept_with";
 
-/// A direct command registration has no right to change entries in the
-/// configured store, even if somebody copied another login's metadata.
-pub(super) fn strip_keeping(metadata: &mut Value) {
+/// The `metadata` key under which a login read with a command the person gave
+/// says what it was called when they gave it.
+const REGISTERED_AS: &str = "registered_as";
+
+/// Keep with a login read by a command of the person's own the `name` its
+/// command is given, which a rename leaves as it is. Such a login has no right
+/// to change entries in the configured store, even if somebody copied another's
+/// metadata.
+pub(super) fn note_registered(metadata: &mut Value, name: &str) {
+    if !metadata.is_object() {
+        *metadata = json!({});
+    }
     if let Some(fields) = metadata.as_object_mut() {
         fields.remove(KEPT_WITH);
+        fields.insert(REGISTERED_AS.into(), json!(name));
     }
 }
 
@@ -98,11 +110,12 @@ fn entry_id(record: &SecretRecord) -> Uuid {
     id_in(&record.metadata, "entry_id").unwrap_or(record.id)
 }
 
-/// The name the entry was saved under, which a command that goes by the name
-/// still needs once the login has been given another.
-fn entry_name(record: &SecretRecord) -> &str {
+/// The name the entry was saved under or its command given for, which a command
+/// that goes by the name still needs once the login has been given another.
+pub(super) fn entry_name(record: &SecretRecord) -> &str {
     record.metadata[KEPT_WITH]["entry_name"]
         .as_str()
+        .or_else(|| record.metadata[REGISTERED_AS].as_str())
         .unwrap_or(&record.name)
 }
 
@@ -169,8 +182,9 @@ fn command_for(command: &str, entry: Uuid) -> String {
         .replace("$SWAGE_LOGIN_ID", &id)
 }
 
-/// What the store has where a login is about to be saved.
-enum Place {
+/// What the store has where a login is, or is about to be saved.
+#[derive(Clone, Copy)]
+pub(super) enum Place {
     Empty,
     Taken,
     /// The read failed, as it does for an empty place and for a locked store.
@@ -189,7 +203,8 @@ fn left_behind(
     let or_leave_it = if by_the_id {
         ""
     } else {
-        "Leave it if your commands go by the login's name, since it is then the one in use. "
+        "If your commands go by the login's name, it can be the one in use: leave it if it holds \
+         the value you use now. "
     };
     SecretProblem {
         secret_id: notice,
@@ -362,47 +377,65 @@ impl SecretManager {
         let Some(notice) = notice_id(record) else {
             return false;
         };
+        if self.shares_its_entry(record).await {
+            return false;
+        }
         self.discard_entry(entry_id(record), entry_name(record), notice)
             .await
     }
 
-    /// Called only once `current` has taken the place of `previous` here.
-    pub(super) async fn discard_replaced(&self, previous: &SecretRecord, current: &SecretRecord) {
+    /// What the store has under the entry of `record`, asked before a
+    /// replacement is saved. The replacement is saved only in a place that is
+    /// empty, so an entry that is there now is another than the replacement's,
+    /// whatever the commands go by.
+    pub(super) async fn before_replacing(
+        &self,
+        record: &SecretRecord,
+    ) -> Result<Place, GatewayError> {
+        if go_by_the_id(&self.store) {
+            return Ok(Place::Taken);
+        }
+        self.place_of(entry_id(record), entry_name(record)).await
+    }
+
+    /// Called only once another entry has taken the place of `previous` here.
+    /// `was` is what [`Self::before_replacing`] found.
+    pub(super) async fn discard_replaced(&self, previous: &SecretRecord, was: Place) {
         let Some(notice) = notice_id(previous) else {
             return;
         };
-        let apart = if go_by_the_id(&self.store) {
-            Some(true)
-        } else {
-            self.keeps_entries_apart(current).await
-        };
-        match apart {
-            Some(true) => {
+        match was {
+            Place::Taken if !self.shares_its_entry(previous).await => {
                 self.discard_entry(entry_id(previous), entry_name(previous), notice)
                     .await;
             }
-            // The entry was written over, so there is no other to remove.
-            Some(false) => {
+            // Nothing was left of it, and the replacement can stand there now.
+            Place::Empty => {
                 if let Err(error) = self.storage.clear_password_store_notice(notice).await {
-                    tracing::warn!(%error, "a notice about a password store entry in use remains");
+                    tracing::warn!(%error, "a notice about a password store entry that has gone remains");
                 }
             }
-            None => {}
+            Place::Taken | Place::Unknown => {}
         }
     }
 
-    /// Whether two entries of one name are two in the store. It can be asked
-    /// only while the store is open, which reading `current` shows.
-    async fn keeps_entries_apart(&self, current: &SecretRecord) -> Option<bool> {
-        self.until_stopping(read(current)).await.ok()?;
-        let another = self
-            .place_of(Uuid::new_v4(), entry_name(current))
-            .await
-            .ok()?;
-        match another {
-            Place::Empty => Some(true),
-            Place::Taken => Some(false),
-            Place::Unknown => None,
+    /// Whether another login here may be read from the entry of `record`. By
+    /// commands that go by the name it is, where it was saved under the name
+    /// this one had, once this one's own entry had gone.
+    async fn shares_its_entry(&self, record: &SecretRecord) -> bool {
+        if go_by_the_id(&self.store) {
+            return false;
+        }
+        match self.storage.list_secrets().await {
+            Ok(all) => all.iter().any(|other| {
+                other.id != record.id
+                    && keeps(&self.store, other)
+                    && super::same_login_name(entry_name(other), entry_name(record))
+            }),
+            Err(error) => {
+                tracing::warn!(%error, "could not tell whether a password store entry is in use");
+                true
+            }
         }
     }
 

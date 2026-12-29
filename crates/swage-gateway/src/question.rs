@@ -4,16 +4,26 @@
 //! What a question is about, the answers it offers and what a remembered
 //! answer covers are defined once, in `swage_protocol::client::question`.
 //! Nothing here restates them, and nothing here differs by kind of question:
-//! the route that takes an answer keeps [`answer_to_keep`] of it, and a
+//! the route that takes an answer keeps [`answers_to_remember`] of it, and a
 //! turn reads what applies to it with [`SessionAnswers::load`].
 //!
-//! An answer an agent gave in the person's place is kept with that agent's
-//! work left out ([`crate::stand_in`]). [`SessionAnswers::load`] is where
-//! that is honoured, for every reader at once: it names the work a question
-//! is asked in and applies no answer that leaves that work out. So nothing
-//! reads the store's remembered answers for a session but through it.
+//! Only the person allows anything, so every answer kept now is theirs. A
+//! release that let an agent answer for them kept such an answer with that
+//! agent's own work left out of it, and [`SessionAnswers::load`] still
+//! honours that: it names the work a question is asked in and applies no
+//! answer that leaves that work out. So nothing reads the store's remembered
+//! answers for a session but through it.
 
+pub(crate) mod chats;
 pub(crate) mod deadline;
+#[cfg(test)]
+pub(crate) mod fixture;
+pub(crate) mod for_schedule;
+pub(crate) mod in_words;
+pub(crate) mod keep_change;
+pub(crate) mod notice;
+pub(crate) mod waiting;
+pub(crate) mod wording;
 
 use std::path::{Path, PathBuf};
 
@@ -22,14 +32,14 @@ use swage_protocol::client::question::{
     AnswerScope, AskingWork, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject,
     RememberedAnswer, RememberedAnswerEntry, RememberedAnswerListResponse, RememberedFor,
 };
-use swage_storage::model::ApprovalRequest;
+use swage_protocol::client::resource::Standing;
+use swage_storage::model::{ApprovalRequest, StoredRememberedAnswer};
 use uuid::Uuid;
 
 use crate::{error::ApiError, plugin::process::limits_changed, state::AppState};
 
-/// Where a session's questions are asked: the session, and its topic where
-/// it runs under one. A session started without a topic belongs to the
-/// general scope, which is no topic to remember an answer for.
+/// Where the session alone asks. Only a specific request can also have
+/// answers the person gave a schedule.
 pub(crate) async fn question_place(
     state: &AppState,
     session_id: Uuid,
@@ -47,45 +57,178 @@ pub(crate) async fn question_place(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    Ok(session_question_place(session_id, &topic))
+    Ok(session_question_place(&session, &topic, None))
+}
+
+/// A question asked by a particular turn, including a helper whose
+/// request was kept before it had a session.
+pub(crate) async fn turn_question_place(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
+) -> Result<QuestionPlace, GatewayError> {
+    let mut place = question_place(state, session_id).await?;
+    if let Some(turn) = turn_id {
+        let work = crate::work_behind::of_turn(state, turn).await?;
+        place.schedule_id =
+            crate::work_behind::schedule_of_turn(state, turn, work.schedule_id).await?;
+        place.turn_id = Some(turn);
+    }
+    Ok(place)
 }
 
 pub(crate) fn session_question_place(
-    session_id: Uuid,
+    session: &swage_storage::Session,
     topic: &swage_storage::Topic,
+    schedule_id: Option<Uuid>,
 ) -> QuestionPlace {
     QuestionPlace {
-        session_id,
-        topic_id: (!topic.is_general).then_some(topic.id),
+        session_id: session.id,
+        ..place_without_session(
+            schedule_id,
+            topic,
+            &session.agent_id,
+            session.dispatch_bounds.task_definition_id.clone(),
+        )
     }
 }
 
-/// The allowing answer to `approval` as it is kept for the scope it was given
-/// with. `Once` keeps nothing. The answer is kept as the question's own
-/// subject, so it covers what was asked, with the access that was asked.
-///
-/// `leaves_out` is the work the answer does not apply to: empty for the
-/// person's own answer, and the answering agent's lineage for one an agent
-/// gave in their place ([`crate::stand_in::work_left_out`]).
-pub(crate) async fn answer_to_keep(
+/// A helper takes its schedule from the request that started it, before
+/// it has a session of its own.
+pub(crate) fn place_without_session(
+    schedule_id: Option<Uuid>,
+    topic: &swage_storage::Topic,
+    agent_id: &str,
+    task_id: Option<String>,
+) -> QuestionPlace {
+    QuestionPlace {
+        session_id: Uuid::nil(),
+        topic_id: (!topic.is_general).then_some(topic.id),
+        schedule_id,
+        task_id,
+        agent_id: Some(agent_id.to_owned()),
+        turn_id: None,
+    }
+}
+
+/// A workflow runs in a topic. Its workers can each have a different
+/// conversation, agent and task, so none of those grants belongs to the
+/// workflow as a whole.
+pub(crate) async fn workflow_place(
+    state: &AppState,
+    topic_id: Uuid,
+) -> Result<QuestionPlace, GatewayError> {
+    let topic = state
+        .topic_store
+        .get(topic_id)
+        .await?
+        .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
+    Ok(QuestionPlace {
+        topic_id: (!topic.is_general).then_some(topic_id),
+        ..Default::default()
+    })
+}
+
+/// Whether questions are switched off where `session_id`'s are asked, for the
+/// installation or in the files of its topic or its agent
+/// (`crate::turn::load_session_config_from_root` reads the setting for every
+/// question).
+pub(crate) async fn switched_off_in(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<bool, GatewayError> {
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await?
+        .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    let topic =
+        state
+            .topic_store
+            .get(session.topic_id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound {
+                id: session.topic_id,
+            })?;
+    let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
+    Ok(config.dangerously_skip_permissions)
+}
+
+/// The answers to keep where `approval` is allowed with `scope`: none for
+/// `Once`. Each is kept as what the question's subject says it allows, so it
+/// covers what was asked, with the access that was asked, and for the place
+/// it was asked in.
+pub(crate) async fn answers_to_remember(
     state: &AppState,
     approval: &ApprovalRequest,
     scope: AnswerScope,
-    leaves_out: &[Uuid],
-) -> Result<Option<RememberedAnswer>, ApiError> {
+) -> Result<Vec<RememberedAnswer>, ApiError> {
     if scope.is_once() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let session_id = approval
-        .session_id
-        .ok_or_else(|| ApiError::not_found("question owner", approval.id))?;
-    let place = question_place(state, session_id).await?;
-    let Some(answer) = RememberedAnswer::given(approval.subject.clone(), scope, &place) else {
-        return Err(ApiError::validation(
-            "this answer cannot be remembered for that scope here".to_string(),
-        ));
+    let place = match &approval.place {
+        Some(place) => place.clone(),
+        None => {
+            let session_id = approval
+                .session_id
+                .ok_or_else(|| ApiError::not_found("question owner", approval.id))?;
+            question_place(state, session_id).await?
+        }
     };
-    Ok(Some(answer.leaving_out(leaves_out.to_vec())))
+    approval
+        .subject
+        .allows()
+        .into_iter()
+        .map(|subject| {
+            RememberedAnswer::given(subject, scope, &place).ok_or_else(|| {
+                ApiError::validation(
+                    "this answer cannot be remembered for that scope here".to_string(),
+                )
+            })
+        })
+        .collect()
+}
+
+/// The login `subject` is about, by its id.
+fn login_of(subject: &QuestionSubject) -> Option<Uuid> {
+    use swage_protocol::client::resource::ResourceItem;
+    match subject {
+        QuestionSubject::Secret { secret_id, .. } => Some(*secret_id),
+        QuestionSubject::Resource { resource } => match resource.item {
+            ResourceItem::Login { id, .. } => id,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// How often the login `subject` is about has been marked to wait for a yes.
+/// `None` where it is about no login, or one that is gone.
+pub(crate) async fn login_marks(
+    state: &AppState,
+    subject: &QuestionSubject,
+) -> Result<Option<u32>, GatewayError> {
+    let Some(id) = login_of(subject) else {
+        return Ok(None);
+    };
+    let login = state.storage.get_secret(id).await?;
+    Ok(login.map(|login| login.times_marked))
+}
+
+/// The login `subject` is about with its marks, read as its yes is given. A
+/// login that is gone takes no yes.
+pub(crate) async fn login_at_answer(
+    state: &AppState,
+    subject: &QuestionSubject,
+) -> Result<Option<(Uuid, u32)>, ApiError> {
+    let Some(id) = login_of(subject) else {
+        return Ok(None);
+    };
+    let marks = login_marks(state, subject)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("login", id))?;
+    Ok(Some((id, marks)))
 }
 
 /// The root through which a remembered answer opens `path` for `access` in
@@ -95,13 +238,16 @@ pub(crate) async fn answer_to_keep(
 /// place holding the path, does not open it (`FilesystemAuthority`); the
 /// call's tool still checks each attachment's write limit itself. A placed
 /// worker's directory is its whole filesystem authority, so its session
-/// opens nothing this way. A store that cannot be read opens nothing.
+/// opens nothing this way. Work handed on is opened nothing past the limits
+/// it came with. A store that cannot be read opens nothing.
 pub(crate) async fn remembered_location_root(
     state: &AppState,
     session_id: Uuid,
+    place: Option<&QuestionPlace>,
     path: &Path,
     access: LocationAccess,
     within_private: Option<&Path>,
+    handed_on: Option<&crate::turn::HandedOn>,
 ) -> Option<PathBuf> {
     match state.storage.get_session(session_id).await {
         Ok(Some(session))
@@ -112,8 +258,9 @@ pub(crate) async fn remembered_location_root(
             return None;
         }
     }
-    let remembered = SessionAnswers::load(state, Some(session_id), None)
+    let remembered = SessionAnswers::load_for(state, Some(session_id), place)
         .await
+        .within(handed_on)
         .locations();
     let masked_paths: Vec<PathBuf> = within_private.map(Path::to_path_buf).into_iter().collect();
     let authority = swage_tool::filesystem_authority::FilesystemAuthority {
@@ -153,7 +300,10 @@ pub(crate) async fn list_topic_remembered_answers(
     remembered_answer_list(&state, |remembered_for| match remembered_for {
         RememberedFor::Topic { topic_id: id } => *id == topic_id,
         RememberedFor::Session { session_id } => sessions.contains(session_id),
-        RememberedFor::Everywhere => false,
+        RememberedFor::Schedule { .. }
+        | RememberedFor::Task { .. }
+        | RememberedFor::Agent { .. }
+        | RememberedFor::Everywhere => false,
     })
     .await
 }
@@ -194,21 +344,29 @@ pub(crate) async fn forget_remembered_answer(
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
+    close_what_it_opened(&state, answer).await;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
 
+/// Close what `answer`, just forgotten, had opened to work going on.
+pub(crate) async fn close_what_it_opened(state: &AppState, answer: RememberedAnswer) {
+    // The running turns' sandboxes are derived from what is remembered, so
+    // each looks again before its next command, as it does when an answer is
+    // kept.
+    state.sandbox_grants.changed();
     match answer.subject {
-        QuestionSubject::Location { .. } => {
-            state.sandbox_grants.changed();
-            limits_changed(&state, answer.remembered_for.into()).await;
+        // A plugin's process keeps the reach it was started with.
+        QuestionSubject::Location { .. }
+        | QuestionSubject::Unsandboxed
+        | QuestionSubject::Resource { .. } => {
+            limits_changed(state, answer.remembered_for.into()).await;
         }
-        QuestionSubject::Unsandboxed => {
-            limits_changed(&state, answer.remembered_for.into()).await;
-        }
+        // The browser keeps the sites it has decided.
         QuestionSubject::Site { host } => {
             if let Some(browser) = state.browser_runtime.host().await {
                 let session = match answer.remembered_for {
                     RememberedFor::Session { session_id } => Some(session_id.to_string()),
-                    // Site questions offer session and install scopes.
-                    RememberedFor::Topic { .. } | RememberedFor::Everywhere => None,
+                    _ => None,
                 };
                 browser.forget_site(&host, session.as_deref());
             }
@@ -216,11 +374,11 @@ pub(crate) async fn forget_remembered_answer(
         QuestionSubject::ToolCall { .. }
         | QuestionSubject::Skill { .. }
         | QuestionSubject::Secret { .. }
-        | QuestionSubject::Resource { .. }
+        | QuestionSubject::ScheduleNeeds { .. }
         | QuestionSubject::SignIn { .. }
-        | QuestionSubject::Unrestricted => {}
+        | QuestionSubject::Unrestricted
+        | QuestionSubject::KeepChange { .. } => {}
     }
-    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 /// The remembered answers that apply to one session's questions, as read
@@ -230,40 +388,71 @@ pub(crate) struct SessionAnswers {
     /// The subjects allowed for this session, each from an answer whose
     /// scope includes it and that does not leave its work out.
     allowed: Vec<QuestionSubject>,
+    /// How each of those was given, in the same order.
+    given: Vec<Given>,
+}
+
+/// When the person gave an answer, and the schedule they gave it to, if any.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Given {
+    /// Browser handovers have no remembered answer to forget.
+    id: Option<Uuid>,
+    at: chrono::DateTime<chrono::Utc>,
+    schedule: Option<Uuid>,
+}
+
+impl Given {
+    /// Whether the answer reaches work held to `limits` whatever they say: it
+    /// is newer than they are, or it was given to the schedule the work is a
+    /// run of.
+    pub(crate) fn reaches(self, limits: &swage_tool::run_access::RunAccess) -> bool {
+        limits.handed_on_at.is_some_and(|at| self.at > at)
+            || (self.schedule.is_some() && self.schedule == limits.schedule)
+    }
 }
 
 impl SessionAnswers {
-    /// Read what has been allowed for `session_id`. Work with no session of
-    /// its own yet, such as a delegated turn, takes what was allowed for
-    /// every session of `topic_id` and for every session everywhere, and
-    /// nothing allowed for one particular session. A store that cannot be
+    /// Read what has been allowed for `session_id`. A store that cannot be
     /// read remembers nothing, so the person is asked again.
+    pub(crate) async fn load(state: &AppState, session_id: Uuid) -> Self {
+        match question_place(state, session_id).await {
+            Ok(place) => Self::load_at(state, &place).await,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "cannot place the session to read its remembered answers");
+                Self::default()
+            }
+        }
+    }
+
+    /// Read what has been allowed for work at `place` or, where the work names
+    /// none, for `session_id`.
+    pub(crate) async fn load_for(
+        state: &AppState,
+        session_id: Option<Uuid>,
+        place: Option<&QuestionPlace>,
+    ) -> Self {
+        match (place, session_id) {
+            (Some(place), _) => Self::load_at(state, place).await,
+            (None, Some(session_id)) => Self::load(state, session_id).await,
+            (None, None) => Self::load_at(state, &QuestionPlace::default()).await,
+        }
+    }
+
+    /// Read what has been allowed for work at `place`, which has the nil
+    /// session id where the work has no session of its own yet
+    /// ([`place_without_session`]) and then takes nothing allowed for one
+    /// particular session.
+    ///
+    /// A site whose page the person handed the session's agent is among what
+    /// they allowed it.
     ///
     /// An answer that leaves work out is weighed against the session's
     /// lineage, read only where such an answer is among those kept for the
     /// place. Work with no session, and a session whose lineage cannot be
     /// read to its end, take no such answer.
-    pub(crate) async fn load(
-        state: &AppState,
-        session_id: Option<Uuid>,
-        topic_id: Option<Uuid>,
-    ) -> Self {
-        let place = match session_id {
-            Some(session_id) => match question_place(state, session_id).await {
-                Ok(place) => place,
-                Err(error) => {
-                    tracing::warn!(%session_id, %error, "cannot place the session to read its remembered answers");
-                    return Self::default();
-                }
-            },
-            // No session is the nil id, so no answer remembered for one
-            // session applies.
-            None => QuestionPlace {
-                session_id: Uuid::nil(),
-                topic_id,
-            },
-        };
-        let stored = match state.storage.remembered_answers(place).await {
+    pub(crate) async fn load_at(state: &AppState, place: &QuestionPlace) -> Self {
+        let session_id = Some(place.session_id).filter(|id| !id.is_nil());
+        let stored = match state.storage.remembered_answers(place.clone()).await {
             Ok(stored) => stored,
             Err(error) => {
                 tracing::warn!(session_id = %place.session_id, %error, "cannot read the session's remembered answers");
@@ -286,29 +475,90 @@ impl SessionAnswers {
             }
             _ => None,
         };
-        Self::applying(
-            stored.into_iter().map(|stored| stored.answer),
-            &place,
+        let mut answers = Self::applying(
+            stored,
+            place,
             lineage
                 .as_deref()
                 .map_or(AskingWork::Unread, AskingWork::Lineage),
-        )
+        );
+        if let Some(session_id) = session_id
+            && let Some(browser) = state.browser_runtime.host().await
+        {
+            // The browser does not say when, so work handed on takes none as
+            // newer than its limits.
+            for host in browser.given_sites(&session_id.to_string()) {
+                answers.allowed.push(QuestionSubject::Site { host });
+                answers.given.push(Given {
+                    id: None,
+                    at: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                    schedule: None,
+                });
+            }
+        }
+        answers
     }
 
     /// The answers among `answers` that apply to a question asked at
     /// `place` in `work`.
     pub(crate) fn applying(
+        answers: impl IntoIterator<Item = StoredRememberedAnswer>,
+        place: &QuestionPlace,
+        work: AskingWork<'_>,
+    ) -> Self {
+        let (allowed, given) = answers
+            .into_iter()
+            .filter(|stored| stored.answer.applies(place, work))
+            .map(|stored| {
+                let schedule = match stored.answer.remembered_for {
+                    RememberedFor::Schedule { schedule_id } => Some(schedule_id),
+                    _ => None,
+                };
+                let given = Given {
+                    id: Some(stored.id),
+                    at: stored.created_at,
+                    schedule,
+                };
+                (stored.answer.subject, given)
+            })
+            .unzip();
+        Self { allowed, given }
+    }
+
+    /// As [`Self::applying`], for answers given now.
+    #[cfg(test)]
+    pub(crate) fn applying_now(
         answers: impl IntoIterator<Item = RememberedAnswer>,
         place: &QuestionPlace,
         work: AskingWork<'_>,
     ) -> Self {
-        Self {
-            allowed: answers
-                .into_iter()
-                .filter(|answer| answer.applies(place, work))
-                .map(|answer| answer.subject)
-                .collect(),
-        }
+        let created_at = chrono::Utc::now();
+        Self::applying(
+            answers.into_iter().map(|answer| StoredRememberedAnswer {
+                id: Uuid::nil(),
+                answer,
+                approval_id: None,
+                created_at,
+            }),
+            place,
+            work,
+        )
+    }
+
+    /// These answers less those that would open to a turn something the run
+    /// that handed on its work did not have. One that reaches the work
+    /// whatever its limits ([`Given::reaches`]) stands.
+    pub(crate) fn within(self, handed_on: Option<&crate::turn::HandedOn>) -> Self {
+        let Some(handed_on) = handed_on else {
+            return self;
+        };
+        let (allowed, given) = self
+            .allowed
+            .into_iter()
+            .zip(self.given)
+            .filter(|(subject, given)| handed_on.reached_by(*given) || handed_on.leaves(subject))
+            .unzip();
+        Self { allowed, given }
     }
 
     /// Whether the person has already allowed what `asked` asks about.
@@ -347,6 +597,55 @@ impl SessionAnswers {
         self.allowed.clone()
     }
 
+    /// The remembered answers in force, with their identities so that a
+    /// later firing can tell whether each one still stands.
+    pub(crate) fn remembered(&self) -> impl Iterator<Item = (Uuid, &QuestionSubject)> {
+        self.given
+            .iter()
+            .zip(&self.allowed)
+            .filter_map(|(given, subject)| Some((given.id?, subject)))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.allowed.is_empty()
+    }
+
+    /// What the person allowed that reaches work held to `limits` whatever
+    /// they say ([`Given::reaches`]).
+    pub(crate) fn reaching(
+        &self,
+        limits: &swage_tool::run_access::RunAccess,
+    ) -> impl Iterator<Item = &QuestionSubject> {
+        self.allowed
+            .iter()
+            .zip(&self.given)
+            .filter(move |(_, given)| given.reaches(limits))
+            .map(|(subject, _)| subject)
+    }
+
+    /// Answers still in force at the destination that the sender already
+    /// had, or that the person gave the work after it was handed on.
+    pub(crate) fn for_handover<'a>(
+        &'a self,
+        limits: &'a swage_tool::run_access::RunAccess,
+    ) -> impl Iterator<Item = (Uuid, &'a QuestionSubject)> {
+        self.given
+            .iter()
+            .zip(&self.allowed)
+            .filter_map(move |(given, subject)| {
+                let id = given.id?;
+                if !given.reaches(limits) && !limits.earlier_answers.contains(&id) {
+                    return None;
+                }
+                if let QuestionSubject::Location { path, .. } = subject
+                    && crate::tool::workspace::led_elsewhere(Path::new(path)).is_some()
+                {
+                    return None;
+                }
+                Some((id, subject))
+            })
+    }
+
     /// The locations the person has allowed, each with the access it was
     /// allowed for. One whose path has since been made to lead somewhere else
     /// is left out: the person was asked about the place it named.
@@ -360,73 +659,48 @@ impl SessionAnswers {
                 | QuestionSubject::Site { .. }
                 | QuestionSubject::Secret { .. }
                 | QuestionSubject::Resource { .. }
+                | QuestionSubject::ScheduleNeeds { .. }
                 | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Unsandboxed
-                | QuestionSubject::Unrestricted => None,
+                | QuestionSubject::Unrestricted
+                | QuestionSubject::KeepChange { .. } => None,
             })
             .filter(|(path, _)| crate::tool::workspace::led_elsewhere(path).is_none())
             .collect()
     }
 }
 
-/// Reach a session's preset allowed with nobody asked: a location or a site
-/// beyond the session's answers, reached by `tool` under an unrestricted
-/// session or one that skips questions.
-pub(crate) struct UnansweredReach<'a> {
-    pub(crate) session_id: Option<Uuid>,
-    pub(crate) owner: QuestionOwner,
-    pub(crate) tool: &'a str,
-    /// The call that made this one — a Python program's — where it was
-    /// made by another call.
-    pub(crate) parent_call_id: Option<&'a str>,
-    pub(crate) subject: &'a QuestionSubject,
-    /// What was reached, in the summary's words: "write /srv/notes",
-    /// "open example.org".
-    pub(crate) reached: String,
-    pub(crate) policy: &'a swage_tool::session_policy::SessionPolicy,
-}
-
-/// Record `reach` in the audit trail before it happens. A record that
-/// cannot be written allows nothing: `false` says the reach is refused.
+/// Record, before it happens, that `tool` had what `subject` names only
+/// because of how the session runs, with nobody asked. A record that cannot
+/// be written allows nothing: `false` says the reach is refused.
 pub(crate) async fn record_unanswered_reach(
     storage: &dyn swage_storage::Storage,
-    reach: UnansweredReach<'_>,
+    session_id: Option<Uuid>,
+    owner: QuestionOwner,
+    (tool, call_id): (&str, Option<&str>),
+    subject: &QuestionSubject,
+    permission: swage_protocol::client::permission::PermissionChoice,
 ) -> bool {
-    let (entity_kind, entity_id) = match reach.owner {
-        QuestionOwner::Turn(id) => ("turn", id),
-        QuestionOwner::ReplyAction(action) => ("reply_action", action.invocation_id),
-        QuestionOwner::Session(id) => ("session", id),
-    };
     let recorded = storage
-        .create_audit_event(swage_storage::NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id: reach.session_id,
-            entity_kind: entity_kind.into(),
-            entity_id: entity_id.to_string(),
-            event_kind: "reach_allowed_unanswered".into(),
-            summary: format!(
-                "{} allowed to {} without a question, under the {} preset",
-                reach.tool,
-                reach.reached,
-                reach.policy.preset.describe()
-            ),
-            metadata: serde_json::json!({
-                "owner": reach.owner,
-                "tool": reach.tool,
-                "parent_call_id": reach.parent_call_id,
-                "subject": reach.subject,
-                "preset": reach.policy.preset,
-                "skip_questions": reach.policy.skip_questions,
-            }),
-        })
+        .create_audit_event(
+            swage_storage::ResourceDecision {
+                session_id,
+                owner: owner.into(),
+                tool,
+                call_id,
+                resource: subject.resource().as_ref(),
+                standing: Standing::Has,
+                decision: &swage_storage::Decision::Had,
+                permission,
+                limits_handed_on: None,
+            }
+            .into(),
+        )
         .await;
-    match recorded {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::warn!(%error, "cannot record reach allowed without a question; refusing it");
-            false
-        }
+    if let Err(error) = &recorded {
+        tracing::warn!(%error, "cannot record reach allowed without a question; refusing it");
     }
+    recorded.is_ok()
 }
 
 #[cfg(test)]
@@ -528,9 +802,10 @@ mod tests {
         let place = QuestionPlace {
             session_id: session.id,
             topic_id: None,
+            ..Default::default()
         };
         assert!(
-            SessionAnswers::load(&state, Some(session.id), None)
+            SessionAnswers::load(&state, session.id)
                 .await
                 .cover(&QuestionSubject::ToolCall {
                     tool: "shell".into(),
@@ -589,12 +864,7 @@ mod tests {
         .unwrap();
         assert!(
             !SessionAnswers::applying(
-                storage
-                    .remembered_answers(place)
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .map(|stored| stored.answer),
+                storage.remembered_answers(place.clone()).await.unwrap(),
                 &place,
                 AskingWork::Unread,
             )
@@ -672,7 +942,7 @@ mod tests {
         let started_by_stranger = open(started_by(stranger)).await;
 
         let covered = async |session_id| {
-            SessionAnswers::load(&state, session_id, None)
+            SessionAnswers::load_for(&state, session_id, None)
                 .await
                 .cover(&shell)
         };
@@ -701,6 +971,7 @@ mod tests {
                 read_of(allowed.to_str().unwrap()),
                 read_of(unmade.to_str().unwrap()),
             ],
+            given: Vec::new(),
         };
         assert_eq!(answers.locations().len(), 2);
 
@@ -714,8 +985,9 @@ mod tests {
         let place = QuestionPlace {
             session_id: Uuid::from_u128(1),
             topic_id: Some(Uuid::from_u128(2)),
+            ..Default::default()
         };
-        let answers = SessionAnswers::applying(
+        let answers = SessionAnswers::applying_now(
             [
                 RememberedAnswer {
                     subject: read_of("/srv/here"),

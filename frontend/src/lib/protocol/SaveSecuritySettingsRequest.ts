@@ -12,11 +12,15 @@ import type { SecurityOverrides } from "./SecurityOverrides";
  */
 export type SaveSecuritySettingsRequest = {
 /**
- * Original approval rules, sockets or hosts for lists edited on the page.
+ * Original entries for each list being edited or reset.
  * Only differences from the supplied lists are applied.
  */
 list_baseline?: SecurityOverrides | null, sandbox_enabled?: boolean | null | null, sandbox_network?: SandboxNetwork | null | null, require_approval?: Array<RequireApprovalEntry> | null | null,
 /**
  * Install scope only; a topic's request carrying it is refused.
  */
-access_gate?: AccessGateMode | null | null, permission_preset?: PermissionPreset | null | null, local_sockets?: Array<string> | null | null, egress_hosts?: Array<string> | null | null, };
+access_gate?: AccessGateMode | null | null, permission_preset?: PermissionPreset | null | null,
+/**
+ * The edited list. Supply its original entries in list_baseline to keep unrelated changes.
+ */
+waits_for_yes?: Array<string> | null, ask_before_changes?: boolean | null | null, local_sockets?: Array<string> | null | null, egress_hosts?: Array<string> | null | null, browser_hosts?: Array<string> | null | null, };

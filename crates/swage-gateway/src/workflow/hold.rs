@@ -155,6 +155,7 @@ fn project_hold(
         answered_by: hold.answer_surface.map(|surface| WorkflowRunEventSource {
             surface,
             agent_id: hold.answer_agent_id,
+            agent_display_name: None,
             session_id: hold.answer_session_id,
             turn_id: hold.answer_turn_id,
         }),
@@ -169,6 +170,7 @@ fn project_hold(
                 source: WorkflowRunEventSource {
                     surface: rejection.source_surface,
                     agent_id: rejection.source_agent_id,
+                    agent_display_name: None,
                     session_id: rejection.source_session_id,
                     turn_id: rejection.source_turn_id,
                 },

@@ -479,6 +479,9 @@ pub enum ServerEvent {
     WorkflowRunUpdated { run_id: Uuid },
     /// A schedule or its run history changed. Refetch the schedules on display.
     SchedulesChanged,
+    /// A stored login or another secret was added, changed or removed. Refetch
+    /// those on display, and the logins agents are waiting for.
+    LoginsChanged,
     /// A session row may have changed or entered or left a list, or what
     /// the session holds beside its messages changed: its model, its
     /// effort, its branches. Refetch session lists to read the current rows
@@ -700,6 +703,21 @@ pub enum ServerEvent {
         client_id: Option<Uuid>,
         code: String,
         message: String,
+    },
+    /// A message this client sent was the person's answer to a question that
+    /// was open in the conversation, and was taken as that. It is not
+    /// recorded as a message: the question keeps the answer, and the view
+    /// takes the sent text away.
+    MessageAnswered {
+        /// The client id the message was sent with, when it carried one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<Uuid>,
+        /// The question it answered.
+        approval_id: Uuid,
+        /// Whether the answer allows what was asked.
+        allowed: bool,
+        /// How far a yes reaches.
+        scope: super::question::AnswerScope,
     },
     /// The identified turn ended on this error. Its recorded requests name
     /// the same turn, including requests announced after a view reconnects.

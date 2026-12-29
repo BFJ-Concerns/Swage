@@ -879,6 +879,111 @@ describe("a run's decisions", () => {
     else expect(told()).toContain("Your answer, land, did not count");
   });
 
+  function answeredByAPerson(note?: string): WorkflowRunDetailResponse {
+    const answered = parkedOnHold();
+    answered.run = { ...answered.run, state: "running" };
+    answered.holds = [{
+      ...answered.holds[0], state: "answered", verdict: "approve", note,
+      answered_by: { surface: "operator" }, answered_at: "2026-09-02T10:06:00Z",
+    }];
+    return answered;
+  }
+
+  function alerted(): string {
+    return document.querySelector('.decision [role="alert"]')?.textContent?.replace(/\s+/g, " ") ?? "";
+  }
+
+  const gatewayFault = () => new Response(
+    JSON.stringify({ code: "internal_error", message: "database is locked" }),
+    { status: 500, headers: { "Content-Type": "application/json" } },
+  );
+
+  it("does not call an answer refused, or uncounted, that the gateway took before it failed", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(gatewayFault()));
+    const updates = show(parkedOnHold());
+    write("after the changelog");
+    flushSync(() => verdictButton("approve").click());
+    // The gateway said what went wrong, and the page that it cannot tell
+    // from that whether the answer was taken.
+    await vi.waitFor(() => expect(alerted()).toContain("database is locked"));
+    expect(alerted()).not.toBe("database is locked");
+
+    flushSync(() => { updates.set(answeredByAPerson("after the changelog")); });
+    expect(document.querySelector(".decision .answered")?.textContent).toContain("Answered approve");
+    expect(told()).toBe("");
+  });
+
+  it("goes on counting an answer whose reply was lost when a second press is refused as late", async () => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(new Response(
+        JSON.stringify({ code: "conflict", message: "This question was already answered, with approve." }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      )));
+    const updates = show(parkedOnHold());
+    flushSync(() => verdictButton("approve").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+    flushSync(() => verdictButton("approve").click());
+    await vi.waitFor(() => expect(alerted()).toContain("already answered"));
+
+    flushSync(() => { updates.set(answeredByAPerson()); });
+    expect(told()).toBe("");
+  });
+
+  it("keeps what was written after an answer whose reply was lost, when that answer is the one taken", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const updates = show(parkedOnHold());
+    write("first thoughts");
+    flushSync(() => verdictButton("approve").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+    write("first thoughts, and the migration needs a second look");
+
+    flushSync(() => { updates.set(answeredByAPerson("first thoughts")); });
+    expect(told()).toContain("the migration needs a second look");
+    expect(told()).not.toContain("did not count");
+    flushSync(() => document.querySelector<HTMLButtonElement>('.decision [role="status"] button')!.click());
+    expect(told()).toBe("");
+  });
+
+  it("keeps the finding notes of a lost answer when another person's, alike but for them, is taken", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const parked = triage("1 of 5");
+    const updates = show(parked);
+    selectAction(1, "accept-with-note");
+    findingNote(1, "The verdict is in the summary");
+    flushSync(() => verdictButton("land").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+
+    const theirs = taken("triage-2", "land");
+    if (theirs.result?.kind !== "await_event") throw new Error("missing answer");
+    theirs.result.source = { surface: "operator" };
+    theirs.result.payload = { nonce: "triage-2", verdict: "land",
+      dispositions: [{ finding: 1, disposition: "accept-with-note", note: "Agreed on the call" }] };
+    const read = { ...parked, run: { ...parked.run, state: "running" as const }, journal: [...parked.journal, theirs] };
+    flushSync(() => { updates.set(read); });
+
+    expect(document.querySelector(".decision .finding .note")?.textContent).toContain("Agreed on the call");
+    expect(told()).toContain("The verdict is in the summary");
+  });
+
+  it("says nothing was left behind where the lost answer taken is the whole of what was written", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const parked = triage("1 of 5");
+    const updates = show(parked);
+    selectAction(1, "accept-with-note");
+    findingNote(1, "The verdict is in the summary");
+    flushSync(() => verdictButton("land").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+
+    const mine = taken("triage-2", "land");
+    if (mine.result?.kind !== "await_event") throw new Error("missing answer");
+    mine.result.source = { surface: "operator" };
+    mine.result.payload = { nonce: "triage-2", verdict: "land",
+      dispositions: [{ finding: 1, disposition: "accept-with-note", note: "The verdict is in the summary" }] };
+    flushSync(() => { updates.set({ ...parked, run: { ...parked.run, state: "running" }, journal: [...parked.journal, mine] }); });
+    expect(told()).toBe("");
+  });
+
   it("takes no answer for an event question once the run has ended, or from another poster", () => {
     const ended = detail({ ...run(emptyAccount({ ending: "cancelled" })), state: "cancelled" });
     const forged = asked("verify-9");
@@ -951,6 +1056,58 @@ describe("what a run's workers found", () => {
   });
 });
 
+describe("a run that is still going", () => {
+  let page: MountedComponent | undefined;
+  afterEach(() => { if (page) unmount(page); page = undefined; document.body.replaceChildren(); });
+
+  type Entry = WorkflowRunDetailResponse["journal"][number];
+  const worker = (id: string, label: string | null, more: Record<string, unknown>) => ({
+    id, seq: 1n, kind: "agent_call", label, request: {}, started_at: "2026-09-02T10:00:00Z",
+    agent_call: { session_id: `session-${id}` }, ...more,
+  }) as unknown as Entry;
+
+  function waitingOnADecision(): WorkflowRunDetailResponse {
+    const parked = detail({ ...run(null), state: "parked" });
+    parked.journal = [
+      worker("entry-1", "reviewer", {
+        status: "completed",
+        result: { kind: "agent_call", output: "## Findings\n\n- the **first** one", served_model: "sonnet" },
+      }),
+      worker("entry-2", "fixer", { status: "started" }),
+      worker("entry-3", null, { status: "failed", error_message: "The model refused." }),
+    ];
+    // The question names the work and leaves out what the worker wrote.
+    parked.holds = [{
+      id: "hold-1", run_id: "run-1", seq: 1, content: "Ship what the reviewer found?",
+      verdicts: ["approve", "postpone"], state: "open", raised_at: "2026-09-02T10:01:00Z", rejections: [],
+    }];
+    return parked;
+  }
+
+  it("shows what a finished worker returned while the person decides", () => {
+    page = mount(WorkflowRunView, { target: document.body, props: { detail: waitingOnADecision(), loadState: "loaded", errorMessage: "" } });
+    const workers = document.querySelector(".workers")!;
+    const [done, working, failed] = workers.querySelectorAll(":scope > ul > li");
+    expect(done.querySelector(".worker a")?.textContent).toBe("reviewer");
+    expect(done.querySelector(".worker a")?.getAttribute("href")).toBe("/conversations/session-entry-1");
+    expect(done.querySelector(".output h2")?.textContent).toBe("Findings");
+    expect(done.querySelector(".output strong")?.textContent).toBe("first");
+    expect(done.textContent).toContain("sonnet");
+    // One still at work has returned nothing, and says so.
+    expect(working.textContent).toContain("fixer");
+    expect(working.querySelector(".output")).toBeNull();
+    expect(working.textContent).toContain("still working");
+    expect(failed.textContent).toContain("The model refused.");
+    // The decision stays above the work it is about.
+    expect(document.querySelector(".decisions")!.compareDocumentPosition(workers) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("lists no workers where the run has dispatched none", () => {
+    page = mount(WorkflowRunView, { target: document.body, props: { detail: detail(run(null)), loadState: "loaded", errorMessage: "" } });
+    expect(document.querySelector(".workers")).toBeNull();
+  });
+});
+
 describe("a run the gateway stopped under", () => {
   let page: MountedComponent | undefined;
   afterEach(() => {
@@ -984,6 +1141,29 @@ describe("a run the gateway stopped under", () => {
     // The two answers to one question are not both given.
     expect(button("Cancelling…")?.disabled).toBe(true);
     expect(button("Resume run")?.disabled).toBe(true);
+  });
+
+  it("can be cancelled or resumed again where the gateway stops under it a second time", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
+    const interrupted = (times: number): WorkflowRunDetailResponse => detail({
+      ...run(null),
+      state: "interrupted",
+      interruptions: Array.from({ length: times }, () => ({ detected_at: "2026-09-02T10:00:00Z", run_state: "running" as const })),
+    });
+    const shown = writable(interrupted(1));
+    const current = fromStore(shown);
+    page = mount(WorkflowRunView, { target: document.body, props: {
+      get detail() { return current.current; }, loadState: "loaded", errorMessage: "",
+    } });
+    const button = (name: string) => Array.from(document.querySelectorAll<HTMLButtonElement>("header button"))
+      .find((each) => each.textContent === name);
+    flushSync(() => button("Resume run")!.click());
+    await vi.waitFor(() => expect(button("Cancel run")?.disabled).toBe(true));
+
+    // The page was not told of the run going on in between.
+    flushSync(() => shown.set(interrupted(2)));
+    expect(button("Cancel run")?.disabled).toBe(false);
+    expect(button("Resume run")?.disabled).toBe(false);
   });
 
   it("offers no resuming of a run that is going or has ended", () => {

@@ -536,57 +536,83 @@ async fn audit_event_kinds(storage: &SqliteStorage, run_id: Uuid) -> Vec<String>
         .collect()
 }
 
-/// A Stop the gateway accepted while the run was parking ends the run: it
-/// neither stays parked with no ending nor wakes later.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop(
+    state: &AppState,
+    run_id: Uuid,
+) -> Result<swage_protocol::client::workflow::WorkflowRun, crate::error::ApiError> {
+    crate::workflow::cancellation::cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run_id),
+    )
+    .await
+    .map(|Json(run)| run)
+}
+
+async fn assert_never_went_on(storage: &SqliteStorage, run_id: Uuid) {
+    let journal = storage.list_workflow_journal(run_id).await.unwrap();
+    assert!(
+        !journal
+            .iter()
+            .any(|entry| entry.kind == "log" && entry.request.to_string().contains("went on")),
+        "the stopped run's script went on"
+    );
+}
+
+/// A Stop that arrives as the run parks ends it: the run neither stays parked
+/// with no ending nor wakes later, even where its wake falls due before the
+/// Stop has been acted on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_accepted_while_the_run_parks_ends_it() {
-    use crate::workflow::staged_pauses::{PAUSE_BEFORE_HOST_DRAIN, workflow_pause_test_hook};
+    use crate::workflow::staged_pauses::{PAUSE_BEFORE_HOLD_PARK, workflow_pause_test_hook};
 
-    let provider = Arc::new(ScriptedGateProvider {
-        replies: std::sync::Mutex::new(std::collections::VecDeque::new()),
-        calls: AtomicUsize::new(0),
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let source = "const decision = await hold({ content: 'Ship?', verdicts: ['ship', 'hold'] }); \
+                  log('went on'); return decision;";
+    let run = inline_run(&storage, topic.id, source).await;
+    let parking = workflow_pause_test_hook::install(PAUSE_BEFORE_HOLD_PARK, run.id);
+    launch_existing_run(state.clone(), run.clone(), source.into(), None)
+        .await
+        .expect("launch");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        parking.entered.acquire(),
+    )
+    .await
+    .expect("the run is about to park")
+    .unwrap()
+    .forget();
+    // Holding the active runs keeps the Stop, which reads the run as running,
+    // from being accepted until the run has parked and its wake is due.
+    let active = state.active_workflow_runs.lock().await;
+    let stopping = tokio::spawn({
+        let state = state.clone();
+        async move { stop(&state, run.id).await }
     });
-    let (storage, state, run) = event_gate_fixture(provider).await;
-    let pause = workflow_pause_test_hook::install(PAUSE_BEFORE_HOST_DRAIN, run.id);
-    launch_existing_run(
-        state.clone(),
-        run.clone(),
-        "return await wait({ timerMs: 120_000 });".into(),
-        None,
-    )
-    .await
-    .expect("launch");
-    tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    parking.release.add_permits(1);
+    wait_for_run_state(&storage, run.id, "parked").await;
+    storage
+        .with_conn(|connection| {
+            connection.execute_batch(
+                "UPDATE workflow_runs SET wake_at='2020-01-01T00:00:00+00:00' WHERE state='parked'",
+            )
+        })
         .await
-        .expect("the park halted the engine")
-        .unwrap()
-        .forget();
-    // The run has parked in its record while its generation still holds it:
-    // a Stop that read the run as running reaches the generation.
-    let generation = state
-        .active_workflow_runs
-        .lock()
-        .await
-        .get(&run.id)
-        .cloned()
-        .expect("the parking generation is still installed");
-    let cancellation = swage_protocol::client::workflow::WorkflowRunCancellation {
-        source: "API request".into(),
-        session_id: None,
-        actor: None,
-        requested_at: chrono::Utc::now(),
-    };
-    crate::workflow::cancellation::record_cancellation_request(
-        storage.as_ref(),
-        run.id,
-        None,
-        &cancellation,
-    )
-    .await
-    .expect("record the request");
-    generation.request_stop(cancellation, true);
-    pause.release.add_permits(1);
+        .expect("the wake falls due");
+    let waking = tokio::spawn({
+        let state = state.clone();
+        async move { resume_owed_workflow_runs(&state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    drop(active);
 
+    stopping
+        .await
+        .expect("the Stop")
+        .expect("a Stop is accepted while the run parks");
+    waking.await.expect("the wake pass");
     let cancelled = wait_for_run_state(&storage, run.id, "cancelled").await;
     assert_eq!(cancelled.wake_at, None, "a cancelled run never wakes");
     let account: swage_protocol::client::workflow::WorkflowRunTerminalAccount =
@@ -602,6 +628,186 @@ async fn a_stop_accepted_while_the_run_parks_ends_it() {
             .contains(&"cancelled".to_string())
     );
     wait_for_active_workflow_run_release(&state, run.id).await;
+    assert_eq!(resume_owed_workflow_runs(&state).await, 0);
+    assert_never_went_on(&storage, run.id).await;
+}
+
+/// A Stop accepted while a run is still being launched ends it: its script
+/// never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_while_a_run_is_being_launched_keeps_its_script_from_running() {
+    use crate::workflow::staged_pauses::{
+        PAUSE_BEFORE_LAUNCH_JOURNAL_READ, workflow_pause_test_hook,
+    };
+
+    for taken_up_again in [false, true] {
+        let (state, storage) = workflow_test_state();
+        let topic = storage.general_scope().await.expect("topic");
+        let source = "log('went on'); return 'went on';";
+        let run = inline_run(&storage, topic.id, source).await;
+        let pause = workflow_pause_test_hook::install(PAUSE_BEFORE_LAUNCH_JOURNAL_READ, run.id);
+        let launching = if taken_up_again {
+            storage
+                .update_workflow_run_state(run.id, "interrupted", None, None, None)
+                .await
+                .unwrap();
+            let state = state.clone();
+            tokio::spawn(async move {
+                resume_owed_workflow_runs(&state).await;
+            })
+        } else {
+            let state = state.clone();
+            let run = run.clone();
+            tokio::spawn(async move {
+                launch_existing_run(state, run, source.into(), None)
+                    .await
+                    .expect("launch");
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
+            .await
+            .expect("the launch reached the journal read")
+            .unwrap()
+            .forget();
+
+        let accepted = stop(&state, run.id).await;
+        pause.release.add_permits(1);
+        launching.await.expect("the launch");
+        accepted.expect("a Stop is accepted while the run is being launched");
+        wait_for_run_state(&storage, run.id, "cancelled").await;
+        assert_never_went_on(&storage, run.id).await;
+    }
+}
+
+/// A Stop accepted after the gateway began stopping, while the run it halted
+/// still winds down, ends the run: the next start does not take it up again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_accepted_while_the_gateway_stops_holds_at_the_next_start() {
+    use crate::workflow::staged_pauses::{PAUSE_BEFORE_HOST_DRAIN, workflow_pause_test_hook};
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let source = "log('ran'); await wait({ timerMs: 30_000 }); return 'done';";
+    let run = inline_run(&storage, topic.id, source).await;
+    let pause = workflow_pause_test_hook::install(PAUSE_BEFORE_HOST_DRAIN, run.id);
+    launch_existing_run(state.clone(), run.clone(), source.into(), None)
+        .await
+        .expect("launch");
+    wait_for_journal_kind(&storage, run.id, "log").await;
+    state.workflow_shutdown.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
+        .await
+        .expect("the engine halted")
+        .unwrap()
+        .forget();
+    stop(&state, run.id).await.expect("Stop is accepted");
+    pause.release.add_permits(1);
+    wait_for_active_workflow_run_release(&state, run.id).await;
+
+    storage
+        .record_gateway_interruption(chrono::Utc::now())
+        .await
+        .expect("the next start");
+    let (restarted, _) = scripted_state(&storage, vec![]);
+    assert_eq!(resume_owed_workflow_runs(&restarted).await, 0);
+    let ended = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, "cancelled");
+}
+
+/// A Stop whose own record could not be written, accepted while a returned
+/// run's work drains, is recorded with the ending the script came to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_that_could_not_be_recorded_is_recorded_with_the_scripts_own_ending() {
+    use crate::workflow::staged_pauses::{PAUSE_BEFORE_HOST_DRAIN, workflow_pause_test_hook};
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let source = "return 'settled';";
+    let run = inline_run(&storage, topic.id, source).await;
+    let pause = workflow_pause_test_hook::install(PAUSE_BEFORE_HOST_DRAIN, run.id);
+    launch_existing_run(state.clone(), run.clone(), source.into(), None)
+        .await
+        .expect("launch");
+    tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
+        .await
+        .expect("the script returned")
+        .unwrap()
+        .forget();
+    let generation = state
+        .active_workflow_runs
+        .lock()
+        .await
+        .get(&run.id)
+        .cloned()
+        .expect("the run is still ending");
+    generation.request_stop(
+        swage_protocol::client::workflow::WorkflowRunCancellation {
+            source: "parent run cancelled".into(),
+            session_id: None,
+            actor: None,
+            requested_at: chrono::Utc::now(),
+        },
+        false,
+    );
+    pause.release.add_permits(1);
+
+    let ended = wait_for_run_state(&storage, run.id, "completed").await;
+    assert_eq!(ended.final_output, Some(serde_json::json!("settled")));
+    assert!(
+        audit_event_kinds(&storage, run.id)
+            .await
+            .contains(&"drain_stop_requested".to_string())
+    );
+}
+
+/// A run whose start returned an error never runs, even where the failure
+/// could not be written at first: it ends as failed, and a later start of the
+/// gateway leaves it so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_start_returned_an_error_never_runs() {
+    for restarts in [false, true] {
+        let (state, storage) = workflow_test_state();
+        let topic = storage.general_scope().await.expect("topic");
+        let source = "log('went on'); return 'went on';";
+        let run = inline_run(&storage, topic.id, source).await;
+        let run_id = run.id.to_string();
+        storage
+            .with_conn(move |connection| {
+                connection.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER reject_started
+                     BEFORE INSERT ON audit_events
+                     WHEN NEW.event_kind = 'started' AND NEW.entity_id = '{run_id}'
+                     BEGIN SELECT RAISE(FAIL, 'injected start failure'); END;"
+                ))
+            })
+            .await
+            .expect("make the launch fail");
+        reject_terminal_budget_completion(&storage, "reject_ending", run.id).await;
+        launch_existing_run(state.clone(), run.clone(), source.into(), None)
+            .await
+            .expect_err("the run did not start");
+        drop_trigger(&storage, "reject_started").await;
+
+        if restarts {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            state.workflow_shutdown.cancel();
+            wait_for_active_workflow_run_release(&state, run.id).await;
+            drop_trigger(&storage, "reject_ending").await;
+            storage
+                .record_gateway_interruption(chrono::Utc::now())
+                .await
+                .expect("the next start");
+            let (restarted, _) = scripted_state(&storage, vec![]);
+            resume_owed_workflow_runs(&restarted).await;
+        } else {
+            resume_owed_workflow_runs(&state).await;
+            drop_trigger(&storage, "reject_ending").await;
+        }
+        let ended =
+            wait_for_run_state_in(&storage, run.id, &["completed", "cancelled", "failed"]).await;
+        assert_eq!(ended.state, "failed", "restarts: {restarts}");
+        assert_never_went_on(&storage, run.id).await;
+    }
 }
 
 /// A script that failed on its own keeps its failure even where the gateway
@@ -923,6 +1129,7 @@ async fn a_settled_outcome_survives_a_failed_ending_write_without_a_replay() {
                 delivery_grant: None,
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
+                limits_handed_on: None,
             })
             .await
             .expect("child script");

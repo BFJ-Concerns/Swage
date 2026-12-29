@@ -15,9 +15,9 @@ export type SecuritySettingsResponse = {
  */
 available_tools: Array<string>, scope: SettingsScope, effective: EffectiveSecurityChecks, overrides: SecurityOverrides, relaxed: Array<RelaxedCheck>,
 /**
- * The tools an attended workspace session in the scope is asked about
- * before they run: `effective.require_approval` with bundles expanded
- * and tools the scope does not grant left out, and the tools that
+ * The tools a session in the scope asks about before they run, under any
+ * preset but `unrestricted`: `effective.require_approval` with bundles
+ * expanded and tools the scope denies left out, and the tools that
  * always ask. Absent from a record made before it was kept.
  */
 tools_asked_about?: Array<RequireApprovalEntry> | null,

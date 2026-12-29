@@ -108,9 +108,7 @@ impl SearchControl {
         let mut results = self.results.lock().expect("search results");
         let page = &mut results.window;
         page.output.push_str(&window.output[page.output.len()..]);
-        page.total_bytes = window.total_bytes;
-        page.matches = window.matches;
-        page.boundary = window.boundary;
+        page.follow(window);
     }
 }
 

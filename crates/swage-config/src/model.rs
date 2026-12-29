@@ -1633,6 +1633,8 @@ fn timer_for_kind(hitl: &HitlConfig, kind: QuestionKind) -> Option<&QuestionTime
         QuestionKind::Site => hitl.site.as_ref(),
         QuestionKind::Unsandboxed => hitl.unsandboxed.as_ref(),
         QuestionKind::Unrestricted => hitl.unrestricted.as_ref(),
+        // How long a change waits to be kept is set by whoever made it.
+        QuestionKind::KeepChange => None,
     }
 }
 
@@ -1743,6 +1745,26 @@ pub struct ScopedToolLists {
     pub deny: bool,
 }
 
+/// What waits for the person's yes. A configuration that says nothing of it
+/// has the shipped list, never an empty one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WaitsForYesList(pub Vec<swage_protocol::client::resource::WaitsForYes>);
+
+impl Default for WaitsForYesList {
+    fn default() -> Self {
+        Self(swage_protocol::client::resource::WaitsForYes::shipped())
+    }
+}
+
+impl std::ops::Deref for WaitsForYesList {
+    type Target = [swage_protocol::client::resource::WaitsForYes];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Fully resolved configuration — the merged output of all hierarchy levels.
 ///
 /// This is what consumers receive after discovery, loading, validation, and
@@ -1818,6 +1840,15 @@ pub struct ResolvedConfig {
     /// configuration carries its session's preset here.
     #[serde(default)]
     pub permission_preset: swage_protocol::client::permission::PermissionPreset,
+    /// What waits for the person's yes in this scope. A topic's list takes
+    /// the place of the install's. Changing how freely agents run or this
+    /// list itself also waits, except under No limits.
+    #[serde(default)]
+    pub waits_for_yes: WaitsForYesList,
+    /// Whether what an agent would change waits for the person's yes,
+    /// chosen, kept and carried with `permission_preset`.
+    #[serde(default)]
+    pub ask_before_changes: bool,
     /// The service addresses an agent set. Never read from or written to a
     /// configuration file: the global load takes it from the record kept
     /// beside `config.toml` ([`crate::agent_set_endpoints`]), and a scope's
@@ -1834,6 +1865,23 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// How a new session in this scope runs, or the session whose turn this
+    /// configuration is for.
+    pub fn permission_choice(&self) -> swage_protocol::client::permission::PermissionChoice {
+        swage_protocol::client::permission::PermissionChoice {
+            preset: self.permission_preset,
+            ask_before_changes: self.ask_before_changes,
+        }
+    }
+
+    pub fn set_permission_choice(
+        &mut self,
+        choice: swage_protocol::client::permission::PermissionChoice,
+    ) {
+        self.permission_preset = choice.preset;
+        self.ask_before_changes = choice.ask_before_changes;
+    }
+
     /// The tool bundles a rule written for this configuration can name,
     /// whatever has narrowed its grants since.
     #[must_use]

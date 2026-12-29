@@ -10,6 +10,7 @@
 import { DECISION_ANSWER, DECISION_NEEDED } from "./api/workflow-runs";
 import type { WorkflowFindingDisposition } from "./protocol/WorkflowFindingDisposition";
 import type { WorkflowJournalEntry } from "./protocol/WorkflowJournalEntry";
+import type { WorkflowRun } from "./protocol/WorkflowRun";
 import type { WorkflowRunDetailResponse } from "./protocol/WorkflowRunDetailResponse";
 import type { WorkflowRunEventSource } from "./protocol/WorkflowRunEventSource";
 import type { WorkflowRunStanding } from "./protocol/WorkflowRunStanding";
@@ -47,9 +48,12 @@ export interface RunDecision {
 
 const ENDED: ReadonlySet<WorkflowRunState> = new Set(["completed", "failed", "cancelled"]);
 
-/** Whether a run in this state can still take an answer. */
-export function runTakesAnswers(state: WorkflowRunState): boolean {
-  return !ENDED.has(state);
+/**
+ * Whether a run can still take an answer. An interrupted run with an account
+ * of its ending can never go on.
+ */
+export function runTakesAnswers({state, terminal_account: account}: Pick<WorkflowRun, "state" | "terminal_account">): boolean {
+  return !ENDED.has(state) && !(state === "interrupted" && account);
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -113,7 +117,7 @@ function answerTo(
 
 /** The questions a script posted as events, in the order it asked them. */
 function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
-  const live = runTakesAnswers(detail.run.state);
+  const live = runTakesAnswers(detail.run);
   const decisions: RunDecision[] = [];
   for (const [index, entry] of detail.journal.entries()) {
     const result = entry.result;
@@ -148,7 +152,7 @@ function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
 
 /** Every decision the run has asked for: its holds, then what it posted as events. */
 export function runDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
-  const live = runTakesAnswers(detail.run.state);
+  const live = runTakesAnswers(detail.run);
   const holds: RunDecision[] = detail.holds.map((hold) => ({
     key: `hold:${hold.id}`,
     holdId: hold.id,
@@ -177,7 +181,10 @@ export function runDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
 /** Who gave an answer, as a reader would say it. */
 export function describeAnswerer(source: WorkflowRunEventSource | null): string {
   if (!source) return "";
-  if (source.surface === "agent") return source.agent_id ? `agent ${source.agent_id}` : "an agent";
+  if (source.surface === "agent") {
+    const name = source.agent_display_name ?? source.agent_id;
+    return name ? `agent ${name}` : "an agent";
+  }
   if (source.surface === "operator") return "a person";
   return source.surface;
 }

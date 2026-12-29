@@ -36,7 +36,7 @@ import type { StatusChangeHandler, ServerEventHandler } from "../api/websocket";
 async function seedActiveConversation(store: ReturnType<typeof createConversationStore>) {
   // Mock the conversation API so createConversation returns a fake response.
   const api = await import("../api/conversations");
-  const createSpy = vi.spyOn(api, "createConversation").mockResolvedValue({ permission_preset: "workspace",
+  const createSpy = vi.spyOn(api, "createConversation").mockResolvedValue({ permission_preset: "workspace", ask_before_changes: false,
     id: "conv-1",
     agent_id: "gateway",
     agent_display_name: "Swage default",

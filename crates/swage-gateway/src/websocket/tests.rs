@@ -1162,6 +1162,7 @@ async fn approval_decision_already_decided_sends_error() {
             context: None,
             timeout_at: Some(chrono::Utc::now()),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .expect("create approval");
@@ -1225,6 +1226,7 @@ async fn approval_decision_after_expiry_reports_expired_instead_of_confirmed() {
             context: None,
             timeout_at: Some(chrono::Utc::now()),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .expect("create approval");
@@ -1280,6 +1282,7 @@ async fn approval_decision_after_expiry_drops_the_waiting_channel() {
             context: None,
             timeout_at: Some(chrono::Utc::now()),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .expect("create approval");
@@ -1491,6 +1494,7 @@ async fn a_socket_over_the_mock_store_is_re_sent_its_sessions_open_question() {
         context: None,
         timeout_at: None,
         timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+        place: None,
     };
     state
         .storage

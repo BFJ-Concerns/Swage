@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use swage_core::StorageError;
-use swage_protocol::client::question::{QuestionPlace, RememberedAnswer};
+use swage_protocol::client::question::{AlsoOpens, QuestionPlace, RememberedAnswer};
 use swage_protocol::hosting::SecretProblem;
 
 use crate::model::{
@@ -329,32 +329,34 @@ pub trait SessionStore: Send + Sync {
         id: Uuid,
         workspace_id: Option<Uuid>,
     ) -> Result<Session, StorageError>;
-    /// Keep the preset the session runs under: the default it started with,
-    /// or the one the person switched it to.
+    /// Keep the preset the session runs under, and whether it asks before
+    /// changes: the default it started with, or what the person switched it
+    /// to.
     async fn set_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError>;
-    /// Give the session `preset` only where it has none yet, in one write,
-    /// and return the session as stored: a preset set meanwhile stands.
+    /// Give the session `choice` only where it has no preset yet, in one
+    /// write, and return the session as stored: a preset set meanwhile
+    /// stands.
     async fn initialise_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError>;
     async fn set_session_selected_model(
         &self,
         id: Uuid,
         selected_model_id: Option<String>,
     ) -> Result<Session, StorageError>;
-    /// Make `model` the session's own, set or remove each key of its
+    /// Make `model` the session's own, or none, set or remove each key of its
     /// metadata that `metadata` names, and write `records`, all together or
     /// not at all.
     async fn change_session_model(
         &self,
         id: Uuid,
-        model: String,
+        model: Option<String>,
         metadata: Vec<(&'static str, Option<serde_json::Value>)>,
         records: Vec<NewAuditEvent>,
     ) -> Result<Session, StorageError>;
@@ -2057,6 +2059,12 @@ pub trait ApprovalStore: Send + Sync {
         session_id: Uuid,
     ) -> Result<Vec<ApprovalRequest>, StorageError>;
 
+    /// Every question the session was asked, settled or not, the latest first.
+    async fn list_session_approvals(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<ApprovalRequest>, StorageError>;
+
     /// List all pending approval requests across all agents.
     ///
     /// Used during startup recovery and by the gateway to re-emit pending
@@ -2077,6 +2085,99 @@ pub trait ApprovalStore: Send + Sync {
         state: ApprovalState,
         reason: Option<&str>,
     ) -> Result<bool, StorageError>;
+
+    /// The settled questions of sessions whose answer nothing has followed
+    /// yet, the oldest first: the work is still to be told, or a change to be
+    /// put back. Settling a question leaves it here until
+    /// [`Self::followed_up`] says that it is done.
+    async fn questions_to_follow_up(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Clear only the decision that was followed. False means it was
+    /// no longer due, for example because the person allowed it after all.
+    async fn followed_up(&self, _id: Uuid, _decision: ApprovalState) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+
+    /// Put `question` in the place of `replaced`, open questions named with
+    /// the session each belongs to, which end unanswered for `reason`. `None`
+    /// changes nothing: one of the earlier ones had been settled.
+    async fn replace_session_questions(
+        &self,
+        _replaced: Vec<(Uuid, Uuid)>,
+        _reason: &str,
+        _question: NewApprovalRequest,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "replacing a question is unsupported".into(),
+        ))
+    }
+
+    /// Close an open question of `session_id`'s that asks for nothing any
+    /// more, for `reason`. Nothing follows from it. Returns whether it was
+    /// open.
+    async fn withdraw_session_question(
+        &self,
+        _session_id: Uuid,
+        _id: Uuid,
+        _reason: &str,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::QueryFailed(
+            "withdrawing a question is unsupported".into(),
+        ))
+    }
+
+    /// Leave a pending question that a turn asked to the session: the turn no
+    /// longer waits on it, and an answer allows the work once it is taken up
+    /// again. Returns the question as it now stands, or `None` where it is
+    /// settled already or was no turn's.
+    async fn leave_question_waiting(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+    ) -> Result<Option<ApprovalRequest>, StorageError>;
+
+    /// Allow a question that was refused, or that ended with no answer. What
+    /// asked has gone on without it, so the answer is `session_id`'s to use
+    /// once ([`Self::use_answer`]), with each of `remember` kept beyond that. Returns
+    /// `false` where the question is not one of those.
+    async fn allow_after_all(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+        scope: swage_protocol::client::question::AnswerScope,
+        remember: Vec<RememberedAnswer>,
+    ) -> Result<bool, StorageError>;
+
+    /// Take up the oldest yes the person gave to `asked` in one of
+    /// `sessions` while nothing was waiting on it, so that it allows this one
+    /// time and no other. `call` is the call that asks, by tool and
+    /// arguments, and `also_opens` what its question would say a yes opens
+    /// beside ([`ApprovalRequest::allows_once`]). The audit trail keeps
+    /// which work took it, the first of `sessions` in `turn_id`.
+    async fn use_answer(
+        &self,
+        sessions: Vec<Uuid>,
+        turn_id: Option<Uuid>,
+        asked: swage_protocol::client::question::QuestionSubject,
+        call: Option<(String, serde_json::Value)>,
+        also_opens: Vec<AlsoOpens>,
+    ) -> Result<Option<ApprovalRequest>, StorageError>;
+
+    /// The questions whose yes waits for their work to take it up once
+    /// ([`Self::use_answer`]).
+    async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError>;
+
+    /// End each yes given to the questions `ids` that no work has taken up,
+    /// so that none can.
+    async fn end_unused_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError>;
+
+    /// Give back answers taken with [`Self::use_answer`] for a call that then
+    /// did not run, to be used when it does.
+    async fn give_back_answers(&self, _ids: Vec<Uuid>) -> Result<(), StorageError> {
+        Ok(())
+    }
 
     /// Move when a pending question's time runs out: `None` while its clock
     /// stands still. A question already decided keeps the one it had.
@@ -2142,8 +2243,8 @@ pub trait ApprovalStore: Send + Sync {
     ) -> Result<Option<bool>, StorageError>;
 
     /// Every answer remembered for a question asked at `place`: those
-    /// remembered for its session, for its topic, and for every session,
-    /// whatever work each leaves out. The store cannot tell whose work a
+    /// remembered for its session, its topic, its schedule, its task and its
+    /// agent, and for every session, whatever work each leaves out. The store cannot tell whose work a
     /// question is, so a caller asks each answer whether it applies to the
     /// asking work and covers the question (`RememberedAnswer::covers`).
     async fn remembered_answers(
@@ -2264,6 +2365,12 @@ pub trait ScheduleStore: Send + Sync {
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError>;
 
     async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError>;
+
+    /// The schedule whose run has the turn that is under way in the session.
+    /// None where the turn is somebody else's, such as one begun while a
+    /// run's output is still being sent, or takes the runs of two schedules
+    /// at once: neither may use what the other was allowed.
+    async fn schedule_at_work(&self, session_id: Uuid) -> Result<Option<Uuid>, StorageError>;
 
     /// The runs whose briefs the turn carried out.
     async fn schedule_runs_of_turn(&self, turn_id: Uuid) -> Result<Vec<ScheduleRun>, StorageError>;
@@ -2438,7 +2545,8 @@ pub trait WorkflowStore: Send + Sync {
     /// leaves its column alone. Setting `authoring_session_id` marks the row
     /// as a conversation's own work, which
     /// [`WorkflowScriptRecord::effective_delivery_grant`] reads as "this
-    /// script never delivers".
+    /// script never delivers". `Some(None)` for `limits_handed_on` lifts the
+    /// limits its runs are held to.
     async fn update_workflow_script(
         &self,
         id: Uuid,
@@ -2446,6 +2554,7 @@ pub trait WorkflowStore: Send + Sync {
         delivery_grant: Option<serde_json::Value>,
         captured_sources_grant: Option<bool>,
         authoring_session_id: Option<Uuid>,
+        limits_handed_on: Option<Option<serde_json::Value>>,
     ) -> Result<WorkflowScriptRecord, StorageError>;
     async fn list_workflow_scripts(
         &self,
@@ -2483,8 +2592,8 @@ pub trait WorkflowStore: Send + Sync {
     async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError>;
     /// What a conversation card needs, without loading worker instructions or results.
     async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
-    /// The questions `workflow_run_standing` counts, its decisions before
-    /// what it asked by event and each in the order asked.
+    /// The questions `workflow_run_standing` counts, first asked first,
+    /// whichever way the script asked each.
     async fn open_workflow_questions(
         &self,
         run_id: Uuid,
@@ -3248,14 +3357,14 @@ mod tests {
         async fn set_session_permission_preset(
             &self,
             _: Uuid,
-            _: swage_protocol::client::permission::PermissionPreset,
+            _: swage_protocol::client::permission::PermissionChoice,
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
         async fn initialise_session_permission_preset(
             &self,
             _: Uuid,
-            _: swage_protocol::client::permission::PermissionPreset,
+            _: swage_protocol::client::permission::PermissionChoice,
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
@@ -3269,7 +3378,7 @@ mod tests {
         async fn change_session_model(
             &self,
             _: Uuid,
-            _: String,
+            _: Option<String>,
             _: Vec<(&'static str, Option<serde_json::Value>)>,
             _: Vec<NewAuditEvent>,
         ) -> Result<Session, StorageError> {
@@ -4799,6 +4908,38 @@ mod tests {
 
     #[async_trait]
     impl ApprovalStore for StubStorage {
+        async fn leave_question_waiting(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<Option<ApprovalRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn allow_after_all(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: swage_protocol::client::question::AnswerScope,
+            _: Vec<RememberedAnswer>,
+        ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn use_answer(
+            &self,
+            _: Vec<Uuid>,
+            _: Option<Uuid>,
+            _: swage_protocol::client::question::QuestionSubject,
+            _: Option<(String, serde_json::Value)>,
+            _: Vec<AlsoOpens>,
+        ) -> Result<Option<ApprovalRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn end_unused_answers(&self, _: Vec<Uuid>) -> Result<(), StorageError> {
+            unimplemented!()
+        }
         async fn decide_session_question(
             &self,
             _session_id: Uuid,
@@ -4833,6 +4974,12 @@ mod tests {
             unimplemented!()
         }
         async fn list_pending_by_session(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<ApprovalRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_session_approvals(
             &self,
             _: Uuid,
         ) -> Result<Vec<ApprovalRequest>, StorageError> {
@@ -4941,6 +5088,9 @@ mod tests {
             unimplemented!()
         }
         async fn get_schedule_run(&self, _: Uuid) -> Result<Option<ScheduleRun>, StorageError> {
+            unimplemented!()
+        }
+        async fn schedule_at_work(&self, _: Uuid) -> Result<Option<Uuid>, StorageError> {
             unimplemented!()
         }
         async fn schedule_runs_of_turn(&self, _: Uuid) -> Result<Vec<ScheduleRun>, StorageError> {
@@ -5097,6 +5247,7 @@ mod tests {
             _: Option<serde_json::Value>,
             _: Option<bool>,
             _: Option<Uuid>,
+            _: Option<Option<serde_json::Value>>,
         ) -> Result<WorkflowScriptRecord, StorageError> {
             unimplemented!()
         }
@@ -5579,6 +5730,7 @@ mod tests {
             std::mem::drop(t.list_pending_by_agent("agent-1"));
             std::mem::drop(t.list_all_pending());
             std::mem::drop(t.list_approvals());
+            std::mem::drop(t.list_session_approvals(Uuid::nil()));
             std::mem::drop(t.cleanup_orphaned_approvals());
         }
         let stub = StubStorage;

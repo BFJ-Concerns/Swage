@@ -357,14 +357,14 @@ fn assert_reset_recorded(before: &[String], after: &[String], scope: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unchanged_approval_rule_can_start_prompting_after_a_grant_edit() {
+async fn lifting_a_denial_restores_review_even_outside_the_starting_list() {
     let (state, storage, root, topic) = file_edit_topic().await;
     let path = scoped_file(&topic, root.path(), true);
     let turn = || record_relaxations_set_in_files(&state, Some(topic.id), AGENT);
-    for tool in ["file_read", "file_edit"] {
+    for denied in ["['file_edit']", "[]"] {
         std::fs::write(
             &path,
-            format!("[tools]\nallow=['{tool}']\nrequire_approval=['file_edit']"),
+            format!("[tools]\nallow=['file_read']\ndeny={denied}\nrequire_approval=['file_edit']"),
         )
         .unwrap();
         turn().await.unwrap();

@@ -962,6 +962,13 @@ async fn replay_latches_wind_down_only_after_a_started_working_call_settles() {
         reply: work_reply,
     })
     .expect("replay working call");
+    // The script read its budget with the call in flight, or the reading
+    // could not have finished first.
+    let (snapshot_reply, snapshot_receive) = oneshot::channel();
+    tx.send(HostCommand::BudgetSnapshot {
+        reply: snapshot_reply,
+    })
+    .expect("replay snapshot");
     assert_eq!(
         work_receive
             .await
@@ -970,11 +977,6 @@ async fn replay_latches_wind_down_only_after_a_started_working_call_settles() {
             .output,
         Value::String("resumed work".into())
     );
-    let (snapshot_reply, snapshot_receive) = oneshot::channel();
-    tx.send(HostCommand::BudgetSnapshot {
-        reply: snapshot_reply,
-    })
-    .expect("replay snapshot");
     assert_eq!(
         snapshot_receive
             .await
@@ -1792,6 +1794,7 @@ async fn budget_snapshot_funds_the_following_closing_segment_from_the_reserve() 
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");
@@ -2518,6 +2521,7 @@ async fn saved_run_winds_down_into_reserve_and_replays_the_boundary() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");
@@ -2650,6 +2654,7 @@ async fn failed_refusal_transition_only_latches_wind_down_through_a_later_snapsh
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");
@@ -2741,6 +2746,7 @@ async fn failed_refusal_transition_completion_does_not_latch_on_replay() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");
@@ -2872,6 +2878,7 @@ async fn snapshot_transition_completion_retries_before_latching_on_resume() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");
@@ -4162,6 +4169,20 @@ async fn assert_recovered_route(serving_route: &str, limit: u64, dispatch: bool)
         reply,
     })
     .expect("resumed command");
+    // The script had both calls in flight, or the later could not have
+    // finished first.
+    let (reply, recorded) = oneshot::channel();
+    tx.send(HostCommand::Agent {
+        request: completed_request,
+        resolved_working_directory: None,
+        cancellation: CancellationToken::new(),
+        reply,
+    })
+    .expect("recorded command");
+    recorded
+        .await
+        .expect("recorded reply")
+        .expect("recorded answer");
     let result = receive.await.expect("resumed reply");
     drop(tx);
     task.await.expect("host task");

@@ -64,6 +64,11 @@ pub struct ApprovalSummary {
     /// What is waiting for the answer.
     #[serde(flatten)]
     pub owner: question::QuestionOwner,
+    /// The conversation whose work asks, whichever part of it waits for the
+    /// answer. Absent where that conversation is no longer stored, and in a
+    /// turn's own stream, which is read from its conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<Uuid>,
     pub agent_id: String,
     /// What the person is asked to allow.
     pub subject: question::QuestionSubject,
@@ -75,6 +80,11 @@ pub struct ApprovalSummary {
     pub tool_arguments: Option<serde_json::Value>,
     pub prompt: String,
     pub timeout_at: Option<String>,
+    /// The turn whose call met the question, which it keeps when the question
+    /// is left to its conversation.
+    pub asked_in_turn: Option<Uuid>,
+    /// The schedule whose work asks.
+    pub schedule_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -87,6 +97,13 @@ pub struct ApprovalListResponse {
 #[ts(optional_fields = nullable)]
 pub struct ApprovalListQuery {
     pub agent_id: Option<String>,
+    /// List the questions asked in this session that were refused, or ran
+    /// out, and that the person may allow after all, in place of the ones
+    /// that wait.
+    pub refused_in: Option<Uuid>,
+    /// List, in the same way, what schedules asked for and may still be
+    /// allowed: the latest question for each thing they do not have.
+    pub refused_to_schedules: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -751,6 +768,8 @@ pub struct ModelCallSession {
     /// What opened the session: for work the asked-about session set going,
     /// the delegation, workflow run or memory pass that led to it.
     pub origin: crate::client::conversation::SessionOrigin,
+    /// The workflow run this session is a worker of, when it is one.
+    pub workflow_worker: Option<crate::client::conversation::SessionWorkflowWorker>,
 }
 
 /// What a set of model calls came to.
@@ -1036,7 +1055,23 @@ pub struct EffectiveAgentDefinitionResponse {
     #[ts(optional, as = "Option<_>")]
     pub is_default: bool,
     pub model_catalogue: Option<ConversationModelCatalogue>,
+    /// How a session started as this agent here runs. Absent where its
+    /// configuration cannot be read.
+    pub session_start: Option<SessionStart>,
     pub source_scope: EffectiveAgentDefinitionSourceScope,
+}
+
+/// What a new session takes from the install's, its topic's and its agent's
+/// configuration that decides how freely its agent runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct SessionStart {
+    /// The preset it starts under where the request names none.
+    pub permission_preset: crate::client::permission::PermissionPreset,
+    /// Whether what its agent would change then waits for the person's yes.
+    pub ask_before_changes: bool,
+    /// Whether its commands are to run in the sandbox. A preset holds
+    /// commands to no limit where they do not.
+    pub sandbox_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -1341,6 +1376,24 @@ impl LoginRequest {
     pub fn asks_for(&self, name: &str) -> bool {
         self.name.trim().to_lowercase() == name.trim().to_lowercase()
     }
+
+    /// Whether a login serves what it asks for: one of its name and kind, that
+    /// can be used where the agent needs it. One kept for a website is typed
+    /// there alone, and one at the `global` scope on any site and by any
+    /// program.
+    pub fn is_served_by(
+        &self,
+        name: &str,
+        material_kind: &str,
+        (scope_kind, scope_id): (&str, Option<&str>),
+    ) -> bool {
+        let where_needed = match scope_kind {
+            "global" => true,
+            "site" => self.site.is_some() && self.site.as_deref() == scope_id,
+            _ => false,
+        };
+        where_needed && self.asks_for(name) && self.material_kind == material_kind
+    }
 }
 
 /// Whose waiting requests a listing gives.
@@ -1364,10 +1417,14 @@ pub struct LoginRequestListResponse {
 pub struct WaitingLoginRequest {
     #[serde(flatten)]
     pub request: LoginRequest,
-    /// The login of the same name the person already has, which the agent that
-    /// asked may not use. The agent is not told of it. `allow_stored_login`
-    /// lets the agent use it.
+    /// The login of the same name the person already has, which does not settle
+    /// the request: the agent that asked may not use it, or it is not what the
+    /// agent asked for.
     pub already_stored: Option<SecretResponse>,
+    /// Whether `already_stored` is of the kind asked for and can be used where
+    /// the agent needs it. `allow_stored_login` then lets the agent use it.
+    /// Where it is false, the login the person enters needs another name.
+    pub already_stored_fits: bool,
 }
 
 /// Let the agent that asked for a login use one the person already has.

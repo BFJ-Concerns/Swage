@@ -77,20 +77,25 @@ pub struct AgentConfig {
     /// have explicitly opted out of the approval system.
     #[serde(default)]
     pub skip_permissions: bool,
-    /// The session's permission preset: read-only refuses reach nobody has
-    /// answered for without asking, and unrestricted allows it and records
-    /// it. Calls themselves are decided by the dispatcher's policy.
+    /// The session's permission preset: unrestricted allows reach nobody has
+    /// answered for and records it. Calls themselves are decided by the
+    /// dispatcher's policy.
     #[serde(default)]
     pub permission_preset: swage_protocol::client::permission::PermissionPreset,
+    /// Whether what the agent would change waits for the person's yes. No
+    /// question is then skipped, and only the person answers one.
+    #[serde(default)]
+    pub ask_before_changes: bool,
     /// Whether this turn may pause for an operator approval decision.
     /// Unattended callers disable this while retaining normal tool grant
     /// evaluation and call auditing.
     #[serde(default = "approval_prompts_enabled_by_default")]
     pub approval_prompts_enabled: bool,
-    /// Whether the session runs under a topic, so that the person can be
-    /// offered an answer for that topic. A session with no topic is not.
+    /// Where this turn's questions are asked besides its session: the topic,
+    /// schedule, task and agent the person can be offered an answer for.
+    /// The session is the one the turn runs in, whatever this says.
     #[serde(default)]
-    pub session_has_topic: bool,
+    pub question_place: swage_protocol::client::question::QuestionPlace,
     /// What the person has already allowed for this session: the subjects
     /// of the remembered answers that apply to it, as the gateway read them
     /// when the turn began. A gate that asks about something one of them
@@ -154,6 +159,14 @@ fn default_closing_account_request() -> String {
 }
 
 impl AgentConfig {
+    /// How the person chose for the session to run.
+    pub fn permission_choice(&self) -> swage_protocol::client::permission::PermissionChoice {
+        swage_protocol::client::permission::PermissionChoice {
+            preset: self.permission_preset,
+            ask_before_changes: self.ask_before_changes,
+        }
+    }
+
     /// Create a new config with sensible defaults.
     ///
     /// Defaults `compaction_threshold` to `MessageCount(100)`.
@@ -180,8 +193,9 @@ impl AgentConfig {
             model_id: None,
             skip_permissions: false,
             permission_preset: Default::default(),
+            ask_before_changes: false,
             approval_prompts_enabled: true,
-            session_has_topic: false,
+            question_place: Default::default(),
             remembered_answers: Vec::new(),
             message_lifetime_secs: default_message_lifetime_secs(),
             question_timers: swage_config::HitlConfig::default(),

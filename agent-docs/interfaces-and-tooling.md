@@ -43,18 +43,26 @@ counts.
 Settings → Security (`security_settings.rs`, `GET`/`PUT
 /api/settings/security` and `/api/topics/{id}/settings/security`) reads
 and writes `sandbox_enabled`, `sandbox_network`, `local_sockets`,
-`egress_hosts`, `require_approval`,
-`permission_preset` (the preset new sessions in the scope start under) and,
+`egress_hosts`, `browser_hosts` (`tools.browser.allow_hosts`),
+`require_approval`, `waits_for_yes` (the names of resources that need the
+person's permission), `permission_preset` (the preset for new sessions),
+`ask_before_changes` (whether they also ask before each change) and,
 for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
-override and `null` clears it so the scope beneath decides. A `local_sockets`
-or `egress_hosts` entry that could never name a socket or a host is refused.
+override and `null` clears it so the scope beneath decides. A topic whose
+file sets `permission_preset` takes `ask_before_changes` from that file alone
+(`swage_config::merge::ask_before_changes`), so a topic save that newly sets a
+preset, or sends `ask_before_changes: null` beside one, writes
+`ask_before_changes = true` where the install asks. A `local_sockets`,
+`egress_hosts` or `browser_hosts` entry that could never name a socket or a
+host is refused.
 
 For list edits, `GET` the same scope first. In the `PUT` body, copy each
-list you change (`local_sockets`, `egress_hosts`, `require_approval`) into
-`list_baseline` under its own name, exactly as it appears in `overrides`
-(even `[]`) or, where that field is absent, in `effective`. Send the edited
-array at the top level, preserving unchanged approval fields including
+list you change (`local_sockets`, `egress_hosts`, `browser_hosts`,
+`require_approval`, `waits_for_yes`) into `list_baseline` under its own name,
+exactly as it appears in `overrides` (even `[]`) or, where that field is
+absent, in `effective`. Send the edited array at the top level, preserving
+unchanged approval fields including
 `timeout` and `timeout_policy`, or send `null` there to reset the override.
 Swage applies the differences separately to the running installation and
 its file, which can hold changes waiting for a restart. A conflict (409)
@@ -65,6 +73,11 @@ before saving.
 HTTP clients can deliberately replace a whole list by supplying it without
 a baseline. The [`security_settings` tool](agents-and-permissions.md#editing-security-lists)
 requires a baseline for every list edit and reset.
+
+Where `waits_for_yes` applies, a `site:<host>` entry requires the person's
+permission for the browser, `url_fetch` and proxied commands, even if
+`browser_hosts` or `egress_hosts` includes the site. Swage cannot enforce
+this restriction on commands with `sandbox_network` set to `open`.
 
 Both routes return a `SecuritySettingsResponse` with the following fields.
 
@@ -438,18 +451,23 @@ a separate **Error** paragraph.
 
 ### Schedule scripts
 
-A schedule's `script` (`ScheduleScript`: `command`, `then` one of `wake_agent`
-and `deliver_output`, optional `timeout_secs`) runs in `run_body`
-(`crates/swage-gateway/src/schedule.rs`) after the session policy is validated
-and before the gate. `schedule/script.rs` decides what it came to
+A schedule's `script` (`ScheduleScript`: `command`, `then` one of
+`wake_agent` and `deliver_output`, optional `timeout_secs` and `needs`) runs in `run_body`
+(`crates/swage-gateway/src/schedule.rs`) after the session policy is
+validated and before the gate. `schedule/script.rs` decides what it came to
 (`ScriptResult`), and `turn/unattended_command.rs` runs it: one `shell` call
 through the dispatcher an unattended execution of the schedule's agent gets,
 so its workspace, permissions, hooks and sandbox are resolved where that
-agent's turns resolve them. Unlike an unattended turn, which passes tool
-review without asking, the call is reviewed as an attended one: where it would
-need a person's yes, the script does not run and `problem` says so. With no
-workspace, a `fresh` schedule's script works in the managed folder named by
-the schedule's id, and the session it opens in the one named by its own.
+agent's turns resolve them, with the answers remembered for the schedule. The
+call is reviewed as that turn's calls are: where it would need a yes nobody has
+given, the script does not run and `problem` says which name to put in
+`runs_need`. `needs` names what the script uses that its agent lacks, as a
+call's `needs` does, and goes with the `shell` call: `TurnAccess::obtain`
+settles each before the script starts and records it against the
+`schedule_run`. The `schedule` tool takes them as `script_needs`. With no
+workspace, a
+`fresh` schedule's script works in the managed folder named by the schedule's
+id, and the session it opens in the one named by its own.
 
 Exit status 0 with a last output line of `{"wakeAgent": false}` is
 `nothing_to_do` (run `skipped`, `skip_reason` `script`) for either `then`; a
@@ -468,6 +486,12 @@ with `validation_error` where none is running. The `script_ended` event's
 The value of a stored secret in `command` is refused on create and update
 (`refuse_stored_secret`), since the store would mask it. A run's record masks
 one that was stored after the script was saved.
+
+The check (`run_gate_check`) is given the topic's workflow endings that no
+earlier check of the schedule has decided on. They are acknowledged once its
+decision is recorded, so one that fails, gives an answer that cannot be read or
+is cut off by a restart leaves them for the next. Each text it is given is
+masked before it is cut and written into the prompt.
 
 A script's two streams come back from `shell` as one text (`split_streams` in
 `tool/program_output.rs`). `stdout_lines_starting_stderr` in the result,
@@ -585,7 +609,7 @@ The inspector panel displays:
 | Effective request | A model, effort, attempt or budget is recorded, or the turn has ended | The turn's cost once it has ended; selected model and provider, serving attempt and endpoint, `provider_visible.effort` (requested, sent control, note), `budget`, `budget_remaining` |
 | Provider requests | Full requests are recorded | Each round's request, destination and divergences |
 | Provider attempts | `provider_attempts` is non-empty | Each attempt's error, endpoint and request |
-| Tool settings | Always | Sandbox status (`TurnIsolationView`, or not yet recorded); where recorded, the tools the model was sent (`sent`), the tools the agent's definition names that the turn did not give it (`without_effect`, see [Tools a definition names without effect](agents-and-permissions.md#tools-a-definition-names-without-effect)), permissions and workspace root |
+| Tool settings | Always | Sandbox status (`TurnIsolationView`, or not yet recorded); where recorded, the tools the model was sent (`sent`), the tools its definition names that the turn started without (`without_effect`, see [Tools a definition names without effect](agents-and-permissions.md#tools-a-definition-names-without-effect)), permissions and workspace root |
 | Elements | Always | Table: element name, source (with optional preview and `full_text`), token count; then the tools' definitions, with each tool's count from `tool_definitions` |
 | Changed by plugins | `changes` is non-empty | Each `TurnChange`: who made it (`by`), the part `changed`, its step, round or tool, and the differing parts `before` and `after` |
 | Opening | `opening` is recorded | Whether an earlier turn first sent the opening (`first_sent_by`), or why this turn sent it afresh (`opened_for`), and the parts it told the model had changed (`told`): see [What a conversation opens with](agents-and-permissions.md#what-a-conversation-opens-with) |
@@ -941,7 +965,8 @@ credential it was read from.
 (`default_model_automatic` in the settings document): its earlier choice while
 that is offered, else the same provider's same upstream model under another
 key, else the first offered key in sort order. A save that names another
-`default_model` makes it the owner's.
+`default_model` makes it the owner's; a settings change that names one with
+`default_model_automatic` true makes it Swage's choice.
 
 **When a listing is read.** At start and hourly for every provider but those
 that run an installed program (Codex, Antigravity, Claude subscription), when
@@ -1531,7 +1556,8 @@ everything else is shared:
 - **Calls.** `HostedTurn::call_tool` runs a call of the session's tools as a
   native call, its record opened first and refused where that fails.
   `tools.max_identical_failures` ends the turn as on a native one.
-- **Leave.** `requests.rs` reviews an action of the program's own with
+- **Leave.** `requests.rs` settles what an action of the program's own needs
+  with `ProgramAction` (`turn/access/program.rs`) and reviews it with
   `HostedTurn::review`, all but one on files the program keeps for itself
   (Antigravity's notes on the conversation, the descriptions of the session's
   tools), which is let go ahead. Requests are served one at a time in arrival
@@ -1571,16 +1597,18 @@ with, or null: Codex keeps the last effort it was given, and answers
 
 - `item/tool/call` runs one of the session's tools as a native call does,
   questions included. Tools under `require_approval` are offered.
-- `item/commandExecution/requestApproval` is reviewed as a `shell` call that
-  nothing confines, because Codex may run an accepted command outside its
-  sandbox. In an attended Workspace session it asks, unless questions are
-  skipped, a remembered answer covers it, or the session's sandbox is off and
-  `shell` is not under `require_approval`. `item/fileChange/requestApproval`
+- `item/commandExecution/requestApproval` is reviewed as a `shell` call. Where
+  the command would leave Codex's sandbox, it needs the resource `unconfined`
+  besides, which is asked for each time however the shell stands, unless the
+  run has it, as one whose sandbox is off does. The request does not say
+  whether it would, so the model's own call is read from the
+  thread's raw events (`installed_program/codex/limits.rs`, `experimentalRawEvents`); a command
+  whose call is not known counts as leaving. `item/fileChange/requestApproval`
   is reviewed as every file tool the patch amounts to, because Codex applies a
   patch whole: `file_edit` with the changes that alter an existing file's
   text, `file_write` with those that create, delete or move a file, and both
-  for a move that also alters the text. `HostedTurn::review` allows it only
-  where each part is allowed, and declines it unasked where any part is
+  for a move that also alters the text. `HostedTurn::review` allows it
+  only where each part is allowed, and declines it unasked where any part is
   refused; otherwise each part that asks raises its own question. The answer
   to Codex is always a plain `accept` or `decline`: remembered answers are
   Swage's.
@@ -1589,13 +1617,44 @@ with, or null: Codex keeps the last effort it was given, and answers
   `PreToolUse` hooks. Codex can only act as it proposed, so a request the call
   hook would change is declined. None of these sees a command or patch that
   Codex runs without a request.
-- Declined without a question: a command whose `cwd` is outside the workspace,
-  a change with any path, move target or `grantRoot` outside it or where the
-  session may not write (`reach::may_write`, over the turn's reach
-  derived at that moment, and again once the person has allowed it), a change
-  whose files are unknown, network access, and
-  `item/permissions/requestApproval`. Codex applies an accepted patch whatever
-  its sandbox says, so this check is the only one it meets.
+- What a request needs beyond the session's own is settled by the rule under
+  [what a run may use](agents-and-permissions.md#what-a-run-may-use), through
+  `ProgramAction` (`turn/access/program.rs`), so it is had, taken, asked for or
+  refused as for a `shell` call that names it, with the same
+  `resource_decided` event (`tool` is the session's tool, `call_id` Codex's
+  item):
+  - Codex's model names folders for one command (`additionalPermissions`) or
+    for the rest of the turn (`item/permissions/requestApproval`, from its tool
+    `request_permissions`). Codex offers it neither unless
+    `features.exec_permission_approvals` and
+    `features.request_permissions_tool` are on, which they are wherever Codex
+    has commands. A folder had either way is the run's from then on, and Codex
+    adds it alone to its sandbox: a command needs to name it again unless it
+    was had for the turn, and is then not asked about.
+  - Codex opens a folder whole, but goes by the deepest place it was told of.
+    So the answer for the turn also names what in the folder is open less far
+    (`Confinement::untold_in`): the person's own folders in the home folder,
+    one attached for reading alone. The answer to a command is a yes or a no
+    with no place to say that, so a command is refused such a folder, before
+    anybody is asked where that can be told, and its model is pointed to
+    `request_permissions`.
+  - A change names the folder of every path, move target and `grantRoot` it
+    touches. The session has to be able to write each
+    (`reach::may_write`, over the reach derived at that moment, and
+    again once the person has allowed the change), because Codex applies an
+    accepted patch whatever its sandbox says.
+  - Network access for one command needs `unconfined`, since Codex cannot open
+    the network and keep the gateway's port shut. For the turn it is refused.
+  - Refused unasked: a pattern or a special path, a change whose files are
+    unknown, and a place the profile hides, which Codex keeps shut until its
+    next turn whatever it is granted. The session's `shell` can be given that
+    one in the same turn.
+- A command its sandbox stopped is a refusal. `Limits::note` finds it, whether
+  or not Codex announced an item for it, `TurnAccess` reads its output as it
+  reads the shell's and records each folder it lacked, and the
+  `ResourceRefusal` is put to the model with `thread/inject_items`, as is that
+  of a request that was refused. Codex places it after the command's output,
+  but does not wait for it, so the model can take one step before it reads it.
 - Only this turn's requests are served (`installed_program/codex/turns.rs`): those naming a
   Codex turn it started, or a turn whose `rootTurnId` is one of those, which
   is how the agents Codex spawns on threads of their own are known. Any other
@@ -1660,7 +1719,13 @@ What Codex may do without a request is `Confinement`
 - The profile's filesystem is a projection of the turn's one derivation of
   what its commands may reach (`GrantedReach`, `turn/sandbox_policy.rs`):
   write, read-only and masked paths, the deepest deciding, with a read-only
-  grant over a write grant over a mask at one path. Network is off.
+  grant over a write grant over a mask at one path. `program_reach` first adds
+  what the turn's own sandbox does not have to be told: the whole machine for
+  a run that has it, less the private places that wait for a yes. Codex takes
+  `:root` as writable only with nothing narrower beside it, so with places
+  held back the folders its user can write in are named one by one
+  (`codex/whole_machine.rs`). The network is on only for a run that has
+  `unconfined`.
 - Three things are told to Codex otherwise than the reach has them
   (`places_told`), because its sandbox (read at 0.177.1) does not start where
   a denied place is named inside another or a single file is named writable,
@@ -1683,10 +1748,11 @@ What Codex may do without a request is `Confinement`
   except under `untrusted`, where every command and patch is a request. A
   read-only profile therefore brings every patch to be reviewed as its own
   tool.
-- An unattended turn asks nobody: its commands and changes run in Codex's
-  sandbox on their grants, and a request to leave it is declined unless the
-  preset is unrestricted, questions are skipped, or the session's sandbox is
-  off; a remembered answer does not cover it.
+- In an unattended turn a request that needs a yes, to leave Codex's sandbox
+  or for a tool on `require_approval`, is declined and its question left with
+  the person, unless the run has `unconfined`: the preset is unrestricted, the
+  session's sandbox is off, or a remembered answer to that question covers it.
+  Skipping questions takes it.
 - Where a paired remote device runs the session's tools there is no reach on
   this machine, and Codex gets none of its own actions.
 - Codex's web search, apps and plugins are off, since no request is made for
@@ -1700,11 +1766,13 @@ What Codex may do without a request is `Confinement`
   the raw events the record needs (below). A response that does not name the `session`
   profile as active fails the turn before anything is sent to the model.
 - The profile is fixed for the turn, since Codex takes no narrower one while a
-  turn runs. When `SandboxGrants` changes, the reach is derived again
-  (`holds_too_much`): one that closes a place the profile leaves open to
-  Codex's commands stops Codex and fails the turn (`AccessWithdrawn`), between
-  two requests to Codex as during one, and any
-  other change reaches its sandbox at the next turn.
+  turn runs. When `SandboxGrants` changes, the `Confinement` is derived again
+  (`lost_access`): one that closes a place or the network the profile leaves
+  open to Codex's commands, or that has the person asked about something Codex
+  does without a request, stops Codex and fails the turn (`AccessWithdrawn`),
+  between two requests to Codex as during one. Any other change is in the
+  profile of the next turn. Until then a folder the run
+  took through the session's `shell` is Codex's as soon as its model names it.
 
 `require_approval` is empty by default, so by default only a request to
 leave the sandbox asks.
@@ -1731,7 +1799,8 @@ told of it.
 
 `account/read` names what Codex is signed in with, which the sign-in state
 gives as `account.kind`. An access token in `CODEX_ACCESS_TOKEN`, where
-the gateway is started with one, is used in place of Codex's sign-in. Codex
+the gateway is started with one, is used in place of Codex's sign-in, and is
+masked from before Codex starts. Codex
 uses no key such as `OPENAI_API_KEY` from its environment, whether or not it is
 signed in, so none is kept from it.
 
@@ -1772,11 +1841,20 @@ Antigravity and Claude Code are started once for each prompt:
   leave, so a session tool is run while leave is pending and its result handed
   over when the call comes (`ToolLink::run_ahead`). `run_command` is reviewed as
   `shell`, `read_file` as `file_read`, `write_file` as `file_write` and an edit
-  as `file_edit`; anything else is declined. So are a path outside the workspace
-  or one the session may not touch, and every action where the session's tools
-  run on a remote device. A command that asks to leave Antigravity's sandbox, or
-  any command where one of the session's roots is not writable throughout,
-  counts as unconfined: it is asked about, or declined in an unattended turn.
+  as `file_edit`; anything else is declined, and so is every action where the
+  session's tools run on a remote device.
+- Neither program can name a folder it lacks. Claude Code's model names it in
+  `needs` on the session's tools, which are all it has. Antigravity's file
+  actions say their paths, and that names them; its commands can only ask to
+  leave its sandbox (`BypassSandbox`, which needs `unconfined`), so a command
+  that needs one more folder is run with the session's `shell`. A command
+  Antigravity's sandbox stopped is recorded as a refusal, but the protocol
+  gives no way to tell its model why.
+- Swage gives Antigravity's sandbox its folders and nothing more: what it
+  shows of private places and the network is Antigravity's doing.
+  `PermissionPresetResponse::Current` names such a program
+  (`SelfConfiningProgram`), and the conversation's **Permissions** control
+  says what it does not hold.
 - Sign-in: `GET` of the provider's sign-in state runs `agy login --status` or
   `claude auth status`, with the settings of a turn. Starting a sign-in or
   signing out through Swage is refused.
@@ -1923,6 +2001,14 @@ A value handed to a program or a tool (`keep_given`) stays in the set until the
 process ends, whatever becomes of its secret. A value under four characters
 (`SHORTEST_MASKED_SECRET`) is not masked, because it occurs by chance in
 ordinary text.
+
+A value is found where the whole of it is, so text is masked before it is cut
+short, or cut clear of the values with `value_across`. A tool that cuts has no
+values, since it can run in a sandbox or on a device. It puts what stood around
+each cut in its result (`TextAroundCuts` in `swage-protocol`), and
+`GatewayExecutionStrategy` moves the cuts and takes that out before anything
+else reads the result (`tool/cut_edges.rs`). Text returned in part by a new
+tool needs the same: `note_cut`, or `text_page`, which calls it.
 
 `GET /api/secrets` answers with `problems` beside `secrets`: each active
 secret that is `unreadable` or `too_short_to_hide`, with `secret_id`, `name`
@@ -2145,16 +2231,23 @@ agent to `agents` where that is a list.
 `POST /api/login-requests/{id}/decline` declines. None of these is offered to an
 agent (`THE_PERSONS_ALONE`).
 
-A request is met by a usable login of its name, at the `global` or `site`
-scope, that the asking agent may use. `request::settle_met` settles every
+A request is met by a usable login of its name and `material_kind` that the
+asking agent may use, at the `global` scope or at the `site` scope for the
+request's own `site` (`LoginRequest::is_served_by`). `request::settle_met` settles every
 request so met whenever a login is created, generated, changed or restored,
 unless a separate addition was requested. A login that leaves the agent out meets
-nothing: the list gives it to the person as `already_stored`,
-`POST /api/login-requests/{id}/allow` adds the agent to it, and the answer to
-`ask` does not mention it. The same agent asking again in the same conversation
+nothing: the list gives it to the person as `already_stored`, with
+`already_stored_fits` true, `POST /api/login-requests/{id}/allow` adds the agent
+to it, and the answer to `ask` does not mention it. A login of the name that is of
+another kind or for another website is `already_stored` with
+`already_stored_fits` false: `allow` refuses it, and the person's own entry needs
+another name. The same agent asking again in the same conversation
 makes the same request, which is from then on the later turn's: a Stop of that
 turn ends it, and the answer goes to its chat and schedules. Where the original
-work was stopped, the new request replaces the old one under a fresh id.
+work was stopped, or the agent asks with another `site`, `kind` or `username`,
+the new request replaces the old one under a fresh id. The web UI takes what was
+typed for the old one over to it (`login-drafts.svelte.ts`). Any change to a
+stored secret is announced as `logins_changed`.
 
 The conversation is then queued a message of platform origin with the login's
 name, or word that it was declined (`resumption::take_up`). The message
@@ -2215,10 +2308,15 @@ something: the store files entries by name, and the save would write over the
 one in use. Where it fails, the place may be empty or the store locked, so the
 save is refused unless all three commands contain `SWAGE_LOGIN_ID`.
 `metadata.kept_with.entry_name` keeps the name an entry was saved under, which
-every later command for it is given, so a renamed login is still found. After a
-replacement the old entry is removed only where the store is known to keep the
-two apart: all three commands contain `SWAGE_LOGIN_ID`, or a read under an id
-nobody has succeeds and prints nothing.
+every later command for it is given, so a renamed login is still found. A login
+registered with a command of the person's own keeps the same in
+`metadata.registered_as`, set again when it is given another
+`external_reference`. A `value` sent with a login read from elsewhere is
+refused. After a replacement the old entry is removed only where the store is
+known to keep the two apart: all three commands contain `SWAGE_LOGIN_ID`, or
+the old entry could be read before the save, which goes only into an empty
+place. It is left, with its notice, where another login was saved under the
+same name.
 
 ### Codex auth store registration
 
@@ -2428,18 +2526,16 @@ When a workspace directory moves on disk, the attachment can be relinked to
 its new path without detaching and re-attaching: `PUT
 /api/topics/{topic_id}/workspaces/{workspace_id}/relink`
 (`RelinkWorkspaceAttachmentRequest`: `path`). An attachment whose path a link
-has since taken somewhere else is listed with `is_missing` true and that place
-in `leads_to`; relinking to it accepts it. One the gateway could not look at,
-for want of permission for example, is listed with `is_missing` true and the
-reason in `path_error`: mend the access, not the path. In a turn nobody
-attends, which passes reviews by itself, an agent's relink of such an
-attachment, or attach of the place it leads to, is refused
-(`require_accepted`), unless the session allows unanswered reach. An agent's
-attach or relink names the folder's own path: one that leads to another is
-refused, naming it, before the person is asked (`refusal_of_a_link` in
-`service/workspace_attachment.rs`). Relinking updates only the path and clears
-the missing flag; the attachment's label, configured permissions, trust state,
-and default status are preserved.
+has since taken somewhere else is listed with `is_missing` true and that
+place in `leads_to`; relinking to it accepts it. One the gateway could not
+look at, for want of permission for example, is listed with `is_missing` true
+and the reason in `path_error`: mend the access, not the path. An agent's attach or relink
+waits for the person's yes in a session that reviews calls, even in a turn
+nobody attends (`CallEffect::Admit`). It names the folder's own path. One
+that leads to another is refused, naming it, before the person is asked
+(`refusal_of_a_link` in `service/workspace_attachment.rs`). Relinking updates
+only the path and clears the missing flag; the attachment's label, configured
+permissions, trust state, and default status are preserved.
 
 ## Delivery targets
 
@@ -2860,8 +2956,9 @@ import. The `recovery_export` tool captures and lists, and cannot read a bundle
 or import one.
 
 A bundle holds topics, attached folders (path, permissions, trust), sessions
-(agent and metadata, without messages), secrets, channel links, devices and
-schedules. A `managed` secret carries its value in clear; an `env`, `file` or
+(agent, metadata, `permission_preset` and `ask_before_changes`, without
+messages), secrets, channel links, devices and schedules (with
+`limits_handed_on`). A `managed` secret carries its value in clear; an `env`, `file` or
 `command` secret, a login in the person's own password store included, carries
 its reference alone. Messages, memory, the knowledge base,
 `config.toml` and the audit trail are not in it.
@@ -3863,13 +3960,15 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   dialog of the page or of any of its windows takes the place of the view's
   picture and parts, and `answer_dialog` names it by its `id`.
 - The person may open any `http` or `https` address except the gateway's own.
-  Handing a page back gives its host to the session
-  (`BrowserHost::give_site`): every later call of that session's opens it
-  unasked, on every preset and after a change of preset, until the gateway
-  restarts, a settings save changes `binary_path` or `process_idle_secs` under
-  `[tools.browser]`, or an answer about the host is forgotten. The address
-  checks still apply, so a private address is refused unless `allow_hosts`
-  names it.
+  Handing a page back gives its host to the session (`BrowserHost::give_site`),
+  as a remembered `site` answer would (`SessionAnswers::load`): every later call
+  of the person's own work there has it, on every preset and after a change of
+  preset, until the gateway restarts, a settings save changes `binary_path` or
+  `process_idle_secs` under `[tools.browser]`, or an answer about the host is
+  forgotten.
+  Work another agent handed to the session is held to that agent's account. A
+  page handed back to a `browser_hand_over` call that such work made gives it
+  the host for the rest of the turn.
 - Closing with `finished` hands a session's page back and allows the waiting
   `sign_in` question; with a window of the page's open or a dialog showing it
   is refused (`validation_error`) and the page stays the person's. Where
@@ -3973,7 +4072,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 | `workflow_save` | Save a workflow script for future runs. |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
 | `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
-| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, or reads one named run (`run_id`) in any state. Each run gives its newest five undelivered events, five open holds and five workers as summaries, with `pending_event_count`, `open_hold_count` and `worker_count` for the whole. A summary leaves out a payload unless it is a small `decision.needed` (`payload_omitted`). With `run_id`, one of these narrows the answer: `event_seq` (one event in full; `latest_decision_seq` names the newest unanswered question), `before_event_seq` or `before_worker_seq` (an older page), or `worker_id` (one worker in full). `ended_runs` lists up to 100 endings the session has not acknowledged, `more_ended_runs` says whether there are more, and `acknowledge_run_ids` clears them. Same topic scoping as `workflow_run_account`. |
+| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, or reads one named run (`run_id`) in any state. Each run gives its newest five undelivered events, five open holds and five workers as summaries, with `pending_event_count`, `open_hold_count` and `worker_count` for the whole. A summary leaves out a payload unless it is a small `decision.needed` (`payload_omitted`). With `run_id`, one of these narrows the answer: `event_seq` (one event in full; `latest_decision_seq` names the newest unanswered question), `before_event_seq` or `before_worker_seq` (an older page), or `worker_id` (one worker in full). `ended_runs` lists up to 100 endings the session has not acknowledged, a run that was interrupted and cannot resume among them (state `interrupted`), `more_ended_runs` says whether there are more, and `acknowledge_run_ids` clears them. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
 
@@ -4024,7 +4123,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 |---|---|
 | `session_values` | Set or remove a named session value. |
 | `session_effort` | `tool/session_effort/` — `read`, or `set` with `effort` (a level or `null`), for the calling session only; see [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation). In the `session-authoring` bundle with `session_values` |
-| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. While the instructions are already in what the model is sent, it returns `name`, `directory` and `status` without them. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-384 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
+| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. While the instructions are already in what the model is sent, it returns `name`, `directory` and `status` without them. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the skill in that directory, also after its files change. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway runs a read-only copy, checked against the version that was asked about. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — replaces an entry whole; held by the platform's memory curator alone, withheld from every other agent; takes the `revision` its body was built from, as `memory_read` or its own last write returned it, and is refused with nothing changed unless the entry still stands at that revision, or, given none, unless no entry stands (`memory/revision.rs`) |
 | `memory_save` | `memory.rs` — adds to an entry or opens one, citing the operator message the turn answers; `Tool::person_conversation_only` |
@@ -4043,7 +4142,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `url_fetch` | Fetch content from a URL. |
+| `url_fetch` | Fetch content from a URL. A local or private address names its `site:` (`Destination` in `tool/url_fetch.rs`). Where `waits_for_yes` applies, fetching a site on it requires the person's permission even at a public address or on a redirect. |
 | `web_search` | Search through the configured provider. `page` counts from 1 and `max_results` defaults to ten per page. |
 
 ### Documentation
@@ -4155,14 +4254,15 @@ the `images` of a process's `result` value
 ### Shell commands
 
 `shell` takes `command`, an optional `timeout_secs` (1–3,600 whole
-seconds), which overrides `[tools].shell_timeout_secs` (default 300) for one
-call and is `tools.shell_timeout_secs` in Settings → Tools and
-`change_settings`, and an optional `needs`, the names of folders outside the
-turn's own that the command writes to and of logins that wait for a yes
-([what a run may use](agents-and-permissions.md#what-a-run-may-use)). A
-command stopped at such a folder it did not name carries `refused` in its
-result. Python exposes `swage.shell(command, timeout_secs=None)`.
-Each call runs a fresh non-interactive `sh -c` in the working directory.
+seconds), and an optional `needs`, the names of what the command needs that is
+not the turn's own ([what a run may
+use](agents-and-permissions.md#what-a-run-may-use)). `timeout_secs` overrides
+`[tools].shell_timeout_secs` (default 300) for one call, and is
+`tools.shell_timeout_secs` in Settings → Tools and `change_settings`. A
+command stopped at a folder, a local service or a site it did not name carries
+`refused` in its result, and `about_refused` with what to do next. Python
+exposes `swage.shell(command, timeout_secs=None, *, needs=None)`. Each call
+runs a fresh non-interactive `sh -c` in the working directory.
 
 `output` holds stdout followed by labelled stderr. On failure, check
 `diagnostic` and `working_directory`. A non-zero `exit_code` is a command
@@ -4325,18 +4425,19 @@ load.
 
 `plugin_package` installs, enablements and secret grants are
 `CallEffect::Admit`: they can bring in a script, which the turn's sandbox
-cannot confine, or let one read a credential, so a session that reviews calls
-holds them for approval even in a sandboxed turn. `disable`, `remove` and
-`revoke_secret` are `CallEffect::Act`, reviewed like any other change. The
-`settings` tool's `save_provider_wrappers` is `Admit` too, since a wrapper
-runs whether or not its plugin is enabled. `list` is `CallEffect::Observe`.
-Unattended turns and sessions that skip questions hold none of them.
-`source_path` resolves through `resolve_context_path`, or through the root a
-remembered read answer opens (`question::remembered_location_root`); any other
-place is refused with `InvalidParameters`, naming no more of the filesystem
-than the request did, and the note says the install will be refused. The tool
-raises no `RequiresLocationApproval`: a place granted after the install's
-question would let the install read a package the question never showed.
+cannot confine, or let one read a credential, so a session that reviews calls holds them
+for approval even in a sandboxed turn. `disable`, `remove` and `revoke_secret`
+are `CallEffect::Act`, reviewed like any other change. The `settings` tool's
+`save_provider_wrappers` is `Admit` too, since a wrapper runs whether or not
+its plugin is enabled. `list` is
+`CallEffect::Observe`. Skipping questions leaves `ask_before_changes` in force.
+`source_path` resolves through `resolve_context_path`, or
+through the root a remembered read answer opens
+(`question::remembered_location_root`); any other place is refused with
+`InvalidParameters`, naming no more of the filesystem than the request did,
+and the note says the install will be refused. The tool raises no
+`RequiresLocationApproval`: a place granted after the install's question would
+let the install read a package the question never showed.
 `Tool::approval_note` reads the package there (or the installed plugin,
 without composing the turn graph) and puts its name, version, profile, grants,
 tools, hooks, placements, browser controls offered and their settings in the

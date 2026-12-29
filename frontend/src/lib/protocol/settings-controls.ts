@@ -706,7 +706,7 @@ export const settingsControls = [
     "fields": {
       "model": {
         "default": "",
-        "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests are refused.",
+        "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests wait for your answer.",
         "title": "Judge model",
         "type": "string",
         "x-input-label": "Judge model",

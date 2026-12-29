@@ -250,3 +250,67 @@ async fn a_folder_that_leads_elsewhere_is_told_and_used_once_accepted() {
     );
     assert_eq!(notices(storage.as_ref(), session_id).await.len(), 2);
 }
+
+/// The person has the folder a conversation works in wait for their yes: the
+/// next turn starts all the same, away from it, and works in it again once
+/// they allow it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_starts_away_from_a_working_folder_that_waits_for_a_yes() {
+    use swage_protocol::client::question::{
+        LocationAccess, QuestionSubject, RememberedAnswer, RememberedFor,
+    };
+    use swage_storage::store::ApprovalStore;
+
+    let (provider, captured) = CapturingMultiRoundProvider::new((0..3).map(|_| reply()).collect());
+    let home = tempfile::tempdir().unwrap();
+    let storage = Arc::new(crate::test_support::MockStorage::new());
+    let (state, session_id) = crate::test_support::make_state_with_provider_and_root(
+        Arc::new(provider),
+        Arc::clone(&storage),
+        Some(home.path().to_owned()),
+    )
+    .await;
+    let topic_id = storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let fixture = tempfile::tempdir().unwrap();
+    let accounts = fixture.path().canonicalize().unwrap().join("accounts");
+    std::fs::create_dir(&accounts).unwrap();
+    attach(storage.as_ref(), topic_id, &accounts, true).await;
+    let works_there = || {
+        place_last_told(&captured.lock().unwrap())
+            .contains(&format!("Working directory: {}", accounts.display()))
+    };
+    say(&state, session_id).await;
+    assert!(works_there());
+
+    let list = json!({ "waits_for_yes": [format!("folder:{}", accounts.display())] });
+    crate::security_settings::save_security_settings(
+        &state,
+        swage_protocol::client::security_settings::SettingsScope::Install,
+        serde_json::from_value(list).unwrap(),
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+    )
+    .await
+    .unwrap();
+    // Bounded, since a turn held to the folder was seen never to end.
+    tokio::time::timeout(std::time::Duration::from_secs(20), say(&state, session_id))
+        .await
+        .expect("the turn starts");
+    assert!(!works_there());
+
+    let answer = RememberedAnswer {
+        subject: QuestionSubject::Location {
+            path: accounts.display().to_string(),
+            access: LocationAccess::Write,
+        },
+        remembered_for: RememberedFor::Session { session_id },
+        leaves_out: Vec::new(),
+    };
+    storage.remember_answer(answer, None).await.unwrap();
+    say(&state, session_id).await;
+    assert!(works_there());
+}

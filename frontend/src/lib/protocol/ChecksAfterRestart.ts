@@ -9,7 +9,7 @@ import type { SandboxNetwork } from "./SandboxNetwork";
  */
 export type ChecksAfterRestart = {
 /**
- * The tools an attended workspace session will be asked about, as
+ * The tools a session will ask about, as
  * `SecuritySettingsResponse::tools_asked_about` gives them now.
  */
 tools_asked_about: Array<RequireApprovalEntry>, sandbox_enabled: boolean,
@@ -30,9 +30,21 @@ access_gate: AccessGateMode,
  */
 permission_preset: PermissionPreset,
 /**
+ * What waits for the person's yes before an agent has it, each by its
+ * name, such as `administrator`; `private` is the
+ * private places together. Where the list applies, changes to the list
+ * or to how freely agents run also wait without being listed.
+ */
+waits_for_yes: Array<string>,
+/**
+ * Whether what an agent would change in a new session in the scope
+ * waits for the person's yes.
+ */
+ask_before_changes: boolean,
+/**
  * Whether `dangerously_skip_permissions` is set for the scope or the
- * gateway: questions are skipped, while the grants still decide every
- * call.
+ * gateway: questions are skipped, and what waited for a yes is had
+ * without one. A tool denied by name stays denied.
  */
 questions_skipped: boolean,
 /**
@@ -46,6 +58,13 @@ local_sockets: Array<string>,
  * `sandbox_network` is `proxy`.
  */
 egress_hosts: Array<string>,
+/**
+ * The sites an agent's browser opens without the person being asked,
+ * each a host exactly as an address names it, on a private network or
+ * this machine included. The gateway's own address is refused whatever
+ * is listed.
+ */
+browser_hosts: Array<string>,
 /**
  * The gateway's environment variables, by name, that every command
  * started for an agent is also given. The install's alone, set in its

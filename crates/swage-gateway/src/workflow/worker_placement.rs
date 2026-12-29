@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 use crate::turn::{
-    ResolvedWorkerDirectory, reauthorise_recorded_placement, reauthorise_session_worker_placement,
-    resolve_authorised_worker_directory,
+    Limits, ResolvedWorkerDirectory, reauthorise_recorded_placement,
+    reauthorise_session_worker_placement, resolve_authorised_worker_directory,
 };
 
 use super::journal::journal_entry_at;
@@ -377,6 +377,17 @@ async fn reauthorise_recorded_worker_placement(
     })
 }
 
+/// The limits the run's work was handed on with.
+async fn limits_of(state: &AppState, run_id: Uuid) -> Result<Limits, String> {
+    let run = state
+        .storage
+        .get_workflow_run(run_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("workflow run {run_id} no longer exists"))?;
+    Limits::from_stored(run.limits_handed_on.as_ref()).map_err(|error| error.to_string())
+}
+
 async fn complete_worker_placement(
     state: &AppState,
     run_id: Uuid,
@@ -391,7 +402,7 @@ async fn complete_worker_placement(
             .to_string()
     })?;
     let inherited_worker_placement = inherited_worker_placement.map(worker_placement_directory);
-    let repo = match resolve_authorised_worker_directory(
+    let authorised = resolve_authorised_worker_directory(
         state,
         topic_id,
         run_id,
@@ -400,8 +411,15 @@ async fn complete_worker_placement(
         inherited_worker_placement.as_ref(),
         repo,
     )
-    .await
-    {
+    .await;
+    let open_to_the_run = match authorised {
+        Ok(repo) => limits_of(state, run_id)
+            .await
+            .and_then(|limits| limits.may_copy(&repo.path))
+            .map(|()| repo),
+        Err(error) => Err(error),
+    };
+    let repo = match open_to_the_run {
         Ok(repo) => repo,
         Err(error) => {
             let error = format!("WorkerPlacementError: {error}");

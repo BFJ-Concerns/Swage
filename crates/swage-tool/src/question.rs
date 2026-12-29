@@ -24,9 +24,21 @@ pub struct ToolQuestion {
     pub timeout_secs: Option<u64>,
     /// What happens when it expires, where that configuration sets it.
     pub timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
+    /// The hook that asks, where one does.
+    pub hook_name: Option<String>,
     /// Whether the person is doing now what the question asks of them, where
     /// it asks for more than a yes. Its time stands still while they are.
     pub under_way: Option<watch::Receiver<bool>>,
+}
+
+/// A yes the person gave while nothing was waiting on it, taken for one call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakenYes {
+    /// The question it was given to, by which it can be given back.
+    pub id: uuid::Uuid,
+    /// For a login, how often it had been marked to wait for a yes by then
+    /// (`CallAdmission::allow`).
+    pub login_marks: Option<u32>,
 }
 
 /// The time a question has for its answer.
@@ -121,8 +133,31 @@ pub enum QuestionError {
     Rejected,
     #[error("The question expired before the action was approved")]
     Expired,
+    /// The question stays with the person, who has not answered it. The asker
+    /// goes on without it, and the model reads this whole.
+    #[error(
+        "The person has been asked to allow this and has not answered yet, so it was not done. \
+         Calling again puts no new question. Leave it undone, by any other route too, carry on \
+         with what does not depend on it, and say in your reply that it waits for their yes. \
+         You are told in a message when they answer"
+    )]
+    Waiting,
     #[error("This execution cannot receive questions")]
     Unavailable,
+}
+
+impl QuestionError {
+    /// The error of the call of `tool` that asked.
+    pub fn into_tool_error(self, tool: String) -> swage_core::ToolError {
+        let told = self.to_string();
+        match self {
+            Self::Waiting => swage_core::ToolError::WaitsForYes { name: tool, told },
+            _ => swage_core::ToolError::ExecutionFailed {
+                name: tool,
+                message: told,
+            },
+        }
+    }
 }
 
 /// Wait for an answer before continuing the action. Only approval returns

@@ -450,7 +450,7 @@ it("shows the tool permissions and workspace root the turn ran with", async () =
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "tools", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector('[aria-label="Tool settings"]')).not.toBeNull());
   const tools = document.querySelector('[aria-label="Tool settings"]')!.textContent!;
-  expect(tools).toContain("Allowed: file_read, shell");
+  expect(tools).toMatch(/start.*file_read, shell/i);
   expect(tools).toContain("Denied: web_fetch");
   expect(tools).toMatch(/old-group.*withheld no tools/);
   expect(tools).toContain("May require approval: shell, file_write");
@@ -462,16 +462,16 @@ it("shows the tools the turn was sent, and those its agent names without being g
     effective_tool_permissions: {
       sent: ["file_read", "shell"],
       without_effect: [{ name: "settings", reason: "not_allowed" }],
-      allow: ["*"], deny: [], require_approval: [],
+      allow: ["file_read", "shell"], deny: [], require_approval: [],
     },
   }, running: false, isolation: null });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "tools", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector('[aria-label="Tool settings"]')).not.toBeNull());
   const tools = document.querySelector('[aria-label="Tool settings"]')!;
   expect(tools.textContent).toContain("Sent to the model: file_read, shell");
-  expect(tools.querySelector("li")?.textContent).toBe(
-    "settings: not allowed on this installation. Add it to Tool allow rules under Settings → Tools.",
-  );
+  const missing = tools.querySelector("li")?.textContent;
+  expect(missing).toMatch(/^settings: .*start.*Tool allow rules/);
+  expect(missing).not.toMatch(/denied|not allowed/i);
 });
 
 it("opens a succession summary's request and reply, with why it failed", async () => {

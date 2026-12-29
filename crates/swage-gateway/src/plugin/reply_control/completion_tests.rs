@@ -115,6 +115,7 @@ async fn dispatch(fixture: &Fixture, tool: &str) -> (Uuid, Value) {
     let build = crate::turn::build_gateway_dispatcher(
         state,
         crate::turn::GatewayDispatcherRequest {
+            place: None,
             admission: None,
             tool_surface: None,
             browser: None,
@@ -128,6 +129,7 @@ async fn dispatch(fixture: &Fixture, tool: &str) -> (Uuid, Value) {
             turn_id: Some(turn.id),
             call_hook: None,
             conversation_position: None,
+            handed_on: None,
         },
     )
     .await
@@ -208,8 +210,8 @@ async fn a_controls_invoker_shares_its_completions_and_checks_but_no_other_calls
         tool: "conversation_turn",
         session_id: acting,
         agent_id: "gateway".into(),
-        policy: None,
         turn_id: None,
+        access: None,
         reply_control: None,
     }
     .into();

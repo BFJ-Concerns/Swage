@@ -7,24 +7,26 @@ use swage_protocol::client::workflow::{
     StartInlineWorkflowRunRequest, WorkflowBudget, WorkflowJournalEntryKind, WorkflowJournalResult,
     WorkflowRunState,
 };
+use swage_protocol::client::{question::LocationAccess, resource::Resource};
 use swage_storage::{
     NewSession, NewWorkflowRun, NewWorkflowScript, NewWorkspaceAttachment, SessionStore,
     SqliteStorage, Storage, ToolCallStore, TopicStore, WorkflowJournalRecord, WorkflowStore,
     WorkspaceAttachmentStore,
 };
+use swage_tool::run_access::RunAccess;
 use swage_workflow::ResolvedWorkerPlacement;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    reauthorise_recorded_worker_placement, resolve_agent_placement_command,
-    runtime_worker_placement, worker_placement_directory,
+    provision_worker_command, reauthorise_recorded_worker_placement,
+    resolve_agent_placement_command, runtime_worker_placement, worker_placement_directory,
 };
 
 use crate::error::{Json, Path};
 use crate::state::AppState;
-use crate::turn::resolve_authorised_worker_directory;
+use crate::turn::{Limits, resolve_authorised_worker_directory};
 use crate::workflow::cancellation::cancel_run;
 use crate::workflow::command_loop::{PARK_TIMER_THRESHOLD_MS, run_host_commands};
 use crate::workflow::engine_supervision::launch_existing_run;
@@ -117,6 +119,7 @@ async fn workflow_launched_by_a_placed_worker_keeps_its_exact_filesystem_authori
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("store workflow");
@@ -415,6 +418,64 @@ async fn worktree_provisioning_journal_replays_lists_and_rejects_changed_argumen
             .join(run.id.to_string())
             .exists()
     );
+}
+
+/// The topic has the repository, and the agent that started the run may not
+/// read it: a worktree would be a copy of it to read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_makes_a_worktree_only_of_what_whoever_started_it_may_read() {
+    let fixture = tempfile::tempdir().expect("scratch fixture");
+    let repo = fixture.path().join("repo");
+    seed_git_repo(&repo);
+    let repo = repo.canonicalize().unwrap();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    grant_workspace(storage.as_ref(), topic.id, &repo).await;
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(ScriptedRecordingProvider {
+            outputs: std::sync::Mutex::new(Default::default()),
+            requests: std::sync::Mutex::new(vec![]),
+        }),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    )
+    .with_worktree_root(fixture.path().join("worker-worktrees"));
+
+    let may_read = RunAccess {
+        held: vec![Resource::folder(
+            repo.to_str().unwrap(),
+            LocationAccess::Read,
+        )],
+        ..RunAccess::default()
+    };
+    for (limits, made) in [(RunAccess::default(), false), (may_read, true)] {
+        let run = storage
+            .create_workflow_run(NewWorkflowRun {
+                source_hash: source_hash("return null"),
+                limits_handed_on: Limits::of(limits).stored(),
+                ..swage_storage::fixtures::new_workflow_run(topic.id)
+            })
+            .await
+            .expect("run");
+        let placed = provision_worker_command(
+            &state,
+            run.id,
+            topic.id,
+            &[],
+            0,
+            None,
+            Some(repo.to_string_lossy().into_owned()),
+            swage_protocol::client::workflow::WorkerIsolation::Worktree,
+        )
+        .await;
+        assert_eq!(placed.is_ok(), made, "{placed:?}");
+        let worktrees = state.worktree_host.list_owner(run.id).await;
+        assert_eq!(worktrees.len(), usize::from(made));
+        state.worktree_host.cleanup_owner(run.id).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
