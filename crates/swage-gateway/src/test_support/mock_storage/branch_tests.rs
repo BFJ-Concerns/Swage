@@ -873,7 +873,7 @@ async fn branches_keep_the_history_compaction_fact_and_its_cutoff() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_missing_turn_cannot_receive_a_notice_or_a_snapshot() {
     let sqlite = SqliteStorage::in_memory().unwrap();
     let mock = MockStorage::new();
@@ -918,7 +918,7 @@ fn tool_call(turn: &swage_storage::Turn, call_id: &str, result: Option<String>) 
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn calls_keep_their_summaries_and_start_positions_again_each_round() {
     let sqlite = SqliteStorage::in_memory().unwrap();
     let mock = MockStorage::new();
