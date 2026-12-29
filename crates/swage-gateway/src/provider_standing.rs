@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use swage_config::{ProviderAccount, ProviderEndpointConfig, model_listing::ListingEndpoint};
 use swage_core::ProviderError;
@@ -55,18 +56,19 @@ impl Current {
 #[derive(Default)]
 struct Replies {
     refused_by_listing: bool,
-    refused_by_message: bool,
+    refused_by_message: Option<Instant>,
     listing_forbidden: bool,
     message_forbidden: bool,
-    answered: bool,
+    /// Start of the newest message the server has answered.
+    answered: Option<Instant>,
     listing_refuses_a_good_key: bool,
 }
 
 impl Replies {
     fn refused(&self) -> bool {
         self.refused_by_listing
-            || self.refused_by_message
-            || (self.message_forbidden && self.listing_forbidden && !self.answered)
+            || self.refused_by_message.is_some()
+            || (self.message_forbidden && self.listing_forbidden && self.answered.is_none())
     }
 }
 
@@ -192,6 +194,14 @@ impl ProviderStandings {
         });
     }
 
+    /// Only a message begun after the refusal can demonstrate recovery.
+    /// A listing can be public and an earlier message can finish late.
+    pub(crate) fn recovered(&self, account: &ProviderAccount, refused: Instant) -> bool {
+        self.records().replies.get(account).is_some_and(|seen| {
+            !seen.refused() && seen.answered.is_some_and(|started| started > refused)
+        })
+    }
+
     pub(crate) fn listing_refuses_a_good_key(&self, account: &ProviderAccount) -> bool {
         self.records()
             .replies
@@ -280,25 +290,30 @@ impl ProviderStanding {
         })
     }
 
-    pub(crate) fn answered(&self) {
+    pub(crate) fn answered(&self, started: Instant) {
         self.reply(|evidence| {
+            if evidence.refused_by_message.is_some_and(|at| started <= at) {
+                return;
+            }
             evidence.listing_refuses_a_good_key |= evidence.refused_by_listing;
             evidence.refused_by_listing = false;
-            evidence.refused_by_message = false;
+            evidence.refused_by_message = None;
             evidence.message_forbidden = false;
-            evidence.answered = true;
+            evidence.answered = evidence.answered.max(Some(started));
         });
     }
 
     pub(crate) fn failed(&self, error: &mut ProviderError, message: bool) {
         match error {
-            ProviderError::Auth { .. } => self.reply(|evidence| evidence.refused_by_message = true),
+            ProviderError::Auth { .. } => {
+                self.reply(|evidence| evidence.refused_by_message = Some(Instant::now()))
+            }
             ProviderError::HttpError { status: 403, body } if message => {
                 let bare = swage_provider::http::unexplained_forbidden(body);
                 self.reply(|evidence| {
                     evidence.message_forbidden = true;
-                    if !evidence.answered && bare {
-                        evidence.refused_by_message = true;
+                    if evidence.answered.is_none() && bare {
+                        evidence.refused_by_message = Some(Instant::now());
                         *error = ProviderError::Auth {
                             provider: self.provider_id.clone(),
                             model: None,

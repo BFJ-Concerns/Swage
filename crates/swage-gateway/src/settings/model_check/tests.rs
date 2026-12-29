@@ -2769,3 +2769,174 @@ async fn an_unsent_greeting_allows_the_message_when_the_connection_returns() {
     let reply = provider.complete(completion()).await.unwrap();
     assert_eq!(reply.content, "reconnected");
 }
+
+/// A check of another model on this account can show that the account
+/// works again. The run keeps its earlier failures through replay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_workflow_recovers_after_a_model_check_answers() {
+    use crate::error::{Json, Path};
+    use crate::test_support::observe_until;
+    use crate::workflow::{post_run_event, start_inline_run};
+    use axum::extract::State;
+    use swage_protocol::client::workflow::{
+        PostWorkflowRunEventRequest, StartInlineWorkflowRunRequest,
+    };
+    use swage_provider::live_work::LiveWork;
+    use swage_storage::WorkflowStore;
+
+    for (discover, recover) in [(false, false), (false, true), (true, true)] {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let endpoint = running_with_routes(
+            Endpoint {
+                wait: Some(release.clone()),
+                ..CARRIES
+            },
+            axum::Router::new().route(
+                "/v1/models",
+                axum::routing::get(|| async { axum::Json(json!({"data":[{"id":"chat"}]})) }),
+            ),
+        )
+        .await;
+        let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+        const SOURCE: &str = "SWAGE_WORKFLOW_RECOVERY_KEY";
+        let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+        env.set_var(SOURCE, "first");
+        const OTHER: &str = "SWAGE_WORKFLOW_OTHER_KEY";
+        env.set_var(OTHER, if recover { "first" } else { "another" });
+        gateway.save(json!({
+            "default_provider": "local",
+            "providers": {
+                "local": {"protocol":"openai", "base_url":endpoint.base_url, "api_key_env":SOURCE},
+                "alias": {"protocol":"openai", "base_url":endpoint.base_url, "api_key_env":OTHER}
+            },
+            "default_model": KEY,
+            "models": {
+                KEY: {"provider_id":"local","model_id":"chat","aliases":[]},
+                "alias:other": {"provider_id":"alias","model_id":"other","aliases":[]}
+            },
+            "generation_presets": {}
+        })).await;
+        let state = &gateway.state;
+        let topic = gateway.storage.general_scope().await.unwrap();
+        // A reply to an older request can arrive after the refusal.
+        let original = state.active_provider();
+        let provider = Arc::clone(&original);
+        let older = tokio::spawn(async move { provider.complete(completion()).await });
+        observe_until(async || (endpoint.asked() == 1).then_some(()))
+            .await
+            .unwrap();
+        endpoint.now(Endpoint {
+            fails: Some(401),
+            ..CARRIES
+        });
+        if discover {
+            state.model_checks.start();
+        }
+        let turn = LiveWork::default();
+        let Json(run) = turn
+            .clone()
+            .within(start_inline_run(
+                State(state.clone()),
+                Path(topic.id),
+                Json(StartInlineWorkflowRunRequest {
+                    source: r#"
+                    let failures = 0;
+                    for (const task of ["first", "second"]) {
+                        try { await agent(task); } catch { failures++; }
+                    }
+                    await awaitEvent({ kinds: ["operator.continue"] });
+                    await agent("after recovery");
+                    return failures;
+                "#
+                    .into(),
+                    args: Value::Null,
+                    budget: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        let wait = async |parked: bool| {
+            observe_until(async || {
+                let record = gateway
+                    .storage
+                    .get_workflow_run(run.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                (matches!(record.state.as_str(), "completed" | "failed" | "cancelled")
+                    || (parked && record.state == "parked"))
+                    .then_some(record)
+            })
+            .await
+            .unwrap()
+        };
+        let parked = wait(true).await;
+        assert_eq!(parked.state, "parked", "{:?}", parked.error_message);
+        state.model_checks.drained().await;
+        assert_eq!(
+            endpoint.asked(),
+            2,
+            "only the first worker may send the key"
+        );
+        release.notify_one();
+        older.await.unwrap().unwrap();
+        endpoint.now(CARRIES);
+        crate::settings::discover_models(state, "local".into(), None, None)
+            .await
+            .unwrap();
+        let check = check_model(state, "alias", "other", Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(check.failed, None);
+        let before = endpoint.asked();
+        assert!(before > 2);
+        assert!(
+            endpoint.sent_first_key.lock().unwrap()[2..]
+                .iter()
+                .all(|sent| *sent == recover)
+        );
+        let Json(_) = Box::pin(post_run_event(
+            State(state.clone()),
+            crate::config_change::RouteCaller::default(),
+            Path(run.id),
+            Json(PostWorkflowRunEventRequest {
+                kind: "operator.continue".into(),
+                payload: Value::Null,
+            }),
+        ))
+        .await
+        .unwrap();
+        let finished = wait(false).await;
+        state.model_checks.drained().await;
+        // The original turn cannot use the resumed workflow's recovery.
+        let blocked = turn.within(original.complete(completion())).await;
+        assert!(
+            matches!(
+                blocked,
+                Err(swage_core::ProviderError::KeyRefusedBefore { .. })
+            ),
+            "discovery={discover}, recovery={recover}: {blocked:?}"
+        );
+        if !recover {
+            assert_eq!(
+                endpoint.asked(),
+                before,
+                "an old reply, a listing and a different key cannot release the run"
+            );
+            assert_eq!(finished.state, "failed");
+            continue;
+        }
+        assert_eq!(
+            finished.final_output,
+            Some(json!(2)),
+            "discovery={discover}: {:?}",
+            finished.error_message
+        );
+        let asked = endpoint.asked.lock().unwrap();
+        let messages: Vec<_> = asked[before..]
+            .iter()
+            .filter(|(_, body)| body.to_string().contains("after recovery"))
+            .collect();
+        assert_eq!(messages.len(), 1);
+    }
+}

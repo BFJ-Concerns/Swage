@@ -152,8 +152,15 @@ impl ApiAttempt {
         }
     }
 
-    fn still_holds(&self) -> bool {
-        matches!(self.answer, Ok(Some(_))) || self.asked.elapsed() < API_FAILURE_STANDS
+    fn still_holds(&self, state: &AppState, target: &Target) -> bool {
+        match self.answer {
+            Ok(Some(_)) => true,
+            _ if self.asked.elapsed() >= API_FAILURE_STANDS => false,
+            Ok(None) => true,
+            Err(_) => !state
+                .provider_standings
+                .recovered(&target.connection.account, self.asked),
+        }
     }
 }
 
@@ -590,7 +597,7 @@ async fn api_for_use(
         return Ok(Some(api));
     }
     if let Some(attempt) = checks.held(target, |held| held.api.clone())
-        && attempt.still_holds()
+        && attempt.still_holds(state, target)
     {
         return attempt.answer;
     }
@@ -697,7 +704,9 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>, work: &LiveWork)
     let to_ask = if api_open {
         // Neither API having answered a moment ago, no question would be.
         !checks.held(&target, |held| {
-            held.api.as_ref().is_some_and(ApiAttempt::still_holds)
+            held.api
+                .as_ref()
+                .is_some_and(|attempt| attempt.still_holds(state, &target))
         })
     } else {
         target.questions(false).any()
@@ -1060,7 +1069,9 @@ async fn examine(
         let asking = checks.held(target, |held| Arc::clone(&held.asking_api));
         let _asking = asking.lock().await;
         let previous = checks.held(target, |held| held.api.clone());
-        let api = if !all && let Some(attempt) = previous.filter(ApiAttempt::still_holds) {
+        let api = if !all
+            && let Some(attempt) = previous.filter(|attempt| attempt.still_holds(state, target))
+        {
             let Some(api) = attempt.answer.map_err(Miss::Stopped)? else {
                 return Ok(());
             };
