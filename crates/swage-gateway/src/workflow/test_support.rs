@@ -786,10 +786,9 @@ pub(super) async fn stored_worker_liveness(
     serde_json::from_value(metadata.get("liveness")?.clone()).expect("stored worker liveness shape")
 }
 
-/// The posture every shared workflow builder starts from: its workers'
-/// turns run under the Workspace preset in the sandbox (the test harness's
-/// sandbox path), with every permission checked, no fallback to running
-/// unsandboxed, and no tool requiring a call approval.
+/// Request the Workspace preset and sandbox isolation with no call
+/// approvals. The harness skips enforcement unless the test opts in,
+/// as described by [`crate::fixtures::sandboxed_config_with_approvals`].
 pub(super) fn workflow_test_config() -> swage_config::ResolvedConfig {
     crate::fixtures::sandboxed_config_with_approvals(vec![])
 }
