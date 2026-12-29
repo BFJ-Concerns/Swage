@@ -436,3 +436,32 @@ async fn stopping_an_administrator_command_ends_its_privileged_children() {
         }
     }
 }
+
+/// In the client container, SSH to stalled sleeps past the probe deadline
+/// (Host stalled with ProxyCommand sleep 20). The other host is online.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the SSH containers and the stalled SSH alias"]
+async fn one_unresponsive_computer_does_not_prevent_saving_weekly_checks() {
+    use crate::tool::schedule::ScheduleTool;
+
+    assert!(std::path::Path::new("/.dockerenv").exists());
+    let gateway = started().await;
+    let args = json!({
+        "action": "create", "message": "Weekly checks", "timing": "every",
+        "every": "every 7 days", "session": "fresh", "agent_id": gateway.agent_id,
+        "administrator_commands": [
+            {"machine": "stalled", "command": ["/usr/bin/true"]},
+            {"machine": "remote", "command": ["/usr/bin/true"]}
+        ]
+    });
+    let script = json!({"machine":"stalled","script":"/run/swage-test/update"});
+    let ctx = gateway.context();
+    let (made, version) = tokio::join!(
+        ScheduleTool.execute(args, &ctx),
+        declaration(&gateway.state, &script)
+    );
+    assert!(version.is_err(), "an exact script needs its contents");
+    let made = made.unwrap();
+    assert!(made["schedule"]["id"].is_string(), "{made}");
+    assert_eq!(made["asked_for"].as_array().unwrap().len(), 2);
+}

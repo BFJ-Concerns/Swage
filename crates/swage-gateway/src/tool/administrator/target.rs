@@ -9,7 +9,7 @@ use std::time::Duration;
 use swage_core::ToolError;
 use tokio::process::Command;
 
-use super::{Request, failed, invalid};
+use super::{Purpose, Request, failed, invalid};
 
 pub(super) fn valid_destination(machine: &str) -> bool {
     !machine.is_empty()
@@ -101,22 +101,27 @@ fn shell_operand(command: &[String]) -> Result<&str, ToolError> {
 
 /// A script stays on its machine. A command's exact permission includes
 /// the script version as well as the original executable and arguments.
-pub(super) async fn script_digest(request: &Request) -> Result<Option<String>, ToolError> {
+pub(super) async fn script_digest(
+    request: &Request,
+    purpose: Purpose,
+) -> Result<Option<String>, ToolError> {
     let arguments = match (&request.command, &request.script) {
         (Some(command), None) => vec!["inspect", &command[0], shell_operand(command)?],
         (None, Some(path)) => vec!["digest", path.as_str()],
         _ => return Err(invalid("Expected one command or script.")),
     };
     let mut probe = helper(request.machine.as_deref(), &arguments)?;
-    let output = tokio::time::timeout(Duration::from_secs(15), probe.output())
-        .await
-        .map_err(|_| failed("The script check timed out."))?
-        .map_err(|e| failed(format!("Could not check the script: {e}")))?;
     // A schedule may name an offline computer. An unversioned command
     // can only run a binary: the target checks that again before sudo.
-    if request.machine.is_some() && request.command.is_some() && output.status.code() == Some(255) {
-        return Ok(None);
-    }
+    // A live call must not wait indefinitely on a second connection.
+    let remote_command = request.machine.is_some() && request.command.is_some();
+    let output = match tokio::time::timeout(Duration::from_secs(15), probe.output()).await {
+        Err(_) if remote_command && matches!(purpose, Purpose::Schedule) => return Ok(None),
+        Err(_) => return Err(failed("The script check timed out.")),
+        Ok(Err(e)) => return Err(failed(format!("Could not check the script: {e}"))),
+        Ok(Ok(output)) if remote_command && output.status.code() == Some(255) => return Ok(None),
+        Ok(Ok(output)) => output,
+    };
     let hash = String::from_utf8_lossy(&output.stdout);
     let hash = hash.split_ascii_whitespace().next().unwrap_or_default();
     if output.status.success() && request.command.is_some() && hash == "binary" {

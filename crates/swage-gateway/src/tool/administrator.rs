@@ -58,6 +58,11 @@ struct Request {
     timeout_secs: Option<u64>,
 }
 
+enum Purpose {
+    Schedule,
+    Execute,
+}
+
 impl Request {
     fn read(params: &Value) -> Result<Self, ToolError> {
         let request: Self = serde_json::from_value(params.clone())
@@ -113,9 +118,9 @@ impl Request {
         Ok(Some(record.clone()))
     }
 
-    async fn resolve(&self, state: &AppState) -> Result<Resource, ToolError> {
+    async fn resolve(&self, state: &AppState, purpose: Purpose) -> Result<Resource, ToolError> {
         let password = self.password(state).await?;
-        let digest = target::script_digest(self).await?;
+        let digest = target::script_digest(self, purpose).await?;
         Ok(Resource::here(ResourceItem::AdministratorCommand {
             call: Box::new(AdministratorCommand {
                 destination: self.machine.clone(),
@@ -133,7 +138,9 @@ impl Request {
 /// Resolve the same identities as a live call without fetching any password
 /// or executing the declared work.
 pub(crate) async fn declaration(state: &AppState, params: &Value) -> Result<Resource, ToolError> {
-    Request::read(params)?.resolve(state).await
+    Request::read(params)?
+        .resolve(state, Purpose::Schedule)
+        .await
 }
 
 #[async_trait]
@@ -173,7 +180,7 @@ impl Tool for AdministratorTool {
         let gateway = super::require_gateway_context(ctx, NAME, outside)?;
         let access = gateway.turn_access().ok_or_else(|| failed(outside))?;
         let state = gateway.app_state().ok_or_else(|| failed(outside))?;
-        let resource = request.resolve(state).await?;
+        let resource = request.resolve(state, Purpose::Execute).await?;
         let call = NamingCall {
             tool: self,
             arguments: &params,
