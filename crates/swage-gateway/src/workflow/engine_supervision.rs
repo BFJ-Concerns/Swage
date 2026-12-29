@@ -600,7 +600,13 @@ async fn start_generation(
         Arc::clone(&host_admission),
         host_rx,
     );
-    let host_task = match served.as_ref().and_then(|served| served.work.clone()) {
+    let work = state
+        .workflow_work
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&record.parent_run_id.unwrap_or(record.id))
+        .cloned();
+    let host_task = match work {
         Some(work) => tokio::spawn(work.within(host)),
         None => tokio::spawn(host),
     };

@@ -331,6 +331,11 @@ pub(super) async fn finalise_workflow_run(
         .await;
     match settled {
         Ok(Some(entries)) => {
+            state
+                .workflow_work
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&run_id);
             for entry in entries {
                 state.broadcast_terminal_workflow_entry(&entry);
             }

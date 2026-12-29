@@ -373,6 +373,7 @@ async fn a_wrapper_can_select_listings_by_purpose_and_describe_every_native_shap
             "hosted",
             &provider,
             Some("fixture-key".into()),
+            None,
         )
         .await
         .unwrap();

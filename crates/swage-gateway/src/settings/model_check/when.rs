@@ -144,7 +144,7 @@ impl ApiAttempt {
         Self {
             answer: match answered {
                 Ok(answered) => Ok(Some(answered.api)),
-                Err(Miss::Key(error)) => Err(error.clone()),
+                Err(Miss::Stopped(error)) => Err(error.clone()),
                 Err(_) => Ok(None),
             },
             asked: Instant::now(),
@@ -177,8 +177,8 @@ impl PendingChecks {
             .for_account(self.account.clone())
     }
 
-    pub(crate) fn failed(&self, error: &ProviderError) {
-        if error.is_key_failure() {
+    pub(crate) fn failed(&self, work: &LiveWork, error: &ProviderError) {
+        if work.refused(error) {
             for entries in self.checks.models.on_account(&self.account) {
                 for model in entries
                     .lock()
@@ -601,8 +601,7 @@ async fn api_for_use(
             },
         ) => answered,
     };
-    // Held back for a refusal another request met, the model was asked
-    // nothing, so there is nothing of it to hold or keep.
+    // A request that never left says nothing about either API.
     if let Err(miss) = &answered
         && let Some(refusal) = miss.held_back()
     {
@@ -1015,7 +1014,7 @@ async fn check(
 }
 
 /// Keep the answers beside the connection they came from even if the
-/// next request fails. Only questions still unanswered are left failed.
+/// next request fails. Unasked questions stay open.
 struct Examined {
     target: Target,
     upstream: Option<String>,
@@ -1026,15 +1025,12 @@ struct Examined {
 impl Examined {
     fn new(target: Target, all: bool) -> Self {
         let questions = target.questions(all);
-        let mut found = questions.all_failed();
-        if questions.any() {
-            found.asked_over = target.spoken_to_in();
-        }
+
         Self {
             target,
             questions,
             upstream: None,
-            found,
+            found: CheckedCapabilities::default(),
         }
     }
 }
@@ -1055,7 +1051,7 @@ async fn examine(
         let _asking = asking.lock().await;
         let previous = checks.held(target, |held| held.api.clone());
         let api = if !all && let Some(attempt) = previous.filter(ApiAttempt::still_holds) {
-            let Some(api) = attempt.answer.map_err(Miss::Key)? else {
+            let Some(api) = attempt.answer.map_err(Miss::Stopped)? else {
                 return Ok(());
             };
             api
@@ -1100,8 +1096,12 @@ async fn examine(
         None => subject.greet().await?,
     };
     examined.upstream = greeted.upstream.clone();
-    Examination::new(subject, greeted)
+    let result = Examination::new(subject, greeted)
         .await?
         .answer(examined.questions, &mut examined.found)
-        .await
+        .await;
+    if !examined.found.is_empty() {
+        examined.found.asked_over = target.spoken_to_in();
+    }
+    result
 }

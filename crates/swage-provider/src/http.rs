@@ -232,13 +232,59 @@ pub(crate) async fn completion_json<R: DeserializeOwned>(
 }
 
 pub(crate) fn check_reply_key(reply: &Value, provider: &str) -> Result<(), ProviderError> {
-    if reply_error(reply).is_some_and(identifies_key_failure) {
-        return Err(ProviderError::Auth {
+    match reply_error(reply).and_then(|error| credential_error(provider, error)) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Preserve an unexplained permission denial for the caller who knows
+/// whether the account has ever answered. Never echo an error's contents.
+fn credential_error(provider: &str, error: &Value) -> Option<ProviderError> {
+    if identifies_key_failure(error) {
+        Some(ProviderError::Auth {
             model: None,
             provider: provider.to_owned(),
-        });
+        })
+    } else if error["status"] == "PERMISSION_DENIED" && bare_denial(error) {
+        Some(ProviderError::HttpError {
+            status: 403,
+            body: String::new(),
+        })
+    } else {
+        None
     }
-    Ok(())
+}
+
+/// A 403 that gives no reason for refusing this particular request.
+pub fn unexplained_forbidden(body: &str) -> bool {
+    serde_json::from_str::<Value>(body.trim())
+        .map_or_else(|_| bare_words(body), |value| bare_denial(&value))
+}
+
+fn bare_denial(value: &Value) -> bool {
+    match value {
+        Value::String(text) => bare_words(text),
+        Value::Array(items) => items.iter().all(bare_denial),
+        Value::Object(fields) => fields.values().all(bare_denial),
+        _ => true,
+    }
+}
+
+fn bare_words(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric()).all(|word| {
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "" | "403"
+                | "http"
+                | "error"
+                | "status"
+                | "forbidden"
+                | "access"
+                | "permission"
+                | "denied"
+        )
+    })
 }
 
 pub(crate) async fn read_failure_body(
@@ -980,11 +1026,8 @@ pub(crate) fn stream_failure(
     error: &Value,
     fallback: impl FnOnce() -> String,
 ) -> StreamChunk {
-    if identifies_key_failure(error) {
-        StreamChunk::ProviderFailure(ProviderError::Auth {
-            model: None,
-            provider: provider.to_owned(),
-        })
+    if let Some(error) = credential_error(provider, error) {
+        StreamChunk::ProviderFailure(error)
     } else {
         StreamChunk::Error {
             message: fallback(),
@@ -1613,6 +1656,43 @@ mod tests {
                 "{frame} {chunks:?}"
             );
         }
+    }
+
+    /// The gateway knows whether this key has answered before. Give it
+    /// the same unexplained denial as an HTTP 403 in either reply form.
+    #[tokio::test]
+    async fn a_bare_google_denial_reaches_the_caller_as_forbidden() {
+        use crate::google::GoogleProvider;
+        use crate::test_support::{empty_completion_request, serve_http_once, serve_sse_once};
+        use crate::{LlmProvider, ProviderConfig};
+
+        let denied = r#"{"status":"PERMISSION_DENIED"}"#;
+        let server = serve_sse_once(format!("data: {denied}\n\n"));
+        let provider =
+            |url| GoogleProvider::from_config(ProviderConfig::new("test-key", "model", url));
+        let chunks: Vec<_> = provider(server.base_url())
+            .stream(empty_completion_request())
+            .collect()
+            .await;
+        assert!(
+            matches!(
+                chunks.last(),
+                Some(StreamChunk::ProviderFailure(ProviderError::HttpError {
+                    status: 403,
+                    ..
+                }))
+            ),
+            "{chunks:?}"
+        );
+        let server = serve_http_once("200 OK", "application/json", denied.into());
+        let failure = provider(server.base_url())
+            .complete(empty_completion_request())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(failure, ProviderError::HttpError { status: 403, .. }),
+            "{failure}"
+        );
     }
 
     // --- HTTP error mapping ---

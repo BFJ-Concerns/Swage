@@ -599,7 +599,7 @@ pub(crate) async fn note_keys_found(
         }
         let now = BuiltKey::of(&keys.key(provider).await);
         let replaced = sent.into_iter().any(|was| *was != now);
-        standings.key_found(provider_id, provider, &now, replaced);
+        standings.key_found(provider_id, provider, &now);
         if replaced {
             changed.insert(provider_id.clone());
         }
@@ -1211,6 +1211,7 @@ mod tests {
                 &ProviderKeys::new(&state.secret_manager),
                 "local",
                 &config.providers.entries["local"],
+                None,
                 None,
             )
             .await

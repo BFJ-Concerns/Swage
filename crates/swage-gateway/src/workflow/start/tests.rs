@@ -1642,6 +1642,92 @@ async fn a_run_no_conversation_started_reads_its_names_in_the_topics_workflow_ca
     assert_eq!(models.inherited_topic_id, None);
 }
 
+/// Two independent workers can each try their key once. A fallback
+/// using that same account must not send it a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_and_its_fallback_share_a_refusal() {
+    let (url, received) = crate::test_support::spawn_endpoint_refusing_every_key().await;
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    crate::settings::save_settings(
+        &state,
+        serde_json::from_value(serde_json::json!({
+            "default_provider": "local",
+            "providers": {"local": {"protocol":"openai","api":"chat_completions","base_url":url}},
+            "default_model":"local:chat",
+            "models":{
+                "local:chat":{"provider_id":"local","model_id":"chat","aliases":[]},
+                "local:other":{"provider_id":"local","model_id":"other","aliases":[]}
+            },
+            "generation_presets":{}
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+            const errors = [];
+            for (const task of ["first", "second"]) {
+                try { await agent(task, {model:"local:chat",fallbackModel:"local:other"}); }
+                catch (e) { errors.push(e.message); }
+            }
+            return errors;
+        "#
+            .into(),
+            args: serde_json::Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    crate::workflow::test_support::wait_for_terminal(&state, run.id).await;
+    let result = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    let failures = result.final_output.unwrap();
+    assert_eq!(failures.as_array().map(Vec::len), Some(2), "{failures}");
+    assert_eq!(
+        received.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "{failures}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflow_started_by_an_agent_keeps_its_turns_refusal() {
+    use crate::workflow::{GatewayWorkflowLauncher, WorkflowLauncher};
+    use swage_storage::SessionStore as _;
+    let (url, received) = crate::test_support::spawn_endpoint_refusing_every_key().await;
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    crate::test_support::save_one_model_at(&state, &url).await;
+    let launcher = GatewayWorkflowLauncher::new(state);
+    swage_provider::live_work::LiveWork::default()
+        .within(async {
+            for _ in 0..2 {
+                let result = launcher
+                    .start_inline(
+                        session.id,
+                        "return await agent('task');",
+                        serde_json::json!({}),
+                        None,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result["workers_dispatched"], 1, "{result}");
+            }
+        })
+        .await;
+    assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// The workers of a run that serves a turn's step are part of that turn's
 /// work. Those of a run started on its own are each their own.
 #[tokio::test(flavor = "multi_thread")]
@@ -1665,28 +1751,38 @@ async fn a_key_refused_to_one_worker_of_a_step_run_is_not_sent_by_the_next() {
         root.path().to_path_buf(),
     );
     crate::test_support::save_one_model_at(&state, &url).await;
-    storage
-        .create_workflow_script(NewWorkflowScript {
-            topic_id: general.id,
-            name: "two-readers".into(),
-            description: String::new(),
-            source: r#"
-                export const meta = {};
+    for (name, source) in [
+        (
+            "reader",
+            "try { await agent('child'); } catch (e) { return e.message; }",
+        ),
+        (
+            "two-readers",
+            r#"
                 const failures = [];
                 for (const task of ["first", "second"]) {
                     try { await agent(task); } catch (error) { failures.push(error.message); }
                 }
+                failures.push(await workflow("reader", {}));
                 return failures;
-            "#
-            .into(),
-            delivery_grant: None,
-            captured_sources_grant: false,
-            authoring_session_id: None,
-            limits_handed_on: None,
-            held_by: None,
-        })
-        .await
-        .expect("workflow");
+            "#,
+        ),
+    ] {
+        storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id: general.id,
+                name: name.into(),
+                description: String::new(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: false,
+                authoring_session_id: None,
+                limits_handed_on: None,
+                held_by: None,
+            })
+            .await
+            .expect("workflow");
+    }
     let failures = swage_provider::live_work::LiveWork::default()
         .within(super::run_saved_workflow_for_slot(
             state,
@@ -1702,6 +1798,6 @@ async fn a_key_refused_to_one_worker_of_a_step_run_is_not_sent_by_the_next() {
         ))
         .await
         .unwrap();
-    assert_eq!(failures.as_array().map(Vec::len), Some(2), "{failures}");
+    assert_eq!(failures.as_array().map(Vec::len), Some(3), "{failures}");
     assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

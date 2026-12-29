@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
 use swage_protocol::client::workflow::WorkflowBudget;
-use swage_provider::live_work::carried;
+use swage_provider::live_work::{LiveWork, carried};
 use swage_storage::{NewWorkflowJournalIntent, NewWorkflowRunHold, WorkflowJournalRecord};
 use swage_workflow::{
     AgentCallResult, HeldWorkerOpen, ResolvedWorkerPlacement, WorkflowHostError, journal_args_hash,
@@ -1290,7 +1290,10 @@ async fn run_host_commands_inner(
                 // The channel is the deterministic boundary. Assigning sequence
                 // numbers inside spawned tasks would make scheduler timing part of
                 // the journal, which is an especially unhelpful kind of experiment.
-                host_tasks.spawn(carried(async move {
+                // A worker owns all its attempts, including its fallback,
+                // even when no turn started this workflow.
+                let worker = LiveWork::current().unwrap_or_default();
+                host_tasks.spawn(worker.within(async move {
                     let permit = match semaphore.acquire().await {
                         Ok(permit) => permit,
                         Err(_) => {

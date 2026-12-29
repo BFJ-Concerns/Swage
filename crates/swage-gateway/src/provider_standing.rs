@@ -1,24 +1,14 @@
 //! What stops Swage using each provider, as its latest requests found.
 //!
-//! The Providers page shows a provider it has not opened by what the
-//! gateway knows of it, so the gateway keeps what its latest requests met: a
-//! read of the provider's model listing and every completion made through
-//! its adapters. It is held in memory, for the address and key a request was
-//! sent with. A listing is read again as the gateway starts, so a restart
-//! asks afresh.
-//!
-//! What is asked is whether messages can be sent, and a listing answers for
-//! that only in part. Some endpoints give one to anyone, so a listing that is
-//! read leaves standing a key refused for a completion. Others keep it from a
-//! key that may run models, so one withheld says nothing against the key, and
-//! one refused counts for nothing once a completion has been answered in spite
-//! of it. Each trouble is held apart from the others, so one that passes, such
-//! as an outage, does not take another with it.
+//! Settings follows the key last read for a saved provider. A reply
+//! belongs to the account the request actually used, even when a save
+//! has since changed that selection. Only the key's mark is retained.
+//! LiveWork separately holds which work must stop sending that key.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use swage_config::{ProviderEndpointConfig, model_listing::ListingEndpoint};
+use swage_config::{ProviderAccount, ProviderEndpointConfig, model_listing::ListingEndpoint};
 use swage_core::ProviderError;
 use swage_protocol::client::settings::ProviderProblem;
 use swage_protocol::client::websocket::ServerEvent;
@@ -28,145 +18,93 @@ use crate::provider_keys::BuiltKey;
 
 #[derive(Default)]
 pub(crate) struct ProviderStandings {
-    held: Mutex<HashMap<String, Held>>,
-    /// Told when what is shown of a provider changes. The first adapters are
-    /// built before the gateway has it.
+    held: Mutex<Records>,
     broadcast: OnceLock<broadcast::Sender<ServerEvent>>,
 }
 
 #[derive(Default)]
-struct Held {
-    /// How many times the key has been replaced. A request sent with an
-    /// earlier one says nothing of the key now stored.
-    key: u64,
-    /// The key as it was last found, for a provider nothing is built for.
-    found: Option<BuiltKey>,
-    /// The key could not be read on this machine.
+struct Records {
+    providers: HashMap<String, Current>,
+    replies: HashMap<ProviderAccount, Replies>,
+}
+
+/// Local problems belong to this configuration. A missing file may
+/// return with the same key and all the same evidence.
+#[derive(Default)]
+struct Current {
+    account: Option<ProviderAccount>,
     unread: bool,
-    /// No connection could be made, or Swage may not make one.
     unreached: bool,
-    /// The key the endpoint was last sent for its listing, which what the
-    /// listing found is about.
-    listing_key: Option<BuiltKey>,
+    revision: u64,
+}
+
+impl Current {
+    fn select(&mut self, account: Option<ProviderAccount>) {
+        if self.account != account {
+            self.unreached = false;
+            self.account = account;
+        }
+        self.unread = false;
+        self.revision += 1;
+    }
+}
+
+/// A listing can be public or restricted to certain keys. Reading it
+/// cannot clear a message refusal, and a message answered despite a
+/// listing refusal shows that the restriction was on the listing alone.
+#[derive(Default)]
+struct Replies {
     refused_by_listing: bool,
     refused_by_message: bool,
-    /// The endpoint forbade a request (HTTP 403) without saying that the key
-    /// is at fault. One such answer may be about the request alone.
     listing_forbidden: bool,
     message_forbidden: bool,
-    /// A completion was forbidden and the reply gave no reason for it.
-    message_forbidden_unexplained: bool,
-    /// A completion was answered with this key.
     answered: bool,
-    /// A completion was answered while the listing refused the key.
     listing_refuses_a_good_key: bool,
 }
 
-impl Held {
-    fn problem(&self) -> Option<ProviderProblem> {
-        // An endpoint that has forbidden everything asked with a key has
-        // refused it, whatever it said; so has one that lists its models to
-        // anyone and forbids a message without saying what is wrong with it.
-        let forbidden = self.message_forbidden
-            && !self.answered
-            && (self.listing_forbidden || self.message_forbidden_unexplained);
-        if self.unread {
+impl Replies {
+    fn refused(&self) -> bool {
+        self.refused_by_listing
+            || self.refused_by_message
+            || (self.message_forbidden && self.listing_forbidden && !self.answered)
+    }
+}
+
+impl Records {
+    fn problem(&self, endpoint: &str) -> Option<ProviderProblem> {
+        let current = self.providers.get(endpoint)?;
+        if current.unread {
             Some(ProviderProblem::KeyUnavailable)
-        } else if self.unreached {
+        } else if current.unreached {
             Some(ProviderProblem::NotReached)
-        } else if self.refused_by_listing || self.refused_by_message || forbidden {
-            Some(ProviderProblem::KeyRefused)
         } else {
-            None
+            self.replies
+                .get(current.account.as_ref()?)?
+                .refused()
+                .then_some(ProviderProblem::KeyRefused)
         }
-    }
-
-    /// The endpoint was asked, so the key was read and it was reached.
-    fn asked(&mut self) {
-        self.unread = false;
-        self.unreached = false;
-    }
-
-    /// The listing is asked for with `key`: what it found of another goes.
-    fn listed_with(&mut self, key: &BuiltKey) {
-        if self.listing_key.as_ref() != Some(key) {
-            self.listing_key = Some(key.clone());
-            self.refused_by_listing = false;
-            self.listing_forbidden = false;
-            self.listing_refuses_a_good_key = false;
-        }
-    }
-
-    /// Start afresh. A request already sent says nothing of what follows.
-    fn forget(&mut self) {
-        *self = Self {
-            key: self.key + 1,
-            ..Self::default()
-        };
-    }
-
-    fn forget_messages(&mut self) {
-        self.refused_by_message = false;
-        self.message_forbidden = false;
-        self.message_forbidden_unexplained = false;
-        self.answered = false;
     }
 }
 
-/// Whether the body of a 403 says no more than that the request is
-/// forbidden. A page is not read: it may be a proxy's own and say why.
-fn unexplained(body: &str) -> bool {
-    let bare = |text: &str| {
-        let words: String = text
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-            .collect::<String>()
-            .to_lowercase();
-        words.split_whitespace().all(|word| {
-            matches!(
-                word,
-                "403" | "http" | "error" | "status" | "forbidden" | "access" | "denied"
-            )
-        })
-    };
-    let Ok(document) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
-        return bare(body);
-    };
-    fn texts<'a>(value: &'a serde_json::Value, found: &mut Vec<&'a str>) {
-        match value {
-            serde_json::Value::String(text) => found.push(text),
-            serde_json::Value::Array(items) => items.iter().for_each(|item| texts(item, found)),
-            serde_json::Value::Object(fields) => {
-                fields.values().for_each(|value| texts(value, found));
-            }
-            _ => {}
-        }
-    }
-    let mut found = Vec::new();
-    texts(&document, &mut found);
-    found.into_iter().all(bare)
-}
-
-/// How a read of a provider's model listing went, for what it says of
-/// sending the provider a message.
+/// What a listing tells us about sending a message.
 pub(crate) enum ListingOutcome {
     Read,
     KeyRefused,
-    /// Forbidden, without a word against the key.
     Forbidden,
     KeyUnread,
-    /// Not connected to, or not to be sent a request as it is set up.
     NotReached,
-    /// It failed in a way that says nothing of a message.
     Failed,
 }
 
-/// One provider's address and key, as a request about to be sent has them.
+/// A request's own account. The revision only governs updates to the
+/// local configuration, including a listing still reading its key.
 #[derive(Clone)]
 pub(crate) struct ProviderStanding {
     standings: Arc<ProviderStandings>,
     endpoint: String,
-    key: u64,
+    provider_id: String,
+    revision: u64,
+    account: Option<ProviderAccount>,
 }
 
 fn named(provider_id: &str, endpoint: &ProviderEndpointConfig) -> String {
@@ -185,11 +123,18 @@ impl ProviderStandings {
         endpoint: &ProviderEndpointConfig,
     ) -> ProviderStanding {
         let endpoint = named(provider_id, endpoint);
-        let key = self.change(&endpoint, |held| held.key);
+        let revision = self
+            .records()
+            .providers
+            .entry(endpoint.clone())
+            .or_default()
+            .revision;
         ProviderStanding {
             standings: Arc::clone(self),
             endpoint,
-            key,
+            provider_id: provider_id.to_owned(),
+            revision,
+            account: None,
         }
     }
 
@@ -198,155 +143,196 @@ impl ProviderStandings {
         provider_id: &str,
         endpoint: &ProviderEndpointConfig,
     ) -> Option<ProviderProblem> {
-        self.change(&named(provider_id, endpoint), |held| held.problem())
+        self.records().problem(&named(provider_id, endpoint))
     }
 
-    /// Whether anything was met at the provider's address with a key of its.
+    /// Include a provider whose first listing is still in flight.
     pub(crate) fn has_met(&self, provider_id: &str, endpoint: &ProviderEndpointConfig) -> bool {
-        self.change(&named(provider_id, endpoint), |held| {
-            held.found.is_some() || held.listing_key.is_some() || held.problem().is_some()
-        })
+        self.records()
+            .providers
+            .contains_key(&named(provider_id, endpoint))
     }
 
-    /// Forget what was met at an address no provider has now. The key may be
-    /// replaced before a provider is given that address again.
     pub(crate) fn keep_only(&self, providers: &HashMap<String, ProviderEndpointConfig>) {
         let kept: HashSet<String> = providers
             .iter()
-            .map(|(provider_id, endpoint)| named(provider_id, endpoint))
+            .map(|(id, endpoint)| named(id, endpoint))
             .collect();
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        for (_, left) in held.iter_mut().filter(|(at, _)| !kept.contains(*at)) {
-            left.forget();
+        for (_, left) in self
+            .records()
+            .providers
+            .iter_mut()
+            .filter(|(at, _)| !kept.contains(*at))
+        {
+            left.select(None);
         }
     }
 
-    /// The provider's stored key was replaced, revoked or restored under the
-    /// same name: nothing met with the one before says anything of it.
     pub(crate) fn key_changed(&self, provider_id: &str, endpoint: &ProviderEndpointConfig) {
-        self.change(&named(provider_id, endpoint), Held::forget);
+        let mut held = self.records();
+        let current = held
+            .providers
+            .entry(named(provider_id, endpoint))
+            .or_default();
+        current.select(None);
     }
 
-    /// The provider's key was read again and is `now`; `replaced` where the
-    /// running provider was built with another. What completions met goes with
-    /// the key they were sent, and what the listing met with the key it was.
     pub(crate) fn key_found(
         &self,
         provider_id: &str,
         endpoint: &ProviderEndpointConfig,
         now: &BuiltKey,
-        replaced: bool,
     ) {
-        let changed = self.change(&named(provider_id, endpoint), |held| {
-            let before = held.problem();
-            held.unread = *now == BuiltKey::Unread;
-            // A key that cannot be read for now may come back as it was.
-            let another = !held.unread && held.found.as_ref().is_some_and(|found| found != now);
-            if !held.unread {
-                held.found = Some(now.clone());
+        self.change(&named(provider_id, endpoint), |current, _| match now {
+            BuiltKey::Sent(key) => current.select(Some(ProviderAccount::of(endpoint, key.clone()))),
+            BuiltKey::Unread => {
+                current.unread = true;
+                current.revision += 1;
             }
-            if replaced || another {
-                held.key += 1;
-                held.forget_messages();
-                held.listing_refuses_a_good_key = false;
-            }
-            if !held.unread && held.listing_key.is_some() {
-                held.listed_with(now);
-            }
-            held.problem() != before
         });
-        if changed {
-            self.announce();
-        }
     }
 
-    fn announce(&self) {
-        if let Some(broadcast) = self.broadcast.get() {
+    pub(crate) fn listing_refuses_a_good_key(&self, account: &ProviderAccount) -> bool {
+        self.records()
+            .replies
+            .get(account)
+            .is_some_and(|seen| seen.listing_refuses_a_good_key)
+    }
+
+    fn records(&self) -> std::sync::MutexGuard<'_, Records> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn change<T>(
+        &self,
+        endpoint: &str,
+        change: impl FnOnce(&mut Current, &mut HashMap<ProviderAccount, Replies>) -> T,
+    ) -> T {
+        let mut held = self.records();
+        let before = held.problem(endpoint);
+        let Records { providers, replies } = &mut *held;
+        let result = change(providers.entry(endpoint.to_owned()).or_default(), replies);
+        if before != held.problem(endpoint)
+            && let Some(broadcast) = self.broadcast.get()
+        {
             let _ = broadcast.send(ServerEvent::SettingsChanged);
         }
-    }
-
-    fn change<T>(&self, endpoint: &str, change: impl FnOnce(&mut Held) -> T) -> T {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        change(held.entry(endpoint.to_owned()).or_default())
+        result
     }
 }
 
 impl ProviderStanding {
-    /// A read of the listing, made with `key`, went as `outcome` says.
-    pub(crate) fn listing(&self, outcome: ListingOutcome, key: &BuiltKey) {
-        self.change(|held| {
-            match outcome {
-                ListingOutcome::KeyUnread => return held.unread = true,
-                ListingOutcome::NotReached => {
-                    held.unread = false;
-                    return held.unreached = true;
-                }
-                _ => {
-                    held.asked();
-                    held.listed_with(key);
-                }
+    /// A built adapter may outlive the configuration that gave it its key.
+    /// Only initialise a provider whose current account is still unknown.
+    pub(crate) fn for_account(mut self, account: ProviderAccount) -> Self {
+        self.revision = self.standings.change(&self.endpoint, |current, _| {
+            if current.account.is_none() && !current.unread && self.revision == current.revision {
+                current.select(Some(account.clone()));
             }
-            match outcome {
-                ListingOutcome::Read => {
-                    held.refused_by_listing = false;
-                    held.listing_forbidden = false;
-                    held.listing_refuses_a_good_key = false;
-                }
-                ListingOutcome::KeyRefused => {
-                    held.refused_by_listing = !held.listing_refuses_a_good_key;
-                }
-                ListingOutcome::Forbidden => held.listing_forbidden = true,
-                _ => {}
-            }
+            current.revision
         });
+        self.account = Some(account);
+        self
     }
 
-    /// Whether the listing refuses `key`, which completions are answered with.
-    pub(crate) fn listing_refuses_a_good_key(&self, key: &BuiltKey) -> bool {
-        self.standings.change(&self.endpoint, |held| {
-            held.listing_refuses_a_good_key && held.listing_key.as_ref() == Some(key)
+    /// A saved listing reads the key afresh. A save that overtook
+    /// that read has already selected the account Settings should show.
+    pub(crate) fn listing_with(mut self, account: ProviderAccount) -> Self {
+        self.standings.change(&self.endpoint, |current, _| {
+            if current.revision == self.revision {
+                current.select(Some(account.clone()));
+                self.revision = current.revision;
+            }
+        });
+        self.account = Some(account);
+        self
+    }
+
+    /// Whether the listing was withheld from a key known to work.
+    pub(crate) fn listing(&self, outcome: ListingOutcome) -> bool {
+        self.standings.change(&self.endpoint, |current, replies| {
+            if current.revision == self.revision {
+                match outcome {
+                    ListingOutcome::KeyUnread => current.unread = true,
+                    ListingOutcome::NotReached => current.unreached = true,
+                    ListingOutcome::Failed => {}
+                    _ => current.unreached = false,
+                }
+            }
+            let Some(account) = &self.account else {
+                return false;
+            };
+            let evidence = replies.entry(account.clone()).or_default();
+            match outcome {
+                ListingOutcome::Read => {
+                    evidence.refused_by_listing = false;
+                    evidence.listing_forbidden = false;
+                    evidence.listing_refuses_a_good_key = false;
+                }
+                ListingOutcome::KeyRefused => {
+                    evidence.refused_by_listing = !evidence.listing_refuses_a_good_key;
+                    return evidence.listing_refuses_a_good_key;
+                }
+                ListingOutcome::Forbidden => evidence.listing_forbidden = true,
+                _ => {}
+            }
+            false
         })
     }
 
     pub(crate) fn answered(&self) {
-        self.change(|held| {
-            held.asked();
-            held.listing_refuses_a_good_key |= held.refused_by_listing;
-            held.refused_by_listing = false;
-            held.forget_messages();
-            held.answered = true;
+        self.reply(|evidence| {
+            evidence.listing_refuses_a_good_key |= evidence.refused_by_listing;
+            evidence.refused_by_listing = false;
+            evidence.refused_by_message = false;
+            evidence.message_forbidden = false;
+            evidence.answered = true;
         });
     }
 
-    pub(crate) fn failed(&self, error: &ProviderError) {
-        self.change(|held| match error {
-            ProviderError::Auth { .. } => {
-                held.asked();
-                held.refused_by_message = true;
+    pub(crate) fn failed(&self, error: &mut ProviderError, message: bool) {
+        match error {
+            ProviderError::Auth { .. } => self.reply(|evidence| evidence.refused_by_message = true),
+            ProviderError::HttpError { status: 403, body } if message => {
+                let bare = swage_provider::http::unexplained_forbidden(body);
+                self.reply(|evidence| {
+                    evidence.message_forbidden = true;
+                    if !evidence.answered && bare {
+                        evidence.refused_by_message = true;
+                        *error = ProviderError::Auth {
+                            provider: self.provider_id.clone(),
+                            model: None,
+                        };
+                    }
+                });
             }
-            ProviderError::HttpError { status: 403, body } => {
-                held.asked();
-                held.message_forbidden = true;
-                held.message_forbidden_unexplained |= unexplained(body);
+            ProviderError::KeyUnavailable { .. } | ProviderError::NotConnected(_) => {
+                self.standings.change(&self.endpoint, |current, _| {
+                    let still_current = match &self.account {
+                        Some(account) => current.account.as_ref() == Some(account),
+                        None => current.revision == self.revision,
+                    };
+                    if still_current {
+                        if matches!(error, ProviderError::KeyUnavailable { .. }) {
+                            current.unread = true;
+                        } else {
+                            current.unreached = true;
+                        }
+                    }
+                });
             }
-            ProviderError::KeyUnavailable { .. } => held.unread = true,
-            ProviderError::NotConnected(_) => held.unreached = true,
             _ => {}
-        });
+        }
     }
 
-    fn change(&self, change: impl FnOnce(&mut Held)) {
-        let changed = self.standings.change(&self.endpoint, |held| {
-            if held.key != self.key {
-                return false;
-            }
-            let before = held.problem();
-            change(held);
-            held.problem() != before
-        });
-        if changed {
-            self.standings.announce();
+    fn reply(&self, record: impl FnOnce(&mut Replies)) {
+        if let Some(account) = &self.account {
+            self.standings.change(&self.endpoint, |current, replies| {
+                if current.account.as_ref() == Some(account) {
+                    current.unreached = false;
+                }
+                record(replies.entry(account.clone()).or_default());
+            });
         }
     }
 }
@@ -626,6 +612,151 @@ mod tests {
         server.task.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unexplained_first_denial_stops_only_this_work() {
+        use swage_provider::live_work::LiveWork;
+        let server = Server::start().await;
+        let gateway = Gateway::with(json!({
+                "protocol":"openai","api":"chat_completions","base_url":server.base_url,"api_key":"unknown",
+            })).await;
+        server.completion.store(403, Ordering::SeqCst);
+        *server.said.lock().unwrap() = "Forbidden";
+        let work = LiveWork::default();
+        let failure = work.clone().within(gateway.ask()).await.unwrap_err();
+        assert!(failure.is_key_failure(), "{failure}");
+        assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+        server.completion.store(200, Ordering::SeqCst);
+        assert!(
+            work.within(gateway.ask())
+                .await
+                .unwrap_err()
+                .is_key_failure()
+        );
+        gateway.ask().await.unwrap();
+        server.completion.store(403, Ordering::SeqCst);
+        LiveWork::default()
+            .within(async {
+                assert!(!gateway.ask().await.unwrap_err().is_key_failure());
+                server.completion.store(200, Ordering::SeqCst);
+                gateway.ask().await.unwrap();
+            })
+            .await;
+        server.task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_held_back_after_a_refusal_cannot_overrule_a_later_answer() {
+        let server = Server::start().await;
+        let gateway = Gateway::with(json!({
+            "protocol":"openai","api":"chat_completions","base_url":server.base_url,
+        }))
+        .await;
+        let work = swage_provider::live_work::LiveWork::default();
+        server.completion.store(401, Ordering::SeqCst);
+        work.clone().within(gateway.ask()).await.unwrap_err();
+        server.completion.store(200, Ordering::SeqCst);
+        gateway.ask().await.unwrap();
+        let error = work
+            .within(crate::settings::discover_models(
+                &gateway.state,
+                "local".into(),
+                None,
+                None,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ProviderRefusedKey);
+        assert_eq!(gateway.problem().await, None);
+        server.task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_listing_cannot_refuse_a_key_saved_while_it_waited() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let answer = Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new().fallback({
+            let asked = asked.clone();
+            let answer = answer.clone();
+            move || async move {
+                asked.notify_one();
+                answer.notified().await;
+                StatusCode::UNAUTHORIZED
+            }
+        });
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let server = Server::start().await;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("key");
+        std::fs::write(&file, "revoked").unwrap();
+        let (gateway, mut provider) = Gateway::with_key_file(&server, &file).await;
+        // Remove the last running model before adding the untried endpoint.
+        gateway.save_without_models(provider.clone(), &server).await;
+        provider["base_url"] = json!(url);
+        gateway.save_without_models(provider.clone(), &server).await;
+        let save = async {
+            asked.notified().await;
+            std::fs::write(&file, "fresh").unwrap();
+            gateway.save_without_models(provider, &server).await;
+            answer.notify_one();
+        };
+        let (listing, ()) = tokio::join!(
+            crate::settings::discover_models(&gateway.state, "local".into(), None, None),
+            save
+        );
+        assert_eq!(listing.unwrap_err().code(), ErrorCode::ProviderRefusedKey);
+        assert_eq!(gateway.problem().await, None);
+        task.abort();
+        server.task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_uses_only_what_was_answered_with_its_own_key() {
+        let server = Server::start().await;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("key");
+        std::fs::write(&file, "good").unwrap();
+        let (gateway, _) = Gateway::with_key_file(&server, &file).await;
+        gateway.ask().await.unwrap();
+        std::fs::write(&file, "other").unwrap();
+        server.completion.store(403, Ordering::SeqCst);
+        let checked =
+            crate::settings::model_check::check_model(&gateway.state, "local", "model", Vec::new())
+                .await
+                .unwrap();
+        assert_eq!(checked.requests, 1);
+        assert_eq!(
+            gateway.problem().await,
+            Some(ProviderProblem::KeyRefused),
+            "{checked:?}"
+        );
+        server.task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_file_does_not_erase_a_refusal_when_the_same_key_returns() {
+        let server = Server::start().await;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("key");
+        std::fs::write(&file, "revoked").unwrap();
+        let (gateway, provider) = Gateway::with_key_file(&server, &file).await;
+        server.completion.store(401, Ordering::SeqCst);
+        gateway.ask().await.unwrap_err();
+        std::fs::remove_file(&file).unwrap();
+        gateway.save(provider.clone()).await;
+        assert_eq!(
+            gateway.problem().await,
+            Some(ProviderProblem::KeyUnavailable)
+        );
+        std::fs::write(&file, "revoked").unwrap();
+        gateway.save(provider).await;
+        assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+        server.task.abort();
+    }
+
     /// Many servers list their models to anyone, so a listing that is read
     /// must not call the key good again.
     #[tokio::test(flavor = "multi_thread")]
@@ -777,6 +908,14 @@ mod tests {
             ),
             ("", Some(ProviderProblem::KeyRefused)),
             ("Forbidden", Some(ProviderProblem::KeyRefused)),
+            (
+                r#"{"error":{"code":403,"status":"PERMISSION_DENIED"}}"#,
+                Some(ProviderProblem::KeyRefused),
+            ),
+            (
+                r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"This model is restricted"}}"#,
+                None,
+            ),
             (
                 r#"{"message":"Forbidden"}"#,
                 Some(ProviderProblem::KeyRefused),
