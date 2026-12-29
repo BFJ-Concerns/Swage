@@ -46,8 +46,8 @@ impl Tool for DeviceIdentityTool {
         "Returns the device marker."
     }
 
-    fn works_here(&self) -> bool {
-        self.works
+    fn cannot_work_here(&self) -> Option<String> {
+        (!self.works).then(|| "it lacks what this needs".to_owned())
     }
 
     fn parameters(&self) -> Value {

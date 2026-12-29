@@ -883,7 +883,7 @@ impl ToolDispatcher {
             .map(|tool| {
                 let mut description = tool.description().to_owned();
                 for stretch in tool.about_other_tools() {
-                    if !stretch.tools.iter().any(|name| listed(name)) {
+                    if !stretch.tools.iter().all(|name| listed(name)) {
                         description = description.replacen(stretch.text, "", 1);
                     }
                 }
@@ -931,12 +931,7 @@ impl ToolDispatcher {
         };
         let tool_name = tool_name.as_str();
         // Step 1: Registry lookup — reject unknown tools immediately.
-        let tool = self
-            .registry
-            .get(tool_name)
-            .ok_or_else(|| ToolError::NotFound {
-                name: tool_name.to_owned(),
-            })?;
+        let tool = self.registry.called(tool_name)?;
 
         // The tool's own canonical form of the arguments, taken once, here:
         // every gate below checks it, an approval is asked of it, and it is
@@ -1060,12 +1055,7 @@ impl ToolDispatcher {
         if let Some(strategy) = &self.execution_strategy {
             strategy.check_admission(tool_name)?;
         }
-        let tool = self
-            .registry
-            .get(tool_name)
-            .ok_or_else(|| ToolError::NotFound {
-                name: tool_name.to_owned(),
-            })?;
+        let tool = self.registry.called(tool_name)?;
         let policy = self.call_policy.map(|policy| TurnCallPolicy {
             sandboxed: confined,
             ..policy
@@ -1109,12 +1099,7 @@ impl ToolDispatcher {
             strategy.check_admission(tool_name)?;
         }
         // Step 1: Registry lookup.
-        let tool = self
-            .registry
-            .get(tool_name)
-            .ok_or_else(|| ToolError::NotFound {
-                name: tool_name.to_owned(),
-            })?;
+        let tool = self.registry.called(tool_name)?;
 
         // Step 2 (permission check) intentionally skipped — human approved.
         self.run_reviewed(tool.as_ref(), params, ctx, agent_id)

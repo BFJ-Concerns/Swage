@@ -91,11 +91,18 @@ impl Tool for LoginTool {
     }
 
     fn about_other_tools(&self) -> &[AboutOtherTools] {
-        &[AboutOtherTools {
-            tools: &["browser_hand_over"],
-            text: " On a website, `browser_hand_over` gives them the page for such a step, while \
-                   they are there to take it.",
-        }]
+        &[
+            AboutOtherTools {
+                tools: &["browser_hand_over"],
+                text: " On a website, `browser_hand_over` gives them the page for such a step, \
+                    while they are there to take it.",
+            },
+            AboutOtherTools {
+                tools: &["browser_act"],
+                text: " To sign in on a website, give the `reference` as the `text` of \
+                    `browser_act`'s `type`.",
+            },
+        ]
     }
 
     fn parameters(&self) -> Value {

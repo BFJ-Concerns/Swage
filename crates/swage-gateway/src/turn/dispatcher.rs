@@ -2187,22 +2187,13 @@ impl DispatcherEnvironment {
             false,
         )
         .with_call_policy(call_policy);
-        let mut nested_registry = swage_tool::registry::ToolRegistry::new();
-        for name in dispatcher
-            .registry()
-            .list()
-            .into_iter()
-            .filter(|name| *name != "python_execute")
-        {
-            nested_registry
-                .register_builtin(dispatcher.registry().get(name).expect("registered tool"))
-                .map_err(|error| swage_core::SandboxError::SpawnFailed {
-                    message: error.to_string(),
-                })?;
-        }
         // Calls from Python inherit the same permissions and question
         // policy as calls that come directly from the model.
-        let nested_registry = Arc::new(nested_registry);
+        let nested_registry = Arc::new(
+            dispatcher
+                .registry()
+                .withholding(&["python_execute".to_owned()]),
+        );
         let python_execution = |call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>| {
             let nested_dispatcher = ToolDispatcher::new(
                 Arc::clone(&nested_registry),

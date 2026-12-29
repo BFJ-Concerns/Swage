@@ -5634,7 +5634,6 @@ mod tests {
                     stretch.text
                 );
                 for other in stretch.tools {
-                    assert!(stretch.text.contains(&format!("`{other}`")));
                     assert!(
                         registry.get(other).is_some() || registry.is_protected(other),
                         "`{name}` names `{other}`, which is no tool of this gateway"

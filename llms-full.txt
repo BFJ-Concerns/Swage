@@ -851,7 +851,9 @@ workspace roots appear as `Topic`.
 The only fields are `provider_type` (must be `"searxng"`) and `base_url` (the
 SearxNG instance URL). Unsupported provider types and unrecognised keys are
 refused when configuration loads and when settings are saved. Without a
-provider `web_search` is not registered for a turn (`Tool::works_here`).
+provider `web_search` is not registered for a turn (`Tool::cannot_work_here`),
+nothing the model is sent names it, and a call of it, as from a Python program,
+is refused with the reason.
 
 The web search provider can be edited in the web UI under **Settings**; saved
 changes apply to new turns.
@@ -1810,7 +1812,7 @@ degraded record's `unmasked:` list), and it shares the host's network whatever
 `sandbox.network` says: under `proxy` only programs that honour the proxy
 variables are judged and recorded. Where no Python runtime resolves or the
 worker pool cannot start, no turn is offered the tool
-(`PythonExecuteTool::works_here`), and a call to it refuses with the reason.
+(`PythonExecuteTool::cannot_work_here`), and a call to it refuses with the reason.
 
 ### Requests beyond the grants
 

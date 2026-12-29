@@ -3812,6 +3812,9 @@ pub(crate) fn is_installed(configured: Option<&str>) -> bool {
     resolve_browser_binary(configured).is_ok_and(|binary| find_program(binary).is_some())
 }
 
+pub(crate) const NONE_FOUND: &str =
+    "no Chromium binary found; set [tools.browser].binary_path or SWAGE_BROWSER_BIN";
+
 fn resolve_browser_binary(configured: Option<&str>) -> Result<PathBuf, ToolError> {
     if let Some(path) = configured {
         return Ok(PathBuf::from(path));
@@ -3826,8 +3829,7 @@ fn resolve_browser_binary(configured: Option<&str>) -> Result<PathBuf, ToolError
     }
     Err(ToolError::ExecutionFailed {
         name: "browser".to_string(),
-        message: "no Chromium binary found; set [tools.browser].binary_path or SWAGE_BROWSER_BIN"
-            .to_string(),
+        message: NONE_FOUND.to_string(),
     })
 }
 

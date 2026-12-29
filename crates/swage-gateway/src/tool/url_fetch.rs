@@ -85,7 +85,18 @@ impl Tool for UrlFetchTool {
     }
 
     fn about_other_tools(&self) -> &[AboutOtherTools] {
-        &[super::FILE_READ_OPENS_IT]
+        &[
+            super::FILE_READ_OPENS_IT,
+            AboutOtherTools {
+                tools: &["browser_navigate"],
+                text: "; the `browser_*` tools, where they are offered, read \
+                    such a page",
+            },
+            AboutOtherTools {
+                tools: &["web_search"],
+                text: " Where there is no address to give, `web_search` finds one.",
+            },
+        ]
     }
 
     fn parameters(&self) -> Value {

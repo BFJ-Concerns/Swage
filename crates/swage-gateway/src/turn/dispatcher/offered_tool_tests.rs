@@ -185,10 +185,13 @@ swage.provide.tool("whole_demo", () => null);
     );
 }
 
-/// What an agent of an install set up as `config` is told of, with each of
-/// `skills` switched on.
-async fn told_of(config: swage_config::ResolvedConfig, skills: &[&str]) -> Vec<String> {
-    use crate::turn::dispatcher::turn_offered_tools;
+/// An install set up as `config`, with each of `skills` switched on, a topic
+/// in it, and `provider` for a model.
+async fn install(
+    config: &swage_config::ResolvedConfig,
+    skills: &[&str],
+    provider: impl LlmProvider + 'static,
+) -> (AppState, swage_storage::model::Topic, tempfile::TempDir) {
     use swage_storage::store::Storage;
 
     let root = tempfile::tempdir().unwrap();
@@ -203,20 +206,29 @@ async fn told_of(config: swage_config::ResolvedConfig, skills: &[&str]) -> Vec<S
     .await
     .unwrap();
     let tools = crate::startup::build_tool_dispatcher_with_browser(
-        &config,
+        config,
         Arc::clone(&storage) as Arc<dyn Storage>,
         true,
     );
     let state = AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(MockProvider::new(Vec::new())),
+        Arc::new(provider),
         config.clone(),
         tools,
         None,
         root.path().to_owned(),
     );
     state.skill_switches.switch_on_unrecorded(skills);
+    (state, topic, root)
+}
+
+/// What an agent of an install set up as `config` is told of, with each of
+/// `skills` switched on.
+async fn told_of(config: swage_config::ResolvedConfig, skills: &[&str]) -> Vec<String> {
+    use crate::turn::dispatcher::turn_offered_tools;
+
+    let (state, topic, root) = install(&config, skills, MockProvider::new(Vec::new())).await;
     let settings = &config.runtime.tools.browser;
     let host = crate::browser::BrowserHost::new(crate::browser::BrowserConfig::from_tool_config(
         settings,
@@ -276,6 +288,168 @@ async fn a_tool_that_cannot_work_here_is_not_offered() {
     for tool in ["web_search", "python_execute", "browser_navigate"] {
         assert!(!told.iter().any(|name| name == tool), "{tool}");
         assert!(set_up.iter().any(|name| name == tool), "{tool}");
+    }
+}
+
+/// The tools in the first request of a new session, and every text of it: the
+/// instructions, and what each tool says of itself and its parameters.
+async fn opening(
+    config: swage_config::ResolvedConfig,
+    skills: &[&str],
+) -> (Vec<serde_json::Value>, Vec<String>) {
+    fn texts(value: &serde_json::Value, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => found.push(text.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|item| texts(item, found)),
+            serde_json::Value::Object(fields) => {
+                for (name, field) in fields {
+                    found.push(name.clone());
+                    texts(field, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (provider, request) = CapturingProvider::new(vec![StreamChunk::Done {
+        finish_reason: None,
+    }]);
+    let (state, topic, _root) = install(&config, skills, provider).await;
+    let session = new_session(topic.id);
+    let session = state.storage.create_session(session).await.unwrap();
+    let thread = NewThread {
+        session_id: session.id,
+        agent_id: session.agent_id.clone(),
+    };
+    ThreadStore::create(state.storage.as_ref(), thread)
+        .await
+        .unwrap();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("hello"),
+        mpsc::unbounded_channel().0,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+    let request = request.lock().unwrap().take().unwrap();
+    let mut said = Vec::new();
+    texts(&serde_json::to_value(&request).unwrap(), &mut said);
+    (request.tool_definitions, said)
+}
+
+/// Nothing a new session is sent sends the model to a tool that is left out:
+/// one that cannot work here, or one that comes with a skill that is off,
+/// unless it says how to have it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_in_an_opening_names_a_tool_left_out_of_it() {
+    let groups: [&[&str]; 4] = [
+        &["web_search"],
+        &["python_execute"],
+        &[
+            "browser_navigate",
+            "browser_snapshot",
+            "browser_act",
+            "browser_hand_over",
+        ],
+        &[
+            "workflow",
+            "workflow_list",
+            "workflow_save",
+            "workflow_hold",
+            "workflow_question",
+            "workflow_run_account",
+            "run_event_post",
+        ],
+    ];
+    let opening_without = async |left_out: &[usize]| {
+        let mut config = swage_config::ResolvedConfig::default();
+        let tools = &mut config.runtime.tools;
+        if !left_out.contains(&0) {
+            tools.search = Some(
+                serde_json::from_value(serde_json::json!({
+                    "provider_type": "searxng",
+                    "base_url": "http://localhost:8080",
+                }))
+                .unwrap(),
+            );
+        }
+        if left_out.contains(&1) {
+            tools.python_execute.runtime_path = Some("/nowhere/python3".into());
+        }
+        // Only whether it is there is looked at.
+        tools.browser.binary_path = Some(if left_out.contains(&2) {
+            "/nowhere/chromium".into()
+        } else {
+            std::env::current_exe().unwrap().display().to_string()
+        });
+        let skills: &[_] = if left_out.contains(&3) {
+            &[]
+        } else {
+            &["workflow-authoring"]
+        };
+        Box::pin(opening(config, skills)).await
+    };
+    let mut wrong = Vec::new();
+    for left_out in [&[][..], &[0], &[1], &[2], &[3], &[0, 1, 2, 3]] {
+        let (tools, said) = opening_without(left_out).await;
+        for (index, group) in groups.iter().enumerate() {
+            let is_left_out = left_out.contains(&index);
+            for tool in *group {
+                let is_listed = tools.iter().any(|listed| listed["name"] == *tool);
+                assert_eq!(is_listed, !is_left_out, "{tool}, {left_out:?}");
+            }
+            if !is_left_out {
+                continue;
+            }
+            // `workflow` is an ordinary word too, and a family is named by
+            // what its names begin with.
+            let names = group.iter().map(|tool| match *tool {
+                "workflow" => "`workflow`".to_owned(),
+                tool => format!(r"\b{tool}\b"),
+            });
+            let names = names.chain((index == 2).then(|| r"\bbrowser_\*".to_owned()));
+            let names = regex::Regex::new(&names.collect::<Vec<_>>().join("|")).unwrap();
+            for text in &said {
+                // Naming it so has it listed, which would not make one work
+                // that cannot work here.
+                if index == 3 && text.contains("`tool:workflow_") {
+                    continue;
+                }
+                let paragraphs = text.split("\n\n").filter(|text| names.is_match(text));
+                wrong.extend(paragraphs.map(|text| format!("without {left_out:?}: {text}")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+}
+
+/// What a tool says of two others goes by each of them: with one of the two,
+/// it does not name the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_that_speaks_of_two_others_names_neither_that_is_missing() {
+    for (tool, others) in [
+        ("shell", ["file_edit", "file_write"]),
+        (
+            "remembered_answer",
+            ["pending_question", "security_settings"],
+        ),
+    ] {
+        for (present, missing) in [(0, Some(1)), (1, Some(0)), (0, None)] {
+            let mut allowed = vec![tool, others[present]];
+            if missing.is_none() {
+                allowed.push(others[1]);
+            }
+            let (tools, _) = Box::pin(opening(allowing(&allowed), &[])).await;
+            let described = tools.iter().find(|told| told["name"] == tool).unwrap();
+            let says = |other: &str| described["description"].as_str().unwrap().contains(other);
+            match missing {
+                Some(missing) => assert!(!says(others[missing]), "{allowed:?}: {described}"),
+                None => assert!(others.into_iter().all(says), "{allowed:?}: {described}"),
+            }
+        }
     }
 }
 

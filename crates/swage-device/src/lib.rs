@@ -265,7 +265,11 @@ impl DeviceConnection {
         let mut names = registry
             .list()
             .into_iter()
-            .filter(|name| registry.get(name).is_some_and(|tool| tool.works_here()))
+            .filter(|name| {
+                registry
+                    .get(name)
+                    .is_some_and(|tool| tool.cannot_work_here().is_none())
+            })
             .map(ToOwned::to_owned)
             .collect::<Vec<_>>();
         names.sort();

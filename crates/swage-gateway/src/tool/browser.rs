@@ -91,8 +91,8 @@ impl Tool for BrowserNavigateTool {
         "browser_navigate"
     }
 
-    fn works_here(&self) -> bool {
-        has_a_browser(&self.browser)
+    fn cannot_work_here(&self) -> Option<String> {
+        (!has_a_browser(&self.browser)).then(|| crate::browser::NONE_FOUND.to_owned())
     }
 
     fn description(&self) -> &str {
@@ -511,8 +511,8 @@ impl Tool for BrowserSnapshotTool {
         "browser_snapshot"
     }
 
-    fn works_here(&self) -> bool {
-        has_a_browser(&self.browser)
+    fn cannot_work_here(&self) -> Option<String> {
+        (!has_a_browser(&self.browser)).then(|| crate::browser::NONE_FOUND.to_owned())
     }
 
     fn description(&self) -> &str {
@@ -555,8 +555,8 @@ impl Tool for BrowserActTool {
         act_definition::NAME
     }
 
-    fn works_here(&self) -> bool {
-        has_a_browser(&self.browser)
+    fn cannot_work_here(&self) -> Option<String> {
+        (!has_a_browser(&self.browser)).then(|| crate::browser::NONE_FOUND.to_owned())
     }
 
     fn description(&self) -> &str {
@@ -723,8 +723,8 @@ impl Tool for BrowserHandOverTool {
         hand_over_definition::NAME
     }
 
-    fn works_here(&self) -> bool {
-        has_a_browser(&self.browser)
+    fn cannot_work_here(&self) -> Option<String> {
+        (!has_a_browser(&self.browser)).then(|| crate::browser::NONE_FOUND.to_owned())
     }
 
     fn description(&self) -> &str {

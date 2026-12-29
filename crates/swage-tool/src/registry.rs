@@ -98,6 +98,8 @@ pub struct ToolRegistry {
     protected: HashSet<&'static str>,
     /// Tools the model is not told of, which run where they are named.
     unlisted: BTreeSet<String>,
+    /// The tools that cannot work here, and why.
+    idle: HashMap<String, String>,
 }
 
 impl ToolRegistry {
@@ -107,6 +109,7 @@ impl ToolRegistry {
             tools: HashMap::new(),
             protected: protected_names().collect(),
             unlisted: BTreeSet::new(),
+            idle: HashMap::new(),
         }
     }
 
@@ -122,16 +125,34 @@ impl ToolRegistry {
     }
 
     /// The registry without the tools that cannot work here
-    /// (`Tool::works_here`), for a session whose tools run here. Where they
-    /// run on another machine, that one says what works on it.
+    /// (`Tool::cannot_work_here`), for a session whose tools run here. Where
+    /// they run on another machine, that one says what works on it.
     pub fn working_here(&self) -> Self {
-        let idle: Vec<String> = self
+        let idle: HashMap<_, _> = self
             .tools
             .iter()
-            .filter(|(_, tool)| !tool.works_here())
-            .map(|(name, _)| name.clone())
+            .filter_map(|(name, tool)| Some((name.clone(), tool.cannot_work_here()?)))
             .collect();
-        self.withholding(&idle)
+        let names: Vec<_> = idle.keys().cloned().collect();
+        Self {
+            idle,
+            ..self.withholding(&names)
+        }
+    }
+
+    /// The tool a call names, or why it cannot be called.
+    pub fn called(&self, name: &str) -> Result<Arc<dyn Tool>, ToolError> {
+        self.get(name).ok_or_else(|| {
+            let name = name.to_owned();
+            match self.idle.get(&name) {
+                Some(reason) => ToolError::ExecutionFailed {
+                    name,
+                    message: reason.clone(),
+                }
+                .before_execution(),
+                None => ToolError::NotFound { name },
+            }
+        })
     }
 
     /// The registry as one agent sees it in one session: every tool except
@@ -152,6 +173,7 @@ impl ToolRegistry {
                 .collect(),
             protected: self.protected.clone(),
             unlisted: self.unlisted.clone(),
+            idle: self.idle.clone(),
         }
     }
 
@@ -167,6 +189,7 @@ impl ToolRegistry {
                 .collect(),
             protected: self.protected.clone(),
             unlisted: self.unlisted.clone(),
+            idle: self.idle.clone(),
         }
     }
 

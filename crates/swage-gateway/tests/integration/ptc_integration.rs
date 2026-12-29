@@ -147,6 +147,9 @@ async fn ptc_state(
     let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![
         echo_tool,
         shell_tool,
+        Arc::new(swage_gateway::tool::web_search::WebSearchTool::for_config(
+            &swage_config::ResolvedConfig::default(),
+        )),
         Arc::new(ptc_tool) as Arc<dyn swage_gateway::tool::Tool>,
     ]);
     let mut config = swage_config::ResolvedConfig {
@@ -795,6 +798,56 @@ async fn ptc_nested_shell_obeys_the_calling_turns_denial() {
     assert!(
         nested["result"].to_string().contains("did not run"),
         "{nested}"
+    );
+}
+
+/// The search stays in the module a program has, so one that uses it where
+/// none is set up is told that.
+#[tokio::test(flavor = "multi_thread")]
+async fn ptc_search_with_none_set_up_says_so() {
+    let provider = MultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "searches".into(),
+                name: "python_execute".into(),
+                arguments: json!({"code": "try:\n    swage.web_search('swage')\n\
+                    except swage.ToolError as error:\n    print('refused:', error)"}),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "Done.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ]);
+    let (router, addr, _, _workspace) = start_ptc_test_server(provider).await;
+    let (_, conversation) = http(&router, "POST", "/api/conversations").await;
+    let (mut write, mut read) = connect_ws(addr, conversation["id"].as_str().unwrap()).await;
+    ws_send(
+        &mut write,
+        json!({"type": "subscribe", "channels": ["tools"]}),
+    )
+    .await;
+    ws_send(
+        &mut write,
+        json!({"type": "send_message", "content": "Search from a program"}),
+    )
+    .await;
+    let events = collect_events_until_complete(&mut read).await;
+    let program = events
+        .iter()
+        .find(|event| event["type"] == "tool_end" && event["tool"] == "python_execute")
+        .unwrap();
+    let printed = program["result"].to_string();
+    assert!(
+        printed.contains("refused:") && printed.contains("Web search is not configured"),
+        "{program}"
     );
 }
 

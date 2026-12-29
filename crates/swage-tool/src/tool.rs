@@ -83,6 +83,8 @@ pub struct SecretDestination {
 /// which of them a neighbouring job belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AboutOtherTools {
+    /// Every tool it is about. It goes where one of them is not listed, so
+    /// what holds for each by itself takes a stretch for each.
     pub tools: &'static [&'static str],
     /// The stretch as the description holds it, with the space or
     /// punctuation that goes when it does.
@@ -200,11 +202,11 @@ pub trait Tool: Send + Sync {
         false
     }
 
-    /// Whether the tool can do its work here as Swage is set up now. One that
-    /// cannot, for want of a program or a service it goes through, is offered
-    /// to nobody: a model told of it would only be refused.
-    fn works_here(&self) -> bool {
-        true
+    /// Why the tool cannot do its work here as Swage is set up now, for want
+    /// of a program or a service it goes through. One that cannot is offered
+    /// to nobody, and a call of it is refused with this.
+    fn cannot_work_here(&self) -> Option<String> {
+        None
     }
 
     /// Whether the tool serves only those who use a skill for its kind of

@@ -63,8 +63,8 @@ impl Tool for PythonExecuteTool {
         "python_execute"
     }
 
-    fn works_here(&self) -> bool {
-        self.engine.is_ok()
+    fn cannot_work_here(&self) -> Option<String> {
+        self.engine.as_ref().err().cloned()
     }
 
     fn description(&self) -> &str {
@@ -79,7 +79,7 @@ impl Tool for PythonExecuteTool {
          changed stays changed, so read how far it got before you run it again. A printout \
          too long to return is cut and marked `truncated`, and one that is not UTF-8 shows \
          the wrong bytes replaced. `stdout_artifact_path` then names a file holding all of \
-         it, and where that is text `follow_up` is the call that carries on \
+         it, and `follow_up`, where there is one, the call that carries on \
          from the cut: use that, and do not run the program again.\n\n\
          The program is held to what a `shell` command is: unless the person has lifted \
          the sandbox, it writes only in the session's own folders and those named in \
@@ -87,14 +87,21 @@ impl Tool for PythonExecuteTool {
          starts can fetch a stored login with `swage-login NAME`, as `shell` describes.\n\n\
          The `swage` module, already in scope, calls the session's other tools: \
          `swage.read_file(path)`, `swage.write_file(path, content)`, \
-         `swage.edit_files(changes)`, `swage.shell(command, timeout_secs=None)`, \
-         `swage.fetch_url(url)` and `swage.web_search(query)`. Each returns the result \
+         `swage.edit_files(changes)`, `swage.web_search(query)`, \
+         `swage.shell(command, timeout_secs=None)` and `swage.fetch_url(url)`. Each returns the result \
          object a direct call gives and takes that tool's optional arguments by name, \
          except `needs`. Name what those calls need in this call's own `needs`, which \
          covers them too, but for `unconfined` and a login that waits for the person's \
          yes: those reach the program and the commands it starts itself, and not \
          `swage.shell`. A tool call that fails raises `swage.ToolError`, whose `result` \
          holds what the tool returned, or `None`."
+    }
+
+    fn about_other_tools(&self) -> &[swage_tool::tool::AboutOtherTools] {
+        &[swage_tool::tool::AboutOtherTools {
+            tools: &["web_search"],
+            text: " `swage.web_search(query)`,",
+        }]
     }
 
     fn execution_outcome(

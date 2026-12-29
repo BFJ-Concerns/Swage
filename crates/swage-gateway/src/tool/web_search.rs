@@ -125,6 +125,9 @@ impl SearchProvider for SearxNgProvider {
 // Tool implementation
 // ---------------------------------------------------------------------------
 
+const NOT_CONFIGURED: &str =
+    "Web search is not configured. Set [tools.search] in your topic config.";
+
 fn search_failure(message: String) -> ToolError {
     ToolError::ExecutionFailed {
         name: "web_search".into(),
@@ -174,8 +177,10 @@ impl Tool for WebSearchTool {
         }
     }
 
-    fn works_here(&self) -> bool {
-        self.provider_config.is_some()
+    fn cannot_work_here(&self) -> Option<String> {
+        self.provider_config
+            .is_none()
+            .then(|| NOT_CONFIGURED.to_owned())
     }
 
     fn description(&self) -> &str {
@@ -243,8 +248,7 @@ impl Tool for WebSearchTool {
         let config = self.provider_config.as_ref().ok_or_else(|| {
             ToolError::ExecutionFailed {
                 name: self.name().to_owned(),
-                message: "Web search is not configured. Set [tools.search] in your topic config."
-                    .to_owned(),
+                message: NOT_CONFIGURED.to_owned(),
             }
             .before_execution()
         })?;
