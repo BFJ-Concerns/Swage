@@ -47,6 +47,23 @@ afterEach(async () => {
 });
 
 describe("ToolCallGroup", () => {
+  it.each([
+    ["ended", /administrator command ended/i],
+    ["ending", /administrator command was still ending/i],
+    ["unconfirmed", /administrator command may still be running/i],
+  ] as const)("reports an administrator stop as %s folded and open", (termination, words) => {
+    const result = { stopped: true, partial: true, termination, output: "installing" };
+    const header = renderGroup([makeCall({
+      tool: "administrator_command", status: "cancelled",
+      result: termination === "ending" ? JSON.stringify(result) : result,
+    })]);
+    expect(header).toHaveTextContent(words);
+    expect(header).toHaveAccessibleName(words);
+    expect(header).not.toHaveTextContent(/Stopped administrator_command/);
+    flushSync(() => header.click());
+    expect(controlledPanel(header)).toHaveTextContent(words);
+  });
+
   it("says what a running call has done so far, folded and open", () => {
     const header = renderGroup([
       makeCall({ status: null, result: null, duration_ms: null, progress: "Read 20 of 40 pages" }),

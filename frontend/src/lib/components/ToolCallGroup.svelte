@@ -126,6 +126,9 @@
           {/each}
         </span>
       {/if}
+      {#each summary.stopDetails ?? [] as detail}
+        <span class="ran">{detail}</span>
+      {/each}
       {#if summary.stopped > 0}<span class="ran">{stoppedWords(summary)}</span>{/if}
       {#if summary.didNotRun.length}
         <span class="problems">

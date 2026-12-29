@@ -4,8 +4,7 @@
 // never leaves it to be found by opening the run. A call its turn's stop
 // ended is said as stopped: somebody chose that, and nothing went wrong.
 //
-// Tools are named as they are registered. Nothing here knows one tool from
-// another: a tool that is new tomorrow is counted and named like any other.
+// Tools are named as they are registered.
 
 import { childLeftIncomplete, childWasStopped, displayedTool, toolCallOutcome } from "./tool-call-outcome";
 import type { ToolCallView } from "./types";
@@ -25,6 +24,8 @@ export interface ToolRunSummary {
   stopped: number;
   /** The tools of the calls their turn's stop ended, one entry a stop. */
   stoppedCalls: string[];
+  /** A stop that needs its own account, as when work is still ending. */
+  stopDetails?: string[];
   /** Calls stopped before execution, including nested calls. */
   didNotRun: string[];
   /** The settled calls' time added up, or null where none reported any. */
@@ -51,6 +52,7 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
   const problems: string[] = [];
   const didNotRun: string[] = [];
   const stoppedCalls: string[] = [];
+  const stopDetails = new Set<string>();
   const running = live ? runningTool(calls) : null;
   let settled = 0;
   let stopped = 0;
@@ -80,7 +82,11 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
       if (call.status === "interrupted" && within !== null) {
         inside = within;
       } else if (outcome.stopped !== null) {
-        if (within !== "stop") stoppedCalls.push(tool);
+        if (tool === "administrator_command" && !outcome.didNotRun) {
+          stopDetails.add(outcome.stopped);
+        } else if (within !== "stop") {
+          stoppedCalls.push(tool);
+        }
         inside = "stop";
       } else if (outcome.didNotRun) {
         didNotRun.push(tool);
@@ -110,6 +116,7 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
     soleCallFailed: calls.length === 1 && problems.length === 1 && faultsAtTop === 1,
     stopped,
     stoppedCalls,
+    stopDetails: stopDetails.size ? [...stopDetails] : undefined,
     didNotRun,
     durationMs,
   };
@@ -144,6 +151,7 @@ export function toolRunWords(summary: ToolRunSummary): string {
     parts.unshift(`Running ${displayedTool(summary.running)}${progress ? `: ${progress}` : ""}`);
   }
   if (summary.stoppedCalls.length > 0) parts.push(`Stopped ${stoppedTools(summary).join(", ")}`);
+  if (summary.stopDetails) parts.push(...summary.stopDetails);
   if (summary.didNotRun.length) parts.push(didNotRunWords(summary));
   if (summary.stopped > 0) parts.push(stoppedWords(summary));
   if (summary.problems.length > 0) {
