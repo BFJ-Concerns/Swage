@@ -341,7 +341,9 @@ pub(crate) async fn call_words(
 ) -> String {
     let text = |key: &str| arguments[key].as_str().filter(|text| !text.is_empty());
     let path = |key: &str| text(key).map(home_as_tilde);
-    if let Some(command) = text("command").filter(|_| tool == "shell") {
+    if let Some(command) =
+        text("command").filter(|_| ["shell", crate::tool::shell_read_only::NAME].contains(&tool))
+    {
         return format!("run this command\n\n{command}");
     }
     match tool {

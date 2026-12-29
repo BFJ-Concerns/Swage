@@ -193,6 +193,21 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether the tool can do its work here as Swage is set up now. One that
+    /// cannot, for want of a program or a service it goes through, is offered
+    /// to nobody: a model told of it would only be refused.
+    fn works_here(&self) -> bool {
+        true
+    }
+
+    /// Whether the tool serves only those who use a skill for its kind of
+    /// work. An agent given every tool is told of it where a skill that is
+    /// switched on names it among its `tools`, and one given it by name always
+    /// is. The grant stands either way.
+    fn comes_with_a_skill(&self) -> bool {
+        false
+    }
+
     /// Classify a structured response whose transport succeeded.
     fn execution_outcome(
         &self,

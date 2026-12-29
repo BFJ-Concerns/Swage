@@ -3805,6 +3805,13 @@ pub fn chromium_command(
     command
 }
 
+/// Whether the browser the settings name, or one this machine has, is there.
+pub(crate) fn is_installed(configured: Option<&str>) -> bool {
+    resolve_browser_binary(configured).is_ok_and(|binary| {
+        binary.is_file() || (binary.components().count() == 1 && find_on_path(&binary).is_some())
+    })
+}
+
 fn resolve_browser_binary(configured: Option<&str>) -> Result<PathBuf, ToolError> {
     if let Some(path) = configured {
         return Ok(PathBuf::from(path));
@@ -3824,10 +3831,10 @@ fn resolve_browser_binary(configured: Option<&str>) -> Result<PathBuf, ToolError
     })
 }
 
-fn find_on_path(binary: &str) -> Option<PathBuf> {
+fn find_on_path(binary: impl AsRef<std::path::Path>) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
-            .map(|path| path.join(binary))
+            .map(|path| path.join(&binary))
             .find(|path| path.is_file())
     })
 }

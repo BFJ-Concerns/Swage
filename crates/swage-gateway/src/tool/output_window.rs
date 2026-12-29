@@ -54,37 +54,9 @@ impl OutputWindow {
         }
     }
 
-    /// Stand where `other` does in the stream, with none of its slice.
-    pub(super) fn follow(&mut self, other: &Self) {
-        self.total_bytes = other.total_bytes;
-        self.matches = other.matches;
-        self.boundary = other.boundary;
-        self.before.clone_from(&other.before);
-        self.after.clone_from(&other.after);
-    }
-
-    /// Take in the beginning of a stream that `page` holds, as one entry.
-    pub(super) fn page_entry(&mut self, page: &Self) {
-        self.entry(&page.output);
-        self.matches += page.matches - 1;
-        // A page that left something out is itself as long as this slice.
-        if page.total_bytes > page.output.len() {
-            self.total_bytes += page.total_bytes - page.output.len();
-            self.push_after(&page.after);
-        }
-    }
-
     fn push_after(&mut self, text: &str) {
         let room = AROUND.saturating_sub(self.after.len());
         self.after.push_str(&text[..text.floor_char_boundary(room)]);
-    }
-
-    /// A line retains only its own slice; earlier results never need copying.
-    pub(super) fn commit_line(&mut self, line: &Self) {
-        let matches = self.matches + 1;
-        self.output.push_str(&line.output);
-        self.follow(line);
-        self.matches = matches;
     }
 
     pub(super) fn push(&mut self, text: &str) {

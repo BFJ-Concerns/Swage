@@ -523,8 +523,8 @@ async fn readable_source(
     };
     Err(format!(
         "{reason}. install reads a package only from a place this conversation may \
-         already read: list the package directory with file_list first, which asks the \
-         person about that place, and install from it once they allow it for this \
+         already read: list the package directory from a shell first, naming it as \
+         `folder.read:<path>` in that call's `needs`, which asks the person about that place, and install from it once they allow it for this \
          conversation."
     ))
 }

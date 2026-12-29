@@ -184,6 +184,158 @@ swage.provide.tool("whole_demo", () => null);
     );
 }
 
+/// What an agent of an install set up as `config` is told of, with each of
+/// `skills` switched on.
+async fn told_of(config: swage_config::ResolvedConfig, skills: &[&str]) -> Vec<String> {
+    use crate::turn::dispatcher::turn_offered_tools;
+    use swage_storage::store::Storage;
+
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::sqlite::SqliteStorage::in_memory().unwrap());
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        NewTopic {
+            name: "Tools".into(),
+            slug: "tools".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let tools = crate::startup::build_tool_dispatcher_with_browser(
+        &config,
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        true,
+    );
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(Vec::new())),
+        config.clone(),
+        tools,
+        None,
+        root.path().to_owned(),
+    );
+    state.skill_switches.switch_on_unrecorded(skills);
+    let settings = &config.runtime.tools.browser;
+    let host = crate::browser::BrowserHost::new(crate::browser::BrowserConfig::from_tool_config(
+        settings,
+        root.path(),
+    ));
+    let browser = Arc::new(crate::browser::BrowserTurn::new(
+        host,
+        String::new(),
+        settings,
+    ));
+    let answers = crate::question::SessionAnswers::default();
+    let surface = session_tool_surface(
+        &state,
+        &config,
+        "gateway",
+        true,
+        None,
+        Some(topic.id),
+        None,
+        None,
+        &answers,
+        Some(browser),
+    )
+    .await;
+    let agent = swage_agent::AgentConfig::new("gateway");
+    turn_offered_tools(&state, &config, &agent, &surface.registry, None, &answers)
+        .names
+        .into_iter()
+        .collect()
+}
+
+fn allowing(tools: &[&str]) -> swage_config::ResolvedConfig {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.allow = tools.iter().map(|&tool| tool.into()).collect();
+    config
+}
+
+/// A tool that would refuse every call is not in what a model is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_that_cannot_work_here_is_not_offered() {
+    let mut without = allowing(&["*"]);
+    without.runtime.tools.python_execute.runtime_path = Some("/nowhere/python3".into());
+    without.runtime.tools.browser.binary_path = Some("/nowhere/chromium".into());
+    let told = told_of(without, &[]).await;
+    let mut with = allowing(&["*"]);
+    // Only whether it is there is looked at.
+    with.runtime.tools.browser.binary_path =
+        Some(std::env::current_exe().unwrap().display().to_string());
+    with.runtime.tools.search = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider_type": "searxng",
+            "base_url": "http://localhost:8080",
+        }))
+        .unwrap(),
+    );
+    let set_up = told_of(with, &[]).await;
+    for tool in ["web_search", "python_execute", "browser_navigate"] {
+        assert!(!told.iter().any(|name| name == tool), "{tool}");
+        assert!(set_up.iter().any(|name| name == tool), "{tool}");
+    }
+}
+
+/// What a call may name as its needs is long, and the same for every tool that
+/// takes it, so one of those a request lists explains it and the others say
+/// which. It stays with that one while the request still lists it.
+#[test]
+fn what_a_call_may_need_is_explained_once_in_a_request() {
+    use swage_tool::permission::PermissionConfig;
+
+    let config = swage_config::ResolvedConfig::default();
+    let explanations = |allowed: &[&str], also_listed: &[&str]| -> Vec<(String, String)> {
+        let tools = crate::startup::workspace_tools(
+            &config,
+            crate::tool::shell::ShellEnvironment::Constructed,
+        );
+        ToolDispatcher::new(
+            Arc::clone(ToolDispatcher::allow_all(tools).registry()),
+            PermissionConfig {
+                allow: allowed.iter().map(|&name| name.into()).collect(),
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        )
+        .definitions_beside(|name| also_listed.contains(&name))
+        .iter()
+        .filter_map(|definition| {
+            let said = definition["parameters"]["properties"]["needs"]["description"].as_str()?;
+            Some((definition["name"].as_str()?.to_owned(), said.to_owned()))
+        })
+        .collect()
+    };
+    let in_full = |said: &str| said.contains("folder.read:");
+
+    let alone = explanations(&["shell"], &[]);
+    assert!(in_full(&alone[0].1));
+    for (allowed, also_listed, explained_by) in [
+        (&["shell", "file_edit", "file_write"][..], &[][..], "shell"),
+        (&["file_edit", "file_write"], &["shell"], "shell"),
+    ] {
+        for (tool, said) in explanations(allowed, also_listed) {
+            if tool == explained_by {
+                assert!(in_full(&said), "{tool}");
+            } else {
+                assert!(!in_full(&said) && said.contains(explained_by), "{tool}");
+            }
+        }
+    }
+    let without = explanations(&["file_edit", "file_write"], &[]);
+    let full: Vec<_> = without.iter().filter(|(_, said)| in_full(said)).collect();
+    assert_eq!(full.len(), 1);
+    assert!(
+        without
+            .iter()
+            .all(|(_, said)| in_full(said) || said.contains(&full[0].0))
+    );
+}
+
 /// A turn on a model that takes no tools is offered none, so the context
 /// it assembles names none either.
 #[tokio::test]

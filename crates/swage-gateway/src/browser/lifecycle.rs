@@ -153,6 +153,11 @@ pub struct BrowserTurn {
 }
 
 impl BrowserTurn {
+    /// Whether the browser this turn would open is there.
+    pub(crate) fn is_installed(&self) -> bool {
+        super::is_installed(self.host.config.binary_path.as_deref())
+    }
+
     pub fn new(host: Arc<BrowserHost>, session_id: String, resolved: &BrowserToolConfig) -> Self {
         Self {
             host,

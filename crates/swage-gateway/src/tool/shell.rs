@@ -13,6 +13,7 @@ use tokio::process::{Child, Command};
 
 use super::Tool;
 use super::program_output::{Capture, report_streams};
+use crate::programs::{self, ProgramLinks};
 
 /// Executes shell commands in the turn workspace.
 ///
@@ -49,7 +50,7 @@ pub enum ShellEnvironment {
     Constructed,
 }
 
-fn shell_command<'a>(params: &'a Value, name: &str) -> Result<&'a str, ToolError> {
+pub(super) fn shell_command<'a>(params: &'a Value, name: &str) -> Result<&'a str, ToolError> {
     params["command"]
         .as_str()
         .filter(|command| !command.trim().is_empty())
@@ -163,16 +164,6 @@ impl Tool for ShellTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let command = shell_command(&params, self.name())?;
         let timeout = shell_timeout(&params, self.timeout)?;
-        // Attended from before the command starts, so a stop raised while it
-        // starts is answered; one raised already starts nothing.
-        let mut attended = ctx.call_stop().map(|stop| stop.attend());
-        if let Some(stop) = attended.as_mut()
-            && futures::FutureExt::now_or_never(stop.raised()).is_some()
-        {
-            return Err(stop.cut_off(swage_tool::call_stop::CutOff::NotStarted, self.name()));
-        }
-
-        // Spawn the command under sh -c so standard shell features are available.
         let mut process = Command::new("sh");
         if let ShellEnvironment::Constructed = self.environment {
             swage_sandbox::construct_environment(
@@ -184,99 +175,149 @@ impl Tool for ShellTool {
             .envs(ctx.program_environment().iter().cloned())
             .envs(ctx.call_environment().iter().cloned())
             .arg("-c")
-            .arg(command)
-            .current_dir(ctx.working_directory())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        // Descendants inherit this group, so dropping the executing future
-        // can stop the command's whole process tree rather than just `sh`.
-        process.as_std_mut().process_group(0);
-        let mut child = process.spawn().map_err(|e| {
-            ToolError::ExecutionFailed {
-                name: self.name().to_owned(),
-                message: format!(
-                    "Could not start sh in {}: {e}",
-                    ctx.working_directory().display()
-                ),
-            }
-            .before_execution()
-        })?;
-        let mut process_group = match ShellProcessGroup::new(&child) {
-            Ok(group) => group,
-            Err(error) => {
-                // The command is not let run without its watcher; the shell
-                // is unreaped, so its group id is still its own.
-                if let Some(id) = child.id() {
-                    unsafe { libc::kill(-(id as libc::pid_t), libc::SIGKILL) };
-                }
-                let _ = child.wait().await;
-                return Err(ToolError::ExecutionFailed {
-                    name: self.name().to_owned(),
-                    message: format!("Failed to start the command's watcher: {error}"),
-                });
-            }
-        };
+            .arg(command);
+        let _search = with_search(&mut process);
+        Box::pin(run_shell(
+            self.name(),
+            process,
+            timeout,
+            self.max_output_bytes,
+            ctx,
+        ))
+        .await
+    }
+}
 
-        let cap = self.max_output_bytes;
-        let mut stdout = Capture::sharing(cap, "stdout.txt");
-        let mut stderr = Capture::sharing(cap, "stderr.txt");
-        let out = child.stdout.take().expect("stdout was piped");
-        let err = child.stderr.take().expect("stderr was piped");
-        let mut output_incomplete = None;
-        let end = {
-            let stopped = super::program_stop(&mut attended);
-            tokio::pin!(stopped);
-            let reads = async { tokio::try_join!(stdout.read(ctx, out), stderr.read(ctx, err),) };
-            tokio::pin!(reads);
-            // Keep the group leader unreaped while the pipes are open. EOF
-            // alone does not imply exit, so both waits share one deadline.
-            // Where the command's exit and a Stop or the time limit are
-            // ready together, the exit is reported: the command finished.
-            // Between a Stop and the time limit, the Stop is.
-            let mut drained = false;
-            let end = tokio::select! {
-                biased;
-                result = async {
-                    let read = (&mut reads).await;
-                    drained = true;
-                    if let Err(error) = read {
-                        output_incomplete =
-                            Some(format!("Reading the command's output failed: {error}"));
-                        return Err(error);
+/// Put ripgrep on the path of `process` where it finds none, for as long as
+/// what is returned is kept.
+fn with_search(process: &mut Command) -> Option<ProgramLinks> {
+    let given = process
+        .as_std()
+        .get_envs()
+        .find(|(name, _)| *name == "PATH")
+        .map(|(_, path)| path.map(|path| path.to_string_lossy().into_owned()));
+    let path = given.unwrap_or_else(|| std::env::var("PATH").ok());
+    if programs::has_own_search(path.as_deref()) {
+        return None;
+    }
+    // The shell is worth having without it.
+    let links = ProgramLinks::search()
+        .inspect_err(|error| tracing::warn!(%error, "commands run without ripgrep"))
+        .ok()?;
+    process.env("PATH", links.ahead_of(path.as_deref()));
+    Some(links)
+}
+
+/// Run `process`, a shell given its command, in the call's working directory,
+/// and report what came of it.
+pub(super) async fn run_shell(
+    name: &str,
+    mut process: Command,
+    timeout: Duration,
+    cap: usize,
+    ctx: &dyn ToolContext,
+) -> Result<Value, ToolError> {
+    // Attended from before the command starts, so a stop raised while it
+    // starts is answered; one raised already starts nothing.
+    let mut attended = ctx.call_stop().map(|stop| stop.attend());
+    if let Some(stop) = attended.as_mut()
+        && futures::FutureExt::now_or_never(stop.raised()).is_some()
+    {
+        return Err(stop.cut_off(swage_tool::call_stop::CutOff::NotStarted, name));
+    }
+
+    process
+        .current_dir(ctx.working_directory())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // Descendants inherit this group, so dropping the executing future
+    // can stop the command's whole process tree rather than just `sh`.
+    process.as_std_mut().process_group(0);
+    let mut child = process.spawn().map_err(|e| {
+        ToolError::ExecutionFailed {
+            name: name.to_owned(),
+            message: format!(
+                "Could not start sh in {}: {e}",
+                ctx.working_directory().display()
+            ),
+        }
+        .before_execution()
+    })?;
+    let mut process_group = match ShellProcessGroup::new(&child) {
+        Ok(group) => group,
+        Err(error) => {
+            // The command is not let run without its watcher; the shell
+            // is unreaped, so its group id is still its own.
+            if let Some(id) = child.id() {
+                unsafe { libc::kill(-(id as libc::pid_t), libc::SIGKILL) };
+            }
+            let _ = child.wait().await;
+            return Err(ToolError::ExecutionFailed {
+                name: name.to_owned(),
+                message: format!("Failed to start the command's watcher: {error}"),
+            });
+        }
+    };
+
+    let mut stdout = Capture::sharing(cap, "stdout.txt");
+    let mut stderr = Capture::sharing(cap, "stderr.txt");
+    let out = child.stdout.take().expect("stdout was piped");
+    let err = child.stderr.take().expect("stderr was piped");
+    let mut output_incomplete = None;
+    let end = {
+        let stopped = super::program_stop(&mut attended);
+        tokio::pin!(stopped);
+        let reads = async { tokio::try_join!(stdout.read(ctx, out), stderr.read(ctx, err),) };
+        tokio::pin!(reads);
+        // Keep the group leader unreaped while the pipes are open. EOF
+        // alone does not imply exit, so both waits share one deadline.
+        // Where the command's exit and a Stop or the time limit are
+        // ready together, the exit is reported: the command finished.
+        // Between a Stop and the time limit, the Stop is.
+        let mut drained = false;
+        let end = tokio::select! {
+            biased;
+            result = async {
+                let read = (&mut reads).await;
+                drained = true;
+                if let Err(error) = read {
+                    output_incomplete =
+                        Some(format!("Reading the command's output failed: {error}"));
+                    return Err(error);
+                }
+                child.wait().await
+            } => match result {
+                Ok(status) => CommandEnd::Exited(status),
+                Err(error) => CommandEnd::Failed(error),
+            },
+            by = &mut stopped => CommandEnd::Stopped(by),
+            () = tokio::time::sleep(timeout) => CommandEnd::TimedOut,
+        };
+        if matches!(end, CommandEnd::Exited(_)) {
+            process_group.disarm();
+        } else {
+            kill_child(&mut child, &mut process_group).await;
+            if !drained {
+                // An escaped descendant can hold a pipe open. Leave
+                // half the Stop budget for saving and sending the reply.
+                let finish = |by: tokio::time::Instant| {
+                    let now = tokio::time::Instant::now();
+                    now + by.saturating_duration_since(now) / 2
+                };
+                let deadline = match end {
+                    CommandEnd::Stopped(by) => finish(by),
+                    _ => tokio::time::Instant::now() + Duration::from_secs(1),
+                };
+                let collected = tokio::select! {
+                    biased;
+                    collected = tokio::time::timeout_at(deadline, &mut reads) => collected,
+                    by = &mut stopped, if !matches!(end, CommandEnd::Stopped(_)) => {
+                        tokio::time::timeout_at(finish(by), reads).await
                     }
-                    child.wait().await
-                } => match result {
-                    Ok(status) => CommandEnd::Exited(status),
-                    Err(error) => CommandEnd::Failed(error),
-                },
-                by = &mut stopped => CommandEnd::Stopped(by),
-                () = tokio::time::sleep(timeout) => CommandEnd::TimedOut,
-            };
-            if matches!(end, CommandEnd::Exited(_)) {
-                process_group.disarm();
-            } else {
-                kill_child(&mut child, &mut process_group).await;
-                if !drained {
-                    // An escaped descendant can hold a pipe open. Leave
-                    // half the Stop budget for saving and sending the reply.
-                    let finish = |by: tokio::time::Instant| {
-                        let now = tokio::time::Instant::now();
-                        now + by.saturating_duration_since(now) / 2
-                    };
-                    let deadline = match end {
-                        CommandEnd::Stopped(by) => finish(by),
-                        _ => tokio::time::Instant::now() + Duration::from_secs(1),
-                    };
-                    let collected = tokio::select! {
-                        biased;
-                        collected = tokio::time::timeout_at(deadline, &mut reads) => collected,
-                        by = &mut stopped, if !matches!(end, CommandEnd::Stopped(_)) => {
-                            tokio::time::timeout_at(finish(by), reads).await
-                        }
-                    };
-                    output_incomplete = match collected {
+                };
+                output_incomplete = match collected {
                         Ok(Ok(_)) => None,
                         Ok(Err(error)) => Some(format!("Reading the command's output failed: {error}")),
                         Err(_) => Some(
@@ -284,21 +325,20 @@ impl Tool for ShellTool {
                                 .to_owned(),
                         ),
                     };
-                }
             }
-            end
-        };
-        let mut result = command_result(end, timeout, ctx, stdout.is_empty() && stderr.is_empty());
-        if let Some(reason) = output_incomplete {
-            result["partial"] = json!(true);
-            result["output_incomplete"] = json!(reason);
         }
-        report_streams(ctx, stdout, stderr, cap, &mut result).await;
-        if let Some(stop) = attended {
-            stop.answered();
-        }
-        Ok(result)
+        end
+    };
+    let mut result = command_result(end, timeout, ctx, stdout.is_empty() && stderr.is_empty());
+    if let Some(reason) = output_incomplete {
+        result["partial"] = json!(true);
+        result["output_incomplete"] = json!(reason);
     }
+    report_streams(ctx, stdout, stderr, cap, &mut result).await;
+    if let Some(stop) = attended {
+        stop.answered();
+    }
+    Ok(result)
 }
 
 enum CommandEnd {

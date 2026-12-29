@@ -493,8 +493,8 @@ impl Save<'_> {
                 .chain(next.bundles.get(name))
                 .flatten();
             for tool in members.chain(self.tools.get(name)) {
-                let allows = |list: &[String]| allows_name(list, tool, |_| false);
-                let denies = |list: &[String]| denies_name(list, tool, |_| false);
+                let allows = |list: &[String]| allows_name(list, tool, |_, _| false);
+                let denies = |list: &[String]| denies_name(list, tool, |_, _| false);
                 allow |= allows(&prior.allow) != allows(&after.allow);
                 match (denies(&prior.deny), denies(&after.deny)) {
                     (false, true) if awaited(tool) => found.withholds = true,

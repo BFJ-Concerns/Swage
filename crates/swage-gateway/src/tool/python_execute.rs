@@ -22,8 +22,7 @@ use crate::tool_executor::ToolInvocation;
 
 pub struct PythonExecuteTool {
     /// The runtime and pool that run programs, or why Python cannot run on
-    /// this host — the tool is offered either way, and refuses each call
-    /// with the reason.
+    /// this host, which a call is refused with.
     engine: Result<PythonEngine, String>,
     storage: Arc<dyn Storage>,
 }
@@ -64,6 +63,10 @@ impl Tool for PythonExecuteTool {
         "python_execute"
     }
 
+    fn works_here(&self) -> bool {
+        self.engine.is_ok()
+    }
+
     fn description(&self) -> &str {
         "Run a Python program and return what it printed, as `output`. It is for \
          computation: arithmetic, parsing, working over data, anything a few lines of code \
@@ -100,8 +103,7 @@ impl Tool for PythonExecuteTool {
          program. Each of its functions makes one call to the tool it is named for and returns \
          that tool's result object, the same fields a direct call gives: \
          `swage.read_file(path)`, `swage.write_file(path, content)`, \
-         `swage.edit_files(changes)`, `swage.list_files(path=\".\")`, \
-         `swage.search_files(pattern, path=\".\")`, `swage.shell(command, timeout_secs=None)`, \
+         `swage.edit_files(changes)`, `swage.shell(command, timeout_secs=None)`, \
          `swage.fetch_url(url)` and `swage.web_search(query)`. Each also takes its tool's \
          optional arguments as keyword arguments of the same names, `justification` among \
          them where the tool has one. They take no `needs`: name what the program's tool calls \

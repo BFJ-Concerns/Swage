@@ -122,7 +122,7 @@ impl Interface {
 #[cfg(target_arch = "x86_64")]
 const INTERFACES: &[Interface] = &[
     Interface {
-        audit_architecture: 0xC000_003E,
+        audit_architecture: NATIVE,
         numbers: &[
             (Call::Socket, 41),
             (Call::SendTo, 44),
@@ -148,7 +148,7 @@ const INTERFACES: &[Interface] = &[
 #[cfg(target_arch = "aarch64")]
 const INTERFACES: &[Interface] = &[
     Interface {
-        audit_architecture: 0xC000_00B7,
+        audit_architecture: NATIVE,
         numbers: &[
             (Call::Socket, 198),
             (Call::SendTo, 206),
@@ -178,23 +178,31 @@ const INTERFACES: &[Interface] = &[];
 #[cfg(target_arch = "x86_64")]
 const X32_CALL: u32 = 0x4000_0000;
 
+/// The interface this build's own programs use.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const NATIVE: u32 = 0xC000_003E;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NATIVE: u32 = 0xC000_00B7;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) const NATIVE: u32 = 0;
+
 // Offsets into the kernel's `struct seccomp_data`.
-const NUMBER: u32 = 0;
-const ARCHITECTURE: u32 = 4;
+pub(crate) const NUMBER: u32 = 0;
+pub(crate) const ARCHITECTURE: u32 = 4;
 /// The low half of an argument, which is all the kernel reads of the
 /// `int` arguments compared here. Every processor listed is little-endian.
-const fn argument(index: u32) -> u32 {
+pub(crate) const fn argument(index: u32) -> u32 {
     16 + index * 8
 }
 
-const LOAD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
-const JUMP_EQUAL: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+pub(crate) const LOAD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+pub(crate) const JUMP_EQUAL: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
 #[cfg(target_arch = "x86_64")]
 const JUMP_AT_LEAST: u16 = (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16;
 const JUMP_ANY_BIT: u16 = (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16;
-const RETURN: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
+pub(crate) const RETURN: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
 
-const fn step(code: u16, k: u32) -> libc::sock_filter {
+pub(crate) const fn step(code: u16, k: u32) -> libc::sock_filter {
     libc::sock_filter {
         code,
         jt: 0,
@@ -204,7 +212,7 @@ const fn step(code: u16, k: u32) -> libc::sock_filter {
 }
 
 /// Go on to the next step where the comparison holds, else past `skip` more.
-const fn unless_skip(code: u16, k: u32, skip: u8) -> libc::sock_filter {
+pub(crate) const fn unless_skip(code: u16, k: u32, skip: u8) -> libc::sock_filter {
     libc::sock_filter {
         code,
         jt: 0,
@@ -213,7 +221,7 @@ const fn unless_skip(code: u16, k: u32, skip: u8) -> libc::sock_filter {
     }
 }
 
-const fn refuse(errno: i32) -> libc::sock_filter {
+pub(crate) const fn refuse(errno: i32) -> libc::sock_filter {
     step(RETURN, libc::SECCOMP_RET_ERRNO | errno as u32)
 }
 
@@ -290,6 +298,11 @@ pub(crate) fn available() -> bool {
 /// Put this thread, and every thread and program it starts, under the
 /// filter for good.
 pub(crate) fn apply() -> Result<(), SandboxError> {
+    install(program())
+}
+
+/// Put this thread, and every thread and program it starts, under `filter`.
+pub(crate) fn install(mut filter: Vec<libc::sock_filter>) -> Result<(), SandboxError> {
     let failed = |step: &str| SandboxError::SpawnFailed {
         message: format!("{step} failed: {}", std::io::Error::last_os_error()),
     };
@@ -297,7 +310,6 @@ pub(crate) fn apply() -> Result<(), SandboxError> {
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(failed("prctl(PR_SET_NO_NEW_PRIVS)"));
     }
-    let mut filter = program();
     let program = libc::sock_fprog {
         len: u16::try_from(filter.len()).expect("the filter is a few dozen steps"),
         filter: filter.as_mut_ptr(),

@@ -811,7 +811,7 @@ fn tools_without_effect(
     tools: &std::collections::BTreeSet<String>,
 ) -> Vec<ToolWithoutEffect> {
     let denied = |rules: &swage_config::ToolPermissionConfig, tool: &str| {
-        swage_tool::permission::denies_name(&rules.deny, tool, |entry| {
+        swage_tool::permission::denies_name(&rules.deny, tool, |entry, tool| {
             rules
                 .bundles
                 .get(entry)
@@ -947,7 +947,7 @@ pub(crate) fn apply_task_definition(
 /// Whether the allow list grants a tool: by its name, by a bundle that holds
 /// it, or by a wildcard where the tool is one a wildcard grants.
 fn grants_tool(permissions: &swage_config::model::ToolPermissionConfig, tool: &str) -> bool {
-    swage_tool::permission::allows_name(&permissions.allow, tool, |entry| {
+    swage_tool::permission::allows_name(&permissions.allow, tool, |entry, tool| {
         permissions
             .bundles
             .get(entry)
@@ -971,7 +971,9 @@ pub(super) fn expanded_names(
 }
 
 /// Only a top-level star grants every ordinary tool. A bundle contains
-/// literal names, even when someone typed a star in its member list.
+/// literal names, even when someone typed a star in its member list. A tool
+/// that brings another with it brings it here, so that what two lists both
+/// grant can be found by name.
 pub(super) fn expanded_grants(
     names: impl IntoIterator<Item = String>,
     bundles: &std::collections::BTreeMap<String, Vec<String>>,
@@ -985,6 +987,10 @@ pub(super) fn expanded_grants(
             }
             let mut members = super::expanded_name(name, bundles, |name| tools.contains(name));
             members.retain(|member| member != "*");
+            let brought = members
+                .iter()
+                .find_map(|member| swage_tool::permission::brings(member));
+            members.extend(brought.map(str::to_owned));
             members
         })
         .collect()
@@ -1209,8 +1215,8 @@ impl ToolRuleSources {
         let mut missing = std::collections::BTreeSet::new();
         for (entry, members) in &self.denials {
             if !tools.iter().any(|tool| {
-                swage_tool::permission::denies_name(std::slice::from_ref(entry), tool, |_| {
-                    members.contains(tool)
+                swage_tool::permission::denies_name(std::slice::from_ref(entry), tool, |_, tool| {
+                    members.iter().any(|member| member == tool)
                 })
             }) {
                 missing.insert(entry.clone());
@@ -2002,7 +2008,10 @@ mod tests {
             updated_at: chrono::Utc::now(),
         };
         let applied = apply_task_definition(config, &definition, &tool_names(&[])).unwrap();
-        assert_eq!(applied.runtime.tools.permissions.allow, vec!["file_read"]);
+        assert_eq!(
+            applied.runtime.tools.permissions.allow,
+            vec!["file_read", "shell_read_only"]
+        );
         let shown = record(&applied, Some(reviewing(&applied)), &[]);
         assert_eq!(
             shown["require_approval"],
@@ -2867,7 +2876,10 @@ mod tests {
             vec!["web_search", "shell", "review", "held", "file_edit"]
         );
         assert_eq!(record.unmatched_denials, ["review"]);
-        assert_eq!(record.allow, vec!["file_read", "file_write", "url_fetch"]);
+        assert_eq!(
+            record.allow,
+            vec!["file_read", "file_write", "shell_read_only", "url_fetch"]
+        );
     }
 
     /// The record's approvals are the ones the turn's call policy enforces:
@@ -2972,7 +2984,12 @@ mod tests {
         assert_eq!(report["sent"], serde_json::json!([]));
         assert_eq!(
             report["allow"],
-            serde_json::json!(["file_read", "file_write", "knowledge_search"])
+            serde_json::json!([
+                "file_read",
+                "file_write",
+                "knowledge_search",
+                "shell_read_only"
+            ])
         );
         assert_eq!(report["deny"], serde_json::json!(["shell"]));
         assert_eq!(
@@ -3119,7 +3136,10 @@ mod tests {
             std::sync::Arc::new(crate::test_support::NamedTool::new(name))
                 as std::sync::Arc<dyn swage_tool::tool::Tool>
         });
-        for (allow, starting) in [("*", vec!["file_read"]), ("shell", vec![])] {
+        for (allow, starting) in [
+            ("*", vec!["file_read", "shell_read_only"]),
+            ("shell", vec![]),
+        ] {
             sender.runtime.tools.permissions.allow = vec![allow.into()];
             let confined = apply_dispatch_bound(worker.clone(), &sender, &names);
             let shown = record(&confined, Some(reviewing(&confined)), &tools);

@@ -61,6 +61,15 @@ fn bound_browser(browser: &Option<Arc<BrowserTurn>>) -> Result<&BrowserTurn, Too
     })
 }
 
+/// Whether there is a browser to open. A tool not yet given its turn's browser
+/// goes by the machine's own.
+fn has_a_browser(browser: &Option<Arc<BrowserTurn>>) -> bool {
+    browser.as_deref().map_or_else(
+        || crate::browser::is_installed(None),
+        BrowserTurn::is_installed,
+    )
+}
+
 struct BrowserNavigateTool {
     browser: Option<Arc<BrowserTurn>>,
 }
@@ -80,6 +89,10 @@ impl Tool for BrowserNavigateTool {
 
     fn name(&self) -> &str {
         "browser_navigate"
+    }
+
+    fn works_here(&self) -> bool {
+        has_a_browser(&self.browser)
     }
 
     fn description(&self) -> &str {
@@ -494,6 +507,10 @@ impl Tool for BrowserSnapshotTool {
         "browser_snapshot"
     }
 
+    fn works_here(&self) -> bool {
+        has_a_browser(&self.browser)
+    }
+
     fn description(&self) -> &str {
         "Return a new snapshot of the page this session's browser is on, without acting on \
          it: the text outline `browser_navigate` describes, with new refs. It shows what a \
@@ -532,6 +549,10 @@ struct BrowserActTool {
 impl Tool for BrowserActTool {
     fn name(&self) -> &str {
         act_definition::NAME
+    }
+
+    fn works_here(&self) -> bool {
+        has_a_browser(&self.browser)
     }
 
     fn description(&self) -> &str {
@@ -696,6 +717,10 @@ impl Tool for BrowserHandOverTool {
 
     fn name(&self) -> &str {
         hand_over_definition::NAME
+    }
+
+    fn works_here(&self) -> bool {
+        has_a_browser(&self.browser)
     }
 
     fn description(&self) -> &str {

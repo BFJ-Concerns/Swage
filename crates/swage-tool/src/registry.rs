@@ -45,9 +45,11 @@ const PROTECTED_NAMES: &[&str] = &[
     "memory_edit",
     "memory_delete",
     "shell",
+    "shell_read_only",
     "file_edit",
     "file_read",
     "file_write",
+    // Names of tools that are gone, which rules written with them still use.
     "file_search",
     "file_list",
     "web_search",
@@ -93,6 +95,8 @@ pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
     /// Fast membership check for protected built-in names.
     protected: HashSet<&'static str>,
+    /// Tools the model is not told of, which run where they are named.
+    unlisted: BTreeSet<String>,
 }
 
 impl ToolRegistry {
@@ -101,26 +105,42 @@ impl ToolRegistry {
         Self {
             tools: HashMap::new(),
             protected: protected_names().collect(),
+            unlisted: BTreeSet::new(),
         }
     }
 
+    /// Leave `names` out of what the model is told of. A grant of one stands:
+    /// a call of it runs, and naming it as something needed lists it.
+    pub fn leave_unlisted(&mut self, names: impl IntoIterator<Item = String>) {
+        self.unlisted.extend(names);
+    }
+
+    /// Whether the model is told of the tool `name` where it is granted.
+    pub fn is_listed(&self, name: &str) -> bool {
+        !self.unlisted.contains(name)
+    }
+
     /// The registry as one agent sees it in one session: every tool except
-    /// those a different platform agent holds (`Tool::platform_holder`) and,
-    /// unless a person opened the session to talk to the agent, those that
-    /// serve only such a conversation (`Tool::person_conversation_only`).
+    /// those that cannot work here (`Tool::works_here`), those a different
+    /// platform agent holds (`Tool::platform_holder`) and, unless a person
+    /// opened the session to talk to the agent, those that serve only such a
+    /// conversation (`Tool::person_conversation_only`).
     pub fn for_agent(&self, agent_id: &str, person_conversation: bool) -> Self {
         Self {
             tools: self
                 .tools
                 .iter()
                 .filter(|(_, tool)| {
-                    tool.platform_holder()
-                        .is_none_or(|holder| holder == agent_id)
+                    tool.works_here()
+                        && tool
+                            .platform_holder()
+                            .is_none_or(|holder| holder == agent_id)
                         && (person_conversation || !tool.person_conversation_only())
                 })
                 .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
                 .collect(),
             protected: self.protected.clone(),
+            unlisted: self.unlisted.clone(),
         }
     }
 
@@ -135,6 +155,7 @@ impl ToolRegistry {
                 .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
                 .collect(),
             protected: self.protected.clone(),
+            unlisted: self.unlisted.clone(),
         }
     }
 

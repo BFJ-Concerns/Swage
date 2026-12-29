@@ -286,6 +286,30 @@
       ],
       "type": "object"
     },
+    "LookOnly": {
+      "description": "What a command that may only look can see: the places named and the folders\nthe machine keeps its programs in. It changes nothing anywhere and opens no\nconnection.",
+      "properties": {
+        "closed": {
+          "description": "The files and folders inside those that it does not read, but for a\nplace named above. The names in such a folder can still be listed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "places": {
+          "description": "The files and folders it reads, each with everything in it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "places",
+        "closed"
+      ],
+      "type": "object"
+    },
     "PythonExecuteToolConfig": {
       "additionalProperties": false,
       "description": "Child-process Python execution, shared by python-backed features.",
@@ -427,6 +451,17 @@
         "host_network": {
           "description": "Whether sandboxed commands share the host's network. Without it the\nsandbox has its own network namespace, reaching the network only\nthrough an egress proxy when the host binds one in.",
           "type": "boolean"
+        },
+        "looks_only": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LookOnly"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where set, commands may only look, and only here. The paths above,\nthe sockets and the network do not apply to them."
         },
         "masked_paths": {
           "description": "Private paths hidden from the sandbox altogether. A directory reads as\nempty; a file reads as empty. Enforced by the mount layer, so the\nfallback backend cannot honour them.",

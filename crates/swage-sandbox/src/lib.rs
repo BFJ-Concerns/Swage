@@ -22,6 +22,7 @@ mod held_file;
 pub mod ipc;
 mod landlock;
 mod local_sockets;
+mod look_filter;
 mod process;
 mod sandbox;
 mod socket;
@@ -78,14 +79,43 @@ pub fn governed_command(
     }
     Ok(command)
 }
+
+/// The command that runs `source` in a shell that only looks, and only at
+/// `look`, over `path`. The person's own Git settings lie outside that, and
+/// Git stops at settings it cannot open, so it is told of none.
+pub fn looking_shell(
+    look: LookOnly,
+    source: &str,
+    path: &str,
+) -> Result<tokio::process::Command, SandboxError> {
+    let mut config = SandboxConfig::builder()
+        .working_directory("/")
+        .build()
+        .map_err(|error| SandboxError::SpawnFailed {
+            message: error.to_string(),
+        })?;
+    config.looks_only = Some(look);
+    config.environment = [
+        ("PATH", path),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_OPTIONAL_LOCKS", "0"),
+    ]
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .into();
+    governed_command(
+        &config,
+        std::path::Path::new("sh"),
+        &["-c".to_owned(), source.to_owned()],
+    )
+}
 pub use bubblewrap::BubblewrapSandbox;
 pub use bubblewrap::{
     ShownSocket, build_bwrap_command_for, find_bwrap, granted_sockets_in, policy_command,
     probe_host, reopened_sockets,
 };
 pub use config::{
-    DISCOVERY_TIMEOUT, MAX_SHELL_TIMEOUT_SECS, MAX_TOOL_TIMEOUT_SECS, SandboxConfig,
-    SandboxConfigError, SubstitutedFile, shell_timeout, tool_timeout,
+    LookOnly, MAX_SHELL_TIMEOUT_SECS, MAX_TOOL_TIMEOUT_SECS, SandboxConfig, SandboxConfigError,
+    SubstitutedFile, shell_timeout, tool_timeout,
 };
 pub use egress::{
     EgressConnection, EgressPolicy, EgressRecorder, EgressRequest, EgressSetup, EgressVerdict,
@@ -101,6 +131,6 @@ pub use landlock::KernelRefusals;
 pub use local_sockets::{refuses_socket, sockets_in, sockets_named_in};
 pub use process::{ChildProcessManager, cleanup_failed_startup_process};
 pub use sandbox::{Sandbox, ToolCallResult};
-pub use socket::SocketManager;
+pub use socket::{SocketManager, runtime_directory};
 
 pub use agent_loop::run_sandboxed_command;

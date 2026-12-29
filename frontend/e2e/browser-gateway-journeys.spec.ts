@@ -508,9 +508,9 @@ async function drawnReply(page: Page): Promise<DrawnReply> {
 // each of the first two.
 const narrated: DrawnReply = [
   "First passage, before any call.",
-  ["file_list"],
+  ["shell_read_only"],
   "Second passage, between the calls.",
-  ["file_list"],
+  ["shell_read_only"],
   "Third passage, after both calls.",
 ];
 
@@ -611,7 +611,7 @@ test("shows reasoning inside the tool results in the running and saved conversat
   const release = (part: string) => writeFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, `${part}-${gate}`), "release");
   await send(page, `stream reasoning ${gate} after a tool`);
   const live = page.locator(".assistant.streaming");
-  await expect(live.locator(".preparation")).toHaveText(/Preparing file_list/);
+  await expect(live.locator(".preparation")).toHaveText(/Preparing shell_read_only/);
   await expect(live.locator(".tool-run")).toHaveCount(0);
   const received: string[] = [];
   const requests: string[] = [];
@@ -628,25 +628,25 @@ test("shows reasoning inside the tool results in the running and saved conversat
   await page.reload();
   const summary = live.locator(".preparation summary");
   const preview = live.locator(".preparation pre");
-  await expect(summary).toHaveText(/Preparing file_list/);
+  await expect(summary).toHaveText(/Preparing shell_read_only/);
   await expect(preview).toHaveCount(0);
   expect(received).toEqual([]);
   await summary.click();
-  await expect(preview).toHaveText('{"pa');
+  await expect(preview).toHaveText('{"co');
   await release("more-arguments");
-  await expect(preview).toHaveText('{"path":');
+  await expect(preview).toHaveText('{"comman');
   await summary.click();
   await expect.poll(() => requests).toEqual(["subscribe", "unsubscribe"]);
   await release("folded-arguments");
   // Reattach while folded. The replay must carry only the tool name.
   await page.reload();
-  await expect(summary).toHaveText(/Preparing file_list/);
-  expect(received).toEqual(['{"pa', 'th":']);
+  await expect(summary).toHaveText(/Preparing shell_read_only/);
+  expect(received).toEqual(['{"co', 'mman']);
   await summary.click();
-  await expect(preview).toHaveText('{"path":"."');
-  expect(received.at(-1)).toBe('{"path":"."');
+  await expect(preview).toHaveText('{"command":"ls"');
+  expect(received.at(-1)).toBe('{"command":"ls"');
   await release("arguments");
-  await expect(live.locator(".run-line")).toContainText("Ran file_list");
+  await expect(live.locator(".run-line")).toContainText("Ran shell_read_only");
   await release("preparing");
   await expect(live.locator(".run-calls details[open]")).toContainText("Compare the entries");
   await release("thinking");

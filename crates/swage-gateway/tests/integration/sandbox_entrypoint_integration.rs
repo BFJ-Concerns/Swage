@@ -391,18 +391,11 @@ async fn fallback_sandbox_real_binary_runs_workspace_tools() {
 
     sandbox.spawn_agent().await.unwrap();
 
-    let listed = sandbox
-        .execute_tool("file_list", json!({ "path": "." }))
+    let read = sandbox
+        .execute_tool("file_read", json!({ "path": "note.txt" }))
         .await
         .unwrap();
-    assert!(
-        listed.output["output"]
-            .as_str()
-            .expect("file_list output should be text")
-            .contains("note.txt"),
-        "file_list should run inside the sandbox child, got: {}",
-        listed.output
-    );
+    assert_eq!(read.output["output"], "hello from sandbox");
 
     let shell = sandbox
         .execute_tool(

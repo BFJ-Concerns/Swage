@@ -33,15 +33,9 @@ fn memory_text_and_offer_of(
 /// with real entries indexed from the session's retained configuration root.
 async fn scheduled_memory_request(with_read_tool: bool) -> (String, bool) {
     let allow = if with_read_tool {
-        vec![
-            "file_read",
-            "file_list",
-            "file_write",
-            "file_edit",
-            "memory_read",
-        ]
+        vec!["file_read", "file_write", "file_edit", "memory_read"]
     } else {
-        vec!["file_read", "file_list", "file_write", "file_edit"]
+        vec!["file_read", "file_write", "file_edit"]
     };
     let (state, session_id, captured) = make_state_offering_memory_read(
         &allow,

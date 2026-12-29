@@ -86,7 +86,7 @@ future sessions. For example:
 
 > Create a global agent called Reader, id reader, that searches and reads
 > files without changing them. Give it standing instructions to avoid
-> modifications and allow only file_read, file_list and file_search.
+> modifications and allow only file_read.
 
 To edit it, ask: “Change Reader's instructions to cite file paths in answers,
 keeping its other settings.” The agent can list definitions to find the id
@@ -158,7 +158,7 @@ a topic's own, deletes one. A complete request to `POST`:
   "description": "An agent that can search and read but not write.",
   "instructions": "You help the user find and read information. Do not modify files.",
   "tool_permissions": {
-    "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "file_list", "file_search", "url_fetch", "web_search"],
+    "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "url_fetch", "web_search"],
     "deny": [],
     "bundles": {}
   }
@@ -683,7 +683,8 @@ fields; `base_url` names your SearxNG instance. Unsupported provider types and
 unrecognised keys are refused when configuration loads and when settings are
 saved. To set it in the web UI, open **Settings → Tools**, switch on **Enable
 web search** under **Web search** and give the **Base URL**. Saved changes
-apply to new turns.
+apply to new turns. Until one is configured, no agent is offered
+`web_search`.
 
 ## Tool permission model
 
@@ -1576,8 +1577,8 @@ however it was allowed. A delegation's records belong to the conversation
 and turn that delegated, so they appear when you look at that
 conversation.
 
-`python_execute` is offered on every machine, and a program runs where the
-turn's commands do:
+`python_execute` is offered wherever a Python runtime is found, and a program
+runs where the turn's commands do:
 
 - **Run without isolation after the sandbox could not start** (the question
   allowed, or `allow_degraded_execution`): the shell and Python run on the

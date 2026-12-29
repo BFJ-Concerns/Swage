@@ -106,6 +106,9 @@ pub(super) struct SinceItBegan {
     /// The tools the person reviews whose calls went without a question as
     /// the turn began, by an answer they can take back.
     unreviewed: Vec<String>,
+    /// The tools a call named that the turn already had, which its model may
+    /// not have been told of.
+    named_tools: Mutex<Vec<String>>,
 }
 
 impl SinceItBegan {
@@ -125,6 +128,7 @@ impl Default for SinceItBegan {
             resources: Mutex::default(),
             noted: tokio::sync::Mutex::default(),
             unreviewed: Vec::new(),
+            named_tools: Mutex::default(),
         }
     }
 }
@@ -701,6 +705,9 @@ impl TurnAccess {
             match standing {
                 Standing::Has => {
                     self.note_had(&access, &resource, &call.recorded()).await?;
+                    if let ResourceItem::Tool { name } = &resource.item {
+                        self.named_tools().push(name.clone());
+                    }
                 }
                 Standing::CanTake | Standing::MustAsk => {
                     let once = (resource, standing);
@@ -936,14 +943,23 @@ impl TurnAccess {
             && !(self.taken().iter()).any(|taken| taken.resource == tool && !taken.by_an_answer)
     }
 
-    /// The tools the turn took since it began.
+    fn named_tools(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.taken
+            .named_tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The tools the turn took since it began, or had and named.
     pub(crate) fn taken_tools(&self) -> Vec<String> {
+        let named = self.named_tools().clone();
         self.taken()
             .iter()
             .filter_map(|taken| match &taken.resource.item {
                 ResourceItem::Tool { name } => Some(name.clone()),
                 _ => None,
             })
+            .chain(named)
             .collect()
     }
 
@@ -1493,11 +1509,11 @@ impl TurnAccess {
             .tool_names()
             .into_iter()
             .filter(|name| {
-                swage_tool::permission::allows_name(&permissions.allow, name, |entry| {
+                swage_tool::permission::allows_name(&permissions.allow, name, |entry, name| {
                     permissions
                         .bundles
                         .get(entry)
-                        .is_some_and(|tools| tools.contains(name))
+                        .is_some_and(|tools| tools.iter().any(|tool| tool == name))
                 })
             })
             .map(|name| tool_named(&name))

@@ -259,13 +259,13 @@ impl DeviceConnection {
     }
 
     /// The tool names this device advertises: everything its dispatcher
-    /// holds.
+    /// holds that works on this machine.
     pub fn capabilities(&self) -> Vec<String> {
-        let mut names = self
-            .dispatcher
-            .registry()
+        let registry = self.dispatcher.registry();
+        let mut names = registry
             .list()
             .into_iter()
+            .filter(|name| registry.get(name).is_some_and(|tool| tool.works_here()))
             .map(ToOwned::to_owned)
             .collect::<Vec<_>>();
         names.sort();

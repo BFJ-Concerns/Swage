@@ -174,6 +174,10 @@ impl Tool for WebSearchTool {
         }
     }
 
+    fn works_here(&self) -> bool {
+        self.provider_config.is_some()
+    }
+
     fn description(&self) -> &str {
         "Search the web and return the results as text in `output`: for each, its title, its \
          address and a short excerpt. The results come from the search service the operator \

@@ -875,11 +875,17 @@ Open the call to read the instructions it returned.
 each is for, those only one agent has included. Choose the topic on the page.
 The switch beside a skill turns it on or off for every topic. A skill switched
 off is offered to no agent, has no slash command, and its workflows do not
-start. Swage ships five switched off: `assembly`, `commission`, `maestro` and
+start. Swage ships six switched off: `assembly`, `commission`, `maestro` and
 `shakedown`, which run the phases of one way of commissioning and building
-software, and `project-docs`, which writes and checks a repository's
-documentation. Switch one on there, or ask an agent granted `skill` to. An
-install that had them before keeps them on.
+software, `project-docs`, which writes and checks a repository's
+documentation, and `workflow-authoring`, for writing workflows of your own.
+Switch one on there, or ask an agent granted `skill` to. An install that had
+them before keeps them on, and `workflow-authoring` stays on where you had
+saved or run a workflow.
+
+A skill can bring tools with it. Agents are told of the tools for writing
+workflows, answering their questions and reading their accounts while a skill
+that uses them is on. See [Workflow tools](#gateway-tools).
 
 ## Image attachments
 
@@ -3611,26 +3617,28 @@ device. The session is offered only the tools the device said it can run, and
 none while the session's folders lie outside the device's workspace; plugin
 tools are left out.
 
-**Filesystem and shell** — `file_read`, `file_write`, `file_edit`, `file_list`,
-`file_search`, `shell`, and `python_execute`.
+**Filesystem and shell** — `file_read`, `file_write`, `file_edit`, `shell`,
+`shell_read_only` and `python_execute`.
 
-To find a file by name, use `file_list` with a `glob`. To find text, use
-`file_search` with a literal `pattern`. Add `files_only` for one path per
-matching file, or `case_sensitive` to match capitalisation. Both searches
-accept a filename glob such as `*.rs` at any depth. A glob containing a
-slash, such as `src/**/*.rs`, matches paths relative to the directory being
-searched. Use `./*.rs` for Rust files directly in that directory. Globs are
-case-sensitive. Use separate calls for alternatives such as `*.rs` and
-`*.md`. Recursive searches skip hidden directories and common generated
-directories such as `target` and `node_modules`. They include files ignored
-by Git elsewhere in the tree. Without a glob, `file_list` shows just the
-immediate directory, including hidden entries and links.
+An agent finds files, and text in them, from a shell. `rg`
+([ripgrep](https://github.com/BurntSushi/ripgrep)) is there in every shell
+Swage runs, on its own machine or a paired one. Swage carries it, and uses the
+machine's own where there is one. `rg 'fn .*error'` searches the files beneath the working
+directory with a regular expression and `rg --files -g '*.rs'` lists files by
+name. It passes over hidden files and those a `.gitignore` names unless given
+`--hidden` or `--no-ignore`.
 
-If a search cannot read part of the tree, it returns the results it collected
-with `partial: true`, the number of entries skipped in `skipped` and the
-first error in `first_error`. When time runs out, `timed_out: true` marks
-a partial page. An empty partial page cannot rule out a match. Narrow
-`path` or `glob`, or increase `timeout_secs` to search longer.
+`shell_read_only` runs commands that look and change nothing, for an agent
+that isn't granted `shell`. Every agent granted a file tool has it. Its
+commands read the folders the turn may read and the machine's own programs
+and settings. They can't write or delete a file anywhere, change a file's
+permissions, or reach the network or another program. It asks about a further
+folder first when the call names it in `needs`, as `folder.read:/path`. To
+withhold it, put `shell_read_only` or `file_read` on a deny list. The Linux kernel holds
+these limits, whether or not the sandbox is on, through Landlock. On a
+kernel that can't hold them the tool isn't there. An agent that has `shell`
+is told of `shell_read_only` only where its `shell` calls wait for your yes,
+so that it can look without asking you.
 
 Use `file_read` with `start_line` (counting from 1) and `line_count` to read
 a passage around a search hit. The returned text keeps the file’s line
@@ -3663,16 +3671,16 @@ still be on disk.
 The interpreter is the one `runtime_path` names under `[tools.python_execute]`
 when it is set. Otherwise the gateway looks for a bundled runtime — a `python`
 directory beside the `swage` binary, then `~/.swage/python` — and falls back
-to `python3` or `python` on `PATH`. The tool is offered whenever
-`enabled` under `[tools.python_execute]` is true (the default). Where no
-runtime is found, the gateway logs why and the tool refuses each call with
-that reason.
+to `python3` or `python` on `PATH`. Agents have the tool where a runtime is
+found and `enabled` under `[tools.python_execute]` is true (the default).
+Where none is found, the gateway logs why and no agent is offered the tool.
 
 **Browser** — `browser_navigate` opens a page, `browser_snapshot` reads the
 current page, `browser_act` takes a `click`, `type`, `select`, or `scroll`
 action, and `browser_hand_over` asks you to do something on the page
 yourself, such as signing in, and waits until you hand it back (see
-[Using a website yourself](#using-a-website-yourself)). Each returns a text snapshot of the page's accessibility
+[Using a website yourself](#using-a-website-yourself)). Agents have them where
+a browser is installed. Each returns a text snapshot of the page's accessibility
 tree. A snapshot larger than `max_snapshot_bytes` under `[tools.browser]`
 (40,000 bytes by default) is cut down to fit. Where the page gives an
 accessibility tree, whole sections of the page collapse to one line,
@@ -3713,6 +3721,11 @@ reads one run in any state. Each worker has a short activity record. Giving
 its `id` as `worker_id` alongside `run_id` retrieves that worker's
 instructions and result. `workflow_run_account` reads the
 [terminal account](workflow-engine.md#terminal-account).
+Agents are told of `workflow_run` and `workflow_run_status` from the start.
+They are told of the others, and of `run_event_post`, `workflow` and
+`workflow_question`, while a skill that uses them is on: `workflow-authoring`
+for all of them and `assembly` for some. An agent whose allow list names one
+always has it.
 `workflow_run_status` and `workflow_run_account` are scoped to the caller's
 session topic: a run in another topic reads as absent rather than forbidden.
 `model_list` lists the models the catalogue serves to the session — each id,
@@ -4246,7 +4259,7 @@ An agent installs, enables, removes and grants secrets to plugins through the
 | Action | Arguments | Does |
 |---|---|---|
 | `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, the browser controls it can replace and the buttons it puts under a reply with what serves each for the install and in the conversation's topic, the secrets it asks for with the `id` of the stored secret granted to each, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
-| `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
+| `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent looks there from a shell first, naming the folder in that call's `needs`, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 | `remove` | `plugin` | Takes the plugin out of the whole install and clears its enablement, secret grants and settings. A plugin Swage ships cannot be removed, only disabled |
 | `grant_secret` | `plugin`, `revision`, `secret_name`, `secret_id` | Grants a stored secret to one the plugin asks for, so that its code can read the value. The secret must be active, kept by Swage or saved through it in your own password store, owned by `agent` (one an agent stored, until you give it a value yourself), and scoped `global` or to this plugin. On the Plugins page you can also grant an active secret in either scope that is not managed or not an agent's |

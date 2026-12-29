@@ -43,7 +43,7 @@ impl Tool for FileReadTool {
 
     fn description(&self) -> &str {
         "Read a text file as `output`. Use `start_line` and `line_count` for a passage around a \
-         `file_search` hit. A result longer than the \
+         search hit. A result longer than the \
          installation's output limit comes back cut at that limit and marked `truncated`, \
          with the file's size in `total_bytes` and the place to carry on from in \
          `next_offset_bytes`; use `follow_up` to continue the same selection. A file that \

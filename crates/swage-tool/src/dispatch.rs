@@ -835,7 +835,9 @@ impl ToolDispatcher {
     }
 
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
-        if check_permission(&self.permissions, tool_name).is_err()
+        let granted = self.registry.is_listed(tool_name)
+            && check_permission(&self.permissions, tool_name).is_ok();
+        if !granted
             && !self
                 .execution_strategy
                 .as_ref()
@@ -890,10 +892,12 @@ impl ToolDispatcher {
                         description = description.replacen(stretch.text, "", 1);
                     }
                 }
+                let mut parameters = tool.parameters();
+                crate::run_access::explain_needs_once(tool.as_ref(), &mut parameters, listed);
                 serde_json::json!({
                     "name": tool.name(),
                     "description": description,
-                    "parameters": tool.parameters(),
+                    "parameters": parameters,
                 })
             })
             .collect()
