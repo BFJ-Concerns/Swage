@@ -310,6 +310,46 @@ impl RunAccess {
             && self.without_the_list().standing(asked) < Standing::MustAsk
     }
 
+    /// Whether `asked` waits for the person's yes only because the run asks
+    /// before it changes anything: were it not to, it would have the thing.
+    pub fn waits_only_as_a_change(&self, asked: &Resource) -> bool {
+        self.standing(asked) == Standing::MustAsk
+            && self.not_holding_changes().standing(asked) == Standing::Has
+    }
+
+    fn not_holding_changes(&self) -> Self {
+        let mut account = self.clone();
+        account.asks_before_changes = false;
+        account.handed_on = (self.handed_on.as_ref()).map(|by| Box::new(by.not_holding_changes()));
+        account
+    }
+
+    /// Whether nothing at `path` is kept from the run: neither the folder or
+    /// file, to write in, nor a local service that listens there. Whoever
+    /// uncovers a path a policy hides asks this, since the policy does not
+    /// say which of the two it was hidden as.
+    pub fn has_all_at(&self, path: &Path) -> bool {
+        path.to_str().is_some_and(|path| {
+            let folder = Resource::folder(path, LocationAccess::Write);
+            let service = Resource::here(ResourceItem::LocalService { path: path.into() });
+            [folder, service]
+                .iter()
+                .all(|thing| self.standing(thing) == Standing::Has)
+        })
+    }
+
+    /// This account without the patterns of sites it was given. Commands may
+    /// be given one, and the browser opens only a site named in full.
+    pub fn without_site_patterns(&self) -> Self {
+        let named_in_full = |held: &Resource| !matches!(&held.item, ResourceItem::Site { host } if host.starts_with("*."));
+        let mut account = self.clone();
+        account.held.retain(named_in_full);
+        account.own.retain(named_in_full);
+        account.handed_on =
+            (self.handed_on.as_ref()).map(|by| Box::new(by.without_site_patterns()));
+        account
+    }
+
     /// This account with nothing on the person's list, here or in the limits
     /// handed to the run.
     fn without_the_list(&self) -> Self {
@@ -336,6 +376,19 @@ impl RunAccess {
                 listed.push(Path::new(path));
             }
         }
+        listed
+    }
+
+    /// The local services of this machine on the person's list, here or in
+    /// the limits handed to the run.
+    pub fn listed_services(&self) -> Vec<Resource> {
+        let mut listed = (self.handed_on.as_deref())
+            .map(Self::listed_services)
+            .unwrap_or_default();
+        let services = (self.asks.iter()).filter(|listed| {
+            listed.machine.is_none() && matches!(listed.item, ResourceItem::LocalService { .. })
+        });
+        once(&mut listed, services.cloned());
         listed
     }
 
@@ -1080,6 +1133,19 @@ mod tests {
         ] {
             assert_eq!(run.standing(&named(name)), standing, "{name}");
         }
+    }
+
+    /// A yes to a change opens what the run would have without having to ask
+    /// before changes, and nothing else.
+    #[test]
+    fn a_yes_to_a_change_opens_only_what_waited_as_one() {
+        let run = RunAccess {
+            asks_before_changes: true,
+            held: all(&["folder:/srv/work"]),
+            ..RunAccess::default()
+        };
+        assert!(run.waits_only_as_a_change(&named("folder:/srv/work")));
+        assert!(!run.waits_only_as_a_change(&named("folder:/srv/taken-away")));
     }
 
     #[test]

@@ -5012,7 +5012,7 @@ impl ApprovalStore for MockStorage {
         Ok(true)
     }
 
-    async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+    async fn answers_not_ended(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
         use swage_protocol::client::question::QuestionOwner;
         let db = self.db.lock().await;
         Ok(db
@@ -5027,7 +5027,7 @@ impl ApprovalStore for MockStorage {
             .collect())
     }
 
-    async fn end_unused_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
+    async fn end_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
         let mut db = self.db.lock().await;
         for id in ids {
             if let Some(answer) = db.approvals.get_mut(&id) {
@@ -5041,6 +5041,7 @@ impl ApprovalStore for MockStorage {
         &self,
         sessions: Vec<Uuid>,
         _turn_id: Option<Uuid>,
+        schedule_id: Option<Uuid>,
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<swage_protocol::client::question::AlsoOpens>,
@@ -5054,7 +5055,7 @@ impl ApprovalStore for MockStorage {
                 answer.state == ApprovalState::Approved
                     && answer.used_at.is_none()
                     && matches!(answer.owner, QuestionOwner::Session(id) if sessions.contains(&id))
-                    && answer.allows_once(&asked, call.as_ref(), &also_opens)
+                    && answer.allows_once(&asked, call.as_ref(), &also_opens, schedule_id)
             })
             .collect();
         unused.sort_by_key(|answer| answer.created_at);

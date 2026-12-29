@@ -60,8 +60,83 @@ it("puts a refused question again on the call it stopped, and says once it is al
   expect(document.body.textContent).toContain("May the agent restart this machine?");
   button("Allow")!.click();
   await settle();
-  expect(operator.approvePendingAction).toHaveBeenCalledWith("q1", "approval card", "once");
+  expect(operator.approvePendingAction).toHaveBeenCalledWith("q1", "approval card", "once", true);
   expect(document.body.textContent).toContain("Allowed. The agent has been told");
+});
+
+it("matches a refused call by tool_call_id even when arguments were rewritten, and distinguishes identical calls", async () => {
+  const firstQuestion = {
+    ...question,
+    id: "q-first",
+    tool_call_id: "c-first",
+    tool_arguments: { command: "rewritten-by-hook" },
+    prompt: "First refused call prompt",
+  } as ApprovalSummary;
+  const secondQuestion = {
+    ...question,
+    id: "q-second",
+    tool_call_id: "c-second",
+    prompt: "Second refused call prompt",
+  } as ApprovalSummary;
+  vi.mocked(generated.listPendingQuestions).mockResolvedValue({
+    approvals: [firstQuestion, secondQuestion],
+  });
+
+  show({ ...call, call_id: "c-first" });
+  await settle();
+  button("Allow after all")!.click();
+  await settle();
+  expect(document.body.textContent).toContain("First refused call prompt");
+  expect(document.body.textContent).not.toContain("Second refused call prompt");
+
+  unmount(component!);
+  component = undefined;
+  document.body.replaceChildren();
+
+  show({ ...call, call_id: "c-second" });
+  await settle();
+  button("Allow after all")!.click();
+  await settle();
+  expect(document.body.textContent).toContain("Second refused call prompt");
+  expect(document.body.textContent).not.toContain("First refused call prompt");
+});
+
+it("tells the person a schedule refusal was allowed for later runs rather than resuming an agent", async () => {
+  const scheduleQuestion = {
+    ...question,
+    id: "q-sched",
+    schedule_id: "sched-1",
+    offered: ["schedule"],
+    prompt: "Allow schedule to run?",
+  } as ApprovalSummary;
+  vi.mocked(generated.listPendingQuestions).mockResolvedValue({ approvals: [scheduleQuestion] });
+  vi.mocked(operator.approvePendingAction).mockResolvedValue();
+  show(call);
+  await settle();
+
+  button("Allow after all")!.click();
+  await settle();
+  button("Allow")!.click();
+  await settle();
+  expect(operator.approvePendingAction).toHaveBeenCalledWith(
+    "q-sched",
+    "approval card",
+    "schedule",
+    true,
+  );
+  expect(document.body.textContent).toContain("Allowed for later runs of this schedule.");
+  expect(document.body.textContent).not.toContain("The agent has been told");
+});
+
+it("shows that a call left waiting was allowed afterwards without marking it as failed", async () => {
+  show({
+    ...call,
+    status: "approved",
+    execution: { outcome: "refused", stage: "not_started", completion: "not_run" },
+  });
+  await settle();
+  expect(document.body.textContent).toContain("Allowed afterwards. The call did not run.");
+  expect(button("Allow after all")).toBeUndefined();
 });
 
 it("offers nothing on a call that met no question", async () => {

@@ -2,4 +2,9 @@
 import type { AnswerScope } from "./AnswerScope";
 import type { ApprovalDecisionValue } from "./ApprovalDecisionValue";
 
-export type ApprovalDecisionRequest = { decision: ApprovalDecisionValue, scope?: AnswerScope, reason?: string | null, };
+export type ApprovalDecisionRequest = { decision: ApprovalDecisionValue, scope?: AnswerScope, reason?: string | null,
+/**
+ * Whether the person explicitly chose to allow a question that was
+ * already refused or expired.
+ */
+allow_after_all?: boolean, };

@@ -102,7 +102,7 @@ impl Agent {
                 question.hook_name,
                 question.prompt,
                 question.context,
-                QuestionClock::new(timer, question.under_way),
+                QuestionClock::new(timer, question.under_way).until(question.gone),
                 event_tx,
                 cancel_token,
                 scope,
@@ -111,6 +111,7 @@ impl Agent {
         let result = match outcome {
             ApprovalGateOutcome::Approved { scope, login_marks } => Ok((scope, login_marks)),
             ApprovalGateOutcome::Rejected { .. } => Err(QuestionError::Rejected),
+            ApprovalGateOutcome::Expired { gone: true, .. } => Err(QuestionError::Gone),
             ApprovalGateOutcome::Expired { .. } => Err(QuestionError::Expired),
             ApprovalGateOutcome::Waiting { .. } => Err(QuestionError::Waiting),
             ApprovalGateOutcome::NobodyToAsk { .. } => Err(QuestionError::Unavailable),

@@ -363,8 +363,41 @@ impl NestedRecords {
     async fn call_status(
         &self,
         execution: &swage_protocol::client::conversation::ToolExecution,
+        error: Option<&swage_core::ToolError>,
     ) -> &'static str {
+        use swage_core::ToolError;
         use swage_protocol::client::conversation::ToolOutcome;
+        use swage_protocol::client::resource::RefusedBecause;
+
+        if let Some(mut inner) = error {
+            while let ToolError::BeforeExecution { source }
+            | ToolError::AfterExecution { source }
+            | ToolError::ExecutionUncertain { source, .. } = inner
+            {
+                inner = source;
+            }
+            match inner {
+                ToolError::WaitsForYes { .. } => return "waiting",
+                ToolError::ResourceRefused { refusal, .. } => {
+                    let because = |reason| {
+                        refusal
+                            .lacks
+                            .iter()
+                            .any(|lacked| lacked.because == Some(reason))
+                    };
+                    return if because(RefusedBecause::Declined) {
+                        "rejected"
+                    } else if because(RefusedBecause::Unanswered) {
+                        "expired"
+                    } else if because(RefusedBecause::Waiting) {
+                        "waiting"
+                    } else {
+                        "refused"
+                    };
+                }
+                _ => {}
+            }
+        }
         match execution.outcome {
             ToolOutcome::Succeeded => "success",
             ToolOutcome::Cancelled => {
@@ -473,7 +506,7 @@ impl NestedRecords {
             == swage_protocol::client::conversation::ToolOutcome::Cancelled;
         let answered = match dispatched {
             Ok(output) => {
-                let status = self.call_status(&output.execution).await;
+                let status = self.call_status(&output.execution, None).await;
                 if let Err(error) = self
                     .finish_tool_call(
                         record_id,
@@ -507,7 +540,7 @@ impl NestedRecords {
             }
             Err(error) => {
                 let failure = Value::String(error.to_string());
-                let status = self.call_status(&error.execution()).await;
+                let status = self.call_status(&error.execution(), Some(&error)).await;
                 let message = match self
                     .finish_tool_call(
                         record_id,
@@ -874,6 +907,8 @@ impl NestedToolRuntime {
                             .dispatcher
                             .question_context(&gated_name, &gated_arguments, None, &gateway_ctx)
                             .await;
+                        let context =
+                            swage_storage::model::with_tool_call_id(context, gateway_ctx.call_id());
                         let login_marks = ask(
                             &gateway_ctx,
                             ToolQuestion {
@@ -886,6 +921,7 @@ impl NestedToolRuntime {
                                 timeout_policy,
                                 hook_name: None,
                                 under_way: None,
+                                gone: None,
                             },
                         )
                         .await
@@ -1045,11 +1081,15 @@ impl NestedToolRuntime {
                         tool_name: tool_name.to_string(),
                         arguments: arguments.clone(),
                         prompt,
-                        context: None,
+                        context: swage_storage::model::with_tool_call_id(
+                            None,
+                            gateway_ctx.call_id(),
+                        ),
                         timeout_secs,
                         timeout_policy,
                         hook_name: None,
                         under_way: None,
+                        gone: None,
                     },
                 )
                 .await?;

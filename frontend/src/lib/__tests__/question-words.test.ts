@@ -79,7 +79,16 @@ describe("the words for an answer", () => {
     expect(reachWords("once", login)).toBe("for this command");
     expect(reachWords("once", { kind: "location", path: "/srv/notes", access: "write" })).toBe(untilDone);
     expect(reachWords("once", service)).toBe(untilDone);
+    expect(reachWords("once", { kind: "location", path: "/srv/notes", access: "write" }, true)).toBe("for this action");
+    expect(reachWords("once", service, true)).toBe("for this action");
     expect(reachWords("session", login)).toBe("for this conversation");
+  });
+
+  it("describes a website grant as contacting the host, not only using the browser", () => {
+    const site = { kind: "site" as const, host: "example.org" };
+    const siteResource = { kind: "resource" as const, resource: { item: { kind: "site" as const, host: "example.org" } } };
+    expect(allowedWords(site)).toBe("Contact example.org");
+    expect(allowedWords(siteResource)).toBe("Contact example.org");
   });
 
   it("lists everything a schedule was allowed at once", () => {

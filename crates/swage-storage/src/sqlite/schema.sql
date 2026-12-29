@@ -669,6 +669,10 @@ CREATE TABLE approval_requests (
     -- given: a question that belongs to its session is answered for one
     -- time, and the work it was asked for uses that once.
     used_at         TEXT,
+    -- When the person ended the yes, by forgetting it or by having what it
+    -- allowed wait for a new one. Work that had taken it up can no longer
+    -- give it back to be used.
+    ended_at        TEXT,
     -- How far the yes to a question that belongs to its session reaches, an
     -- AnswerScope as the wire names it.
     allowed_for     TEXT,
@@ -677,12 +681,36 @@ CREATE TABLE approval_requests (
     -- Cleared once that is done, so a gateway that starts does what the one
     -- before it had not.
     follow_up_due   INTEGER NOT NULL DEFAULT 0 CHECK (follow_up_due IN (0, 1)),
+    -- SHA-384 digest of the canonical unmasked (tool_name, tool_arguments), so
+    -- two calls differing only in which stored secret they hold never match as
+    -- one while keeping secret values out of storage.
+    call_digest     TEXT,
+    -- Short monotonic speakable number for referencing this question in linked
+    -- chats without reusing codes across restarts or deletions.
+    chat_code       INTEGER,
     CHECK (allowed_for IS NULL OR state = 'approved'),
     CHECK (follow_up_due = 0 OR (state <> 'pending' AND owner_session_id IS NOT NULL)),
     CHECK (used_at IS NULL OR (state = 'approved' AND owner_session_id IS NOT NULL)),
+    CHECK (ended_at IS NULL OR used_at IS NOT NULL),
     CHECK ((turn_id IS NOT NULL) + (reply_message_id IS NOT NULL) + (owner_session_id IS NOT NULL) = 1),
     CHECK ((reply_message_id IS NOT NULL) = (json_extract(owner, '$.reply_action.invocation_id') IS NOT NULL))
 );
+
+CREATE TABLE chat_code_sequence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT
+);
+
+CREATE TABLE approval_chat_deliveries (
+    approval_id  TEXT NOT NULL REFERENCES approval_requests(id) ON DELETE CASCADE,
+    integration  TEXT NOT NULL,
+    account      TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    sent_at      TEXT NOT NULL,
+    PRIMARY KEY (approval_id, integration, account, conversation)
+);
+
+CREATE INDEX idx_approval_chat_deliveries_chat
+    ON approval_chat_deliveries(integration, account, conversation, sent_at);
 
 -- Resolve the session from the owner for listings, answer scopes and audit.
 CREATE VIEW session_questions AS

@@ -900,7 +900,7 @@ async fn work_taken_up_after_a_yes_is_still_held_to_who_started_it() {
     on.sends(on.agent_in(starter).await, freer).await;
     on.finishes(freer, 1).await;
     assert_eq!(on.acted_in(freer), 0, "it waits for the yes");
-    crate::question::in_words::answer(&on.state, freer, None, "allow")
+    crate::question::in_words::answer(&on.state, freer, None, "allow", None)
         .await
         .unwrap()
         .expect("the question takes the answer");

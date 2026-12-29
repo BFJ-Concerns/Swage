@@ -216,12 +216,24 @@ fn json_column<T: serde::Serialize>(value: Option<&T>) -> Result<Option<String>,
         .transpose()
 }
 
-const SCHEDULE_COLUMNS: &str = "id, message, status, kind, expression, session_policy, topic_id, \
+pub(super) const SCHEDULE_COLUMNS: &str = "id, message, status, kind, expression, session_policy, topic_id, \
      agent_id, session_id, delivery_json, gate_model, gate_criteria, next_run_at, last_run_at, \
      created_at, updated_at, creator_kind, creator_agent_id, gate_observations, \
      limits_handed_on_json, script_json";
 
-fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
+pub(super) fn get_schedule_in(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+) -> rusqlite::Result<Option<Schedule>> {
+    conn.query_row(
+        &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id = ?1"),
+        params![id.to_string()],
+        row_to_schedule,
+    )
+    .optional()
+}
+
+pub(super) fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
     let id: String = row.get(0)?;
     let message: String = row.get(1)?;
     let status: String = row.get(2)?;

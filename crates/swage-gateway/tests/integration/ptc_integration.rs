@@ -789,7 +789,7 @@ async fn ptc_nested_shell_obeys_the_calling_turns_denial() {
         .find(|event| event["type"] == "tool_end" && event["tool"] == "shell")
         .expect("Python must actually attempt the nested shell call");
     assert_eq!(
-        nested["status"], "error",
+        nested["status"], "refused",
         "nested shell bypassed the calling turn's denial: {nested}"
     );
     assert!(

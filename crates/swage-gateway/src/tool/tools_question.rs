@@ -68,11 +68,12 @@ pub(crate) async fn yes_to(
         tool_name: tool.into(),
         arguments: params.clone(),
         prompt: format!("Approval required to execute tool: {tool}"),
-        context: None,
+        context: swage_storage::model::with_tool_call_id(None, ctx.call_id()),
         timeout_secs: None,
         timeout_policy: None,
         hook_name: None,
         under_way: None,
+        gone: None,
     })
     .await
     .map_err(ToolError::before_execution)?;

@@ -23,6 +23,7 @@ mod handed_on;
 mod kept_work;
 mod listed;
 mod one_question;
+mod taken_back;
 
 /// A person who gives every question the same answer, or nobody.
 struct Person {
@@ -275,6 +276,8 @@ async fn started(
         allowed_paths.clone(),
         ToolRootSource::ManagedScratch,
     );
+    allowed_paths.retain(|path| *path != own);
+    agent_config.withdrawable_paths = allowed_paths;
     agent_config.approval_prompts_enabled = person.is_some();
     let turn_id = Uuid::new_v4();
     let placement = (whose == Whose::APlacedWorkers)
@@ -303,7 +306,7 @@ async fn started(
     .unwrap();
     let mut base = MockToolContext::new("gateway", session_id.to_string());
     base.working_directory = own.clone();
-    base.allowed_paths = allowed_paths;
+    base.allowed_paths = agent_config.standing_paths();
     base.turn_id = Some(turn_id);
     Turn {
         state,

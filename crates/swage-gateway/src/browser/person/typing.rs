@@ -125,6 +125,9 @@ fn strokes(
 #[derive(Default)]
 pub(super) struct Typed {
     run: String,
+    /// The field the run went into last, and those one code goes on in after
+    /// it, as far as they are known.
+    run_in: Vec<String>,
     runs: Vec<String>,
     /// What the field the run went into holds with it, where that is more
     /// than the run.
@@ -176,6 +179,15 @@ impl Typed {
             self.end_code();
             return;
         }
+        // The page may have moved the cursor on since the last of the run.
+        if self.is_for_another(field) {
+            self.end_run();
+        }
+        self.run_in = field
+            .parts
+            .iter()
+            .map(|part| part.reference.clone())
+            .collect();
         let field_known = field.parts.first().map(|part| &part.reference);
         self.leave_whole_unless(field_known);
         self.whole = field
@@ -199,6 +211,16 @@ impl Typed {
             || field.limit.is_some_and(|limit| limit < SHORTEST_SOUGHT);
         self.changed = true;
         self.run.push_str(text);
+    }
+
+    /// Whether `field` is known to be neither the one the run went into nor
+    /// another part of the same code, before it or after it.
+    fn is_for_another(&self, field: &CursorField) -> bool {
+        let (Some(last), Some(now)) = (self.run_in.first(), field.parts.first()) else {
+            return false;
+        };
+        !self.run_in.contains(&now.reference)
+            && field.parts.iter().all(|part| part.reference != *last)
     }
 
     /// A character was taken back.
@@ -266,6 +288,7 @@ impl Typed {
     /// What is typed next goes somewhere else.
     pub(super) fn end_run(&mut self) {
         self.leave_whole_unless(None);
+        self.run_in.clear();
         let run = std::mem::take(&mut self.run);
         let piece = run.trim();
         let length = piece.chars().count();

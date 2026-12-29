@@ -404,12 +404,12 @@ fn answers_about(
 }
 
 /// End every yes given to using the secret `id`: the remembered ones, and one
-/// given for one time that no work has taken up yet.
+/// given for one time.
 fn forget_answers_about(conn: &Connection, id: Uuid, source: &str) -> rusqlite::Result<()> {
     for stored in answers_about(conn, id)? {
         super::approval::forget_remembered_answer(conn, &stored, source, None)?;
     }
-    super::approval::spend_unused_answers(conn, |question| {
+    super::approval::end_answers(conn, |question| {
         question
             .allows()
             .iter()
@@ -1611,7 +1611,14 @@ mod tests {
         let mut taken = Vec::new();
         for (_, subject) in asked {
             let answer = storage
-                .use_answer(vec![session], None, subject, Some(call.clone()), Vec::new())
+                .use_answer(
+                    vec![session],
+                    None,
+                    None,
+                    subject,
+                    Some(call.clone()),
+                    Vec::new(),
+                )
                 .await
                 .unwrap();
             taken.push(answer.is_some());

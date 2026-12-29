@@ -2201,21 +2201,55 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         sessions: Vec<Uuid>,
         turn_id: Option<Uuid>,
+        schedule_id: Option<Uuid>,
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<AlsoOpens>,
     ) -> Result<Option<ApprovalRequest>, StorageError>;
 
-    /// The questions whose yes waits for their work to take it up once
-    /// ([`Self::use_answer`]).
-    async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError>;
+    /// The short speakable chat code assigned to `id`, if one was recorded.
+    async fn chat_code_of(&self, _id: Uuid) -> Result<Option<u64>, StorageError> {
+        Ok(None)
+    }
 
-    /// End each yes given to the questions `ids` that no work has taken up,
-    /// so that none can.
-    async fn end_unused_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError>;
+    /// Record that `approval_id` was sent to the linked chat identified by
+    /// `(integration, account, conversation)` at `sent_at`.
+    async fn record_chat_delivery(
+        &self,
+        _approval_id: Uuid,
+        _integration: &str,
+        _account: &str,
+        _conversation: &str,
+        _sent_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Every question that was actually sent to the linked chat identified by
+    /// `(integration, account, conversation)`, together with its short chat
+    /// code and the time it was sent there.
+    async fn chat_deliveries_for(
+        &self,
+        _integration: &str,
+        _account: &str,
+        _conversation: &str,
+    ) -> Result<Vec<(ApprovalRequest, Option<u64>, chrono::DateTime<chrono::Utc>)>, StorageError>
+    {
+        Ok(Vec::new())
+    }
+
+    /// The questions left with a session whose yes the person has not ended:
+    /// their work has still to take it up once ([`Self::use_answer`]), or has
+    /// done and may give it back ([`Self::give_back_answers`]).
+    async fn answers_not_ended(&self) -> Result<Vec<ApprovalRequest>, StorageError>;
+
+    /// End each yes given to the questions `ids`, so that no work takes it up,
+    /// nor gives it back to be taken up again.
+    async fn end_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError>;
 
     /// Give back answers taken with [`Self::use_answer`] for a call that then
-    /// did not run, to be used when it does.
+    /// did not run, to be used when it does. One the person has ended since
+    /// stays used.
     async fn give_back_answers(&self, _ids: Vec<Uuid>) -> Result<(), StorageError> {
         Ok(())
     }
@@ -4966,16 +5000,17 @@ mod tests {
             &self,
             _: Vec<Uuid>,
             _: Option<Uuid>,
+            _: Option<Uuid>,
             _: swage_protocol::client::question::QuestionSubject,
             _: Option<(String, serde_json::Value)>,
             _: Vec<AlsoOpens>,
         ) -> Result<Option<ApprovalRequest>, StorageError> {
             unimplemented!()
         }
-        async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+        async fn answers_not_ended(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
             unimplemented!()
         }
-        async fn end_unused_answers(&self, _: Vec<Uuid>) -> Result<(), StorageError> {
+        async fn end_answers(&self, _: Vec<Uuid>) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn decide_session_question(

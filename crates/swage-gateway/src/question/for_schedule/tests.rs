@@ -480,7 +480,9 @@ async fn allowing_a_refused_schedule_after_an_edit_needs_a_fresh_yes() {
     .await;
     let decision =
         serde_json::from_value(json!({"decision": "approved", "scope": "schedule"})).unwrap();
-    let result = crate::approval_scope::decide_approval(&gateway.state, &old, decision).await;
+    let result =
+        crate::approval_scope::decide_approval_with_reopen(&gateway.state, &old, decision, true)
+            .await;
     assert!(result.is_err());
     assert!(allowed(&gateway.state, id).await.unwrap().is_empty());
     let [current] = gateway.waiting().await.try_into().unwrap();
@@ -491,6 +493,112 @@ async fn allowing_a_refused_schedule_after_an_edit_needs_a_fresh_yes() {
     );
     gateway.say("yes").await;
     assert_eq!(allowed(&gateway.state, id).await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_change_from_a_schedule_run_can_be_kept_without_schedule_work_validation() {
+    use swage_storage::model::{NewScheduleRun, NewTurn, ScheduleRunUpdate};
+    use swage_storage::{
+        ScheduleRunState, ScheduleRunTrigger, ScheduleStore, SessionOrigin, SessionStore,
+        ThreadStore, TopicStore, TurnState, TurnStore,
+    };
+
+    let gateway = started().await;
+    let schedule_id = id_of(&made(&gateway, &[]).await);
+    let topic = gateway.storage.general_scope().await.unwrap();
+    let run_session = gateway
+        .storage
+        .create_session(swage_storage::NewSession {
+            origin: SessionOrigin::ScheduleRun { schedule_id },
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        gateway.storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id: run_session.id,
+            agent_id: run_session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = gateway
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: run_session.agent_id.clone(),
+            state: TurnState::Completed,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let run = gateway
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(
+            schedule_id,
+            ScheduleRunTrigger::Tick,
+            None,
+        ))
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .update_schedule_run(
+            run.id,
+            ScheduleRunUpdate {
+                turn_id: Some(turn.id),
+                state: Some(ScheduleRunState::Completed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let caller = crate::config_change::AgentCaller {
+        tool: "settings",
+        session_id: run_session.id,
+        agent_id: run_session.agent_id.clone().into(),
+        turn_id: Some(turn.id),
+        access: None,
+        reply_control: None,
+    };
+    let _ = crate::handlers::settings::change_settings(
+        axum::extract::State(gateway.state.clone()),
+        caller.into(),
+        crate::error::Json(
+            serde_json::from_value(json!({"change":{"default_model":"local:second"}})).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let [question] = gateway
+        .state
+        .storage
+        .list_pending_by_session(run_session.id)
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        question.place.as_ref().and_then(|place| place.schedule_id),
+        Some(schedule_id)
+    );
+    let decision =
+        serde_json::from_value(json!({"decision": "approved", "scope": "once"})).unwrap();
+    crate::approval_scope::decide_approval(&gateway.state, &question, decision)
+        .await
+        .unwrap();
+    let stored = gateway
+        .state
+        .storage
+        .get_approval(question.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, swage_storage::ApprovalState::Approved);
 }
 
 /// A run is held to the rules of the conversation that made its schedule, so

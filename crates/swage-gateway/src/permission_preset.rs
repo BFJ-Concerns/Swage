@@ -1228,7 +1228,7 @@ mod tests {
         ask(state, session_id, PermissionPreset::Workspace).await;
         let id = approval_id(&ask(state, session_id, PermissionPreset::Unrestricted).await);
         for words in ["allow", "yes", "no"] {
-            let taken = crate::question::in_words::answer(state, session_id, None, words)
+            let taken = crate::question::in_words::answer(state, session_id, None, words, None)
                 .await
                 .unwrap();
             assert!(taken.is_none(), "{words}");

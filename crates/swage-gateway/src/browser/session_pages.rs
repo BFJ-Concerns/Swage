@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use swage_core::ToolError;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::PageSession;
@@ -23,7 +23,6 @@ pub(super) struct SessionPages {
 
 struct Slot {
     page: Option<PageSession>,
-    lent: Option<uuid::Uuid>,
     last_used: Instant,
     idle: Duration,
 }
@@ -35,6 +34,12 @@ pub(super) struct PageUse {
     /// another in its place. Changed only by whoever holds the slot, while
     /// its browser runs.
     with_person: Arc<watch::Sender<bool>>,
+    /// The page the slot is for: the one in it, or the one the person took
+    /// out of it. Changed only by whoever holds the slot.
+    page_id: Arc<watch::Sender<Option<uuid::Uuid>>>,
+    /// Held while the person's leaving of the page is told to whoever asked
+    /// them to use it.
+    leaving: Arc<Mutex<()>>,
     process_closed: CancellationToken,
     /// Whether a call of the session's has said that the browser closed.
     said_closed: Arc<AtomicBool>,
@@ -56,11 +61,12 @@ impl SessionPages {
             .or_insert_with(|| PageUse {
                 slot: Arc::new(Mutex::new(Slot {
                     page: None,
-                    lent: None,
                     last_used: Instant::now(),
                     idle: Duration::ZERO,
                 })),
                 with_person: Arc::default(),
+                page_id: Arc::default(),
+                leaving: Arc::default(),
                 process_closed: process_closed.clone(),
                 said_closed: Arc::default(),
             })
@@ -138,25 +144,51 @@ impl PageUse {
                     .before_execution());
                 }
                 slot.idle = idle;
-                let Slot { page, last_used, .. } = &mut *slot;
-                let _in_use = RecordRelease(last_used);
-                action(page).await
+                let in_use = InUse { slot: &mut slot, page_id: &self.page_id };
+                action(&mut in_use.slot.page).await
             } => result,
         }
     }
 
     /// Take the page out for the person, or the slot's place for one where
-    /// it has no page. Waits for the call using it to finish.
-    pub(super) async fn lend_to_person(&self) -> Option<PageSession> {
-        let mut slot = self.slot.lock().await;
-        self.with_person.send_replace(true);
-        slot.lent = slot.page.as_ref().map(|page| page.id);
-        slot.page.take()
+    /// it has no page. [`NotFree`] while a call is using it, or while the
+    /// person has it or is still handing it back ([`Self::free`]).
+    pub(super) fn try_lend_to_person(&self) -> Result<Option<PageSession>, NotFree> {
+        let mut slot = self.slot.try_lock().map_err(|_| NotFree)?;
+        if self.with_person.send_replace(true) {
+            return Err(NotFree);
+        }
+        Ok(slot.page.take())
     }
 
-    pub(super) async fn holds(&self, id: uuid::Uuid) -> bool {
-        let slot = self.slot.lock().await;
-        slot.lent == Some(id) || slot.page.as_ref().is_some_and(|page| page.id == id)
+    /// Wait until no call is using the page and the person does not have it.
+    pub(super) async fn free(&self) {
+        // The sender is this slot's own.
+        let _ = self.with_person().wait_for(|has_it| !has_it).await;
+        drop(self.slot.lock().await);
+    }
+
+    /// Hold back [`Self::gone`] until the guard is dropped.
+    pub(super) async fn leave(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.leaving).lock_owned().await
+    }
+
+    /// Ends once the page `id` can no longer be handed back, with the reason.
+    /// Where the person is just leaving it, what they left it for is told
+    /// first.
+    pub(super) async fn gone(self, id: uuid::Uuid) -> &'static str {
+        let mut page_id = self.page_id.subscribe();
+        let why = tokio::select! {
+            biased;
+            () = self.process_closed.cancelled() => {
+                "the browser stopped before the page was handed back"
+            }
+            _ = page_id.wait_for(|now| *now != Some(id)) => {
+                "the page closed before it was handed back"
+            }
+        };
+        drop(self.leaving.lock().await);
+        why
     }
 
     /// Whether the person has the page, as it changes.
@@ -185,13 +217,16 @@ impl PageUse {
     /// its own.
     pub(super) async fn return_from_person(&self, page: Option<PageSession>, idle: Duration) {
         let mut slot = self.slot.lock().await;
+        self.page_id.send_replace(page.as_ref().map(|page| page.id));
         self.with_person.send_replace(false);
-        slot.lent = None;
         slot.page = page;
         slot.idle = slot.idle.max(idle);
         slot.last_used = Instant::now();
     }
 }
+
+/// A call or the person has the page.
+pub(super) struct NotFree;
 
 fn browser_closed() -> ToolError {
     ToolError::ExecutionFailed {
@@ -201,12 +236,19 @@ fn browser_closed() -> ToolError {
     }
 }
 
-// Start the idle period when the action releases the page, including on
-// cancellation and error.
-struct RecordRelease<'a>(&'a mut Instant);
+/// The slot while an action has it. The idle period starts, and the page it
+/// leaves there is told of, as the action releases it, on cancellation and
+/// error too.
+struct InUse<'a> {
+    slot: &'a mut Slot,
+    page_id: &'a watch::Sender<Option<uuid::Uuid>>,
+}
 
-impl Drop for RecordRelease<'_> {
+impl Drop for InUse<'_> {
     fn drop(&mut self) {
-        *self.0 = Instant::now();
+        self.slot.last_used = Instant::now();
+        let left = self.slot.page.as_ref().map(|page| page.id);
+        self.page_id
+            .send_if_modified(|now| std::mem::replace(now, left) != left);
     }
 }

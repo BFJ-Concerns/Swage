@@ -7,6 +7,7 @@
   Beside it are the keys a phone's keyboard lacks.
 -->
 <script lang="ts">
+  import { fieldName, type BrowserPageField as Field } from "../browser-page-field";
   import type { BrowserPageInput } from "../protocol/BrowserPageInput";
   import type { BrowserPagePart } from "../protocol/BrowserPagePart";
 
@@ -28,7 +29,6 @@
     { key: "ArrowRight", label: "Right" },
   ];
 
-  type Field = Extract<BrowserPagePart, { kind: "field" }>;
   /**
    * What was typed for one field, or for wherever the cursor is where no field
    * was known to have it. `secret` once the page has hidden that field, and
@@ -49,7 +49,7 @@
   const into = $derived(own ? fields.find((field) => field.reference === own.reference) ?? own : focused);
   const gone = $derived(own !== null && !fields.some((field) => field.reference === own.reference));
   const secret = $derived(Boolean(draft?.secret || own?.secret || into?.secret));
-  const label = $derived(into?.label ? `Type in “${into.label}” on the page` : "Type where the page’s cursor is");
+  const label = $derived(into?.label || into?.place ? `Type in “${fieldName(into)}” on the page` : "Type where the page’s cursor is");
 
   // Typed before the page showed which field has the cursor.
   $effect(() => {

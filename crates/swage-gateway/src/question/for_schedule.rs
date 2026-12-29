@@ -180,10 +180,9 @@ async fn open_about(
 /// The question can show an excerpt, so even equal prompts may describe
 /// different work. Keep the identity of the whole definition with it.
 fn about(schedule: &Schedule) -> Value {
-    use sha2::{Digest, Sha384};
-    let definition = serde_json::to_vec(&(&schedule.message, &schedule.script, &schedule.gate))
-        .expect("schedule instructions, script and check serialise as JSON");
-    serde_json::json!({"schedule_work": Sha384::digest(definition).as_slice()})
+    serde_json::json!({
+        swage_storage::model::SCHEDULE_WORK_KEY: swage_storage::model::schedule_work_digest(schedule)
+    })
 }
 
 impl Asker {
@@ -199,26 +198,62 @@ impl Asker {
     }
 }
 
-/// A refusal stays a refusal across an edit. If the person reconsiders,
-/// put the current work before them without counting the old card's yes.
+/// A refusal stays a refusal across an edit, and an open run question cannot
+/// silently cover edited schedule work either. If the schedule changed since
+/// the question was asked, put the current work before the person without
+/// counting the old card's yes.
 pub(super) async fn still_current(
     state: &AppState,
     conversation: Uuid,
     question: &ApprovalRequest,
 ) -> Result<bool, GatewayError> {
-    let QuestionSubject::ScheduleNeeds { schedule_id, needs } = &question.subject else {
+    let schedule_id = match &question.subject {
+        QuestionSubject::ScheduleNeeds { schedule_id, .. } => Some(*schedule_id),
+        QuestionSubject::ToolCall { .. }
+        | QuestionSubject::Skill { .. }
+        | QuestionSubject::Location { .. }
+        | QuestionSubject::Site { .. }
+        | QuestionSubject::Secret { .. }
+        | QuestionSubject::Resource { .. } => {
+            question.place.as_ref().and_then(|place| place.schedule_id)
+        }
+        QuestionSubject::SignIn { .. }
+        | QuestionSubject::Unsandboxed
+        | QuestionSubject::Unrestricted
+        | QuestionSubject::KeepChange { .. } => None,
+    };
+    let Some(schedule_id) = schedule_id else {
         return Ok(true);
     };
-    let Some(schedule) = state.storage.get_schedule(*schedule_id).await? else {
+    let Some(schedule) = state.storage.get_schedule(schedule_id).await? else {
         return Ok(false);
     };
-    if question.context.as_ref() == Some(&about(&schedule)) {
+    let recorded = question
+        .context
+        .as_ref()
+        .and_then(|context| context.get(swage_storage::model::SCHEDULE_WORK_KEY));
+    if recorded == Some(&swage_storage::model::schedule_work_digest(&schedule)) {
         return Ok(true);
     }
-    let conversation =
-        super::notice::conversation(state, Some(conversation), Some(&schedule)).await?;
-    let asker = Asker::from_question(conversation, question);
-    put_together(state, &schedule, needs, Some(asker)).await?;
+    if question.state == swage_storage::ApprovalState::Pending
+        && let Some(asked_in) = question.session_id
+        && state
+            .storage
+            .withdraw_session_question(asked_in, question.id, CHANGED)
+            .await?
+    {
+        super::deadline::announce_closed(state, asked_in, question).await;
+    }
+    let needs: Vec<Resource> = match &question.subject {
+        QuestionSubject::ScheduleNeeds { needs, .. } => needs.clone(),
+        other => other.resource().into_iter().collect(),
+    };
+    if !needs.is_empty() {
+        let conversation =
+            super::notice::conversation(state, Some(conversation), Some(&schedule)).await?;
+        let asker = Asker::from_question(conversation, question);
+        put_together(state, &schedule, &needs, Some(asker)).await?;
+    }
     Ok(false)
 }
 

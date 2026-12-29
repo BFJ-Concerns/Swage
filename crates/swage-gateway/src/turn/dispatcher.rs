@@ -1378,7 +1378,7 @@ pub(crate) fn apply_worker_placement_permission(
     });
 }
 
-/// Have the browser decide afresh, for the turn that starts, the sites its
+/// Have the browser decide afresh, for the work that starts, the sites its
 /// page in `session_id` may be on. What an earlier turn took ended with that
 /// turn, and none of it was decided for work another agent hands the
 /// conversation. What the person allowed for longer stands.
@@ -1740,6 +1740,21 @@ pub(crate) async fn build_gateway_dispatcher(
         &registry,
         &state.tool_names(),
     );
+    let reviewed_unanswered = build_permission_config(
+        config,
+        &install_config,
+        &crate::question::SessionAnswers::default(),
+        &registry,
+        &state.tool_names(),
+    );
+    let still_reviewed =
+        |name: &str| (permissions.require_approval.iter()).any(|entry| entry.tool_name == name);
+    let unreviewed = reviewed_unanswered
+        .require_approval
+        .into_iter()
+        .map(|entry| entry.tool_name)
+        .filter(|name| !still_reviewed(name))
+        .collect();
     // What the turn may use, for everything here that opens something to it.
     let access = Arc::new(TurnAccess {
         delegated_session: Default::default(),
@@ -1752,7 +1767,7 @@ pub(crate) async fn build_gateway_dispatcher(
         session_id,
         place: place.cloned(),
         handed_on,
-        taken: Default::default(),
+        taken: super::access::SinceItBegan::with_unreviewed(unreviewed),
         logins: Default::default(),
     });
     // Where the person has put sandboxed commands behind the recording
@@ -1826,6 +1841,10 @@ pub(crate) async fn build_gateway_dispatcher(
     if let (Some(session_id), Some(_)) = (session_id, turn_id) {
         let placement = Arc::new(turn_sandbox.process_placement().await?);
         state.plugins.hold_to(session_id, &placement).await;
+    }
+    // A plugin's control acts in a conversation outside any turn, and no turn's
+    // sites are its own.
+    if let Some(session_id) = session_id {
         forget_sites(state, session_id).await;
     }
     let sandbox: Option<Arc<dyn Sandbox>> = turn_sandbox

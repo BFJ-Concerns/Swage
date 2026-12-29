@@ -3020,11 +3020,84 @@ pub struct ApprovalRequest {
     pub place: Option<QuestionPlace>,
 }
 
+/// The key in [`ApprovalRequest::context`] holding the `call_id` of the tool
+/// call that raised the question.
+pub const TOOL_CALL_ID_KEY: &str = "tool_call_id";
+
+/// The key in [`ApprovalRequest::context`] holding the SHA-384 digest of the
+/// schedule's work (instructions, script and check) at the time the question
+/// was put.
+pub const SCHEDULE_WORK_KEY: &str = "schedule_work";
+
+/// Attach `call_id` to `context` under [`TOOL_CALL_ID_KEY`], preserving any
+/// other fields already present.
+pub fn with_tool_call_id(
+    context: Option<serde_json::Value>,
+    call_id: Option<&str>,
+) -> Option<serde_json::Value> {
+    let Some(call_id) = call_id.filter(|id| !id.is_empty()) else {
+        return context;
+    };
+    let mut map = match context {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(other) => {
+            let mut map = serde_json::Map::new();
+            map.insert("detail".into(), other);
+            map
+        }
+        None => serde_json::Map::new(),
+    };
+    map.insert(
+        TOOL_CALL_ID_KEY.into(),
+        serde_json::Value::String(call_id.to_owned()),
+    );
+    Some(serde_json::Value::Object(map))
+}
+
+/// The SHA-384 digest of a schedule's work (instructions, script and check),
+/// kept on questions about that schedule so an edit invalidates an earlier
+/// card's yes.
+pub fn schedule_work_digest(schedule: &Schedule) -> serde_json::Value {
+    use sha2::{Digest, Sha384};
+    let definition = serde_json::to_vec(&(&schedule.message, &schedule.script, &schedule.gate))
+        .expect("schedule instructions, script and check serialise as JSON");
+    serde_json::json!(Sha384::digest(definition).as_slice())
+}
+
+/// Attach `schedule_work` for `schedule` to `context` under
+/// [`SCHEDULE_WORK_KEY`], preserving any other fields already present.
+pub fn with_schedule_work(
+    context: Option<serde_json::Value>,
+    schedule: &Schedule,
+) -> Option<serde_json::Value> {
+    let mut map = match context {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(other) => {
+            let mut map = serde_json::Map::new();
+            map.insert("detail".into(), other);
+            map
+        }
+        None => serde_json::Map::new(),
+    };
+    map.insert(SCHEDULE_WORK_KEY.into(), schedule_work_digest(schedule));
+    Some(serde_json::Value::Object(map))
+}
+
 impl ApprovalRequest {
-    /// Whether this question, once allowed, allows `asked` this one time. A
-    /// question about a call is allowed for that call as it was shown, tool
-    /// and arguments; any other for the thing it names. What it said a yes
-    /// opens beside is allowed for the call it was raised by.
+    /// The `call_id` of the tool call that raised this question, where recorded.
+    pub fn tool_call_id(&self) -> Option<&str> {
+        self.context
+            .as_ref()?
+            .get(TOOL_CALL_ID_KEY)?
+            .as_str()
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Whether this question, once allowed, allows `asked` this one time for
+    /// work belonging to `schedule_id`. A question raised by a call is allowed
+    /// for that call as it was shown, tool and arguments, so a late yes for a
+    /// folder or a site is never used up by other work in the conversation.
+    /// What it said a yes opens beside is allowed for the call it was raised by.
     ///
     /// `also_opens` is what the question now to be asked would say so. A yes
     /// allows nothing where its own question left one of those out.
@@ -3033,14 +3106,23 @@ impl ApprovalRequest {
         asked: &QuestionSubject,
         call: Option<&(String, serde_json::Value)>,
         also_opens: &[AlsoOpens],
+        schedule_id: Option<Uuid>,
     ) -> bool {
+        let question_schedule = self.place.as_ref().and_then(|place| place.schedule_id);
+        if question_schedule != schedule_id {
+            return false;
+        }
         let raised_by_it = call.is_some_and(|(tool, arguments)| {
             self.tool_name.as_deref() == Some(tool)
                 && self.tool_arguments.as_ref() == Some(arguments)
         });
         let told = AlsoOpens::told_in(self.context.as_ref());
         let covers = if self.subject.covers(asked) {
-            raised_by_it || !self.subject.is_about_the_call()
+            if self.tool_name.is_some() {
+                raised_by_it
+            } else {
+                raised_by_it || !self.subject.is_about_the_call()
+            }
         } else {
             raised_by_it
                 && (told.iter())

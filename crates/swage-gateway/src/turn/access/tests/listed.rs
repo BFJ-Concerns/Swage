@@ -18,6 +18,16 @@ pub(super) async fn put_on_the_list(state: &AppState, name: &str) {
     save(state, json!({ "waits_for_yes": list })).await;
 }
 
+/// The person takes `name` off that list.
+pub(super) async fn take_off_the_list(state: &AppState, name: &str) {
+    let settings =
+        crate::security_settings::read_security_settings(state, SettingsScope::Install).await;
+    let mut list = settings.unwrap().effective.waits_for_yes;
+    let name = name.parse().unwrap();
+    list.retain(|listed| *listed != name);
+    save(state, json!({ "waits_for_yes": list })).await;
+}
+
 async fn save(state: &AppState, change: Value) {
     let change: SaveSecuritySettingsRequest = serde_json::from_value(change).unwrap();
     crate::security_settings::save_security_settings(
@@ -295,8 +305,8 @@ async fn listing_a_thing_ends_the_yes_no_work_has_taken_up() {
 
     save(&turn.state, json!({ "require_approval": ["mail"] })).await;
 
-    let unused = storage.unused_answers().await.unwrap();
-    let left: Vec<_> = unused.iter().map(|question| question.id).collect();
+    let standing = storage.answers_not_ended().await.unwrap();
+    let left: Vec<_> = standing.iter().map(|question| question.id).collect();
     assert_eq!(left, [other]);
     turn.end().await;
 }

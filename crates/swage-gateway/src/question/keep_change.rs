@@ -775,16 +775,19 @@ async fn put_question(
 /// Undo what `question` asked about, since the person did not say to keep it,
 /// and tell them. What came of it is kept with the question as its rows go,
 /// so telling them can be tried again and undoing it never is.
-pub(crate) async fn undo(state: &AppState, question: &ApprovalRequest) -> Result<(), GatewayError> {
+pub(crate) async fn undo(
+    state: &AppState,
+    question: &ApprovalRequest,
+) -> Result<Option<bool>, GatewayError> {
     let Some(asked_in) = question.session_id else {
-        return Ok(());
+        return Ok(None);
     };
     let kept = question
         .context
         .as_ref()
         .and_then(|context| context["outcome"].as_str());
-    let outcome = match kept {
-        Some(outcome) => Some(outcome.to_owned()),
+    let (outcome, undone) = match kept {
+        Some(outcome) => (Some(outcome.to_owned()), None),
         None => Box::pin(put_back_refused(state, question)).await?,
     };
     // Where somebody has set it since, theirs stands and nothing is said.
@@ -792,13 +795,13 @@ pub(crate) async fn undo(state: &AppState, question: &ApprovalRequest) -> Result
         waiting::say_once(state, asked_in, question, &outcome).await?;
         super::chats::say(state, asked_in, &outcome).await;
     }
-    Ok(())
+    Ok(undone)
 }
 
 async fn put_back_refused(
     state: &AppState,
     question: &ApprovalRequest,
-) -> Result<Option<String>, GatewayError> {
+) -> Result<(Option<String>, Option<bool>), GatewayError> {
     let writer = writer(state).await;
     // Nobody can keep what this question asked about any more. What has to go
     // back with it is taken from its own question first, so that a yes given
@@ -824,7 +827,7 @@ async fn put_back_refused(
         .filter_map(Change::of)
         .collect();
     if refused.is_empty() {
-        return Ok(None);
+        return Ok((None, Some(false)));
     }
     let mut put_back = Box::pin(put_back(state, &writer, refused)).await;
     put_back.back.append(&mut put_back.already);
@@ -842,7 +845,11 @@ async fn put_back_refused(
     drop(writer);
     taken.send_apart(state);
     settled.send_apart(state);
-    Ok(outcome)
+    let undone = put_back
+        .stayed
+        .is_empty()
+        .then_some(!put_back.back.is_empty());
+    Ok((outcome, undone))
 }
 
 /// The rows of other questions that have to go back for those of `question`

@@ -96,7 +96,8 @@ pub(crate) enum ApprovalGateOutcome {
         login_marks: Option<u32>,
     },
     /// Approval timed out — deliver the existing timeout feedback with an expired status.
-    Expired { feedback: String },
+    /// `gone` where what it was about went first, and no time ran out.
+    Expired { feedback: String, gone: bool },
     /// Human rejected — deliver this
     /// feedback string as the tool result.
     Rejected { feedback: String },
@@ -116,6 +117,11 @@ pub(crate) enum ApprovalGateOutcome {
 /// delegation, the gateway shutting down, or a program the turn runs in
 /// giving up on what it had asked.
 pub const WORK_STOPPED_REASON: &str = "the work it was about was stopped before it was answered";
+
+/// Why a turn-only question (running without the sandbox, or signing in on
+/// the agent's browser) was closed when the person sent another message: the
+/// turn goes on without that answer so their new message is not held behind it.
+pub const SUPERSEDED_BY_MESSAGE: &str = "the person sent another message before answering";
 
 /// Model-facing tool result for a call the person denied. The decision is
 /// stated in fixed words; the UI's reason string describes which control was

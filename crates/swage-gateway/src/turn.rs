@@ -1990,13 +1990,12 @@ async fn coordinate_turn(
     let remembered_answers = crate::question::SessionAnswers::load_at(state, &place)
         .await
         .within(handed_on.as_ref());
-    let withdrawable_paths =
-        configuration::withdrawable_paths(&tool_root, &allowed_paths, &remembered_answers);
     append_remembered_write_locations(
         &mut allowed_paths,
         &remembered_answers,
         session.metadata.as_ref(),
     );
+    let withdrawable_paths = configuration::withdrawable_paths(&tool_root, &allowed_paths);
     let mut agent_config = build_agent_config_with_workspace(
         session.agent_id.clone(),
         &config,

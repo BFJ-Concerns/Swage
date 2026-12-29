@@ -111,7 +111,7 @@ impl Fixture {
 
     /// Answer the one question that waits.
     pub(crate) async fn say(&self, words: &str) {
-        let answered = super::in_words::answer(&self.state, self.session_id, None, words)
+        let answered = super::in_words::answer(&self.state, self.session_id, None, words, None)
             .await
             .unwrap();
         assert!(answered.is_some(), "nothing took {words:?} as its answer");

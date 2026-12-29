@@ -14,6 +14,8 @@
   interface Props {
     subject: QuestionSubject;
     offered: AnswerScope[];
+    /** True when the question comes from a plugin's reply control rather than a turn. */
+    forAction?: boolean;
     /** The answer on its way, which holds both buttons. */
     busy?: "allow" | "deny" | null;
     disabled?: boolean;
@@ -23,12 +25,12 @@
     onDeny?: () => void;
   }
 
-  let { subject, offered, busy = null, disabled = false, small = false, onAllow, onDeny }: Props = $props();
+  let { subject, offered, forAction = false, busy = null, disabled = false, small = false, onAllow, onDeny }: Props = $props();
 
   let chosen = $state<AnswerScope | null>(null);
   const scope = $derived(chosen !== null && offered.includes(chosen) ? chosen : offered[0]);
   const words = $derived(answerWords(subject));
-  const standing = $derived(scope ? standingYesWords(subject, scope) : null);
+  const standing = $derived(scope ? standingYesWords(subject, scope, forAction) : null);
   const id = $props.id();
   const held = $derived(disabled || busy !== null);
 </script>
@@ -48,12 +50,12 @@
       <span class="sr-only">How far your yes reaches</span>
       <select class="input" value={scope} disabled={held} onchange={(event) => { chosen = event.currentTarget.value as AnswerScope; }}>
         {#each offered as option (option)}
-          <option value={option}>{reachWords(option, subject)}</option>
+          <option value={option}>{reachWords(option, subject, forAction)}</option>
         {/each}
       </select>
     </label>
   {:else if scope && scope !== "once"}
-    <span class="only">{reachWords(scope, subject)}</span>
+    <span class="only">{reachWords(scope, subject, forAction)}</span>
   {/if}
   {#if onDeny}
     <button
