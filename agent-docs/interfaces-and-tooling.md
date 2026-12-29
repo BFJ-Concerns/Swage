@@ -215,7 +215,7 @@ in its place, a `description` and a `group` heading:
 
 | Catalogue | Offers | Read from |
 |---|---|---|
-| `tool` | Every tool an agent can be offered, with the opening sentence of the description an agent is given | The active tool registry, then each serving plugin's tools; `EXPLICIT_GRANT_TOOLS` under a heading of their own |
+| `tool` | Every tool an agent can be offered, with the opening sentence of the description an agent is given | Active registry sorted by name under `Built in`, then serving plugins' tools grouped by name |
 | `offered_model` | Switched-on model keys, under their provider | `models.entries` |
 | `completion_model` | Those of them a plugin completion can use | The same, less providers that run an installed program |
 | `context_assembly` | `default` and every `assemblies/<name>.js`, saying which scopes keep it | The installation's directory, each topic's and each of their agents' |
@@ -2882,8 +2882,10 @@ start with `GatewayAlreadyRunning`. Stale metadata is ignored, not removed.
 A detached start gives the launch 5 seconds to serve or to reach its next
 stage, then prints "Gateway did not become ready within 5s.", ends it and
 exits non-zero. It reads the gateway's launch record (`launch::LaunchRecord`),
-kept outside the root under `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, or
-`~/.local/state/swage-launches`. Time spent reading, rebuilding or committing
+under the first `swage-launches` directory outside the data root. Candidates
+in order are `$XDG_RUNTIME_DIR` if set, `/run/user/<uid>` if present and
+`~/.local/state` under an absolute home. Failure to resolve or create the
+chosen location stops startup. Time spent reading, rebuilding or committing
 a store does not count against the wait; `Phase::Failed` ends it with the
 launch's reason. Before `Launch::commit`, a failure (configuration, bind)
 leaves the store as it was (`Boundary::Before`); after it, the migrated store

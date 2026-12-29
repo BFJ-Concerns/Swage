@@ -120,7 +120,31 @@ already running, also give it its own port, as in
 (cd frontend && npm ci && npm run build && npm run dev)
 ```
 
-Open `http://localhost:5173`, then **Settings → Providers**:
+### Choose how agents run
+
+Open `http://localhost:5173`. On a new installation Swage asks **How should
+your agents run?** Choose the default for new sessions and press **Use this**.
+Skipping saves **Only what you gave it**.
+
+| Choose | When to use it |
+|---|---|
+| **Only what you gave it** | Start here if you want to decide when an agent gets another tool or works outside the folders you gave it. Sandboxed commands can still read much of the machine. |
+| **Gets what it needs** | Let the agent name extra tools, folders, sites and local services as it works. It gets them for the run without asking, except for what you put on the short list. |
+| **No limits, but asks about the short list** | Give it broad access from the start while keeping the short list of things you want to approve. |
+| **No limits** | Use only for work you trust to run as you. Commands run without the sandbox and can change Swage's own files. This skips the short list too. |
+
+The short list includes private keys and Swage's data by default. You can
+review it in **Settings → Security** and change the default there. For one
+conversation, open **Permissions** beside the topic. With any of the four,
+select **Ask me before it changes anything** if you want to approve each
+command or edit. Denied tools stay denied. Check any warning beside your
+choice before relying on it. See [Permission
+presets](docs/agents-and-permissions.md#permission-presets) for the limits
+of each choice.
+
+### Connect a model
+
+Open **Settings → Providers**.
 
 1. Choose **Add provider** and the kind for your endpoint: **OpenAI** for
    OpenAI's own models, **OpenAI compatible** for a proxy or local server that
@@ -231,14 +255,15 @@ sign-in is kept.
 
 ### Sandboxing and approvals
 
-Per-turn sandboxing is on by default. Sandbox-eligible tool calls run under
-bubblewrap, with Landlock restrictions on kernels that support it. Tools
-that need live gateway state run in the gateway process for local sessions.
-Sessions targeting a remote device use that device's execution path. If
-sandbox setup fails, an attended turn with any limits asks
-whether to continue without the sandbox. Any other turn fails and reports
-the cause. `sandbox.allow_degraded_execution = true`
-skips that approval.
+The first three [ways of running](#choose-how-agents-run) use the sandbox
+by default. On the gateway, sandboxed tools use bubblewrap and, where the
+kernel supports it, Landlock. Tools that need live gateway state run in the
+gateway process. Remote sessions use the device's execution path.
+
+If the sandbox cannot start, an attended turn asks whether to continue
+without it. Unattended work fails. See [A machine that cannot
+sandbox](docs/agents-and-permissions.md#a-machine-that-cannot-sandbox) for
+the effect of an earlier answer or `sandbox.allow_degraded_execution`.
 
 To run a topic without the sandbox, set this in its `config.toml`; its turns
 then record that the sandbox was switched off, so the audit trail says they
@@ -249,24 +274,9 @@ ran unconfined by choice rather than degraded:
 enabled = false
 ```
 
-You choose how agents run: as a new install is set up, for the install or a
-topic in Settings, and for each session from its **Permissions** menu.
-**Only what you gave it** (the default) works inside the sandbox and asks
-before reaching beyond the folders you gave it. **Gets what it needs** takes
-anything else it names, for that run, and asks only about a short list. **No
-limits, but asks about the short list** can do what you can and asks about the
-same list. **No limits** runs as you and asks nothing. If the agent changes
-how freely agents run or what waits for your yes, Swage tells you afterwards.
-You can select **Ask me before it changes anything** with any of the four.
-
-The `require_approval` list starts empty. Tools you add to it wait for your
-yes unless you choose **No limits** or skip questions. Work nobody attends
-leaves its questions with you. If you set up a request judge, it decides
-requests for locations outside the agent's grants in unattended work (see
-[Requests beyond the
-grants](docs/agents-and-permissions.md#requests-beyond-the-grants)).
-[Agents and permissions](docs/agents-and-permissions.md#permission-presets)
-covers the presets, what the sandbox confines, and how approvals work.
+[Tool approvals](docs/agents-and-permissions.md#default-grants) apply even
+when nobody is there to answer. The work continues without the call and
+leaves the question with you.
 
 ### Optional capabilities
 

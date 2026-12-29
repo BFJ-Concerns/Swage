@@ -8,7 +8,7 @@ description: Running a gateway in a container — data volume, bind address and 
 |---|---|
 | `SWAGE_HOME` | A directory on a mounted volume; holds the store, `config.toml`, `secrets/managed-secret.key` and `run/`. With `--foreground` no log file is written: the output is the container's |
 | Binary | A release build (`just install <dir>` or `just release`), which embeds the web UI; a debug build answers a browser with 503 where its build machine's `frontend/dist` is absent. x86-64 with glibc |
-| Launch record | A writable directory outside `SWAGE_HOME`: `$XDG_RUNTIME_DIR/swage-launches`, else `/run/user/<uid>/swage-launches`, else `~/.local/state/swage-launches`. The start is refused where none can be made, or where the last lies in the data root |
+| Launch record | A writable directory outside `SWAGE_HOME`: `$XDG_RUNTIME_DIR/swage-launches`, else `/run/user/<uid>/swage-launches`, else `~/.local/state/swage-launches`. The first candidate outside the data root is used. A failure to resolve or create it stops the start. `/run/user/<uid>` is considered only if it exists |
 | `[server] host`, `port` | `0.0.0.0` and the port to publish. An address in the data root's `service.json` overrides them: `swage gateway clear-defaults`, or `--host` and `--port` on the start |
 | Published port | To the host's loopback only: `-p 127.0.0.1:3000:3000` |
 | Container permissions | Creating user namespaces, which bubblewrap needs and a runtime's default security profile commonly withholds |
@@ -38,7 +38,10 @@ description: Running a gateway in a container — data volume, bind address and 
   names what is not refused. See [Refusing what acts as the
   person](agents-and-permissions.md#refusing-what-acts-as-the-person).
 
-Where the container cannot sandbox, set both:
+All presets except `unrestricted` request the sandbox when enabled.
+[Sandbox start failures](agents-and-permissions.md#sandbox-isolation)
+can leave commands without isolation. To turn it off and deny the shell
+and Python tools, set both:
 
 ```toml
 [sandbox]

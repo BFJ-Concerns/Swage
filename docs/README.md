@@ -8,7 +8,8 @@ from the outside — what a workflow run does when the gateway restarts under
 it, what a tool call is permitted to touch, what the web UI can show you
 about a turn after the fact.
 
-Start with [provider setup](interfaces-and-tooling.md#provider-setup), then
+Start by [choosing how agents run](../README.md#choose-how-agents-run),
+then go to [provider setup](interfaces-and-tooling.md#provider-setup), then
 [first session](first-session.md). The remaining pages cover operating the
 platform and inspecting its behaviour.
 

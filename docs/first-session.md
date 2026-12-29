@@ -17,13 +17,11 @@ that. Two optional steps give its agent more to work with:
 
 ## Start a conversation
 
-1. Configure a provider and choose its default model in
+1. Open the web UI. On a new install, [choose how agents
+   run](../README.md#choose-how-agents-run). If you're unsure, keep **Only
+   what you gave it** and press **Use this**.
+2. Configure a provider and choose its default model in
    [Provider setup](interfaces-and-tooling.md#provider-setup).
-2. Open the web UI. A new install first asks how your agents should run. The
-   way offered first is already chosen, so you can take it, choose another or
-   skip the question; [Permission
-   presets](agents-and-permissions.md#permission-presets) says what each
-   means, and you can change it later.
 3. Swage opens on **Sessions** with a new session ready:
    leave **Topic** at **General (default)** above the page, and keep
    **Assistant** as the agent in the composer. To run the conversation
@@ -46,8 +44,10 @@ a **Reasoning** entry to read it again. Where there are no calls, open
 **Reasoning** directly. Saved conversations keep these entries too.
 Some providers send only a summary or no readable reasoning at all.
 
-The answer appears as the model writes it. The value of a secret stored in
-Swage is masked in it, and in the reasoning, as they arrive.
+The answer appears as the model writes it. Swage masks registered values
+in the reply and reasoning as they arrive. See [what gets
+masked](interfaces-and-tooling.md#secret-manager-and-backends) for exceptions,
+including values shorter than four characters.
 
 When the provider names a tool before it finishes writing the arguments,
 open **Preparing** to see the arguments so far and follow them as they
@@ -153,7 +153,7 @@ writable attachment governs the path. A remembered answer cannot override the
 read-only restriction, and neither can handing the work on: an agent given
 work in a folder has there what the nearest attached folder gives, in its
 commands and its file tools, whoever handed it the work. Commands are held to
-this by the sandbox, so a command run without it, as in an **Unrestricted**
+this by the sandbox, so a command run without it, as in a **No limits**
 session, can still write there.
 
 [Agents and permissions](agents-and-permissions.md#operator-guidance-agentsmd)

@@ -8,6 +8,9 @@ What an agent is, what it may do, and what it asks you first. Use this page to
 create and configure agents, set their permissions, and understand the sandbox
 their commands run in.
 
+For a first session, [choose how agents run](../README.md#choose-how-agents-run)
+before you set up individual agents.
+
 - **Setting up agents:** [definitions](#agent-definitions), [changing the
   configuration from a conversation](#configuration-in-conversation),
   [reasoning effort](#effort), [standing instructions in
@@ -84,12 +87,19 @@ Definitions can be created and edited through two surfaces.
 **In conversation.** Ask an agent to create a named agent you can choose for
 future sessions. For example:
 
-> Create a global agent called Reader, id reader, that searches and reads
-> files without changing them. Give it standing instructions to avoid
-> modifications and allow only file_read, file_list and file_search.
+> Create a global agent called Researcher, id researcher, to find information
+> in files and on the web. Start it with file_read, file_list, file_search,
+> url_fetch and web_search.
 
-To edit it, ask: “Change Reader's instructions to cite file paths in answers,
-keeping its other settings.” The agent can list definitions to find the id
+To edit it, ask “Change Researcher's instructions to cite the file path or
+web address for each finding, keeping its other settings.”
+
+The starting tools don't make an agent read-only. It may get other tools,
+including ones that write, without asking. [Deny a
+tool](#what-happens-when-an-agent-restricts-its-allow-list) to keep it out
+of reach, or use **Ask me before it changes anything** to review each change.
+
+The agent can list definitions to find the id
 behind a display name. Creating refuses an id that already exists at that
 scope; editing changes only the fields supplied and refuses a missing
 definition. Supplied instructions replace the whole text, so a revision
@@ -153,10 +163,10 @@ a topic's own, deletes one. A complete request to `POST`:
 
 ```json
 {
-  "id": "reader",
-  "display_name": "Read-only assistant",
-  "description": "An agent that can search and read but not write.",
-  "instructions": "You help the user find and read information. Do not modify files.",
+  "id": "researcher",
+  "display_name": "Researcher",
+  "description": "Finds information in files and on the web.",
+  "instructions": "Cite the file path or web address for each finding.",
   "tool_permissions": {
     "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "file_list", "file_search", "url_fetch", "web_search"],
     "deny": [],
@@ -730,9 +740,9 @@ this machine cannot run it or cannot refuse a command everything it should,
 Swage says so beside each place you choose, and marks the **Permissions**
 menu *Not fully in force*. Turning the sandbox off in Security changes only
 the sandbox: commands then run unconfined, and nothing more asks than with
-it on. A turn meant to run sandboxed that runs without it, because the
-sandbox could not start, asks before each call that can change something.
-With the sandbox or without, a session under **Only what you gave it** asks
+it on. If the sandbox [fails to start](#a-machine-that-cannot-sandbox), a
+session that reviews calls also reviews calls that could change something.
+With the sandbox or without, a session that reviews calls asks
 before a call that widens what later work can reach, such as installing a
 plugin (see [Configuration in conversation](#configuration-in-conversation)).
 
@@ -765,11 +775,12 @@ old one is decided again, unless the browser's allowed sites or a remembered
 answer cover it, or you handed its page back to the agent yourself. A process a plugin kept for the session stops, and starts
 under the new choice when it is next needed.
 
-An agent cannot raise its own level without you. One that starts a
+An agent that starts a
 conversation for you can name a way of running for it no freer than its own.
 One you ask to switch a conversation that is already open, its own included,
-normally has Swage put the question to you. Under **No limits** it can
-make the switch without asking, and Swage tells you afterwards.
+normally has Swage put the question to you. Under **No limits** or with
+[questions skipped](#skipping-questions), it can make the switch without
+asking unless you have it ask before changes.
 
 ### Sites the browser opens without asking
 
@@ -884,9 +895,8 @@ sends work there still has it done within its own limits.
 
 ### Skipping questions
 
-One line in a `config.toml` has Swage allow everything it would otherwise ask
-you about: approvals, locations, sites and hooks. Write it at the top of the
-file, above the first `[table]`:
+To skip ordinary tool, location and site questions, put this at the top of
+`config.toml`, above the first table.
 
 ```toml
 dangerously_skip_permissions = true
@@ -963,9 +973,13 @@ opens it as far as you say. To be asked about a tool, put it in
 `require_approval`, which can also set how long its question waits. That too
 holds from then on. Codex cannot be made to ask halfway through a turn, so
 where it could run commands or change files unasked, its turn is stopped and
-the next one asks. A listed folder of services is closed to Codex as a whole,
-even a service in it that you allowed: its sandbox cannot show one thing in a
-hidden folder. A Docker
+the next one asks. Codex normally cannot see a listed folder of services, even a service
+you allowed inside it. There is an exception if Codex can write in that
+folder or a folder below it. With network access, it can reach a service
+that starts in the writable area during the turn. Keep service folders
+outside the places Codex can write if you rely on that restriction.
+
+A Docker
 or Podman socket you add to **Local sockets** yourself is allowed by that, and
 is not asked about again unless you name that socket on the list.
 
@@ -981,15 +995,16 @@ What you put on one topic's list leaves the other topics' schedules with what
 you allowed them.
 
 A folder an agent has never opens a private place inside it, whether or not
-`private` is on the list. With `private` off the list, an agent that names one
-gets it without asking you.
+`private` is on the list. Taking `private` off the list lets an agent running
+under **Gets what it needs** or **No limits, but asks about the short list**
+open one by name. **Only what you gave it** still asks.
 
 ### Finding a tool in Settings
 
 **Tool allow rules**, **Tool deny rules** and each bundle under **Tool
 bundles** are lists you add to from the tools this installation has: Swage's
-own and those of each plugin that is
-serving. Type in the field under a list to find a tool by its name or by what
+own appear together under **Built in**, followed by tools from active
+plugins. Type in the field under a list to find a tool by its name or by what
 it does, and each tool says what it does beside its name. The arrow keys move
 through the matches and Enter takes the one marked.
 
@@ -1076,9 +1091,8 @@ checks permissions in this order:
    through `*`, is available from the start. For other tools, the
    [permission preset](#permission-presets) decides what the agent can
    have by naming it and what needs your permission.
-3. **Approval.** Where the session asks about a tool, a hook requests a
-   review or the call needs something that [waits for your
-   yes](#what-waits-for-your-yes), the call waits for permission. Work
+3. **Approval.** Where the session asks about a tool or the call needs
+   something that [waits for your yes](#what-waits-for-your-yes), the call waits for permission. Work
    nobody attends leaves the question with you.
 4. **Allowed.** The call proceeds.
 
@@ -1089,9 +1103,10 @@ An approval rule tells Swage when to ask. It never overrides a denial.
 With the default installation rule `*`, an agent with
 `allow: ["knowledge_search", "knowledge_orient"]` starts with just those
 two tools. With `allow: []` it starts with none. It can still name another
-tool. Under **No limits** or with [questions skipped](#skipping-questions)
-it can use that tool without asking. **Ask me before it changes anything**
-still applies if you select it.
+tool. **Only what you gave it** asks before it gets that tool. The other
+three ways, and [skipping questions](#skipping-questions), let it get the
+tool without asking. The call itself can still need approval, for example
+if you select **Ask me before it changes anything**.
 
 To keep a tool from an agent however it runs, add it to the agent's
 `deny` list. To withhold it from all agents, add it to **Settings → Tools →
@@ -1138,11 +1153,11 @@ started it.
 
 After applying all bounds, the gateway records the effective `allow`,
 `deny` and `require_approval` lists. It expands bundle labels in all three lists
-and retains deny patterns. The
-`require_approval` list shows which calls the turn reviews under its
-session preset. It is empty under **No limits** or with questions skipped.
-Where a workspace turn meant to run sandboxed runs without the sandbox, it
-lists every tool that can change something. The gateway attaches the record to the delegated assembly
+and retains deny patterns. The `require_approval` list includes tools
+that would need approval without any arguments. A particular action may
+need approval even if the tool isn't listed. **Ask me before it changes
+anything** can put tools on this list even under **No limits** or with
+questions skipped. The gateway attaches the record to the delegated assembly
 report and emits it in the `ContextAssembled` event.
 The child's model is told which tools its definition names that it
 [starts without](#tools-it-does-not-start-with). It does not receive the
@@ -1411,8 +1426,8 @@ such as a workspace or a `TMPDIR` kept there.
 What listens on a socket runs outside the sandbox, with its own reach. A
 folder you list is searched for sockets six folders deep. A command finds the
 session bus through `DBUS_SESSION_BUS_ADDRESS`, which the sandbox leaves out,
-so a command that uses `systemctl --user` needs that name in
-`sandbox.environment_passthrough` as well as the bus's socket listed. Naming
+so if a command needs that address, include the name in
+`sandbox.environment_passthrough` and allow the bus socket separately. Naming
 Docker's (`/run/docker.sock`) lets a command start a container that can read
 and change anything on the machine, the gateway's data included.
 
@@ -1554,11 +1569,13 @@ give the two ways out:
   `enabled = false` under `[sandbox]` in the install's `config.toml`. It is
   recorded as a security relaxation, and Settings → Security turns it back on.
 
-Until one is taken, an attended conversation with any limits asks before a
-turn runs without sandbox isolation. Allowing the question lets that turn run, and lets the
-conversation's later attended turns run without the sandbox, without asking
-again, whenever theirs cannot start; a turn whose sandbox does start still
-runs in it. The approval never reaches unattended work. A refusal leaves
+With the sandbox enabled, **Only what you gave it**, **Gets what it needs**
+and **No limits, but asks about the short list** all try to start it. **No
+limits** runs without it by choice. If startup fails, an attended turn asks
+whether to run without isolation, even with ordinary questions skipped.
+If you agree, this turn and later attended turns in the same conversation
+can run without the sandbox whenever it fails to start. A turn whose
+sandbox starts still runs in it. The approval never reaches unattended work. A refusal leaves
 the turn **Failed** and the next message asks again. The question
 waits until you answer it, unless you set it [a timer](#timeout-behaviour). An unattended turn fails, naming what stops
 the sandbox and the ways out. A delegation whose sandbox cannot start is
@@ -1631,7 +1648,7 @@ chat.
 
 | Question | When it is asked |
 |---|---|
-| A tool's call | The tool is on the `require_approval` list, a hook asked for a review, the call is one a session that reviews actions always asks about, such as installing a plugin (see [Configuration in conversation](#configuration-in-conversation)), or the call can change something and the turn runs without a sandbox that is switched on but could not start |
+| A tool's call | You chose to review each change, or the session [reviews the call](#default-grants) because you listed the tool, the action [widens access](#configuration-in-conversation) or it can make changes after the sandbox failed to start |
 | Trusting a skill | In a sandboxed turn, a call that needs review loads a skill or runs one of an active skill's scripts directly |
 | A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations, or a shell command asks to use a location that needs your permission |
 | Running without the sandbox | The sandbox could not start (see above) |
@@ -1784,9 +1801,8 @@ and continue**, fails the turn.
 
 A question stays open across a gateway restart, unless its timer ran out
 meanwhile. The turn that asked it is interrupted by the restart, and the work
-is taken up again when you answer. Two kinds end with their turn and are asked
-again by the next: running without the sandbox, and a review a plugin's hook
-asked for.
+is taken up again when you answer. A question about running without the
+sandbox ends with its turn. The next attended turn asks again if its sandbox also fails to start.
 
 Each kind of question can have a timer of its own, in a table named for the
 kind — `tool_call` (which also times questions about loading a skill, running
@@ -1875,8 +1891,9 @@ the global setting, and an agent-level file can override the topic's.
 
 **Settings → Tools** has the assembly, its timeout and the budget, under
 **What a turn is given**; the rest are set in a `config.toml`. A
-`compaction_threshold` whose count is not above zero is refused. A diagnosis
-model that names no model or alias is reported when a diagnosis runs.
+`compaction_threshold` whose count is not above zero is refused. Settings refuses a new
+diagnosis model that matches no available model or alias. If you enter an
+unknown name by hand, the error can wait until a diagnosis runs.
 
 ## Voice configuration
 

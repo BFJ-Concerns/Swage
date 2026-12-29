@@ -5152,7 +5152,8 @@ reloaded while its question waits. Stopping the gateway ends a running action
 as the `interrupt` policy does, a question it waits on included, and the
 gateway exits once the action's account is written. So do deleting the
 conversation, removing the plugin, and switching the conversation to
-**Read-only** or away from **Unrestricted**. Should whatever runs a call end
+a more restrictive way of running or turning on **Ask me before it changes
+anything**. Should whatever runs a call end
 before the call does, the call is recorded as cancelled and its question
 expires.
 
