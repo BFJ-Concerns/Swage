@@ -1303,7 +1303,7 @@ fn describe_schedule_call(
             && (existing.is_none() || touches_script)
         {
             text.push_str("\n\nEach run starts with this script.\n\n");
-            text.push_str(&shown_script(command));
+            text.push_str(&shown_in_full(command, "script"));
             text.push_str("\n\n");
             let needs: Vec<String> = arguments
                 .get("script_needs")
