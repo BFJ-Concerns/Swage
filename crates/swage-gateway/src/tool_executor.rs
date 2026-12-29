@@ -19,6 +19,7 @@ use swage_protocol::client::question::{AlsoOpens, LocationAccess, QuestionSubjec
 use swage_protocol::client::resource::ResourceItem;
 use swage_sandbox::Sandbox;
 use swage_storage::{SecretRecord, store::Storage};
+use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::{SerializableToolContext, ToolContext, serialise_tool_context};
 use swage_tool::dispatch::{ToolDispatcher, ToolExecutionStrategy};
 use swage_tool::tool::{SecretDestination, Tool};
@@ -848,6 +849,20 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             .await)
     }
 
+    async fn inspect_version(
+        &self,
+        review: &dyn VersionReview,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        if ctx.as_any().is::<GatewayToolContext>() {
+            return review.inspect(params, ctx).await;
+        }
+        review
+            .inspect(params, &self.file_access_context(ctx).await)
+            .await
+    }
+
     async fn approval_note(
         &self,
         tool: &dyn Tool,
@@ -1100,6 +1115,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         gateway_ctx.allowed_change = ctx
             .call_admission()
             .and_then(|admission| admission.allowed_change());
+        // This is the same call, including when a nested dispatch resumes.
+        // A child starts with a fresh context and an admission of its own.
+        gateway_ctx.call_admission = ctx.call_admission().cloned();
         // Leaving the sandbox is for the call that names it. The next one is
         // held again.
         let unconfined = needs
@@ -1296,6 +1314,16 @@ impl GatewayExecutionStrategy {
         let review = ctx
             .call_admission()
             .and_then(|admission| admission.review());
+        // Only a gateway tool receives this call's admission. Neither a
+        // device nor a sandbox can check it over the execution protocol.
+        if matches!(review, Some(QuestionSubject::ToolVersion { .. }))
+            && (self.remote_device().is_some() || !tool.requires_device_execution())
+        {
+            return Err(ToolError::Refused {
+                name: tool_name.to_owned(),
+                reason: None,
+            });
+        }
         let secret = self.secret_use(tool, params, ctx).await?;
         if matches!(review, Some(QuestionSubject::Secret { .. }))
             && review != secret.as_ref().map(SecretUse::subject)

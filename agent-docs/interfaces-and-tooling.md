@@ -4516,17 +4516,26 @@ its plugin is enabled. `list` is
 `source_path` resolves through `resolve_context_path`, or
 through the root a remembered read answer opens
 (`question::remembered_location_root`); any other place is refused with
-`InvalidParameters`, naming no more of the filesystem than the request did,
-and the note says the install will be refused. The tool raises no
-`RequiresLocationApproval`: a place granted after the install's question would
-let the install read a package the question never showed.
-`Tool::approval_note` reads the package there (or the installed plugin,
-without composing the turn graph) and puts its name, version, profile, grants,
-tools, hooks, placements, browser controls and reply controls offered and
-what serves each once the change is made, secrets and target scope beneath an
-install or enable question. A disable's note and a removal's name the plugin,
-what stops or is cleared and what serves each of those controls afterwards, a
-grant's the plugin and the secret; a revocation has none. Each control is
+`InvalidParameters`, naming no more of the filesystem than the request did.
+The tool raises no `RequiresLocationApproval`. Granting access after
+approval would let the install read a package the person never saw.
+
+An install question covers the package at `source_path` and what installing
+it would change. The same inspection supplies the note and the identity
+checked at execution (`VersionReview`). If the copy to install or its effects
+differ from what was approved, tell the person nothing was installed. Make a
+new `install` call so the person can review and approve what would happen now.
+A provider wrapper package leaves enablement unchanged whatever the requested
+`scope`. Its wrapper takes effect only after [placement](#placing-wrappers)
+of that revision and a gateway restart.
+
+The note for an install or enablement gives the plugin's name, version,
+profile, grants, tools, hooks, placements, browser controls and reply controls
+offered and what serves each once the change is made, secrets and scope of
+any enablement. For `enable`, `Tool::approval_note` reads the installed plugin
+without composing the turn graph. For `disable` and `remove`, the note names
+the plugin, what stops or is cleared and what serves each control afterwards.
+A grant names the plugin and the secret. A revocation has no note. Each control is
 accounted for in the topic a change is made in, or else under the
 installation's settings with the calling conversation's topic beside them.
 `ToolDispatcher::approval_prompt` builds that question for the agent loop and
@@ -5008,14 +5017,19 @@ overwrite the file named in `file`. Only if the person chooses to replace it,
 copy that reading's `unreadable_revision` into `replace_unreadable` alongside
 `replaces: []` and the complete `wrappers` array.
 
-The save is refused (HTTP 409) if the list has changed, the file has become
-unreadable, the bytes marked for replacement have changed, another program
-holds the file's lock, or the file was edited while the save was writing it,
-when the refusal says what the file then lists. After a refusal
-or repair, read again. For a readable list, use the fresh `saved` for
-`replaces` and rebuild `wrappers` from it with only the requested change. Ask
-the person which edit to keep if they conflict. A decision to replace an
-unreadable file covers only the bytes that reading identified.
+A conflict (HTTP 409) can mean the file changed, became unreadable or was
+locked. An edit or repair also invalidates a request to replace an unreadable
+file. If Swage cannot check whether a write took effect, it records the
+outcome as uncertain and returns a conflict. Tell the person the save could
+not be confirmed.
+
+After a conflict or repair, call `get_provider_wrappers` again. For a readable
+file, compare the requested change with the fresh list, including revisions
+and order. If the change is already present, report what the file holds
+without saving again. Otherwise use the fresh `saved` for `replaces` and
+build `wrappers` from it with only the changes still needed. Preserve other
+edits and ask the person which to keep if they conflict. A decision to
+replace an unreadable file covers only the bytes that reading identified.
 
 Check `restart_required` after saving. The gateway keeps using the wrappers
 in force until it restarts. Restart only with the person's agreement, since

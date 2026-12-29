@@ -203,7 +203,7 @@ fn takes_in(named: &QuestionSubject, asked: &QuestionSubject) -> bool {
         (named, asked),
         (
             QuestionSubject::ToolCall { tool: named, action: None },
-            QuestionSubject::ToolCall { tool: asked, .. },
+            QuestionSubject::ToolCall { tool: asked, .. } | QuestionSubject::ToolVersion { tool: asked, .. },
         ) if named == asked
     )
 }

@@ -2602,6 +2602,7 @@ pub struct PluginRevisionRecord {
 /// number (the next after the plugin's last); the store refuses a repeat.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewPluginRevision {
+    pub package_digest: String,
     pub plugin_name: String,
     pub revision: u32,
     pub version: String,

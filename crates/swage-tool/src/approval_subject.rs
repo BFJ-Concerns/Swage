@@ -1,12 +1,18 @@
 //! What a person is asked to allow when a tool call is held for review, and
 //! so what an answer they ask to be remembered allows afterwards.
 //!
-//! A question about a call has a subject
+//! An ordinary question about a call has a subject
 //! ([`QuestionSubject::ToolCall`]): the tool's registered name, and for a
 //! tool that asks about each of its actions apart, the action the call
 //! takes. An answer covers a later question only where the two subjects
 //! are equal (`QuestionSubject::covers`), so the subject is the whole of
 //! what an answer can be reused for.
+//!
+//! Where the arguments alone cannot identify what will change, implement
+//! [`VersionReview`] and return `Some(self)` from [`Tool::version_review`].
+//! The dispatcher binds the note and identity together before asking. A
+//! later call repeats the inspection and looks up the resulting subject,
+//! so an answer can outlive its call without trusting a path or a label.
 //!
 //! Most tools do one kind of thing and are asked about as a whole: allowing
 //! `file_write` for a session allows every `file_write` call in it. A tool
@@ -41,7 +47,7 @@
 //! That declaration is all a tool writes. The rest is here and in the
 //! places that hold a review:
 //!
-//! - **[`approval_subject`] is the one maker of a call's subject.** It
+//! - **[`approval_subject`] makes the ordinary subject of a call.** It
 //!   reads the tool's declaration and the call's arguments. No caller
 //!   builds a `QuestionSubject::ToolCall` for a call by hand, because a
 //!   subject built from the name alone asks about, and remembers an answer
@@ -55,7 +61,7 @@
 //!   program's nested runtime, a plugin's reply action) asks about that
 //!   subject and looks for a remembered answer to it. A gate that asks
 //!   before the dispatcher has the call, such as a pre-tool hook's request,
-//!   gets the subject from `ToolDispatcher::approval_subject`.
+//!   gets the subject from `ToolDispatcher::review_subject`.
 //! - **The name stays the name.** The subject's `tool` is the registered
 //!   name whatever the action, and the name and arguments still travel
 //!   beside the subject for the question's text, the call's record and its
@@ -65,8 +71,8 @@
 //!   names none included (see [`approval_subject`]). So no answer for the
 //!   whole tool can be given for it, one that is stored all the same covers
 //!   none of its questions, and a review configured for the tool by name is
-//!   lifted by no remembered answer before the call's action is known:
-//!   whoever lifts a review by name asks [`asked_about_by_action`] first.
+//!   lifted by no remembered answer before the call's action is known.
+//!   The same holds for a tool that declares a version review.
 //!
 //! What the declaration may name: one argument whose value is a string
 //! that says what the call does, the same argument
@@ -78,10 +84,46 @@
 //! plugin's manifest is refused unless its tool's schema does; a built-in's
 //! declaration is its author's to keep true of its schema.
 
+use async_trait::async_trait;
 use serde_json::Value;
+use swage_core::ToolError;
 use swage_protocol::client::{question::QuestionSubject, resource::Resource};
 
+use crate::context::ToolContext;
 use crate::tool::Tool;
+
+/// A tool that can only describe a call by inspecting what it will act on.
+/// Implement this on gateway tools ([`Tool::requires_device_execution`] true).
+/// Inspect without changing anything. Return `None` only for actions with
+/// ordinary reviews.
+/// If the inspection fails, return the error so no broader question is asked.
+#[async_trait]
+pub trait VersionReview: Send + Sync {
+    async fn inspect(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError>;
+}
+
+/// Two accounts of one inspection. Only the digest goes into the subject.
+/// Include every input to the change in `identity`, including any state
+/// compared against. Keep display wording out of it. At execution compare
+/// [`ToolContext::reviewed_version`] with `swage_core::canonical_json_hash`
+/// of the identity of the copy actually used, before making any change.
+pub struct ReviewedVersion {
+    pub(crate) digest: String,
+    pub(crate) note: String,
+}
+
+impl ReviewedVersion {
+    pub fn new(identity: &Value, note: String) -> Self {
+        Self {
+            digest: swage_core::canonical_json_hash(identity),
+            note,
+        }
+    }
+}
 
 /// The subject of an approval question about a call of `tool` with
 /// `params`, where `params` are the arguments the review is of: after any

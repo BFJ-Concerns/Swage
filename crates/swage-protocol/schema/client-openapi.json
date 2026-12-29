@@ -5266,6 +5266,11 @@
             "type": "string"
           },
           {
+            "const": "save_unconfirmed",
+            "description": "A write may have taken effect. The caller must reconcile with the file.",
+            "type": "string"
+          },
+          {
             "const": "turn_in_progress",
             "description": "The conversation already has a turn in flight; retry once it settles.",
             "type": "string"
@@ -8677,14 +8682,74 @@
       "PluginControlPreview": {
         "description": "The controls of the page a package on disk offers, before installation:\neach with who serves it once the package is installed and enabled as\nasked.",
         "properties": {
+          "disabled_topics": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enable": {
+            "$ref": "#/components/schemas/PluginInstallEnablement",
+            "description": "The effective change and the resulting scopes, including existing overrides."
+          },
+          "enabled_for_install": {
+            "type": "boolean"
+          },
+          "enabled_topics": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "grants": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "name": {
             "type": "string"
+          },
+          "package_digest": {
+            "description": "SHA-384 of the package tree, including process commands and helpers.",
+            "type": "string"
+          },
+          "provider_wrappers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "removed_reply_controls": {
+            "items": {
+              "$ref": "#/components/schemas/ProvidedReplyControl"
+            },
+            "type": "array"
+          },
+          "removed_web_actions": {
+            "items": {
+              "$ref": "#/components/schemas/ProvidedWebAction"
+            },
+            "type": "array"
+          },
+          "replaced_revision": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "reply_controls": {
             "items": {
               "$ref": "#/components/schemas/ProvidedReplyControl"
             },
             "type": "array"
+          },
+          "version": {
+            "type": "string"
           },
           "web_actions": {
             "items": {
@@ -8695,6 +8760,16 @@
         },
         "required": [
           "name",
+          "version",
+          "package_digest",
+          "grants",
+          "provider_wrappers",
+          "enable",
+          "enabled_for_install",
+          "enabled_topics",
+          "disabled_topics",
+          "removed_web_actions",
+          "removed_reply_controls",
           "web_actions",
           "reply_controls"
         ],
@@ -9456,6 +9531,9 @@
           "name": {
             "type": "string"
           },
+          "shared": {
+            "type": "boolean"
+          },
           "text_label": {
             "description": "When present, the button comes with a text field of this label.",
             "type": [
@@ -9472,6 +9550,7 @@
           }
         },
         "required": [
+          "shared",
           "name",
           "label"
         ],
@@ -10430,6 +10509,33 @@
             "required": [
               "kind",
               "tool"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "One call against the version the person saw. Even a remembered\nanswer requires both the same arguments and the same inspection.\nNeither digest grants use of the tool by name.",
+            "properties": {
+              "arguments_hash": {
+                "description": "SHA-384 of the canonical call arguments.",
+                "type": "string"
+              },
+              "digest": {
+                "description": "SHA-384 of the tool's account of what the call would act on\nand change, independent of how the question is worded.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "tool_version",
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "tool",
+              "arguments_hash",
+              "digest"
             ],
             "type": "object"
           },

@@ -107,6 +107,7 @@ fn only_the_person_allows(subject: &QuestionSubject) -> &'static str {
              in a linked chat that received it."
         }
         QuestionSubject::ToolCall { .. }
+        | QuestionSubject::ToolVersion { .. }
         | QuestionSubject::Skill { .. }
         | QuestionSubject::Location { .. }
         | QuestionSubject::Site { .. }

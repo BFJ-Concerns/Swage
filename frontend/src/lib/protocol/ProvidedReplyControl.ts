@@ -5,7 +5,7 @@
  * Where several packages share one button, a conversation gets it from one
  * of them.
  */
-export type ProvidedReplyControl = { name: string, label: string,
+export type ProvidedReplyControl = { shared: boolean, name: string, label: string,
 /**
  * When present, the button comes with a text field of this label.
  */

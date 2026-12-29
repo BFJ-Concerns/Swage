@@ -58,7 +58,7 @@ pub use error::{
     LocationRequest, PausedCall, PermissionDeniedReason, ProviderError, QuestionTimer,
     RuntimeError, SafetyError, SandboxError, SecretError, StorageError, SwageError, ToolError,
 };
-pub use journal_hash::{canonical_json_bytes, journal_args_hash};
+pub use journal_hash::{canonical_json_bytes, canonical_json_hash, journal_args_hash};
 pub use message::{
     ChatMessage, ContentPart, IncompleteToolRound, NativeReasoning, NativeReasoningFormat, Role,
     ToolReplayPart, ToolResultImage, incomplete_tool_round, step_message, step_message_value,

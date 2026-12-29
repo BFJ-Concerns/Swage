@@ -54,13 +54,17 @@ function packageDirectory() {
 }
 
 /** The preview of a package that touches no control of the page. */
-const NOTHING_SHOWN = { name: "package", web_actions: [], reply_controls: [] };
+const NOTHING_SHOWN: PluginControlPreview = {
+  name: "package", version: "1", package_digest: "build", enable: { scope: "install" },
+  enabled_for_install: true, enabled_topics: [], disabled_topics: [], provider_wrappers: [], grants: [],
+  web_actions: [], reply_controls: [], removed_web_actions: [], removed_reply_controls: [],
+};
 
 describe("PluginsPanel", () => {
   let component: MountedComponent | undefined;
 
   beforeEach(() => {
-    vi.spyOn(client, "previewPluginControls").mockResolvedValue({ name: "package", web_actions: [], reply_controls: [] });
+    vi.spyOn(client, "previewPluginControls").mockResolvedValue(NOTHING_SHOWN);
   });
 
   afterEach(() => {
@@ -80,9 +84,9 @@ describe("PluginsPanel", () => {
     let finish!: () => void;
     vi.mocked(client.previewPluginControls)
       .mockImplementationOnce(() => new Promise(resolve => {
-        finish = () => resolve({ name: "earlier", web_actions: [], reply_controls: [] });
+        finish = () => resolve({ ...NOTHING_SHOWN, name: "earlier" });
       }))
-      .mockResolvedValueOnce({ name: "writer", web_actions: actions, reply_controls: [] });
+      .mockResolvedValueOnce({ ...NOTHING_SHOWN, name: "writer", web_actions: actions });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await vi.waitFor(() => expect(document.querySelector("article")?.textContent).toContain("Copy message"));
     const input = packageDirectory();
@@ -109,7 +113,7 @@ describe("PluginsPanel", () => {
     ];
     const installed = plugin("writer", { provides: { tools: [], web_actions: actions } });
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ plugins: [installed] }));
-    vi.mocked(client.previewPluginControls).mockResolvedValue({ name: "writer", web_actions: actions, reply_controls: [] });
+    vi.mocked(client.previewPluginControls).mockResolvedValue({ ...NOTHING_SHOWN, name: "writer", web_actions: actions });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: "garden" } });
     await vi.waitFor(() => expect(document.querySelector("article")?.textContent).toContain("This topic: plugin writer"));
     expect(fetchSpy).toHaveBeenCalledWith("/api/plugins?topic_id=garden", { method: "GET" });
@@ -506,12 +510,55 @@ describe("PluginsPanel", () => {
     expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2");
   });
 
+  it("withdraws the previous offer when installing an invalid package fails", async () => {
+    const copy = { name: "copy_message", label: "Copy message" };
+    vi.mocked(client.previewPluginControls)
+      .mockResolvedValueOnce({ ...NOTHING_SHOWN, web_actions: [copy] })
+      .mockRejectedValueOnce(new Error("Incomplete package"));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => init?.method === "POST"
+      ? new Response(JSON.stringify({ code: "validation_error", message: "Invalid manifest" }), {
+        status: 422, headers: { "Content-Type": "application/json" },
+      })
+      : jsonResponse({ plugins: [] }));
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const input = packageDirectory();
+    input.value = "/writer";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForPreview();
+    expect(installForm().textContent).toContain("Copy message");
+    const submit = installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    flushSync(() => submit.click());
+    await vi.waitFor(() => expect(installForm().textContent).toContain("Incomplete package"));
+    expect(installForm().textContent).not.toContain("Copy message");
+    expect(submit.disabled).toBe(true);
+  });
+
+  it("shows the scope of a wrapper and who takes over dropped controls", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ plugins: [] }));
+    const preview = {
+      ...NOTHING_SHOWN, provider_wrappers: ["guarded"], enable: { scope: "unchanged" as const },
+      removed_web_actions: [{ name: "copy_message", label: "Copy message", installation_choice: "Swage’s built-in control" }],
+      removed_reply_controls: [{ name: "clip", label: "Clip", shared: true, installation_choice: "plugin alpha" }],
+    };
+    vi.mocked(client.previewPluginControls).mockResolvedValue(preview);
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const input = packageDirectory();
+    input.value = "/writer";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForPreview();
+    const form = installForm();
+    expect(form.textContent).toMatch(/guarded.*unchanged/i);
+    expect(form.textContent).toMatch(/Copy message.*built-in control/);
+    expect(form.textContent).toMatch(/Clip.*shared.*plugin alpha/);
+    expect(form.querySelector("select")).toBeNull();
+  });
+
   it("shows what a changed package now offers before it is installed", async () => {
     const copy = { name: "copy_message", label: "Copy message", installation_choice: "plugin fresh" };
     const download = { name: "download_transcript", label: "Download transcript", installation_choice: "plugin fresh" };
     // The directory gains a control after the person has looked at it.
     let offers = [copy];
-    vi.mocked(client.previewPluginControls).mockImplementation(async () => ({ name: "fresh", web_actions: offers, reply_controls: [] }));
+    vi.mocked(client.previewPluginControls).mockImplementation(async () => ({ ...NOTHING_SHOWN, name: "fresh", web_actions: offers }));
     const installed = plugin("fresh", { provides: { tools: [], web_actions: [copy, download] } });
     let listed: PluginSummary[] = [];
     const sent: string[][] = [];
@@ -556,22 +603,22 @@ describe("PluginsPanel", () => {
 
   it("says who serves a button under a reply, before an install and after, where plugins compete for it", async () => {
     const draw = "a draw for each conversation between plugin alpha, plugin beta";
-    const clip = (topic_choice: string) => ({ name: "clip", label: "Clip", installation_choice: draw, topic_choice });
+    const clip = (topic_choice: string) => ({ name: "clip", label: "Clip", shared: true, installation_choice: draw, topic_choice });
     const alpha = plugin("alpha", { provides: { tools: [], reply_controls: [clip("plugin beta")] } });
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ plugins: [alpha] }));
     vi.mocked(client.previewPluginControls).mockResolvedValue({
-      name: "beta", web_actions: [], reply_controls: [clip("plugin beta")],
+      ...NOTHING_SHOWN, name: "beta", reply_controls: [clip("plugin beta")],
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: "garden" } });
     const account = (area: Element) => Array.from(area.querySelectorAll(".controls li"), item => item.textContent?.replace(/\s+/g, " ").trim());
     await vi.waitFor(() => expect(account(document.querySelector("article")!)).toEqual([
-      `Clip — installation setting: ${draw} This topic: plugin beta`,
+      `Clip (shared) — installation setting: ${draw} This topic: plugin beta`,
     ]));
     const input = packageDirectory();
     input.value = "/plugins/beta";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForPreview();
-    expect(account(installForm())).toEqual([`Clip — installation setting: ${draw} This topic: plugin beta`]);
+    expect(account(installForm())).toEqual([`Clip (shared) — installation setting: ${draw} This topic: plugin beta`]);
     expect(installForm().textContent).toContain("beta puts these buttons under a reply");
   });
 
@@ -799,7 +846,7 @@ describe("PluginsPanel", () => {
       revision: 2,
       provides: {
         tools: [],
-        reply_controls: [{ name: "save_note", label: "Save to notes", text_label: "Note (optional)" }],
+        reply_controls: [{ name: "save_note", label: "Save to notes", shared: false, text_label: "Note (optional)" }],
         settings_sections: [{
           name: "notes",
           label: "Reply notes",

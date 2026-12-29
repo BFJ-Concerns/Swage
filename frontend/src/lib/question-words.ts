@@ -98,6 +98,8 @@ export function allowedWords(subject: QuestionSubject): string {
   switch (subject.kind) {
     case "tool_call":
       return `Run ${toolCallWords(subject)}`;
+    case "tool_version":
+      return `Repeat the same ${subject.tool} call on the same version`;
     case "skill":
       return `Trust ${subject.name} and its scripts (${subject.directory})`;
     case "location":

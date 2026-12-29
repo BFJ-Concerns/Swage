@@ -210,6 +210,7 @@ pub(super) async fn still_current(
     let schedule_id = match &question.subject {
         QuestionSubject::ScheduleNeeds { schedule_id, .. } => Some(*schedule_id),
         QuestionSubject::ToolCall { .. }
+        | QuestionSubject::ToolVersion { .. }
         | QuestionSubject::Skill { .. }
         | QuestionSubject::Location { .. }
         | QuestionSubject::Site { .. }
