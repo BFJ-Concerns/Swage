@@ -697,6 +697,32 @@ CREATE INDEX idx_approval_requests_agent_id ON approval_requests(agent_id);
 
 CREATE INDEX idx_approval_requests_state    ON approval_requests(state);
 
+-- What an agent changed of the way the person reaches Swage, a row for each
+-- value until the person says whether it stays, somebody sets the value
+-- again, or it is put back. A value is one setting of the install, or the
+-- model of one conversation; the gateway names it in JSON
+-- (`question::keep_change::Way`).
+-- A row outlives the question that asks about it, so that a value whose
+-- question goes with its conversation is still put back.
+CREATE TABLE unsettled_changes (
+    value        TEXT NOT NULL,
+    -- 1 while the save that makes the change is under way, beside the row of
+    -- the changes before it. Left at 1 by a gateway that stopped before it
+    -- could ask.
+    being_saved  INTEGER NOT NULL DEFAULT 0 CHECK (being_saved IN (0, 1)),
+    -- What the value goes back to, and what the agent made it. A key is
+    -- named here by its reference and never held.
+    was          TEXT NOT NULL CHECK (json_valid(was)),
+    made         TEXT NOT NULL CHECK (json_valid(made)),
+    -- The conversation the question is put in, which may be gone.
+    asked_in     TEXT NOT NULL,
+    question_id  TEXT REFERENCES approval_requests(id) ON DELETE SET NULL,
+    PRIMARY KEY (value, being_saved),
+    CHECK (being_saved = 0 OR question_id IS NULL)
+);
+
+CREATE INDEX idx_unsettled_changes_question_id ON unsettled_changes(question_id);
+
 CREATE TABLE agent_messages (
     id                  TEXT PRIMARY KEY,
     topic_id            TEXT,
