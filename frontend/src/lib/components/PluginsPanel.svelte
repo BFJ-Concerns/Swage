@@ -8,6 +8,7 @@
 <script lang="ts">
   import { previewPluginControls } from "../protocol/client";
   import type { PluginControlPreview } from "../protocol/PluginControlPreview";
+  import type { ProvidedReplyControl } from "../protocol/ProvidedReplyControl";
   import type { ProvidedWebAction } from "../protocol/ProvidedWebAction";
   import DirectoryPicker from "./DirectoryPicker.svelte";
   import "./settings/catalogue.css";
@@ -42,13 +43,16 @@
   let refreshError = $state<string | null>(null);
   let sourcePath = $state("");
   let preview = $state<PluginControlPreview | null>(null);
+  /** The topic chosen on the page when the preview was asked for. */
+  let previewTopic = $state<string | null>(null);
   let previewError = $state<string | null>(null);
   let retryPreview = $state(0);
 
-  // Ignore answers for a previous directory or enablement scope.
+  // Ignore answers for a previous directory, enablement scope or topic.
   $effect(() => {
     const path = sourcePath.trim();
     const enable = installEnablement();
+    const shownTopic = topicId;
     void retryPreview;
     preview = null;
     previewError = null;
@@ -56,8 +60,11 @@
     let current = true;
     const timer = setTimeout(async () => {
       try {
-        const result = await previewPluginControls({ source_path: path, enable });
-        if (current) preview = result;
+        const result = await previewPluginControls({ source_path: path, enable, shown_topic_id: shownTopic });
+        if (current) {
+          preview = result;
+          previewTopic = shownTopic;
+        }
       } catch (err) {
         if (current) previewError = err instanceof Error ? err.message : "Could not read the package.";
       }
@@ -149,6 +156,7 @@
         // A response for a previous topic cannot describe the one now shown.
         if (updatedTopic !== topicId) {
           for (const action of updated.provides.web_actions ?? []) action.topic_choice = null;
+          for (const button of updated.provides.reply_controls ?? []) button.topic_choice = null;
         }
         replace(updated);
       }
@@ -164,12 +172,18 @@
     error = null;
     try {
       const enable = installEnablement();
-      const installed = await installPlugin(path, enable);
+      // The package is read again as it is installed. Sending what was
+      // shown lets the gateway hold back one that would now change hands
+      // differently.
+      const installed = await installPlugin(path, enable, previewTopic, preview);
       await reload(installed, enable.scope === "topic" ? enable.topic_id : null);
       selectedName = installed.name;
       sourcePath = "";
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Could not install the plugin.";
+      // The install would no longer change what was shown: show what it
+      // would change now, so the next press agrees to that.
+      if (err instanceof ApiError && err.status === 409) retryPreview++;
       // A refused enablement can follow an install that stands.
       await reload();
     } finally {
@@ -201,7 +215,7 @@
     bindingError = null;
     try {
       const updated = await setPluginSecretBinding(plugin.name, binding);
-      if (topicId && updated.provides.web_actions?.length) await reload(updated);
+      if (topicId && (updated.provides.web_actions?.length || updated.provides.reply_controls?.length)) await reload(updated);
       else replace(updated);
     } catch (err: unknown) {
       bindingError = { plugin: plugin.name, message: err instanceof Error ? err.message : "Could not update the secret grant." };
@@ -309,19 +323,31 @@
   }
 </script>
 
-{#snippet controls(name: string, actions: ProvidedWebAction[], showTopic: boolean)}
+{#snippet served(control: ProvidedWebAction | ProvidedReplyControl, showTopic: boolean)}
+  installation setting: {control.installation_choice ?? "unknown"}
+  {#if showTopic}
+    <div>This topic: {control.topic_choice ?? "could not read settings"}</div>
+  {/if}
+{/snippet}
+
+{#snippet controls(name: string, actions: ProvidedWebAction[], buttons: ProvidedReplyControl[], showTopic: boolean)}
   <div class="controls">
-    <p><strong>{name}</strong> can replace these browser controls when enabled and selected.</p>
-    <ul class="plain">
-      {#each actions as action (action.name)}
-        <li>
-          <strong>{action.label}</strong> — installation setting: {action.installation_choice ?? "unknown"}
-          {#if showTopic}
-            <div>This topic: {action.topic_choice ?? "could not read settings"}</div>
-          {/if}
-        </li>
-      {/each}
-    </ul>
+    {#if actions.length}
+      <p><strong>{name}</strong> can replace these browser controls when enabled and selected.</p>
+      <ul class="plain">
+        {#each actions as action (action.name)}
+          <li><strong>{action.label}</strong> — {@render served(action, showTopic)}</li>
+        {/each}
+      </ul>
+    {/if}
+    {#if buttons.length}
+      <p><strong>{name}</strong> puts these buttons under a reply. Where another plugin has the same button, a conversation gets it from one of them.</p>
+      <ul class="plain">
+        {#each buttons as button (button.name)}
+          <li><strong>{button.label}</strong> — {@render served(button, showTopic)}</li>
+        {/each}
+      </ul>
+    {/if}
     <p class="catalogue-meta">{showTopic ? "Agents can have their own settings." : "Topic and agent settings can differ."} Conversations keep their previous choices.</p>
   </div>
 {/snippet}
@@ -366,8 +392,8 @@
             </div>
           </header>
 
-          {#if selected.provides.web_actions?.length}
-            {@render controls(selected.name, selected.provides.web_actions, !!topicId && listedTopic === topicId)}
+          {#if selected.provides.web_actions?.length || selected.provides.reply_controls?.length}
+            {@render controls(selected.name, selected.provides.web_actions ?? [], selected.provides.reply_controls ?? [], !!topicId && listedTopic === topicId)}
           {/if}
           {#if !selected.provides.provider_wrappers?.length}
           <div class="enablement" aria-label="Where the plugin is enabled">
@@ -568,8 +594,8 @@
     <div role="status">
       {#if previewError}
         <p class="notice warning">{previewError} <button type="button" class="btn small" onclick={() => retryPreview++}>Retry</button></p>
-      {:else if preview?.web_actions.length}
-        {@render controls(preview.name, preview.web_actions, enableIn === "topic" && !!topicId)}
+      {:else if preview?.web_actions.length || preview?.reply_controls.length}
+        {@render controls(preview.name, preview.web_actions, preview.reply_controls, !!previewTopic && previewTopic === topicId)}
       {:else if sourcePath.trim() && !preview}
         Reading package…
       {/if}

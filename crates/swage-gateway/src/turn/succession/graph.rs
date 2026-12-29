@@ -410,7 +410,15 @@ impl SummaryExecutor<'_> {
                 )
                 .await;
                 fallback.clone_from(&draw.refusal);
-                match slot_for_draw(&visit.state, &draw, &visit.context, Some(visit.topic_id)) {
+                match slot_for_draw(
+                    &visit.state,
+                    &draw,
+                    &visit.context,
+                    Some(visit.topic_id),
+                    None,
+                )
+                .await
+                {
                     Ok(mut slot) => {
                         implementation = Some(format!("plugin {}", slot.plugin));
                         location = slot.stands_at().map(str::to_owned);

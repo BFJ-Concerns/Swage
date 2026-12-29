@@ -9,4 +9,11 @@ export type SavePluginSettingsSection = { revision: number, values: PluginSettin
 /**
  * The reading the form edited. Unchanged fields follow the current section.
  */
-baseline?: PluginSettingsSectionValues | null, };
+baseline?: PluginSettingsSectionValues | null,
+/**
+ * Fields of `values` to store as sent. A value equal to the baseline's
+ * is otherwise taken as unchanged and follows the current section. A
+ * caller names a field whose baseline may be out of date for it, as
+ * after a save of its own that was never answered.
+ */
+store_as_sent?: Array<string>, };

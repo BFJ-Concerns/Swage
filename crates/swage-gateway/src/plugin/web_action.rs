@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::PluginService;
 use super::function::{Function, FunctionKind, FunctionSelection, ScopedFunctions};
+use crate::experimentation::{NOT_SERVED, SERVED_AGAIN};
 use crate::state::AppState;
 
 pub(crate) fn offers(manifest: &swage_plugin::PluginManifest) -> Vec<ProvidedWebAction> {
@@ -30,69 +31,6 @@ pub(crate) fn offers(manifest: &swage_plugin::PluginManifest) -> Vec<ProvidedWeb
             topic_choice: None,
         })
         .collect()
-}
-
-/// Read the same layers as a new conversation, without drawing or recording
-/// a choice. A missing or unreadable topic must not inherit a misleading answer.
-pub(crate) struct ControlSettings {
-    installation: ExperimentationConfig,
-    topic: Option<ExperimentationConfig>,
-}
-
-impl ControlSettings {
-    pub(crate) async fn read(
-        state: &AppState,
-        topic_id: Option<Uuid>,
-        agent: Option<&str>,
-    ) -> Self {
-        let config = state.active_config();
-        let topic = if let Some(id) = topic_id {
-            match state.topic_store.get(id).await {
-                Ok(Some(topic)) => swage_config::overlay_scope_configuration(
-                    config.clone(),
-                    &state.config_root,
-                    &topic.location(),
-                    agent,
-                )
-                .ok()
-                .map(|resolved| resolved.experimentation),
-                Ok(None) | Err(_) => None,
-            }
-        } else {
-            None
-        };
-        Self {
-            installation: config.experimentation,
-            topic,
-        }
-    }
-
-    pub(crate) fn topic_choice(&self, name: &str) -> Option<String> {
-        self.topic
-            .as_ref()
-            .map(|config| choice(config, &FunctionKind::WebAction.location(name)))
-    }
-
-    pub(crate) fn describe(&self, actions: &mut [ProvidedWebAction]) {
-        for action in actions {
-            let location = FunctionKind::WebAction.location(&action.name);
-            action.installation_choice = Some(choice(&self.installation, &location));
-            action.topic_choice = self.topic_choice(&action.name);
-        }
-    }
-}
-
-fn choice(config: &ExperimentationConfig, location: &str) -> String {
-    let selection = if config.locations.contains_key(location) && config.is_enabled_for(location) {
-        config.forced_variant_for(location)
-    } else {
-        Some(super::function::BUILT_IN)
-    };
-    match selection {
-        Some(super::function::BUILT_IN) => "Swage’s built-in control".into(),
-        Some(plugin) => format!("plugin {plugin}"),
-        None => "a draw between Swage and enabled plugins for each conversation".into(),
-    }
 }
 
 pub(crate) async fn for_session(
@@ -148,6 +86,7 @@ async fn select(
     let mut result = WebActionModules::default();
     for name in names {
         let action = Function::shared(FunctionKind::WebAction, name);
+        let location = FunctionKind::WebAction.location(name);
         let selection = functions
             .select(
                 plugins,
@@ -158,17 +97,99 @@ async fn select(
                 None,
             )
             .await;
-        let module = match selection {
+        let (serving, waiting_on) = match selection {
             Ok(FunctionSelection::BuiltIn) => continue,
-            Ok(FunctionSelection::Plugin(binding)) => binding
-                .resolve(plugins, |function, manifest, _| {
+            Ok(FunctionSelection::Plugin(binding)) => {
+                let module = binding.resolve(plugins, |function, manifest, _| {
                     manifest.provides.web_actions.get(&function.name).cloned()
-                }),
-            Ok(FunctionSelection::Unavailable) | Err(_) => None,
+                });
+                match module {
+                    Some(module) => (Some((binding.owner, module)), None),
+                    // The plugin left the scope after it was chosen from it.
+                    None => (None, Some(binding.owner)),
+                }
+            }
+            Ok(FunctionSelection::StandIn { waiting_on }) => (None, Some(waiting_on)),
+            Ok(FunctionSelection::Unavailable) | Err(_) => {
+                result.modules.insert(action.name, None);
+                continue;
+            }
         };
-        result.modules.insert(action.name, module);
+        record_service(
+            plugins.storage.as_ref(),
+            id,
+            &location,
+            waiting_on.as_deref(),
+        )
+        .await;
+        if let Some((owner, module)) = serving {
+            // A plugin the person's own settings name is no secret from
+            // them. One drawn on trial stays unnamed.
+            if config.is_enabled_for(&location)
+                && config.forced_variant_for(&location) == Some(owner.as_str())
+            {
+                result.plugins.insert(action.name.clone(), owner);
+            }
+            result.modules.insert(action.name, Some(module));
+        }
     }
     Ok(result)
+}
+
+/// Keep the session's record true of what serves a web action: a note when
+/// the built-in starts to serve in place of the plugin chosen (`waiting_on`),
+/// and another when that plugin serves again. A conversation opened many
+/// times in one state adds nothing.
+async fn record_service(
+    storage: &dyn swage_storage::store::Storage,
+    session_id: Uuid,
+    location: &str,
+    waiting_on: Option<&str>,
+) {
+    let latest = storage
+        .list_audit_events_filtered(AuditEventFilter {
+            session_id: Some(session_id),
+            entity_kind: Some("experiment_location".into()),
+            entity_id: Some(location.to_owned()),
+            event_kinds: vec!["variant_selected", NOT_SERVED, SERVED_AGAIN],
+            limit: 1,
+            ..Default::default()
+        })
+        .await;
+    let latest = match &latest {
+        Ok(events) => events.first(),
+        Err(error) => {
+            tracing::warn!(%error, location, "what last served a web action could not be read");
+            return;
+        }
+    };
+    let standing_in_for = latest
+        .filter(|event| event.event_kind == NOT_SERVED)
+        .and_then(|event| event.metadata["variant"].as_str());
+    let recorded = match (waiting_on, standing_in_for) {
+        (Some(plugin), Some(noted)) if plugin == noted => return,
+        (None, None) => return,
+        (Some(plugin), _) => {
+            crate::experimentation::record_not_served(
+                storage,
+                location,
+                plugin,
+                Some("Swage’s built-in control"),
+                "it is switched off, removed or no longer offers this control",
+                crate::experimentation::SelectionContext {
+                    session_id: Some(session_id),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+        (None, Some(plugin)) => {
+            crate::experimentation::record_served_again(storage, location, plugin, session_id).await
+        }
+    };
+    if let Err(error) = recorded {
+        tracing::warn!(%error, location, "what serves a web action could not be recorded");
+    }
 }
 
 #[cfg(test)]

@@ -8,12 +8,20 @@
 //! two differ, whether a save or an edit to the file made them. A save is recorded as the configuration change it
 //! is, by whoever made it.
 //!
+//! The file can be edited by hand while a save is under way. A save writes
+//! over no edit it can see ([`swage_config::provider_calls`] says how it
+//! looks, and the one order it cannot see), and answers from the path: its
+//! answer is the list read back from the file once the save is recorded.
+//! Where that is not the list it was asked to save, it is refused as a
+//! conflict that says what the file holds, and never answered as saved.
+//!
 //! A wrapper that cannot be met stops every provider call, so one is refused
 //! as it is added. One already in the list stays until it is taken out,
 //! whatever has become of its plugin: taking it out is a choice about what
 //! calls may leave without, and is never made for the person.
 
 use sha2::{Digest, Sha384};
+use swage_config::provider_calls::SaveOutcome;
 use swage_config::{PlacedWrapper, ProviderCallPlacement};
 use swage_protocol::client::plugin::{
     PlacedProviderWrapper, PlacedWrapperEvidence, ProviderWrapperChoice, ProviderWrapperSettings,
@@ -146,7 +154,19 @@ pub async fn save(
             let _ = state
                 .broadcast
                 .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
-            Ok(settings(state, Ok(placement), None))
+            // The answer is what the path holds now, which an edit made
+            // since the write may have changed.
+            let reading = load(state).await?;
+            if reading.placement.as_ref() != Ok(&placement) {
+                return Err(not_at_the_path(
+                    &reading,
+                    &format!(
+                        "Your list was saved, and {} has been changed again since.",
+                        file(state)
+                    ),
+                ));
+            }
+            Ok(settings(state, reading.placement, None))
         })
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
@@ -218,15 +238,67 @@ async fn write(
     expected: Vec<u8>,
 ) -> Result<(), ApiError> {
     let root = state.config_root.clone();
-    let written =
+    let outcome =
         tokio::task::spawn_blocking(move || placement.save_if_unchanged(&root, &expected))
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?
             .map_err(|problem| ApiError::validation(problem.to_string()))?;
-    if !written {
-        return Err(changed());
-    }
-    Ok(())
+    let file = file(state);
+    let happened = match outcome {
+        SaveOutcome::Saved => return Ok(()),
+        SaveOutcome::Locked => {
+            return Err(conflict(format!(
+                "Nothing was saved: another program holds a lock on {file}, which it may be \
+                 editing. Save again when it has finished."
+            )));
+        }
+        SaveOutcome::Changed => format!(
+            "Nothing was saved: {file} was changed as the list was about to be written, and \
+             the change is left as it was made."
+        ),
+        SaveOutcome::Replaced => format!(
+            "Nothing was saved: another file took the place of {file} while the list was being \
+             written, as some editors put one there to save, and that file is left as it is."
+        ),
+        SaveOutcome::Overwritten => format!(
+            "Your list was not saved: something else wrote to {file} at the same moment, and \
+             the file is left as it then stood."
+        ),
+    };
+    Err(not_at_the_path(&load(state).await?, &happened))
+}
+
+/// The refusal of a save whose list is not the one at the path: what
+/// `happened` to the file, and what the file holds as `now` read it.
+fn not_at_the_path(now: &Reading, happened: &str) -> ApiError {
+    let holds = match &now.placement {
+        Ok(placement) if placement.wrappers.is_empty() => "It now lists no wrappers.".to_owned(),
+        Ok(placement) => format!(
+            "It now lists {}.",
+            placement
+                .wrappers
+                .iter()
+                .map(|placed| format!(
+                    "{} · {} · revision {}",
+                    placed.wrapper, placed.plugin, placed.revision
+                ))
+                .collect::<Vec<_>>()
+                .join(", then ")
+        ),
+        Err(problem) => format!("It cannot now be read as a list: {problem}."),
+    };
+    conflict(format!("{happened} {holds}"))
+}
+
+fn conflict(message: String) -> ApiError {
+    ApiError::new(swage_protocol::client::error::ErrorCode::Conflict, message)
+}
+
+/// The path of the file the list is kept in, as a person is shown it.
+fn file(state: &AppState) -> String {
+    ProviderCallPlacement::path(&state.config_root)
+        .display()
+        .to_string()
 }
 
 /// The wrappers the gateway started with.
@@ -249,9 +321,7 @@ fn settings(
         Err(problem) => (Vec::new(), Some(problem)),
     };
     ProviderWrapperSettings {
-        file: ProviderCallPlacement::path(&state.config_root)
-            .display()
-            .to_string(),
+        file: file(state),
         restart_required,
         saved: saved
             .iter()
@@ -291,3 +361,6 @@ pub(super) fn described(state: &AppState, placed: &PlacedWrapper) -> PlacedProvi
             .collect(),
     }
 }
+
+#[cfg(test)]
+mod tests;

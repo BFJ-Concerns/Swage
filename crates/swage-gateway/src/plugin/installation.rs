@@ -12,13 +12,14 @@
 use std::path::Path;
 
 use swage_protocol::client::plugin::{
-    PluginInstallEnablement, PluginListResponse, PluginProvenance, PluginSummary,
-    ProviderCallPlacement,
+    PluginControlPreview, PluginInstallEnablement, PluginListResponse, PluginProvenance,
+    PluginSummary, ProviderCallPlacement,
 };
 use swage_protocol::client::turn_graph::DeclaredPlacement;
 use uuid::Uuid;
 
 use super::PluginServiceError;
+use super::control_account::{ControlSettings, Prospect, SettingsLayers};
 use crate::state::AppState;
 
 /// Every installed plugin, each with what became of its placements, and
@@ -38,9 +39,13 @@ pub(crate) async fn list_for_topic(
         response
     };
     let composed = state.turn_graph.placements_as_read().await;
-    let settings = super::web_action::ControlSettings::read(state, topic_id, None).await;
+    let settings = ControlSettings::read(state, topic_id, None).await;
     for summary in &mut response.plugins {
-        settings.describe(&mut summary.provides.web_actions);
+        settings.describe(
+            &summary.name,
+            &mut summary.provides.web_actions,
+            &mut summary.provides.reply_controls,
+        );
         attach_outcomes(summary, &composed);
     }
     Ok(response)
@@ -102,6 +107,162 @@ pub async fn install(
     drop(installing);
     choices_changed(state);
     Ok(with_placements(state, summary, topic_id).await)
+}
+
+/// The topic an install's controls are accounted for in: the one chosen on
+/// the page, or else the one the install enables the plugin in.
+fn account_topic(enable: &PluginInstallEnablement, shown_topic_id: Option<Uuid>) -> Option<Uuid> {
+    shown_topic_id.or(match enable {
+        PluginInstallEnablement::Topic { topic_id } => Some(*topic_id),
+        PluginInstallEnablement::Install | PluginInstallEnablement::Unchanged => None,
+    })
+}
+
+/// The controls of the page the package of `manifest` declares, each with
+/// who serves it once the package is installed and enabled as `enable`
+/// says: for the installation, and in the topic [`account_topic`] gives.
+pub(crate) async fn preview(
+    state: &AppState,
+    manifest: &swage_plugin::PluginManifest,
+    enable: &PluginInstallEnablement,
+    shown_topic_id: Option<Uuid>,
+) -> PluginControlPreview {
+    let prospect = Prospect::Install { manifest, enable };
+    ControlSettings::read_with(
+        state,
+        account_topic(enable, shown_topic_id),
+        None,
+        Some(prospect),
+    )
+    .await
+    .preview(manifest)
+}
+
+/// What a person was shown before an install: the [`preview`], and the
+/// topic chosen on the page it was made for.
+pub struct Shown<'a> {
+    pub topic_id: Option<Uuid>,
+    pub preview: &'a PluginControlPreview,
+}
+
+/// [`install`] for a person who was shown what the package would change
+/// (`shown`). The package is read again when it is installed, and the
+/// plugins and settings beside it may have changed too. Where the copy taken
+/// for the install would now be previewed differently, the install is
+/// refused, naming the difference, and nothing changes until they have seen
+/// it.
+pub async fn install_as_shown(
+    state: &AppState,
+    source: &Path,
+    enable: PluginInstallEnablement,
+    shown: Option<Shown<'_>>,
+) -> Result<PluginSummary, PluginServiceError> {
+    let Some(shown) = shown else {
+        return install(state, source, enable, None).await;
+    };
+    let reserved = super::built_in_tool_names(state);
+    let installing = state.plugins.install_lock.lock().await;
+    let topic_id = if let PluginInstallEnablement::Topic { topic_id } = enable {
+        require_topic(state, topic_id).await?;
+        Some(topic_id)
+    } else {
+        None
+    };
+    let layers = SettingsLayers::read(state, account_topic(&enable, shown.topic_id), None).await;
+    let asked = enable.clone();
+    let summary = state
+        .plugins
+        .install_checked(
+            source,
+            &reserved,
+            None,
+            PluginProvenance::Installed,
+            enable,
+            &|manifest| {
+                let prospect = Prospect::Install {
+                    manifest,
+                    enable: &asked,
+                };
+                let now = layers
+                    .clone()
+                    .over(&state.plugins, Some(prospect))
+                    .preview(manifest);
+                if now == *shown.preview {
+                    return Ok(());
+                }
+                Err(PluginServiceError::Stale(format!(
+                    "What this install would change is no longer what was shown: {}. Nothing was installed. Check the controls listed and install again.",
+                    changes_since(shown.preview, &now).join("; ")
+                )))
+            },
+        )
+        .await?;
+    drop(installing);
+    choices_changed(state);
+    Ok(with_placements(state, summary, topic_id).await)
+}
+
+/// How the preview `now` differs from the one `shown`, in words.
+fn changes_since(shown: &PluginControlPreview, now: &PluginControlPreview) -> Vec<String> {
+    let mut changes = Vec::new();
+    if shown.name != now.name {
+        changes.push(format!(
+            "the package is now plugin {}, where plugin {} was shown",
+            now.name, shown.name
+        ));
+    }
+    // Each control by its name, with its label and the whole of what was
+    // said of it.
+    fn compare<'a, T: PartialEq>(
+        shown: &'a [T],
+        now: &'a [T],
+        name: impl Fn(&'a T) -> &'a str,
+        label: impl Fn(&'a T) -> &'a str,
+        does: &str,
+        changes: &mut Vec<String>,
+    ) {
+        let labels = |from: &'a [T], other: &'a [T]| -> Vec<&'a str> {
+            from.iter()
+                .filter(|control| !other.iter().any(|there| name(there) == name(control)))
+                .map(&label)
+                .collect()
+        };
+        let new = labels(now, shown);
+        if !new.is_empty() {
+            changes.push(format!("it now also {does} {}", new.join(", ")));
+        }
+        let lost = labels(shown, now);
+        if !lost.is_empty() {
+            changes.push(format!("it no longer {does} {}", lost.join(", ")));
+        }
+        for control in now {
+            if let Some(before) = shown.iter().find(|there| name(there) == name(control))
+                && before != control
+            {
+                changes.push(format!(
+                    "what was shown of {} no longer holds",
+                    label(control)
+                ));
+            }
+        }
+    }
+    compare(
+        &shown.web_actions,
+        &now.web_actions,
+        |action| &action.name,
+        |action| &action.label,
+        "offers to replace",
+        &mut changes,
+    );
+    compare(
+        &shown.reply_controls,
+        &now.reply_controls,
+        |button| &button.name,
+        |button| &button.label,
+        "adds the reply button",
+        &mut changes,
+    );
+    changes
 }
 
 /// Enable or disable the installed plugin `name` for the install
@@ -175,9 +336,11 @@ pub async fn with_placements(
     mut summary: PluginSummary,
     topic_id: Option<Uuid>,
 ) -> PluginSummary {
-    super::web_action::ControlSettings::read(state, topic_id, None)
-        .await
-        .describe(&mut summary.provides.web_actions);
+    ControlSettings::read(state, topic_id, None).await.describe(
+        &summary.name,
+        &mut summary.provides.web_actions,
+        &mut summary.provides.reply_controls,
+    );
     attach_outcomes(&mut summary, &state.turn_graph.placements().await);
     summary
 }

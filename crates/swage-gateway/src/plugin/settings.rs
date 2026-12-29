@@ -196,20 +196,48 @@ fn read_values(
     }
 }
 
+/// What a field follows while the addressed values hold nothing for it.
+fn followed(target: Target<'_>) -> &'static str {
+    if target.is_some() {
+        "the section default"
+    } else {
+        "the plugin's default"
+    }
+}
+
+/// The recorded state of the addressed values, with what each field's
+/// value is: `fixed` holds for a field the saved values fix in place, and
+/// every other field follows a default, so a later change to that default
+/// reaches it.
 fn settings_state(
     section: &PluginSettingsSection,
     read: &PluginSettingsSectionValues,
     target: Target<'_>,
     origin: &str,
+    fixed: impl Fn(&str) -> bool,
 ) -> serde_json::Value {
-    plugin_settings_audit_state(
+    let mut state = plugin_settings_audit_state(
         &section.name,
         Some(section),
         &serde_json::json!(read.values),
         read.revision,
         target.map(|(dimension, key)| (dimension.as_str(), key)),
         origin,
-    )
+    );
+    let value_is: serde_json::Map<_, _> = read
+        .values
+        .keys()
+        .map(|name| {
+            let words = if fixed(name) {
+                "fixed in place by a save".to_owned()
+            } else {
+                format!("following {}", followed(target))
+            };
+            (name.clone(), serde_json::Value::String(words))
+        })
+        .collect();
+    state["value_is"] = serde_json::Value::Object(value_is);
+    state
 }
 
 impl PluginService {
@@ -265,7 +293,7 @@ impl PluginService {
             PluginSettingsEdit::Set(values) => Some(values),
             PluginSettingsEdit::Inherit(()) => None,
         };
-        let (target, label, before, after, result, unchanged) = {
+        let (target, label, before, after, result, unchanged, newly_fixed) = {
             let installed = self.read();
             let plugin = installed
                 .get(name)
@@ -291,12 +319,13 @@ impl PluginService {
                     ));
                 }
                 if let Some(values) = &mut values {
-                    // The form supplies its edits. Older callers can
-                    // also include fields unchanged from the reading.
+                    // A caller supplies its edits. One that sends back a
+                    // field as it read it, without naming it to be stored,
+                    // leaves what the section holds for it now.
                     for (name, latest) in &current.values {
-                        if !values.contains_key(name)
-                            || values.get(name) == baseline.values.get(name)
-                        {
+                        let as_read = values.get(name) == baseline.values.get(name)
+                            && !request.store_as_sent.contains(name);
+                        if !values.contains_key(name) || as_read {
                             values.insert(name.clone(), latest.clone());
                         }
                     }
@@ -338,8 +367,23 @@ impl PluginService {
             // Pinning inherited values is a change even when the values
             // match. Repeating an existing save or reset is not.
             let unchanged = saved == values.as_ref();
-            let before = settings_state(declared, &current, target, prior_origin);
-            let after = settings_state(declared, &result, target, origin);
+            // A saved value of another type than the field now declares is
+            // not served, so the field follows the default as an unsaved
+            // one does.
+            let was_fixed = |name: &str| {
+                saved
+                    .and_then(|saved| saved.get(name))
+                    .zip(declared.fields.get(name))
+                    .is_some_and(|(saved, field)| saved.kind() == field.default.kind())
+            };
+            let newly_fixed: Vec<String> = declared
+                .fields
+                .iter()
+                .filter(|(name, _)| values.is_some() && !was_fixed(name))
+                .map(|(_, field)| field.label.clone())
+                .collect();
+            let before = settings_state(declared, &current, target, prior_origin, was_fixed);
+            let after = settings_state(declared, &result, target, origin, |_| values.is_some());
             (
                 target,
                 declared.label.clone(),
@@ -347,6 +391,7 @@ impl PluginService {
                 after,
                 result,
                 unchanged,
+                newly_fixed,
             )
         };
         let secrets = self.check_setting_secrets(&result.values).await?;
@@ -372,6 +417,13 @@ impl PluginService {
                     dimension.as_str()
                 )
             };
+        }
+        if !newly_fixed.is_empty() {
+            summary.push_str(&format!(
+                ". Now fixed at the saved value and no longer following {}: {}",
+                followed(target),
+                newly_fixed.join(", ")
+            ));
         }
         let mut event = config_change_event(ConfigChange {
             entity_kind: PLUGIN_SETTINGS,

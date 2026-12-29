@@ -1673,6 +1673,7 @@ mod tests {
                         "destination".to_owned(),
                         PluginSettingValue::Text(destination.to_owned()),
                     )])),
+                    store_as_sent: Vec::new(),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )
@@ -1807,6 +1808,7 @@ mod tests {
                         "destination".to_owned(),
                         PluginSettingValue::Text("kept.md".to_owned()),
                     )])),
+                    store_as_sent: Vec::new(),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )

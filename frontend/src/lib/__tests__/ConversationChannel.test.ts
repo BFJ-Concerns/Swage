@@ -281,6 +281,57 @@ describe("ConversationChannel thread controls", () => {
     writeDraftText(saved.id, "");
   });
 
+  it.each(["copy_message", "download_transcript"])("says a failed %s was the plugin's and offers Swage's own", async name => {
+    vi.mocked(selectWebActions).mockResolvedValueOnce({ modules: { [name]: "selected" }, plugins: { [name]: "quote-text" } });
+    const store = makeConversationStore([], null);
+    const saved = store.activeConversation!;
+    saved.messages = [{ role: "user", content: "My question", timestamp: saved.created_at }];
+    vi.spyOn(conversations, "getConversation").mockResolvedValue(saved);
+    const { save, create } = captureDownload();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    // The plugin's module traps on every press.
+    const presses = vi.fn();
+    vi.stubGlobal("Worker", class {
+      onerror!: () => void;
+      postMessage() {
+        presses();
+        this.onerror();
+      }
+      terminate() {}
+    });
+    const own = () => Array.from(document.querySelectorAll("button"))
+      .find((button) => button.textContent?.includes("Swage’s own"));
+
+    component = mountChannel(store);
+    await Promise.resolve();
+    flushSync();
+    if (name === "copy_message") {
+      buttonWithText("Copy message")!.click();
+    } else {
+      flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+      flushSync(() => buttonWithText("Download transcript…")!.click());
+      buttonWithText("Download")!.click();
+    }
+
+    // The person is told whose the failure was, and nothing ran in its place.
+    await vi.waitFor(() => expect(own()).toBeDefined());
+    expect(document.body.textContent).toContain("quote-text");
+    expect(presses).toHaveBeenCalledOnce();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+
+    // Swage's own does the work once they ask for it.
+    own()!.click();
+    if (name === "copy_message") {
+      await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith("My question"));
+    } else {
+      await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+      expect(await create.mock.calls[0][0].text()).toContain("My question");
+    }
+    expect(presses).toHaveBeenCalledOnce();
+  });
+
   it.each(["copy_message", "download_transcript"])("disables only the unavailable %s action", async name => {
     vi.mocked(selectWebActions).mockResolvedValueOnce({ modules: { [name]: null } });
     const store = makeConversationStore([], null);
