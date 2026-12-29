@@ -10390,6 +10390,33 @@
           "type": "object"
         },
         {
+          "description": "One call against the version the person saw. Even a remembered\nanswer requires both the same arguments and the same inspection.\nNeither digest grants use of the tool by name.",
+          "properties": {
+            "arguments_hash": {
+              "description": "SHA-384 of the canonical call arguments.",
+              "type": "string"
+            },
+            "digest": {
+              "description": "SHA-384 of the tool's account of what the call would act on\nand change, independent of how the question is worded.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "tool_version",
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "tool",
+            "arguments_hash",
+            "digest"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Activation or a direct call to a bundled script. A remembered\nanswer covers the skill in this directory, however its files change.",
           "properties": {
             "digest": {

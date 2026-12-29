@@ -931,6 +931,7 @@ impl AskQuestion for ReplyActionQuestions {
         if !matches!(
             question.subject,
             QuestionSubject::ToolCall { .. }
+                | QuestionSubject::ToolVersion { .. }
                 | QuestionSubject::Skill { .. }
                 | QuestionSubject::Location { .. }
                 | QuestionSubject::Site { .. }

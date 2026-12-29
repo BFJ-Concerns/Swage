@@ -61,7 +61,9 @@ pub(crate) async fn in_words(
         {
             allowed_words(subject)
         }
-        QuestionSubject::ToolCall { .. } | QuestionSubject::Resource { .. } => match call {
+        QuestionSubject::ToolCall { .. }
+        | QuestionSubject::ToolVersion { .. }
+        | QuestionSubject::Resource { .. } => match call {
             Some((tool, arguments)) => call_words(state, session_id, tool, arguments).await,
             None => return asked,
         },
@@ -293,6 +295,9 @@ fn allowed_words(subject: &QuestionSubject) -> String {
             tool,
             action: Some(action),
         } => format!("use {} to {}", spaced(tool), spaced(action)),
+        QuestionSubject::ToolVersion { tool, .. } => {
+            format!("repeat the same {} call on the same version", spaced(tool))
+        }
         subject => subject.resource().map_or_else(
             || spaced(subject.kind().as_str()),
             |resource| resource_words(&resource),
