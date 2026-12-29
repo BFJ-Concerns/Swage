@@ -1984,6 +1984,35 @@ fn scheduled_input(brief: &str) -> crate::turn::TurnInput {
     crate::turn::TurnInput::text(brief).with_origin(swage_storage::MessageOrigin::Schedule)
 }
 
+/// The work of a run of `schedule` that `fired_in` started under `limits`.
+/// Read as it fires and kept with what the firing starts, since the schedule
+/// may be gone before that has finished.
+async fn work_of_run(
+    state: &AppState,
+    schedule: &Schedule,
+    fired_in: Behind,
+    limits: Limits,
+) -> Result<HandedWork, GatewayError> {
+    let mut behind = crate::work_behind::of_schedule(state, schedule).await?;
+    behind.add(fired_in);
+    Ok(HandedWork {
+        limits: crate::question::for_schedule::limits_now(state, schedule)
+            .await?
+            .within(limits)
+            .for_schedule(schedule.id),
+        behind,
+    })
+}
+
+/// What a run of `schedule` could use if the clock started it now.
+pub(crate) async fn access_of_runs(
+    state: &AppState,
+    schedule: &Schedule,
+) -> Result<crate::turn::TurnAccess, GatewayError> {
+    let work = work_of_run(state, schedule, Behind::NOTHING, Limits::NONE).await?;
+    crate::turn::access_at(state, script::command_place(schedule), schedule.id, &work).await
+}
+
 /// Everything between a fresh pending run and its terminal outcome: script,
 /// gate check, session resolution, turn creation, turn execution, delivery.
 /// Every fallible step propagates its error as a [`RunFailure`] to the
@@ -1999,22 +2028,12 @@ async fn run_body(
     begun: oneshot::Sender<ScheduleRun>,
     opened: &OnceLock<OpenedTurn>,
 ) -> Result<RunOutcome, RunFailure> {
-    // Read as it fires and kept with what the firing starts, since the
-    // schedule may be gone before that has finished.
-    let mut behind = crate::work_behind::of_schedule(state, schedule).await?;
     let fired_sessions = fired_in.requested().to_vec();
-    behind.add(fired_in);
     // Stored schedules also need admission before a script can run in their
     // target or a gate observe it. A continuation resolves its agent again after the gate.
     validate_session_policy(state, &schedule.session_policy).await?;
     refuse_missing_agent(state, schedule, run.id).await?;
-    let work = HandedWork {
-        limits: crate::question::for_schedule::limits_now(state, schedule)
-            .await?
-            .within(limits)
-            .for_schedule(schedule.id),
-        behind,
-    };
+    let work = work_of_run(state, schedule, fired_in, limits).await?;
 
     // The script comes before the gate, since it costs no model call and
     // what it wrote is something for the gate to go by.
@@ -3476,8 +3495,9 @@ fn excerpt(text: &str, limit: usize) -> String {
 }
 
 /// Of the files `gate` looks at, those that whoever handed on the schedule
-/// was not given to read and could not have had by naming them: nobody is
-/// there to ask. Each is recorded on the run as refused.
+/// was not given to read and could not have had by naming them, and that the
+/// person has not allowed its runs either: nobody is there to ask. The script
+/// and the agent have the same files. Each is recorded on the run as refused.
 async fn withheld_from_gate(
     state: &AppState,
     schedule: &Schedule,
@@ -3489,12 +3509,14 @@ async fn withheld_from_gate(
         return Ok(Vec::new());
     }
     let place = script::command_place(schedule);
-    let Some((handed_on, permission)) = crate::turn::handed_on_at(state, place, work).await? else {
+    let access = crate::turn::access_at(state, place, schedule.id, work).await?;
+    let Some(handed_on) = access.handed_on() else {
         return Ok(Vec::new());
     };
     let Some(root) = scheduled_session_workspace(&state.storage, schedule).await? else {
         return Ok(Vec::new());
     };
+    let now = access.now().await;
     let mut withheld = Vec::new();
     for swage_storage::GateObservation::File { path } in &gate.observations {
         let file = root.join(path);
@@ -3509,7 +3531,7 @@ async fn withheld_from_gate(
         else {
             continue;
         };
-        let standing = handed_on.standing(&resource);
+        let standing = handed_on.standing(&resource).min(now.standing(&resource));
         if standing <= Standing::CanTake {
             continue;
         }
@@ -3527,7 +3549,7 @@ async fn withheld_from_gate(
                     resource: Some(&resource),
                     standing,
                     decision: &Decision::Refused(because),
-                    permission,
+                    permission: access.permission_choice(),
                     limits_handed_on: Some(true),
                 }
                 .into(),

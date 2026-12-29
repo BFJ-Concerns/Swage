@@ -201,6 +201,34 @@ impl RecordedCall {
 }
 
 impl TurnAccess {
+    /// What work of `agent_id` may use that has not begun, in a topic and the
+    /// session it goes on in, where it goes on in one. It has no folder of its
+    /// own yet.
+    pub(super) fn before_it_begins(
+        state: &AppState,
+        config: swage_config::ResolvedConfig,
+        agent_id: String,
+        (topic_id, session): (Uuid, Option<&swage_storage::Session>),
+        place: QuestionPlace,
+        handed_on: Option<HandedOn>,
+    ) -> Self {
+        Self {
+            state: state.clone(),
+            config,
+            agent_config: AgentConfig::new(agent_id),
+            session_metadata: session.and_then(|session| session.metadata.clone()),
+            topic_id: Some(topic_id),
+            active_workspace_attachment_id: session
+                .and_then(|session| session.active_workspace_attachment_id),
+            session_id: session.map(|session| session.id),
+            place: Some(place),
+            handed_on,
+            delegated_session: Default::default(),
+            taken: Default::default(),
+            logins: Default::default(),
+        }
+    }
+
     /// What a turn of `session_id` may use under the installed
     /// configuration, run as `choice` says.
     #[cfg(test)]
@@ -210,6 +238,7 @@ impl TurnAccess {
         choice: impl Into<swage_protocol::client::permission::PermissionChoice>,
     ) -> Self {
         let mut config = state.active_config();
+        config.dangerously_skip_permissions |= state.config.dangerously_skip_permissions;
         config.set_permission_choice(choice.into());
         Self {
             state: state.clone(),
@@ -548,7 +577,7 @@ impl TurnAccess {
 
     /// Whether what waits for a yes is had without one, as the person set the
     /// gateway or the agent to run.
-    fn skips_questions(&self) -> bool {
+    pub(crate) fn skips_questions(&self) -> bool {
         super::session_policy(&self.config).skip_questions
     }
 

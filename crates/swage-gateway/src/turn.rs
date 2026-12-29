@@ -82,7 +82,7 @@ mod turn_input;
 pub(crate) mod turn_release;
 mod unattended_command;
 pub(crate) use unattended_command::{
-    CommandEnding, CommandPlace, UnattendedCommand, handed_on_at, run_unattended_command,
+    CommandEnding, CommandPlace, UnattendedCommand, access_at, run_unattended_command,
 };
 mod workspace;
 
@@ -1361,8 +1361,9 @@ async fn coordinate_turn(
     );
     // Where this cannot be read, the turn is told of it below.
     let schedule = work.behind.schedule_id;
-    let schedule = (crate::work_behind::schedule_of_turn(state, prepared_turn_id, schedule).await)
-        .unwrap_or(schedule);
+    let schedule =
+        (crate::work_behind::schedule_before_admission(state, prepared_turn_id, schedule).await)
+            .unwrap_or(schedule);
     let waits_at = crate::question::session_question_place(&session, &topic, schedule);
     let workspace_policy = if worker_placement.is_none()
         && worker_placement_metadata_present(session.metadata.as_ref())

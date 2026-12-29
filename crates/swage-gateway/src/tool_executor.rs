@@ -341,6 +341,15 @@ impl GatewayToolContext {
         self.turn_access.as_ref()
     }
 
+    /// Give a context built outside a turn what its caller may use.
+    #[cfg(test)]
+    pub(crate) fn of_turn(mut self, access: crate::turn::TurnAccess) -> Self {
+        let access = Arc::new(access);
+        self.turn_access = Some(Arc::clone(&access));
+        self.access = Some(access);
+        self
+    }
+
     pub(crate) fn plugin_completion_config(&self) -> Option<&Arc<ResolvedConfig>> {
         self.plugin_completion_config.as_ref()
     }

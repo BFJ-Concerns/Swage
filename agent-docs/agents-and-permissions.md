@@ -1478,7 +1478,7 @@ asked for is refused. That holds in each place that opens something:
 | Commands outside the sandbox, their network, `allow_degraded_execution` | `HandedWork::take_up` takes the narrower |
 | Stored logins | `login::hold_to`, over the account in `RunAccess::handed_on`, by each login as it stands: one the person keeps from any agent the work came through (`RunAccess::agents`) is refused, and one marked since (`RunAccess::login_marks`) waits for a new yes |
 | Answers about one act of a tool, a skill or a secret | `HandedOn::leaves`, by the answers in `RunAccess::answers` |
-| Files a schedule's gate looks at | `withheld_from_gate` (`schedule.rs`): shown as `unobservable`, and recorded as refused on the `schedule_run` |
+| Files a schedule's gate looks at | `withheld_from_gate` (`schedule.rs`), which goes by the answers that stand for the schedule as the script and the agent do: shown as `unobservable`, and recorded as refused on the `schedule_run` |
 
 What a program that runs the turn's model needs for its own commands and
 changes is settled by the same account: its adapter turns what the program says
@@ -1997,7 +1997,8 @@ limits it started with, and asks again for what it had only by that answer.
 A schedule has one open `schedule_needs` question at most. `for_schedule::ask`
 replaces it, in one write, by one with everything still asked for whenever the
 schedule's needs, message or script change, and deleting the schedule withdraws
-it. An agent that changes a schedule's message or script leaves its answers
+it. What it asks for is what a run would have to ask for if it began then
+(`schedule::access_of_runs`), its maker's limits included. An agent that changes a schedule's message or script leaves its answers
 standing, and `for_schedule::say_kept` says so in the conversation and the linked
 chats, with the new script.
 

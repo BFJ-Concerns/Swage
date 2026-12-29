@@ -714,6 +714,26 @@ pub trait TurnQueueStore: Send + Sync {
         batch_turn_id: Uuid,
     ) -> Result<Option<Vec<crate::turn_input_account::QueuedInputSource>>, StorageError> {
         use crate::turn_input_account::InputOutcome;
+        self.queued_sources_with(batch_turn_id, &[InputOutcome::Admitted])
+            .await
+    }
+    /// As [`Self::admitted_queued_sources`], for what has to be settled
+    /// before admission: with the inputs still waiting for it.
+    async fn unrefused_queued_sources(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Option<Vec<crate::turn_input_account::QueuedInputSource>>, StorageError> {
+        use crate::turn_input_account::InputOutcome;
+        let outcomes = [InputOutcome::Admitted, InputOutcome::AwaitingAdmission];
+        self.queued_sources_with(batch_turn_id, &outcomes).await
+    }
+    /// What the turn took from the queue that has one of `outcomes`; `None`
+    /// where it drained nothing.
+    async fn queued_sources_with(
+        &self,
+        batch_turn_id: Uuid,
+        outcomes: &[crate::turn_input_account::InputOutcome],
+    ) -> Result<Option<Vec<crate::turn_input_account::QueuedInputSource>>, StorageError> {
         let accounts = self.turn_input_accounts(batch_turn_id).await?;
         if accounts.is_empty() {
             return Ok(None);
@@ -721,7 +741,7 @@ pub trait TurnQueueStore: Send + Sync {
         Ok(Some(
             accounts
                 .into_iter()
-                .filter(|account| account.outcome == InputOutcome::Admitted)
+                .filter(|account| outcomes.contains(&account.outcome))
                 .map(|account| account.source)
                 .collect(),
         ))
@@ -2558,6 +2578,17 @@ pub trait WorkflowStore: Send + Sync {
         &self,
         run: NewWorkflowRun,
         turn_id: Option<Uuid>,
+    ) -> Result<WorkflowRunRecord, StorageError> {
+        self.record_workflow_run(run, turn_id, None).await
+    }
+    /// Record a run that starts, for the turn `turn_id` where one starts it,
+    /// and with it `beside`, an event about the run, whose id the event is
+    /// given.
+    async fn record_workflow_run(
+        &self,
+        run: NewWorkflowRun,
+        turn_id: Option<Uuid>,
+        beside: Option<NewAuditEvent>,
     ) -> Result<WorkflowRunRecord, StorageError>;
 
     /// Undelivered notices for a thread at a turn boundary, a single run
@@ -2578,17 +2609,6 @@ pub trait WorkflowStore: Send + Sync {
     /// none.
     async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError>;
     /// What a conversation card needs, without loading worker instructions or results.
-    ) -> Result<WorkflowRunRecord, StorageError> {
-        self.record_workflow_run(run, turn_id, None).await
-    }
-    /// Record a run that starts, for the turn `turn_id` where one starts it,
-    /// and with it `beside`, an event about the run, whose id the event is
-    /// given.
-    async fn record_workflow_run(
-        &self,
-        run: NewWorkflowRun,
-        turn_id: Option<Uuid>,
-        beside: Option<NewAuditEvent>,
     async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
     /// The questions `workflow_run_standing` counts, first asked first,
     /// whichever way the script asked each.
@@ -5242,6 +5262,7 @@ mod tests {
             &self,
             _: NewWorkflowRun,
             _: Option<Uuid>,
+            _: Option<NewAuditEvent>,
         ) -> Result<WorkflowRunRecord, StorageError> {
             unimplemented!()
         }
@@ -5262,7 +5283,6 @@ mod tests {
         async fn answered_workflow_questions(&self, _: Uuid) -> Result<Vec<u64>, StorageError> {
             Ok(Vec::new())
         }
-            _: Option<NewAuditEvent>,
         async fn workflow_run_standing(
             &self,
             _: Uuid,

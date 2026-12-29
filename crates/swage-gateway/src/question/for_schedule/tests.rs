@@ -492,3 +492,128 @@ async fn allowing_a_refused_schedule_after_an_edit_needs_a_fresh_yes() {
     gateway.say("yes").await;
     assert_eq!(allowed(&gateway.state, id).await.unwrap().len(), 1);
 }
+
+/// A run is held to the rules of the conversation that made its schedule, so
+/// what those have wait is asked about as the schedule is made, though the
+/// place it runs in would ask for none of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_asks_for_what_its_makers_own_rules_hold_back() {
+    use crate::config_change::AgentCaller;
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_protocol::client::resource::WaitsForYes;
+
+    let _key = crate::secret::tests::with_secret_env().await;
+    let gateway = started().await;
+    let state = &gateway.state;
+    let mut free = state.active_config();
+    free.permission_preset = PermissionPreset::TakesWhatItNeeds;
+    let mut strict = free.clone();
+    let photos: Resource = "site:photos.example".parse().unwrap();
+    strict
+        .waits_for_yes
+        .0
+        .push(WaitsForYes::Resource(photos.clone()));
+    *state.runtime_config.write().unwrap() = strict;
+    let access = crate::turn::TurnAccess::for_tests(
+        state,
+        gateway.session_id,
+        PermissionPreset::TakesWhatItNeeds,
+    );
+    *state.runtime_config.write().unwrap() = free;
+
+    let made = made(&gateway, &[]).await;
+    let id = id_of(&made);
+    let maker = AgentCaller {
+        tool: "schedule",
+        session_id: gateway.session_id,
+        agent_id: gateway.agent_id.as_str().into(),
+        turn_id: None,
+        access: Some(std::sync::Arc::new(access)),
+        reply_control: None,
+    };
+    let limits = maker.limits().await;
+    crate::schedule::update_schedule_change(
+        state,
+        id,
+        swage_protocol::client::schedule::UpdateScheduleRequest {
+            message: Some("Back up every photo".into()),
+            ..Default::default()
+        },
+        "schedule",
+        Some(crate::work_behind::AskedIn {
+            session_id: gateway.session_id,
+            asker: None,
+        }),
+        limits,
+    )
+    .await
+    .unwrap();
+    let stored = state.storage.get_schedule(id).await.unwrap().unwrap();
+    let asked = ask(
+        state,
+        gateway.session_id,
+        &gateway.agent_id,
+        None,
+        &stored,
+        &[photos.clone()],
+        ("schedule".into(), json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(asked, vec![photos]);
+}
+
+/// A folder that waits for a yes of its own is asked for by name where the
+/// folder around it is allowed, and a site is asked for in the one spelling
+/// its yes is looked for under.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_asks_for_a_private_folder_inside_an_allowed_one() {
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_protocol::client::question::{LocationAccess, RememberedAnswer};
+    use swage_protocol::client::resource::WaitsForYes;
+
+    let gateway = started().await;
+    let around = tempfile::tempdir().unwrap();
+    let around = around.path().canonicalize().unwrap();
+    let inside = around.join("Documents");
+    std::fs::create_dir(&inside).unwrap();
+    let folder =
+        |path: &std::path::Path| Resource::folder(path.to_str().unwrap(), LocationAccess::Write);
+    let mut config = gateway.state.active_config();
+    config.permission_preset = PermissionPreset::Workspace;
+    config
+        .waits_for_yes
+        .0
+        .push(WaitsForYes::Resource(folder(&inside)));
+    *gateway.state.runtime_config.write().unwrap() = config;
+    gateway
+        .state
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::for_resource(&folder(&around)),
+                remembered_for: RememberedFor::Everywhere,
+                leaves_out: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let around = folder(&around).to_string();
+    let inside = folder(&inside).to_string();
+    let made = made(
+        &gateway,
+        &[
+            &around,
+            &inside,
+            "site:b\u{fc}cher.example",
+            "site:[2001:0db8:0000:0000:0000:0000:0000:0001]",
+        ],
+    )
+    .await;
+    assert_eq!(
+        made["asked_for"],
+        json!([inside, "site:xn--bcher-kva.example", "site:[2001:db8::1]"])
+    );
+}

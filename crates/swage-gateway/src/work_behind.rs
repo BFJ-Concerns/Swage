@@ -35,8 +35,8 @@ use swage_protocol::client::{
     schedule::ScheduleCreator,
 };
 use swage_storage::{
-    AuditEvent, AuditEventFilter, NewAuditEvent, Schedule, Session, SessionOrigin,
-    WorkflowRunRecord,
+    AuditEvent, AuditEventFilter, NewAuditEvent, QueuedTurnOptions, Schedule, Session,
+    SessionOrigin, WorkflowRunRecord,
 };
 use uuid::Uuid;
 
@@ -618,6 +618,39 @@ pub(crate) async fn of_continued_turn(
     })
 }
 
+/// Whether any of `turns`, or of the turns those went on from, took up a
+/// message that no schedule sent. What goes on from such a turn goes on with
+/// both, so it is no more the schedule's own work than the turn was.
+async fn had_a_message_of_its_own(state: &AppState, turns: &[Uuid]) -> Result<bool, GatewayError> {
+    let mut left = turns.to_vec();
+    let mut seen = Vec::new();
+    while let Some(turn) = left.pop() {
+        if seen.contains(&turn) {
+            continue;
+        }
+        seen.push(turn);
+        let sources = state.storage.admitted_queued_sources(turn).await?;
+        for source in sources.into_iter().flatten() {
+            if source.schedule_run_id.is_some() {
+                continue;
+            }
+            match source.queue.and_then(|queue| queue.turn_options) {
+                Some(options) if !options.resume_schedules.is_empty() => {
+                    left.extend(options.resume_turns);
+                }
+                // An agent's reserved submission keeps its turn id in the
+                // queue, and the schedule it was sent for with its work.
+                _ if source.queued_id == turn
+                    && kept(state, TURN, turn)
+                        .await?
+                        .is_some_and(|work| work.schedule_id.is_some()) => {}
+                _ => return Ok(true),
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Only the inputs admitted to this turn decide whose answers it has. A
 /// batch that also contains independent work has no schedule of its own.
 /// A direct hand-off carries the schedule that made the request, even if
@@ -627,8 +660,29 @@ pub(crate) async fn schedule_of_turn(
     turn: Uuid,
     inherited: Option<Uuid>,
 ) -> Result<Option<Uuid>, GatewayError> {
+    let sources = state.storage.admitted_queued_sources(turn).await?;
+    schedule_of_inputs(state, turn, sources, inherited).await
+}
+
+/// As [`schedule_of_turn`], for a turn whose inputs have yet to be admitted:
+/// whose answers it has if all of them are.
+pub(crate) async fn schedule_before_admission(
+    state: &AppState,
+    turn: Uuid,
+    inherited: Option<Uuid>,
+) -> Result<Option<Uuid>, GatewayError> {
+    let sources = state.storage.unrefused_queued_sources(turn).await?;
+    schedule_of_inputs(state, turn, sources, inherited).await
+}
+
+async fn schedule_of_inputs(
+    state: &AppState,
+    turn: Uuid,
+    sources: Option<Vec<swage_storage::turn_input_account::QueuedInputSource>>,
+    inherited: Option<Uuid>,
+) -> Result<Option<Uuid>, GatewayError> {
     let runs = state.storage.schedule_runs_of_turn(turn).await?;
-    let Some(sources) = state.storage.admitted_queued_sources(turn).await? else {
+    let Some(sources) = sources else {
         return Ok(match runs.first() {
             Some(first) if runs.iter().all(|run| run.schedule_id == first.schedule_id) => {
                 Some(first.schedule_id)
@@ -648,11 +702,16 @@ pub(crate) async fn schedule_of_turn(
             inherited
         } else {
             let options = source.queue.and_then(|queue| queue.turn_options);
-            match options
-                .as_ref()
-                .map(|options| options.resume_schedules.as_slice())
-            {
-                Some([id]) => Some(*id),
+            match &options {
+                Some(QueuedTurnOptions {
+                    resume_schedules,
+                    resume_turns,
+                    ..
+                }) if resume_schedules.len() == 1
+                    && !had_a_message_of_its_own(state, resume_turns).await? =>
+                {
+                    resume_schedules.first().copied()
+                }
                 _ => None,
             }
         };
@@ -737,6 +796,35 @@ pub(crate) async fn of_schedule(
     Ok(behind)
 }
 
+/// The work behind `schedule`, for a recovery bundle to carry: every record
+/// it was worked out from stays behind with the gateway that exports it.
+pub(crate) async fn exported(
+    state: &AppState,
+    schedule: &Schedule,
+) -> Result<Option<serde_json::Value>, GatewayError> {
+    let behind = of_schedule(state, schedule).await?;
+    Ok((behind != Behind::NOTHING).then(|| serde_json::json!(behind)))
+}
+
+/// Keep with an imported schedule the work behind it as `exported`, naming
+/// each session by the one the import made of it. One the bundle lacks keeps
+/// its old id, and counts as a deleted one does.
+pub(crate) async fn keep_imported(
+    state: &AppState,
+    schedule_id: Uuid,
+    exported: serde_json::Value,
+    sessions: &std::collections::HashMap<Uuid, Uuid>,
+) -> Result<(), GatewayError> {
+    let mut behind = read(exported);
+    let named = |id: &mut Uuid| *id = sessions.get(id).copied().unwrap_or(*id);
+    behind.sessions.iter_mut().for_each(named);
+    behind.requested_by.iter_mut().flatten().for_each(named);
+    for holder in behind.held_by.iter_mut().flatten() {
+        named(&mut holder.session);
+    }
+    keep(state, None, "schedule", schedule_id, &behind).await
+}
+
 /// Keep `behind` with the thing `entity_kind` and `entity_id` name, filed
 /// under `session_id` where the record is of no use once that session is
 /// gone. The person's own work is not recorded.
@@ -792,35 +880,6 @@ pub(crate) struct Dispatch {
     started_in: Option<session_lineage::StartedIn>,
     script_held_by: Vec<HeldBy>,
 }
-/// The work behind `schedule`, for a recovery bundle to carry: every record
-/// it was worked out from stays behind with the gateway that exports it.
-pub(crate) async fn exported(
-    state: &AppState,
-    schedule: &Schedule,
-) -> Result<Option<serde_json::Value>, GatewayError> {
-    let behind = of_schedule(state, schedule).await?;
-    Ok((behind != Behind::NOTHING).then(|| serde_json::json!(behind)))
-}
-
-/// Keep with an imported schedule the work behind it as `exported`, naming
-/// each session by the one the import made of it. One the bundle lacks keeps
-/// its old id, and counts as a deleted one does.
-pub(crate) async fn keep_imported(
-    state: &AppState,
-    schedule_id: Uuid,
-    exported: serde_json::Value,
-    sessions: &std::collections::HashMap<Uuid, Uuid>,
-) -> Result<(), GatewayError> {
-    let mut behind = read(exported);
-    let named = |id: &mut Uuid| *id = sessions.get(id).copied().unwrap_or(*id);
-    behind.sessions.iter_mut().for_each(named);
-    behind.requested_by.iter_mut().flatten().for_each(named);
-    for holder in behind.held_by.iter_mut().flatten() {
-        named(&mut holder.session);
-    }
-    keep(state, None, "schedule", schedule_id, &behind).await
-}
-
 
 impl Dispatch {
     /// Read while the turn or reply control that dispatches is running.

@@ -854,7 +854,8 @@ services they may use.
   agent had when it made it, and so does the script a run starts with. If
   another agent changes, resumes or runs it, the narrower of the two holds,
   though the schedule keeps [what you allowed it](#what-a-schedule-is-allowed).
-  A check before a run looks at no file that the agent could not have read.
+  A check before a run looks at no file that the agent could not have read,
+  unless you allowed the schedule to.
   Change what the schedule does yourself and it is yours: its runs have no
   limits but those of the conversation they run in.
 - **Workflows.** A workflow an agent saves or starts holds every agent it
@@ -871,7 +872,8 @@ Tighten the way a conversation runs and whatever its agent handed on is held
 to that too, from the next turn, helper or scheduled run to start. A change
 that stops the conversation's turn stops the helpers that turn started too. **Forget**
 also takes an answer away from future runs. Any other run already under way, even
-one waiting to resume, finishes as it began. To end it sooner, stop it. Loosening
+one waiting to resume, keeps the limits it began with, but it can ask you again
+for something it had only by the answer you took back. To end it sooner, stop it. Loosening
 the way a conversation runs, and a folder you attach later, does not reach work
 already handed on. A yes you give later does, where it is for that work, its
 agent, its topic or every agent.
