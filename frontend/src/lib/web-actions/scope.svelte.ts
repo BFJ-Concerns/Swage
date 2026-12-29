@@ -18,8 +18,8 @@ export function webActionsFor(current: () => Pick<ConversationDetail, "id" | "to
     if (!sessionId) return;
     let active = true;
     void selectWebActions(sessionId).then(
-      ({ modules }) => {
-        if (active) loaded = { id: sessionId, topic: topicId, actions: { status: "ready", modules } };
+      ({ modules, plugins }) => {
+        if (active) loaded = { id: sessionId, topic: topicId, actions: { status: "ready", modules, plugins } };
       },
       error => {
         if (!active) return;

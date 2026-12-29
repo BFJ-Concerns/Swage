@@ -52,6 +52,7 @@ describe("ToolCallGroup", () => {
       makeCall({ status: null, result: null, duration_ms: null, progress: "Read 20 of 40 pages" }),
     ], { live: true });
     expect(header).toHaveTextContent("Read 20 of 40 pages");
+    expect(header).toHaveAccessibleName(/Running read_file: Read 20 of 40 pages/);
 
     header.click();
     flushSync();

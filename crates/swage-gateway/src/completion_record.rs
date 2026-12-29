@@ -353,6 +353,18 @@ impl CompletionAccount {
         self.departure = swage_core::RequestDeparture::default();
     }
 
+    /// A key held back or never read sent nothing, unless an earlier
+    /// attempt of the same call had already left.
+    fn take_unsent(&mut self, error: &ProviderError) {
+        if matches!(
+            error,
+            ProviderError::KeyRefusedBefore { .. } | ProviderError::KeyUnavailable { .. }
+        ) && !self.departure.may_have_left()
+        {
+            self.never_left();
+        }
+    }
+
     fn is_withdrawn(&self) -> bool {
         self.withdrawn
             .as_ref()
@@ -361,16 +373,27 @@ impl CompletionAccount {
 
     // Carry the request with the failure through preparation and any
     // subsequent refusal to resend. A response can name a different model.
+    // A key that could not be read is this route's, whoever asked for it.
     fn identify_refusal(&self, error: &mut ProviderError) {
-        if let ProviderError::Auth { model, .. } = error {
-            model.get_or_insert_with(|| {
-                self.sent_request
-                    .as_ref()
-                    .and_then(Self::sent_model)
-                    .unwrap_or(&self.requested_model)
-                    .to_owned()
-            });
-        }
+        let model = match error {
+            ProviderError::Auth { model, .. } => model,
+            ProviderError::KeyUnavailable {
+                provider, model, ..
+            } => {
+                if provider.is_none() {
+                    provider.clone_from(&self.provider_id);
+                }
+                model
+            }
+            _ => return,
+        };
+        model.get_or_insert_with(|| {
+            self.sent_request
+                .as_ref()
+                .and_then(Self::sent_model)
+                .unwrap_or(&self.requested_model)
+                .to_owned()
+        });
     }
 
     fn sent_model(request: &Value) -> Option<&str> {
@@ -534,6 +557,7 @@ impl CompletionAccount {
             StreamChunk::Usage(usage) => self.usage.add_increment(usage),
             StreamChunk::ProviderCallStopped { sent: false, .. }
             | StreamChunk::ProviderClientUnavailable { .. } => self.never_left(),
+            StreamChunk::ProviderFailure(error) => self.take_unsent(error),
             // Its own refusal, ahead of the one the stream ends on.
             StreamChunk::ProviderRequestRefused { message, .. } => {
                 self.error = Some(message.clone());
@@ -1166,6 +1190,7 @@ impl LlmProvider for RecordingProvider {
                 Err(error) => {
                     account.identify_refusal(error);
                     self.failed(&work, error);
+                    account.take_unsent(error);
                     if matches!(
                         error,
                         ProviderError::CallStopped { sent: false, .. }
@@ -1232,6 +1257,7 @@ impl LlmProvider for RecordingProvider {
                 Err(error) => {
                     account.identify_refusal(error);
                     self.failed(&work, error);
+                    account.take_unsent(error);
                     if matches!(
                         error,
                         ProviderError::CallStopped { sent: false, .. }

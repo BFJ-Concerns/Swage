@@ -211,10 +211,15 @@
     if (id) onNavigate?.(modelCallsPath(id));
   }
 
+  // Which session, topic and thread are in view. The session itself is a new
+  // value each time a reply adds to it, and that is no change of view.
+  const sessionInView = $derived(activeConversation?.id);
+  const topicInView = $derived(activeConversation?.topic_id);
+
   $effect(() => {
     // Another session in view never inherits an open menu.
-    void activeConversation?.id;
-    void activeConversation?.topic_id;
+    void sessionInView;
+    void topicInView;
     void activeThreadId;
     downloading = false;
     closeMenu();

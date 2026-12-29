@@ -612,9 +612,13 @@ async fn an_answer_within_ten_seconds_is_read_and_a_later_one_is_not() {
     // moving the clock on by `moved` once it has.
     let read_after = |after: std::time::Duration, moved: std::time::Duration| async move {
         let (url, mut arrivals) = answering_after(after).await;
-        let connection = super::HeldConnection::open(&url, &PeerTrust::for_address(url.as_str()))
-            .await
-            .unwrap();
+        let connection = super::HeldConnection::open(
+            &url,
+            &PeerTrust::for_address(url.as_str()),
+            super::OPENING_TIME_LIMIT,
+        )
+        .await
+        .unwrap();
         let read = tokio::spawn(async move {
             let started = tokio::time::Instant::now();
             let read = connection.read("/evidence").await;
@@ -658,9 +662,13 @@ async fn an_answer_within_ten_seconds_is_read_and_a_later_one_is_not() {
 async fn an_answer_up_to_a_mebibyte_is_read_and_a_longer_one_is_not() {
     const MEBIBYTE: usize = 1024 * 1024;
     let url = answering_with(MEBIBYTE).await;
-    let connection = super::HeldConnection::open(&url, &PeerTrust::for_address(url.as_str()))
-        .await
-        .unwrap();
+    let connection = super::HeldConnection::open(
+        &url,
+        &PeerTrust::for_address(url.as_str()),
+        super::OPENING_TIME_LIMIT,
+    )
+    .await
+    .unwrap();
     let published = connection
         .read("/evidence")
         .await
@@ -668,9 +676,13 @@ async fn an_answer_up_to_a_mebibyte_is_read_and_a_longer_one_is_not() {
     assert_eq!(published.body.len(), MEBIBYTE);
 
     let url = answering_with(MEBIBYTE + 1).await;
-    let connection = super::HeldConnection::open(&url, &PeerTrust::for_address(url.as_str()))
-        .await
-        .unwrap();
+    let connection = super::HeldConnection::open(
+        &url,
+        &PeerTrust::for_address(url.as_str()),
+        super::OPENING_TIME_LIMIT,
+    )
+    .await
+    .unwrap();
     let error = connection
         .read("/evidence")
         .await

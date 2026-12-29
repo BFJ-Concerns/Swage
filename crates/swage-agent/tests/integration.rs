@@ -2531,6 +2531,178 @@ async fn a_stopped_call_is_settled_with_what_it_had_done() {
     assert_eq!(live_end, Some(json!(expected)));
 }
 
+/// A secret Swage holds, and a credential it does not, in a tool's report.
+const STORED_SECRET: &str = "the-stored-value-of-the-shop";
+const UNHELD_CREDENTIAL: &str = "sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ";
+
+/// Reports what it has done, runs a call of its own that does too, and then
+/// asks a question nobody answers.
+struct AskingTool {
+    storage: Arc<SqliteStorage>,
+}
+
+#[async_trait]
+impl Tool for AskingTool {
+    fn name(&self) -> &str {
+        "asking"
+    }
+
+    fn description(&self) -> &str {
+        "Works, then asks."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({ "type": "object", "properties": {}, "additionalProperties": false })
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        let progress = ctx.call_progress().expect("a turn's call reports progress");
+        progress.report("filled in the form");
+        let _report = ReportOnDrop(progress.clone());
+        let nested = progress.nested_call("browser_act");
+        let record = self
+            .storage
+            .create_tool_call(swage_storage::model::NewToolCall {
+                execution: None,
+                turn_id: ctx.turn_id().expect("a turn"),
+                agent_id: "gateway".into(),
+                call_id: "call-nested".into(),
+                tool: "browser_act".into(),
+                arguments: "{}".into(),
+                result: None,
+                model_result: None,
+                status: None,
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 0,
+                position: 0,
+                parent_call_id: ctx.call_id().map(str::to_owned),
+                display_summary: None,
+            })
+            .await
+            .expect("nested record");
+        nested.recorded_as(record.id);
+        nested.progress().report(format!(
+            "clicked link \"Pay\", with {STORED_SECRET} and {UNHELD_CREDENTIAL}"
+        ));
+        ctx.ask(swage_tool::question::ToolQuestion {
+            subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                tool: "browser_act".into(),
+                action: None,
+            },
+            tool_name: "browser_act".into(),
+            arguments: json!({}),
+            prompt: "Allow it?".into(),
+            context: None,
+            timeout_secs: Some(1),
+            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+            hook_name: None,
+            under_way: None,
+        })
+        .await?;
+        Ok(json!("answered"))
+    }
+}
+
+/// A call cut short because nobody answered what it asked is settled with
+/// what it had done, as a stopped one is, and so is the call it was running.
+/// No secret in what they reported is recorded, replayed or shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_whose_question_runs_out_of_time_is_settled_with_what_it_had_done() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    swage_storage::SecretStore::registered_secret_values(storage.as_ref())
+        .replace(vec![STORED_SECRET.into()]);
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::ToolUse {
+            call_id: "call-asking".into(),
+            name: "asking".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let holding = held.clone();
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(AskingTool {
+            storage: storage.clone(),
+        }) as Arc<dyn Tool>]))
+        .approval_registrar(Arc::new(move |_, sender| {
+            holding.lock().expect("held answers").push(sender);
+            swage_agent::approval::ApprovalChannelRegistration::default()
+        }))
+        .build()
+        .expect("agent");
+    let request = test_request(topic.id, session.id, thread.id, "Pay it", None);
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let outcome = agent.process_turn_streaming(request, event_tx).await;
+    assert!(
+        matches!(outcome, Err(AgentError::ToolQuestionTimedOut { .. })),
+        "{outcome:?}"
+    );
+
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turns")
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Interrupted);
+    let calls = storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .expect("calls");
+    let call = |id: &str| calls.iter().find(|call| call.call_id == id).expect(id);
+    let asking = call("call-asking");
+    for text in [&asking.result, &asking.model_result] {
+        let text = text.as_deref().expect("settled");
+        assert!(text.contains("approval timed out"), "{text}");
+        // As it stood once the call unwound, and what its own call had done.
+        assert!(text.contains("the door was then ajar"), "{text}");
+        assert!(text.contains("browser_act clicked link"), "{text}");
+        assert_holds_no_secret(text);
+    }
+    let nested = call("call-nested");
+    assert_eq!(
+        nested.status.as_deref(),
+        Some(swage_storage::store::INTERRUPTED_TOOL_STATUS)
+    );
+    for text in [&nested.result, &nested.model_result] {
+        let text = text.as_deref().expect("settled");
+        assert!(text.contains("clicked link"), "{text}");
+        assert_holds_no_secret(text);
+    }
+    let mut live_end = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let AgentEvent::ToolEnd {
+            call_id, result, ..
+        } = event
+            && call_id == "call-asking"
+        {
+            live_end = Some(result);
+        }
+    }
+    let shown = live_end
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .expect("the call's end is shown");
+    assert!(shown.contains("the door was then ajar"), "{shown}");
+    assert_holds_no_secret(shown);
+}
+
+fn assert_holds_no_secret(text: &str) {
+    assert!(!text.contains(STORED_SECRET), "{text}");
+    assert!(!text.contains(UNHELD_CREDENTIAL), "{text}");
+}
+
 /// A stopped call whose progress account contains an unregistered credential
 /// pattern has that credential redacted before persistence, replay, or live
 /// emission, matching normal tool outputs.

@@ -78,3 +78,14 @@ const previewMarkdown = new Marked({ renderer: previewRenderer, async: false });
 export function messagePreview(content: string): string {
   return (previewMarkdown.parse(content) as string).replace(/\s+/g, " ").trim();
 }
+
+// A message can run to paragraphs; a sentence that names something by one
+// takes only its opening.
+const NAME_LENGTH = 80;
+
+/** A thing named by the message that opens it, short enough to sit in a sentence. */
+export function namedByMessage(message: string): string {
+  const words = messagePreview(message);
+  const shown = words.length > NAME_LENGTH ? `${words.slice(0, NAME_LENGTH - 1).trimEnd()}…` : words;
+  return `“${shown}”`;
+}

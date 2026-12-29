@@ -8,6 +8,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Lets another crate's tests act at a named point of a save of the provider
+# call placement.
+test-fixtures = []
+
 [dependencies]
 chrono = { workspace = true }
 libc = { workspace = true }

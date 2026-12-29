@@ -121,7 +121,7 @@ impl Agent {
                 // that outlives the call (the browser's held navigation)
                 // records the page's fate from it.
                 let _ = answer.send(Err(QuestionError::Expired));
-                return Err(AgentError::ToolQuestionTimedOut);
+                return Err(AgentError::ToolQuestionTimedOut { account: None });
             }
             ApprovalGateOutcome::Interrupted => return Err(AgentError::Cancelled),
         };

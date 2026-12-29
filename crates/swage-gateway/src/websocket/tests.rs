@@ -709,6 +709,7 @@ fn message_appended_serialises_the_recorded_view() {
             }],
             failure_message: None,
             provider_failure: None,
+            refused_because: None,
             step_failure_notices: Vec::new(),
         },
     };
@@ -744,6 +745,7 @@ fn a_recorded_message_reaches_only_its_own_conversation() {
             }],
             failure_message: None,
             provider_failure: None,
+            refused_because: None,
             step_failure_notices: Vec::new(),
         },
     };

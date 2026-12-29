@@ -95,7 +95,10 @@ use super::{
     turn::{
         SubmitTurnRequest, SubmitTurnResponse, TurnListQuery, TurnListResponse, TurnPollResponse,
     },
-    turn_graph::{ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse, TurnGraphRevision},
+    turn_graph::{
+        ActivateTurnGraphRequest, ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse,
+        TurnGraphRevision,
+    },
     workflow::{
         AnswerWorkflowRunHoldRequest, AnswerWorkflowRunHoldResponse, PostWorkflowRunEventRequest,
         PostWorkflowRunEventResponse, WorkflowRun, WorkflowRunDetailResponse, WorkflowRunListQuery,
@@ -1419,7 +1422,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/turn-graph/revisions",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Propose a revision of the turn graph: validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving.",
+            summary: "Propose a revision of the turn graph: refused unrecorded if `replaces` is not the revision serving, otherwise validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving.",
             request_optional: false,
 
             request: schema::<ProposeTurnGraphRequest>(),
@@ -1458,7 +1461,7 @@ pub fn routes() -> Vec<Route> {
             summary: "Make a recorded revision the one that serves, re-validated against what is installed now.",
             request_optional: false,
 
-            request: None,
+            request: schema::<ActivateTurnGraphRequest>(),
             response: Response {
                 status: 200,
                 body: schema::<TurnGraphRevision>(),

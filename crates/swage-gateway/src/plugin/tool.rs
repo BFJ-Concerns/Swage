@@ -380,15 +380,14 @@ impl PluginHost for GatewayPluginHost {
         };
         // Masked and scanned whole, before it is cut: whatever reads the
         // report masks it again, and could not know the front of a secret
-        // the cut had split.
+        // the cut had split. The scan needs no session tools, so a plugin
+        // that may call none is scanned alike.
         let mut message = message.trim().to_owned();
         self.state
             .storage
             .registered_secret_values()
             .mask(&mut message);
-        if let Some(nested) = &self.nested {
-            message = nested.scan_output_text(&message);
-        }
+        message = crate::tool::redact_credential_patterns(&message);
         if !message.is_empty() {
             progress.report(message.chars().take(MAX_PROGRESS_CHARS).collect::<String>());
         }
@@ -604,7 +603,8 @@ mod tests {
 
     /// A stored secret where the message is cut leaves none of itself in
     /// what is shown, whether a script or a process plugin sent the message:
-    /// both reach this host.
+    /// both reach this host. So does a credential Swage does not hold, for a
+    /// plugin that may call no tools as for any other.
     #[tokio::test]
     async fn a_secret_the_cut_would_split_is_masked_out_of_a_progress_message() {
         let dir = tempfile::tempdir().unwrap();
@@ -638,12 +638,15 @@ mod tests {
                 parent_call_id: None,
             },
         };
-        for before in (MAX_PROGRESS_CHARS - secret.len())..=MAX_PROGRESS_CHARS {
-            host.progress(&format!("{}{secret} and on", ".".repeat(before)))
-                .unwrap();
-            let shown = progress.account().expect("the message is kept");
-            assert!(shown.chars().count() <= MAX_PROGRESS_CHARS);
-            assert!(!shown.contains(&secret[..1]), "{before}: {shown}");
+        let unheld = "sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ";
+        for (secret, front) in [(secret, &secret[..1]), (unheld, "sk-")] {
+            for before in (MAX_PROGRESS_CHARS - secret.len())..=MAX_PROGRESS_CHARS {
+                host.progress(&format!("{} {secret} and on", ".".repeat(before)))
+                    .unwrap();
+                let shown = progress.account().expect("the message is kept");
+                assert!(shown.chars().count() <= MAX_PROGRESS_CHARS);
+                assert!(!shown.contains(front), "{before}: {shown}");
+            }
         }
     }
 

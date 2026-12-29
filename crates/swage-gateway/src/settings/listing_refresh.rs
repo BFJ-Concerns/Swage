@@ -333,7 +333,7 @@ async fn fetch_listing(
     let read = state.listing_reads.begin();
     let standing = state.provider_standings.of(provider_id, &provider);
     let listing = super::list_models(state, keys, provider_id, &provider, None).await;
-    let listing = super::note_listing(state, &standing, provider_id, &provider, listing)?;
+    let listing = super::note_listing(keys, &standing, &provider, listing).await?;
     Ok((read, provider, listing))
 }
 

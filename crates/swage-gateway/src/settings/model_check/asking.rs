@@ -177,7 +177,11 @@ pub(super) enum Miss {
     },
     /// The endpoint answered with an error of its own, or with something
     /// that is no reply in the API it was asked over.
-    Broken(String),
+    Broken {
+        words: String,
+        /// The whole of what it answered.
+        body: String,
+    },
     /// Nothing was learnt: the endpoint could not be reached or is holding requests back.
     Unreached(String),
 }
@@ -196,22 +200,40 @@ impl Miss {
                     body: body.clone(),
                 }
             }
-            ProviderError::HttpError { status, ref body } => Self::Broken(answered(status, body)),
+            ProviderError::HttpError { status, body } => Self::Broken {
+                words: answered(status, &body),
+                body,
+            },
             ProviderError::Network { message, .. } if message.starts_with("HTTP 5") => {
-                Self::Broken(shortened(&message))
+                Self::broken(message)
             }
             ProviderError::InvalidResponse(words)
             | ProviderError::ProviderAnomaly(words)
-            | ProviderError::ModelError { message: words, .. } => Self::Broken(shortened(&words)),
+            | ProviderError::ModelError { message: words, .. } => Self::broken(words),
             error if error.is_key_failure() => Self::Key(error),
             other => Self::Unreached(shortened(&other.to_string())),
+        }
+    }
+
+    fn broken(body: String) -> Self {
+        Self::Broken {
+            words: shortened(&body),
+            body,
+        }
+    }
+
+    /// The refusal another request met, for which this one was held back.
+    pub(super) fn held_back(&self) -> Option<ProviderError> {
+        match self {
+            Self::Key(error @ ProviderError::KeyRefusedBefore { .. }) => Some(error.clone()),
+            _ => None,
         }
     }
 
     pub(super) fn words(&self) -> String {
         match self {
             Self::Key(error) => error.to_string(),
-            Self::Refused { words, .. } | Self::Broken(words) | Self::Unreached(words) => {
+            Self::Refused { words, .. } | Self::Broken { words, .. } | Self::Unreached(words) => {
                 words.clone()
             }
         }
@@ -421,15 +443,22 @@ impl<'a> Subject<'a> {
         most: Duration,
         call: impl Future<Output = Result<T, ProviderError>>,
     ) -> Result<T, Miss> {
-        self.sent.change(|made| made.sent += 1);
-        match tokio::time::timeout(most, call).await {
+        let answered = tokio::time::timeout(most, call).await;
+        if !matches!(&answered, Ok(Err(error)) if error.never_sent()) {
+            self.sent.change(|made| made.sent += 1);
+        }
+        match answered {
             Ok(answered) => answered.map_err(Miss::of),
             Err(_) => Err(Miss::Unreached(format!(
                 "the provider did not answer within {} seconds",
                 most.as_secs()
             ))),
         }
-        .inspect_err(|miss| self.sent.change(|made| made.failures.push(miss.words())))
+        .inspect_err(|miss| {
+            if miss.held_back().is_none() {
+                self.sent.change(|made| made.failures.push(miss.words()));
+            }
+        })
     }
 
     /// Ask for the shortest reply there is. The cap goes where an endpoint
@@ -469,7 +498,7 @@ impl<'a> Subject<'a> {
                 upstream: reply.upstream,
             })
         } else {
-            Err(Miss::Broken(
+            Err(Miss::broken(
                 "what the provider sent back holds no reply".to_owned(),
             ))
         }
@@ -530,7 +559,7 @@ pub(super) async fn which_api(
         }
     }
     let miss = first_miss.expect("each API was asked and neither answered");
-    Err(Miss::Broken(format!(
+    Err(Miss::broken(format!(
         "neither of OpenAI's APIs answered for this model: {}",
         miss.words()
     )))
@@ -673,8 +702,13 @@ impl<'a> Examination<'a> {
                         StreamChunk::NativeReasoning(reasoning) => kept.push(reasoning),
                         StreamChunk::Usage(usage) => wrote = usage.output_tokens.or(wrote),
                         StreamChunk::ProviderFailure(error) => return Err(error),
+                        // Its message says why nothing was sent.
+                        StreamChunk::ProviderClientUnavailable { message }
+                        | StreamChunk::ProviderCallStopped {
+                            message,
+                            sent: false,
+                        } => return Err(ProviderError::NotConnected(message)),
                         StreamChunk::Error { message }
-                        | StreamChunk::ProviderClientUnavailable { message }
                         | StreamChunk::ProviderRedirected { message }
                         | StreamChunk::ProviderCallStopped { message, .. } => {
                             return Err(ProviderError::StreamError(message));
@@ -864,8 +898,9 @@ impl<'a> Examination<'a> {
                 }
                 Some(reply)
             }
-            // Any other refusal may be of this picture alone.
-            Err(Miss::Refused { ref body, .. })
+            // Any other refusal may be of this picture alone. llama.cpp
+            // gives its refusal as a server error.
+            Err(Miss::Refused { ref body, .. } | Miss::Broken { ref body, .. })
                 if self.upstream.is_none() && takes_no_pictures(body) =>
             {
                 None
@@ -1081,7 +1116,7 @@ mod tests {
         assert!(matches!(http(404), Miss::Refused { status: 404, .. }));
         assert!(matches!(http(400), Miss::Refused { .. }));
         assert!(matches!(http(403), Miss::Unreached(_)));
-        assert!(matches!(http(501), Miss::Broken(_)));
+        assert!(matches!(http(501), Miss::Broken { .. }));
         assert!(matches!(
             Miss::of(ProviderError::Auth {
                 model: None,

@@ -2445,7 +2445,10 @@ impl Agent {
             .await;
             let tool_results = match tool_dispatch_result {
                 Ok(tool_results) => tool_results,
-                Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut)) => {
+                Err(
+                    error
+                    @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut { .. }),
+                ) => {
                     let reply = self.terminal_reply(&execution, &accumulated).await;
                     self.end_turn_with_reply(
                         thread_id,
@@ -3957,6 +3960,8 @@ impl Agent {
         // else can still be asked about what holds agents, and a turn nobody
         // attends leaves its question with the person.
         ctx.questions = Some(questions);
+        // `None` where the tool's question ran out of time, which nothing
+        // running the call is asked about: it is dropped where it was.
         let stopped = {
             let dispatch = async {
                 if reviewed {
@@ -3988,39 +3993,44 @@ impl Agent {
                 });
             });
             tokio::pin!(reports);
-            loop {
+            let timed_out = loop {
                 // The stop is looked at first, so a call is never polled on
                 // past a stop it has not been asked about.
                 tokio::select! {
                     biased;
-                    _ = cancel_token.cancelled() => break,
+                    _ = cancel_token.cancelled() => break false,
                     result = &mut dispatch => return Ok(result),
                     Some(request) = requests.recv() => {
                         match self.answer_tool_question(request, execution, event_tx, cancel_token, approval_scope).await {
-                            Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break,
-                            Err(error @ AgentError::ToolQuestionTimedOut) => {
+                            Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break false,
+                            Err(AgentError::ToolQuestionTimedOut { .. }) => {
                                 // The turn's ending (`end_turn`) settles this
                                 // call and any open nested calls together as
                                 // interrupted with the timeout's reason.
                                 ctx.progress.settle_nested_with_turn();
-                                return Err(error);
+                                break true;
                             }
                             result => result?,
                         }
                     }
                     never = &mut reports => match never {},
                 }
-            }
+            };
             // Whatever is running the call hears the stop and may still answer
             // it (`crate::stopped_call`). An answered call is the caller's to
             // record, as any call's answer is; only a cut-off call is settled
             // here. Dropping `dispatch` at the end of this block lets whatever
             // the tool reports as it unwinds land in `ctx.progress` below.
-            crate::stopped_call::stop_call(&ctx, dispatch).await
+            if timed_out {
+                None
+            } else {
+                Some(crate::stopped_call::stop_call(&ctx, dispatch).await)
+            }
         };
         let execution_outcome = match stopped {
-            crate::stopped_call::StoppedCall::Answered(result) => return Ok(result),
-            crate::stopped_call::StoppedCall::CutOff(execution) => execution,
+            Some(crate::stopped_call::StoppedCall::Answered(result)) => return Ok(result),
+            Some(crate::stopped_call::StoppedCall::CutOff(execution)) => Some(execution),
+            None => None,
         };
         // Calls it ran on the session's behalf settle their own records,
         // each with what it had done, possibly on another task: they are
@@ -4036,6 +4046,18 @@ impl Agent {
                 "calls nested in a stopped call had not settled in time; the turn's ending settles them"
             );
         }
+        let Some(execution_outcome) = execution_outcome else {
+            let nested = self
+                .unfinished_nested_settlements(dispatcher, execution.turn_id, &ctx.progress)
+                .await;
+            ending_calls.extend(nested);
+            return Err(AgentError::ToolQuestionTimedOut {
+                account: ctx
+                    .progress
+                    .cut_short_account()
+                    .map(|account| self.masked_account(dispatcher, account)),
+            });
+        };
         // The call is settled with the turn's ending, by whoever holds its
         // partial reply (`settle_stopped_turn_with_calls`), so its account,
         // partial reply, state and idle thread land in one write.
@@ -4046,14 +4068,13 @@ impl Agent {
             &execution_outcome,
         ));
         let (settlement, status) = self.stopped_call_settlement(execution.turn_id).await;
-        let mut raw_result = swage_storage::store::cut_short_result(
-            settlement,
-            ctx.progress.cut_short_account().as_deref(),
+        let result = self.masked_account(
+            dispatcher,
+            swage_storage::store::cut_short_result(
+                settlement,
+                ctx.progress.cut_short_account().as_deref(),
+            ),
         );
-        self.storage
-            .registered_secret_values()
-            .mask(&mut raw_result);
-        let result = self.scan_output(&dispatcher.scan_output_text(&raw_result));
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
                 &result,
@@ -4086,6 +4107,64 @@ impl Agent {
             duration_ms: Some(duration_ms),
         });
         Err(AgentError::Cancelled)
+    }
+
+    /// `text`, which tells what a call cut short had done in the tool's own
+    /// words, as it may be recorded, shown and given to the model: with no
+    /// stored secret in it, nor anything that looks like a credential.
+    fn masked_account(&self, dispatcher: &ToolDispatcher, mut text: String) -> String {
+        self.storage.registered_secret_values().mask(&mut text);
+        self.scan_output(&dispatcher.scan_output_text(&text))
+    }
+
+    /// What the calls nested in one whose question ran out of time are
+    /// settled with by the turn's ending: as it settles any call it cuts
+    /// off, with what each had done. One that reported nothing, or whose
+    /// record cannot be read, is left to that ending.
+    async fn unfinished_nested_settlements(
+        &self,
+        dispatcher: &ToolDispatcher,
+        turn_id: Uuid,
+        progress: &swage_tool::context::CallProgress,
+    ) -> Vec<swage_storage::model::ToolCallSettlement> {
+        let (settlement, status) =
+            swage_storage::store::started_call_settlement(&TurnState::Interrupted);
+        let mut settlements = Vec::new();
+        for nested in progress.unfinished_nested_calls() {
+            let record = match self.storage.get_tool_call(nested.record_id).await {
+                Ok(Some(record)) if record.status.is_none() => record,
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, record_id = %nested.record_id,
+                        "a nested call's record could not be read; it is settled without what it had done");
+                    continue;
+                }
+            };
+            let result = self.masked_account(
+                dispatcher,
+                swage_storage::store::cut_short_result(settlement, Some(&nested.account)),
+            );
+            let (model_result, execution) = swage_storage::store::started_call_settled_record(
+                turn_id,
+                &record.call_id,
+                record.id,
+                record.execution,
+                &result,
+                status,
+            );
+            settlements.push(swage_storage::model::ToolCallSettlement {
+                id: record.id,
+                result,
+                model_result,
+                status: status.to_owned(),
+                duration_ms: 0,
+                truncated: false,
+                total_bytes: None,
+                execution,
+                admitted_as: record.admitted_as,
+            });
+        }
+        settlements
     }
 
     /// How a call the cancel token cut off settles: if the turn already has a

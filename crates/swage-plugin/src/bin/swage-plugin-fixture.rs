@@ -58,6 +58,7 @@ async fn main() {
                 "call",
                 "log",
                 "progress",
+                "progress_burst",
                 "reach",
                 "reach_and_hang",
                 "hang",
@@ -218,6 +219,26 @@ async fn serve(
             let message = params["message"].as_str().unwrap_or_default().to_owned();
             let reply = host_call(id, "progress", json!(message), out_tx, state).await;
             Some(result(json!({ "told": reply.ok })))
+        }
+        // Reports 1 to `count` without waiting for an answer in between.
+        "progress_burst" => {
+            let mut answers = Vec::new();
+            for n in 1..=params["count"].as_u64().unwrap_or_default() {
+                let call = format!("{id}:progress_burst:{n}");
+                let (reply_tx, reply_rx) = oneshot::channel();
+                state.lock().await.calls.insert(call.clone(), reply_tx);
+                let _ = out_tx.send(PluginProcessMessage::Call {
+                    id: call,
+                    invocation: id.to_owned(),
+                    name: "progress".to_owned(),
+                    payload: json!(n.to_string()),
+                });
+                answers.push(reply_rx);
+            }
+            for answer in answers {
+                let _ = answer.await;
+            }
+            Some(result(json!(null)))
         }
         "reach" | "reach_and_hang" => {
             let socket = std::env::var(swage_sandbox::egress::EGRESS_SOCKET_ENV)

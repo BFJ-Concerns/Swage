@@ -705,7 +705,7 @@ describe("App", () => {
     expect(document.querySelector('[aria-label="Session agent"]')?.textContent).toBe(agent.display_name);
   });
 
-  it("keeps a session created for one scope out of the scope the user moved to meanwhile", async () => {
+  it("sends a first message to the session made for it, and keeps that session out of the scope the user moved to meanwhile", async () => {
     const topic = makeTopic();
     let resolveCreation: (value: ConversationResponse) => void = () => {};
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
@@ -754,8 +754,12 @@ describe("App", () => {
 
     // The late session is not activated where the user now stands.
     expect(window.location.pathname).toBe("/");
-    expect(websocketHarness.clientFor("conv-late")).toBeUndefined();
     expect(draftTopicSelect()?.value).toBe("");
+    // The message goes to the session it was sent in, and leaves the box.
+    expect(websocketHarness.clientFor("conv-late")!.send).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "send_message", content: "Start in the topic" }),
+    );
+    expect(document.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("");
   });
 
   it("moves an unstarted session into a topic created from its topic choice", async () => {
@@ -865,7 +869,7 @@ describe("App", () => {
     }
   });
 
-  it("keeps a superseded creation and its unsent prompt out of the destination conversation", async () => {
+  it("keeps a first message out of the session opened while its own was being made, and sends it to its own", async () => {
     const topic = makeTopic();
     const destination = makeConversationSummary({ id: "destination", message_preview: "Existing session" });
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
@@ -908,7 +912,9 @@ describe("App", () => {
     expect(document.querySelector(".message-display")).not.toBeNull();
     expect(document.body.textContent).not.toContain("Could not create a conversation");
     expect(client.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: "send_message" }));
-    expect(websocketHarness.clientFor("superseded")).toBeUndefined();
+    expect(websocketHarness.clientFor("superseded")!.send).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "send_message" }),
+    );
   });
 
   it("lists every session beside the opening page and resumes one from it", async () => {
