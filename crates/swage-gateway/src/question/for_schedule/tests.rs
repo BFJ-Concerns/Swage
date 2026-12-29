@@ -492,3 +492,95 @@ async fn allowing_a_refused_schedule_after_an_edit_needs_a_fresh_yes() {
     gateway.say("yes").await;
     assert_eq!(allowed(&gateway.state, id).await.unwrap().len(), 1);
 }
+
+/// A schedule whose runs a check decides, allowed what it asked for.
+async fn a_checked_schedule(gateway: &Fixture) -> Uuid {
+    let id = id_of(&made(gateway, &["administrator"]).await);
+    gateway.say("yes").await;
+    set_check(
+        gateway,
+        id,
+        json!({"gate_model": "local:first", "gate_criteria": "There are new photos."}),
+    )
+    .await;
+    id
+}
+
+async fn set_check(gateway: &Fixture, schedule_id: Uuid, mut check: Value) {
+    check["action"] = json!("update");
+    check["schedule_id"] = json!(schedule_id);
+    check["gate_action"] = json!("set");
+    call(gateway, check).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_a_schedules_check_says_what_of_it_changed() {
+    let gateway = started().await;
+    let photos = "There are new photos.";
+    let id = a_checked_schedule(&gateway).await;
+    let told = gateway.told().await;
+    for part in ["local:first", photos] {
+        assert!(told.last().unwrap().contains(part), "{told:?}");
+    }
+    let changes = [
+        (
+            json!({"gate_model": "local:second", "gate_criteria": photos}),
+            vec!["local:second", "local:first"],
+            vec![photos],
+        ),
+        (
+            json!({"gate_model": "local:second", "gate_criteria": "There are new letters."}),
+            vec!["There are new letters."],
+            vec!["local:second", photos],
+        ),
+        (
+            json!({"gate_model": "local:second"}),
+            vec!["instructions", "last run"],
+            vec!["local:second", "letters"],
+        ),
+    ];
+    for (check, says, leaves_out) in changes {
+        let already = gateway.told().await.len();
+        set_check(&gateway, id, check).await;
+        let told = gateway.told().await;
+        assert_eq!(told.len(), already + 1);
+        let notice = told.last().unwrap();
+        for part in says {
+            assert!(notice.contains(part), "{part} is missing from: {notice}");
+        }
+        for part in leaves_out {
+            assert!(!notice.contains(part), "{part} did not change: {notice}");
+        }
+        assert!(notice.contains("administrator"), "{notice}");
+    }
+}
+
+/// The tool takes a file only where the schedule has a folder to find it in,
+/// so the change is made as it stands once saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_the_files_a_check_looks_at_names_them() {
+    use swage_protocol::client::schedule::GateObservation;
+    let gateway = started().await;
+    let id = a_checked_schedule(&gateway).await;
+    let looking_at = async |path: &str| {
+        let mut schedule = gateway
+            .state
+            .storage
+            .get_schedule(id)
+            .await
+            .unwrap()
+            .unwrap();
+        schedule.gate.as_mut().unwrap().observations =
+            vec![GateObservation::File { path: path.into() }];
+        schedule
+    };
+    let (before, after) = (
+        looking_at("inbox/today.txt").await,
+        looking_at("inbox/late.txt").await,
+    );
+    say_kept(&gateway.state, Some(gateway.session_id), &before, &after)
+        .await
+        .unwrap();
+    let told = gateway.told().await;
+    assert!(told.last().unwrap().contains("inbox/late.txt"), "{told:?}");
+}

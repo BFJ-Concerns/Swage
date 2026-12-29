@@ -17,6 +17,7 @@ use serde_json::Value;
 use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 use swage_protocol::client::resource::{Resource, ResourceItem, WaitsForYes};
+use swage_protocol::client::schedule::{GateConfig, GateObservation};
 use swage_protocol::client::security_settings::{SecuritySettingsResponse, SettingsScope};
 use swage_protocol::client::settings_labels::{self, SettingLabels};
 use swage_protocol::client::topic::default_workspace_permissions;
@@ -119,7 +120,7 @@ fn describe_run(text: &mut String, schedule: &swage_storage::Schedule) {
     use swage_storage::ScriptFollowUp;
     if let Some(script) = &schedule.script {
         text.push_str("\n\nEach run starts with this script.\n\n");
-        text.push_str(&shown_script(&script.command));
+        text.push_str(&shown_in_full(&script.command, "script"));
         text.push_str("\n\n");
         if !script.needs.is_empty() {
             text.push_str(&format!("The script needs {}. ", script.needs.join(", ")));
@@ -138,20 +139,73 @@ fn describe_run(text: &mut String, schedule: &swage_storage::Schedule) {
     }
 }
 
-/// How much of a schedule's script a question shows, in characters.
-const SCRIPT_SHOWN: usize = 1_500;
+/// How much of a schedule's script or of its check's instructions a question
+/// or a notice shows, in characters.
+const SHOWN: usize = 1_500;
 
-fn shown_script(script: &str) -> String {
-    let left_out = script.chars().count().saturating_sub(SCRIPT_SHOWN);
+/// `text`, called `what` where the end of it is left out.
+fn shown_in_full(text: &str, what: &str) -> String {
+    let left_out = text.chars().count().saturating_sub(SHOWN);
     if left_out == 0 {
-        return script.to_owned();
+        return text.to_owned();
     }
-    let shown: String = script.chars().take(SCRIPT_SHOWN).collect();
+    let shown: String = text.chars().take(SHOWN).collect();
     format!(
-        "{}\n\n(The script goes on for {left_out} more characters. All of it is on the Schedules \
+        "{}\n\n(The {what} goes on for {left_out} more characters. All of it is on the Schedules \
          page.)",
         shown.trim_end()
     )
+}
+
+/// What differs between the check a schedule had and the one it has.
+fn check_changes(was: Option<&GateConfig>, now: Option<&GateConfig>) -> Option<String> {
+    let now = match (was, now) {
+        (was, now) if was == now => return None,
+        (_, None) => return Some("It no longer checks whether the agent needs to wake.".into()),
+        (_, Some(now)) => now,
+    };
+    let mut parts = Vec::new();
+    if was.is_none_or(|was| was.model != now.model) {
+        parts.push(match was {
+            Some(was) => format!(
+                "The check runs on {} in place of {}.",
+                quoted(&now.model),
+                quoted(&was.model)
+            ),
+            None => format!("The check runs on {}.", quoted(&now.model)),
+        });
+    }
+    let had = was.and_then(|was| was.criteria.as_deref());
+    match now.criteria.as_deref() {
+        same if same == had => {}
+        Some(criteria) => parts.push(format!(
+            "The check wakes the agent where this is so.\n\n{}",
+            shown_in_full(criteria, "text")
+        )),
+        None => parts.push(
+            "The check now decides from the schedule’s instructions and how its last run went."
+                .into(),
+        ),
+    }
+    let files = |check: &GateConfig| -> Vec<String> {
+        check
+            .observations
+            .iter()
+            .map(|GateObservation::File { path }| path.clone())
+            .collect()
+    };
+    let (had, has) = (was.map(files).unwrap_or_default(), files(now));
+    if had != has {
+        parts.push(if has.is_empty() {
+            "The check no longer looks at any file.".into()
+        } else {
+            format!(
+                "The check looks at these files.\n\n{}",
+                each_on_a_line(has.into_iter())
+            )
+        });
+    }
+    Some(parts.join("\n\n"))
 }
 
 /// What the person reads when a schedule keeps a yes across a change.
@@ -170,6 +224,10 @@ pub(crate) fn schedule_keeps(
             .is_none_or(|was| was.command != script.command)
     }) {
         format!("The schedule {name} has a new script, and keeps what you allowed it.")
+    } else if schedule.script == before.script && before.gate.is_some() && schedule.gate.is_some() {
+        format!(
+            "The check of the schedule {name} has changed. The schedule keeps what you allowed it."
+        )
     } else {
         format!("The schedule {name} has changed, and keeps what you allowed it.")
     };
@@ -188,8 +246,9 @@ pub(crate) fn schedule_keeps(
             told.push_str("\n\nThe usual time limit for commands now applies.");
         }
     }
-    if before.gate.is_some() && schedule.gate.is_none() {
-        told.push_str("\n\nIt no longer checks whether the agent needs to wake.");
+    if let Some(check) = check_changes(before.gate.as_ref(), schedule.gate.as_ref()) {
+        told.push_str("\n\n");
+        told.push_str(&check);
     }
     describe_run(&mut told, schedule);
     told
