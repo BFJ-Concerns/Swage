@@ -333,4 +333,87 @@ mod tests {
             assert!(told[0].contains(part), "{told:?}");
         }
     }
+
+    /// A hand edit leaves what is written apart from what is in force until a
+    /// restart. The notice of an agent's change says what it did to what is
+    /// written, and what of that waits for the restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_limits_reports_a_change_to_a_list_a_restart_has_yet_to_load() {
+        let ledgers = "folder:/srv/ledgers";
+        let gateway = started().await;
+        let ctx = gateway.context().with_call_policy(Some(unrestricted()));
+        let tool = SecuritySettingsTool;
+        let read = async || {
+            let read = json!({"action": "read", "scope": "install"});
+            tool.execute(read, &ctx).await.unwrap()
+        };
+        let save = async |original: &serde_json::Value, list: serde_json::Value| {
+            let save = json!({
+                "action": "save", "scope": "install",
+                "list_baseline": {"waits_for_yes": original}, "waits_for_yes": list,
+            });
+            tool.execute(save, &ctx).await.unwrap();
+            gateway.told().await.pop().unwrap()
+        };
+        let path = gateway.state.config_root.join("config.toml");
+        let by_hand = |list: &serde_json::Value| {
+            let mut file: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            file.insert("waits_for_yes".into(), toml::Value::try_from(list).unwrap());
+            std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+        };
+        let in_force = read().await["effective"]["waits_for_yes"].clone();
+        let mut written = in_force.as_array().unwrap().clone();
+        written.push(json!(ledgers));
+        let written = json!(written);
+
+        // Taken off the list before it was ever in force.
+        by_hand(&written);
+        assert_eq!(read().await["effective"]["waits_for_yes"], in_force);
+        let told = save(&written, in_force.clone()).await;
+        for part in ["restart Swage, agents do not ask", "/srv/ledgers", "as now"] {
+            assert!(told.contains(part), "{part} is missing from: {told}");
+        }
+
+        // Something in force, taken off by hand and put back by the agent.
+        let shorter = json!(in_force.as_array().unwrap()[1..]);
+        by_hand(&shorter);
+        let told = save(&shorter, in_force.clone()).await;
+        for part in ["restart Swage, agents ask you", "as now"] {
+            assert!(told.contains(part), "{part} is missing from: {told}");
+        }
+
+        // And something the agent adds, which is in force at once.
+        let mut longer = in_force.as_array().unwrap().clone();
+        longer.push(json!(ledgers));
+        let told = save(&in_force, json!(longer)).await;
+        assert!(told.contains("- agents ask you before"), "{told}");
+        assert!(!told.contains("restart"), "{told}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_limits_reports_what_waits_for_a_restart_as_waiting() {
+        let gateway = started().await;
+        let ctx = gateway.context().with_call_policy(Some(unrestricted()));
+        let path = gateway.state.config_root.join("config.toml");
+        let written = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("{written}\n[sandbox]\negress_hosts = [\"by-hand.example\"]\n"),
+        )
+        .unwrap();
+        let save = json!({
+            "action": "save", "scope": "install",
+            "list_baseline": {"egress_hosts": ["by-hand.example"]},
+            "egress_hosts": ["by-hand.example", "by-agent.example"],
+        });
+        SecuritySettingsTool.execute(save, &ctx).await.unwrap();
+        let told = gateway.told().await.pop().unwrap();
+        for part in [
+            "by-hand.example",
+            "by-agent.example",
+            "once you restart Swage",
+        ] {
+            assert!(told.contains(part), "{part} is missing from: {told}");
+        }
+    }
 }
