@@ -1146,6 +1146,124 @@ mod approval_tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_time_approval_is_refunded_only_when_stopped_before_execution_starts() {
+        use std::sync::Mutex;
+        use swage_tool::dispatch::ToolExecutionStrategy;
+        use swage_tool::question::TakenYes;
+
+        struct Strategy {
+            answer_id: Uuid,
+            refunded: Arc<Mutex<Vec<Uuid>>>,
+            mark_started: bool,
+            entered: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolExecutionStrategy for Strategy {
+            async fn use_answer(
+                &self,
+                _subject: &QuestionSubject,
+                _call: Option<(String, serde_json::Value)>,
+                _also_opens: &[swage_protocol::client::question::AlsoOpens],
+                _ctx: &dyn swage_tool::context::ToolContext,
+            ) -> Option<TakenYes> {
+                Some(TakenYes {
+                    id: self.answer_id,
+                    login_marks: None,
+                })
+            }
+
+            async fn give_back_answers(
+                &self,
+                answers: Vec<Uuid>,
+                _ctx: &dyn swage_tool::context::ToolContext,
+            ) {
+                self.refunded.lock().unwrap().extend(answers);
+            }
+
+            async fn execute(
+                &self,
+                _tool: &dyn swage_tool::tool::Tool,
+                _tool_name: &str,
+                _params: &serde_json::Value,
+                ctx: &dyn swage_tool::context::ToolContext,
+            ) -> Result<serde_json::Value, swage_core::ToolError> {
+                if self.mark_started {
+                    ctx.mark_execution_started();
+                }
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        for mark_started in [false, true] {
+            let answer_id = Uuid::new_v4();
+            let refunded = Arc::new(Mutex::new(Vec::new()));
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let dispatcher =
+                approval_required_echo_dispatcher().with_execution_strategy(Arc::new(Strategy {
+                    answer_id,
+                    refunded: Arc::clone(&refunded),
+                    mark_started,
+                    entered: Arc::clone(&entered),
+                }));
+            let (mut agent, execution) = approval_fixture(Arc::new(|_, _| {
+                crate::approval::ApprovalChannelRegistration::default()
+            }))
+            .await;
+            agent.tool_dispatcher = Some(dispatcher);
+
+            let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let cancel_soon = cancel.clone();
+            let entered_wait = Arc::clone(&entered);
+            tokio::spawn(async move {
+                entered_wait.notified().await;
+                cancel_soon.cancel();
+            });
+
+            let call = swage_core::ToolCall {
+                call_id: "call-1".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({"text": "hi"}),
+            };
+            let mut scope = TurnApprovalScope::default();
+            let mut ending_calls = Vec::new();
+            let admission = swage_tool::admission::Admission::default();
+            let result = agent
+                .dispatch_tool_call_in_turn(
+                    &call,
+                    &execution,
+                    &[],
+                    &event_tx,
+                    &cancel,
+                    &mut scope,
+                    None,
+                    &admission,
+                    &mut ending_calls,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(AgentError::Cancelled)),
+                "expected Cancelled"
+            );
+            let got = refunded.lock().unwrap().clone();
+            if mark_started {
+                assert!(
+                    got.is_empty(),
+                    "must not refund one-time approval after execution started: {got:?}"
+                );
+            } else {
+                assert_eq!(
+                    got,
+                    vec![answer_id],
+                    "must refund one-time approval when stopped before execution started"
+                );
+            }
+        }
+    }
+
     struct DelegateThenWait(std::sync::atomic::AtomicBool);
 
     #[async_trait::async_trait]
@@ -1813,6 +1931,8 @@ struct TakenAnswers {
     /// The call they were taken for, by tool and arguments.
     call: Option<(String, Value)>,
     answers: Vec<(Uuid, QuestionSubject)>,
+    /// Execution state recorded when a stop cut the call off mid-dispatch.
+    cut_off: Option<swage_protocol::client::conversation::ToolExecution>,
 }
 
 impl TakenAnswers {
@@ -1825,6 +1945,7 @@ impl TakenAnswers {
             *self = Self {
                 call: call.cloned(),
                 answers: Vec::new(),
+                cut_off: None,
             };
         }
     }
@@ -4044,6 +4165,7 @@ impl Agent {
             Some(crate::stopped_call::StoppedCall::CutOff(execution)) => Some(execution),
             None => None,
         };
+        approval_scope.taken.cut_off = execution_outcome;
         // Calls it ran on the session's behalf settle their own records,
         // each with what it had done, possibly on another task: they are
         // given a moment to, so the turn is not told ended before them.
@@ -4335,6 +4457,8 @@ impl Agent {
         // on the location: a call cut short now ran nothing, so its record
         // holds no handover until it is handed over again.
         ctx.admission.withdraw().await;
+        ctx.execution_started
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let timer = self.question_timer(
             swage_protocol::client::question::QuestionKind::Location,
             timeout_secs.map(std::time::Duration::from_secs),
@@ -4867,34 +4991,46 @@ impl Agent {
         admission: &swage_tool::admission::Admission,
         ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
     ) -> Result<ToolDispatchResult, AgentError> {
+        approval_scope.taken.cut_off = None;
+        let ctx = self.tool_context(call, execution, record_id, admission);
         let outcome = Box::pin(self.dispatch_tool_call_in_turn_inner(
             call,
+            &ctx,
             execution,
             current_context,
             event_tx,
             cancel_token,
             approval_scope,
-            record_id,
             admission,
             ending_calls,
         ))
         .await;
-        // If this call stopped before running (cancelled, refused at a later
-        // gate, failed before execution, or interrupted), give back any
-        // one-time answers taken for it that are still valid.
+        // Refund one-time answers only when this call is proven not to have
+        // run. A call cut off or failing after execution started may already
+        // have performed side effects, so its one-time approval stays spent.
+        let taken = std::mem::take(&mut approval_scope.taken);
         let did_not_run = match &outcome {
-            Err(_) => true,
             Ok(result) => {
                 result.execution.completion
                     == swage_protocol::client::conversation::ToolCompletion::NotRun
             }
+            Err(_) => match taken.cut_off {
+                Some(execution) => {
+                    execution.completion
+                        == swage_protocol::client::conversation::ToolCompletion::NotRun
+                }
+                None => {
+                    !ctx.execution_started
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        && admission.admitted().is_none()
+                }
+            },
         };
-        let taken = std::mem::take(&mut approval_scope.taken).answers;
         if did_not_run
-            && !taken.is_empty()
+            && !taken.answers.is_empty()
             && let Some(dispatcher) = &self.tool_dispatcher
         {
-            let ids = taken.into_iter().map(|(id, _)| id).collect();
+            let ids = taken.answers.into_iter().map(|(id, _)| id).collect();
             dispatcher
                 .give_back_answers(ids, &self.question_context(execution))
                 .await;
@@ -4906,12 +5042,12 @@ impl Agent {
     async fn dispatch_tool_call_in_turn_inner(
         &self,
         call: &ToolCall,
+        ctx: &AgentToolContext,
         execution: &TurnExecutionContext,
         current_context: &[ChatMessage],
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
-        record_id: Option<Uuid>,
         admission: &swage_tool::admission::Admission,
         ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
     ) -> Result<ToolDispatchResult, AgentError> {
@@ -4932,7 +5068,6 @@ impl Agent {
                 .into());
         };
 
-        let ctx = self.tool_context(call, execution, record_id, admission);
         let dispatch_started_at = std::time::Instant::now();
         match self
             .race_tool_dispatch(
@@ -4943,7 +5078,7 @@ impl Agent {
                 event_tx,
                 cancel_token,
                 approval_scope,
-                &ctx,
+                ctx,
                 false,
                 dispatch_started_at,
                 ending_calls,
@@ -4988,7 +5123,7 @@ impl Agent {
                             event_tx,
                             cancel_token,
                             approval_scope,
-                            &ctx,
+                            ctx,
                             true,
                             dispatch_started_at,
                             ending_calls,
@@ -5015,7 +5150,7 @@ impl Agent {
                                     event_tx,
                                     cancel_token,
                                     approval_scope,
-                                    &ctx,
+                                    ctx,
                                     path,
                                     access,
                                     holds,
@@ -5046,10 +5181,10 @@ impl Agent {
                 }
 
                 let prompt = dispatcher
-                    .approval_prompt(&gated_name, None, &gated_arguments, &ctx)
+                    .approval_prompt(&gated_name, None, &gated_arguments, ctx)
                     .await;
                 let context = dispatcher
-                    .question_context(&gated_name, &gated_arguments, None, &ctx)
+                    .question_context(&gated_name, &gated_arguments, None, ctx)
                     .await;
                 match self
                     .ask_about_call(
@@ -5079,7 +5214,7 @@ impl Agent {
                                 event_tx,
                                 cancel_token,
                                 approval_scope,
-                                &ctx,
+                                ctx,
                                 true,
                                 dispatch_started_at,
                                 ending_calls,
@@ -5105,7 +5240,7 @@ impl Agent {
                                     event_tx,
                                     cancel_token,
                                     approval_scope,
-                                    &ctx,
+                                    ctx,
                                     path,
                                     access,
                                     holds,
@@ -5178,7 +5313,7 @@ impl Agent {
                     event_tx,
                     cancel_token,
                     approval_scope,
-                    &ctx,
+                    ctx,
                     path,
                     access,
                     holds,
