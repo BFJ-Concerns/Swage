@@ -4372,7 +4372,7 @@ impl ToolCallStore for MockStorage {
             position: tool_call.position,
             created_at: chrono::Utc::now(),
             parent_call_id: tool_call.parent_call_id,
-            display_summary: None,
+            display_summary: tool_call.display_summary,
         };
         let mut db = self.db.lock().await;
         // A call created with its result is settled as it is made.
@@ -4483,7 +4483,7 @@ impl ToolCallStore for MockStorage {
             .filter(|tc| tc.turn_id == turn_id)
             .cloned()
             .collect();
-        calls.sort_by_key(|tc| tc.position);
+        calls.sort_by_key(|tc| (tc.provider_round, tc.position));
         Ok(calls)
     }
 }

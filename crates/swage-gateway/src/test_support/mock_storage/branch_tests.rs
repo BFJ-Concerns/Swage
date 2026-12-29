@@ -122,24 +122,7 @@ async fn two_turns(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<Uuid
             .await
             .unwrap();
         let call = storage
-            .create_tool_call(NewToolCall {
-                execution: None,
-                turn_id: turn.id,
-                agent_id: session.agent_id.clone(),
-                call_id: format!("{name}-call"),
-                tool: "file_read".into(),
-                arguments: "{}".into(),
-                result: None,
-                model_result: None,
-                status: None,
-                duration_ms: None,
-                truncated: false,
-                total_bytes: None,
-                provider_round: 1,
-                position: 0,
-                parent_call_id: None,
-                display_summary: None,
-            })
+            .create_tool_call(tool_call(&turn, &format!("{name}-call"), None))
             .await
             .unwrap();
         storage
@@ -312,30 +295,6 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
         agent_id: session.agent_id.clone(),
         ..swage_storage::fixtures::new_message(thread.id, role, content, position)
     };
-    let tool_call = |call_id: &str, result: Option<String>| NewToolCall {
-        execution: None,
-        turn_id: turn.id,
-        agent_id: session.agent_id.clone(),
-        call_id: call_id.into(),
-        tool: "file_read".into(),
-        arguments: "{}".into(),
-        model_result: result.as_ref().map(|result| {
-            swage_core::compact_tool_result_for_model_with_reference(
-                result,
-                false,
-                tool_result_reference(&turn.id.to_string(), call_id, None),
-            )
-        }),
-        status: result.as_ref().map(|_| "success".to_owned()),
-        result,
-        duration_ms: None,
-        truncated: false,
-        total_bytes: None,
-        provider_round: 1,
-        position: 0,
-        parent_call_id: None,
-        display_summary: None,
-    };
     let mut messages = Vec::new();
     for (role, content, position) in [(Role::User, "first", 0), (Role::User, "second", 1)] {
         messages.push(
@@ -347,7 +306,11 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
         );
     }
     storage
-        .create_tool_call(tool_call("made-with-result", Some("read at once".into())))
+        .create_tool_call(tool_call(
+            &turn,
+            "made-with-result",
+            Some("read at once".into()),
+        ))
         .await
         .unwrap();
     storage
@@ -373,7 +336,7 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
             .id,
     );
     let later = storage
-        .create_tool_call(tool_call("settled-later", None))
+        .create_tool_call(tool_call(&turn, "settled-later", None))
         .await
         .unwrap();
     storage
@@ -925,5 +888,62 @@ async fn a_missing_turn_cannot_receive_a_notice_or_a_snapshot() {
         let report = r#"{"compaction_applied":[{"element":"history","messages_removed":3}]}"#;
         assert!(storage.store_snapshot(id, report).await.is_err());
         assert_eq!(storage.get_snapshot(id).await.unwrap(), None);
+    }
+}
+
+fn tool_call(turn: &swage_storage::Turn, call_id: &str, result: Option<String>) -> NewToolCall {
+    NewToolCall {
+        execution: None,
+        turn_id: turn.id,
+        agent_id: turn.agent_id.clone(),
+        call_id: call_id.into(),
+        tool: "file_read".into(),
+        arguments: "{}".into(),
+        model_result: result.as_ref().map(|result| {
+            swage_core::compact_tool_result_for_model_with_reference(
+                result,
+                false,
+                tool_result_reference(&turn.id.to_string(), call_id, None),
+            )
+        }),
+        status: result.as_ref().map(|_| "success".to_owned()),
+        result,
+        duration_ms: None,
+        truncated: false,
+        total_bytes: None,
+        provider_round: 1,
+        position: 0,
+        parent_call_id: None,
+        display_summary: None,
+    }
+}
+
+#[tokio::test]
+async fn calls_keep_their_summaries_and_start_positions_again_each_round() {
+    let sqlite = SqliteStorage::in_memory().unwrap();
+    let mock = MockStorage::new();
+    for storage in [&sqlite as &dyn BranchStore, &mock] {
+        let topic = storage.general_scope().await.unwrap();
+        let (thread, _) = two_turns(storage, topic.id).await;
+        let turn = &storage.list_turns_by_thread(thread).await.unwrap()[0];
+        for (round, position, label) in [(2, 0, "next round"), (1, 1, "same round")] {
+            storage
+                .create_tool_call(NewToolCall {
+                    provider_round: round,
+                    position,
+                    display_summary: Some(label.into()),
+                    ..tool_call(turn, label, None)
+                })
+                .await
+                .unwrap();
+        }
+        let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.display_summary.as_deref())
+                .collect::<Vec<_>>(),
+            [None, Some("same round"), Some("next round")]
+        );
     }
 }
