@@ -974,7 +974,7 @@ matches your endpoint:
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
 | Codex | `codex` | The Codex program installed on the computer Swage runs on, signed in to a ChatGPT account |
 | Antigravity | `antigravity` | Google's Antigravity CLI (`agy`) installed on the computer Swage runs on, signed in to a Google account |
-| Claude subscription | `claude-subscription` | The Claude Code program installed on the computer Swage runs on, signed in to a Claude subscription |
+| Claude subscription | `claude-subscription` | Claude Code on Swage's computer. For [a gateway, API key or cloud account](#claude-code-on-a-gateway-or-a-key), turn on **Use what the program is set up with**. Otherwise you need a Claude subscription. |
 | Plugin adapter | `plugin` | An endpoint an installed plugin translates for; offered once a plugin declares an adapter (see [Model provider adapters](#model-provider-adapters)) |
 
 For **OpenAI compatible**, enter **Provider name** and **Base URL** in the
@@ -988,7 +988,7 @@ model](#what-swage-finds-out-by-asking-a-model). Anthropic and Google base URLs
 come before the `/v1/messages` and `/v1beta/models/...` paths their adapters
 append; do not copy an OpenAI `/v1` suffix into those routes.
 
-A provider opens as you add it, with its **Base URL** above its **API key**,
+A provider that takes a key opens with **Base URL** above **API key**,
 since that says where the key is sent. A **Plugin adapter** provider asks
 first for its **Adapter**. For a provider with an address of its own, such as
 OpenAI or Anthropic, leave **Base URL** empty unless you go through a proxy.
@@ -1020,8 +1020,9 @@ models and not list them, and the models then need adding by id. An address that
 provider has none says so beside the models, as a step not yet taken.
 
 Codex, Antigravity and Claude subscription run each turn in the installed
-program and take no address and no key. You sign in to Codex on its row in
-Settings → Providers, and to the other two in a terminal. [Providers that run an
+program. Leave the address and key to the program. Sign in to Codex on
+its row in **Settings → Providers**. Set up Antigravity or Claude Code
+on the computer running Swage. [Providers that run an
 installed program](#providers-that-run-an-installed-program) says how, and what
 each program may do.
 
@@ -1775,13 +1776,15 @@ conversation and the session's tools. The session's permissions cover both:
   session's sandboxed commands, those you list in
   `sandbox.environment_passthrough` included. With the session sandbox off,
   including under **No limits**, Codex's commands can use the network.
-- When Codex needs a folder outside the session's own, it names that folder
-  and has it for the rest of the turn, or you are asked, just as for the
-  session's own `shell`. It gets the one folder and nothing more. A folder
-  with something in it that stays closed, such as your home folder with the
-  folders you keep your own things in, it can have for the rest of the turn
-  and not for one command alone, for which you are not asked.
-- When it asks to run a command outside its sandbox, or with the network, an
+- Codex can request a folder for one command or for the rest of the turn.
+  If some paths inside it must stay closed, Swage refuses the one-command
+  request without asking you. Codex can only accept a yes or no for a
+  command. For the turn, Swage can also tell it which paths to leave alone.
+  For example, if you allow writes to your home folder for the turn, Codex
+  can write files directly in it and use normally writable hidden folders
+  such as `~/.config`. This alone gives no write access to Documents
+  and does not reveal hidden keys in `~/.ssh`.
+- When Codex asks to run a command outside its sandbox or with the network,
   permission to leave is separate from permission to use `shell`. If the
   run already has permission to run outside the sandbox, or skips
   questions, it can proceed without a separate question. A review of the
@@ -1887,8 +1890,8 @@ one kept elsewhere, give its full path as `command` under
 
 Both programs can also work on an API key, a cloud account or a gateway, and
 bill you there. Swage therefore asks the program what it is signed in with
-before each turn, and runs the turn only on a Claude subscription, or for
-Antigravity on a Google sign-in. Otherwise the turn fails, saying what the
+before each turn. By default it requires a Claude subscription for Claude
+Code or a Google sign-in for Antigravity. Otherwise the turn fails, saying what the
 program would have used, and the provider's row says **Not on a
 subscription**. A check that fails gives no turn to the program either. For
 Claude Code you can choose otherwise: see
@@ -5174,9 +5177,9 @@ as the `interrupt` policy does, a question it waits on included, and the
 gateway exits once the action's account is written. So do deleting the
 conversation, removing the plugin, and switching the conversation to
 a more restrictive way of running or turning on **Ask me before it changes
-anything**. Should whatever runs a call end
-before the call does, the call is recorded as cancelled and its question
-expires.
+anything**. If an agent tightens its own conversation's permissions,
+work already running there continues. If the caller stops before a call
+finishes, Swage records the call as cancelled and its question expires.
 
 The handler's returned `message` is shown beside the reply. A failure is shown
 there instead.
