@@ -1026,7 +1026,7 @@ one's own turn, so the limit carries to every depth.
 or as recorded for a session since deleted. Work that 0.2.0 or an earlier
 release recorded names no holder: its nearest session holds it, under the
 choice that session had at the upgrade once it is deleted
-(`release_steps/from_0_2_0.rs`, and `from_0_3_0.rs` for a preset since
+(`release_steps/from_0_2_0.rs`, and `from_0_4_0.rs` for a preset since
 retired). Loosening a session gives nothing more to
 work it has already handed on.
 
@@ -4296,8 +4296,9 @@ everything else is shared:
   recorded as it then stood (`Worker::rest`) and settled as cancelled.
 - **Record.** Each prompt is a provider attempt with `route_id`
   `installed-program`, whose `request` is what the program was handed, and
-  `works_on` in it what the program runs on where that is not the person's
-  plan. It is no model call: the program makes those out of the gateway's
+  `request.works_on` is set only for Claude Code when it reports a
+  non-subscription setup and `program_setup` allows it. The program makes
+  its own model calls out of the gateway's
   sight, so the turn has no `completion` event, and its
   `installed_program_turn` event says so. The usage of every model call the
   program reports is a row of `prompt_cache_observations`, and is summed, for
@@ -4371,7 +4372,7 @@ with, or null: Codex keeps the last effort it was given, and answers
     unknown, and a place the profile hides, which Codex keeps shut until its
     next turn whatever it is granted. The session's `shell` can be given that
     one in the same turn.
-- A command its sandbox stopped is a refusal. `Limits::note` finds it, whether
+- `Limits::note` identifies recognised sandbox refusals, whether
   or not Codex announced an item for it, `TurnAccess` reads its output as it
   reads the shell's and records each folder it lacked, and the
   `ResourceRefusal` is put to the model with `thread/inject_items`, as is that
@@ -4446,8 +4447,11 @@ What Codex may do without a request is `Confinement`
   a run that has it, less the private places that wait for a yes. Codex takes
   `:root` as writable only with nothing narrower beside it, so with places
   held back the folders its user can write in are named one by one
-  (`codex/whole_machine.rs`). The network is on only for a run that has
-  `unconfined`.
+  (`codex/whole_machine.rs`). The profile enables the network when `host_network`
+  is true and `refused_ports` is empty, including when sandboxing is off.
+  A listed service directory can contain a writable exception. With the
+  network, a socket created there after the profile was built may be
+  reachable for the rest of that turn.
 - Three things are told to Codex otherwise than the reach has them
   (`places_told`), because its sandbox (read at 0.177.1) does not start where
   a denied place is named inside another or a single file is named writable,
@@ -4470,11 +4474,11 @@ What Codex may do without a request is `Confinement`
   except under `untrusted`, where every command and patch is a request. A
   read-only profile therefore brings every patch to be reviewed as its own
   tool.
-- In an unattended turn a request that needs a yes, to leave Codex's sandbox
-  or for a tool on `require_approval`, is declined and its question left with
-  the person, unless the run has `unconfined`: the preset is unrestricted, the
-  session's sandbox is off, or a remembered answer to that question covers it.
-  Skipping questions takes it.
+- A write already covered by the sandbox needs no additional folder
+  permission, even outside the workspace. Tool checks still apply.
+  In an unattended turn an unanswered review leaves a question with
+  the person. Permission to run `unconfined` alone does not satisfy a
+  separate tool review.
 - Where a paired remote device runs the session's tools there is no reach on
   this machine, and Codex gets none of its own actions.
 - Codex's web search, apps and plugins are off, since no request is made for
@@ -4569,8 +4573,9 @@ Antigravity and Claude Code are started once for each prompt:
   `needs` on the session's tools, which are all it has. Antigravity's file
   actions say their paths, and that names them; its commands can only ask to
   leave its sandbox (`BypassSandbox`, which needs `unconfined`), so a command
-  that needs one more folder is run with the session's `shell`. A command
-  Antigravity's sandbox stopped is recorded as a refusal, but the protocol
+  that needs one more folder is run with the session's `shell`. If the run already
+  has `unconfined`, Swage need not ask for it. A recognised sandbox error
+  is recorded as a refusal, but the protocol
   gives no way to tell its model why.
 - Swage gives Antigravity's sandbox its folders and nothing more: what it
   shows of private places and the network is Antigravity's doing.
@@ -4580,15 +4585,16 @@ Antigravity and Claude Code are started once for each prompt:
 - Sign-in: `GET` of the provider's sign-in state runs `agy login --status` or
   `claude auth status`, with the settings of a turn. Starting a sign-in or
   signing out through Swage is refused.
-- Billing: every run asks the same first (`account::ensure_allowed`) and stops
-  with `Failure::NotOnPlan` unless the answer is `authMethod: "claude.ai"` with
-  `apiProvider: "firstParty"`, or `Signed in as … (Google OAuth)`. The
-  sign-in state is then `not_on_plan`. With `program_setup = true` on a
-  `claude-subscription` provider (a choice of the person's, refused from an
-  agent; ignored on any other protocol) the turn runs on whatever Claude Code
-  is set up with, the state is `signed_in`, `account.kind` is `own_setup` and
-  `account.named` says it as the program does. A program nobody is signed in to, or
-  whose answer cannot be read, is given no turn either. The programs are started with
+- `account::ensure_allowed` checks the sign-in before a turn. A missing or
+  unreadable sign-in gives no turn. Antigravity needs Google OAuth.
+  Claude Code's `authMethod: "claude.ai"` with `apiProvider: "firstParty"`
+  gives `account.kind: "subscription"` regardless of `program_setup`.
+  Another recognised setup gives `account.kind: "own_setup"` and
+  `account.named`. It gives `not_on_plan` and refuses the turn unless
+  `program_setup = true` on a `claude-subscription` provider, when the
+  state is `signed_in`. Other protocols ignore the switch. Changing it
+  with `settings` counts as a change to limits.
+  The programs are started with
   `CommandPlacement::OperatorAccount`, which leaves out
   `sandbox.environment_passthrough`. A Google sign-in that pays by use through
   a Google Cloud project is not told apart from one on a plan.
@@ -4707,20 +4713,22 @@ logs or documentation.
 
 ### Masking registered values
 
-`SecretManager::known_values` reads every active secret and makes the result
-the set that is masked, as `[REDACTED_SECRET]`, in every record, every
+`SecretManager::known_values` reads active secrets except those with backend
+`command`, for which it retains the last reading. The resulting set is
+masked as `[REDACTED_SECRET]` in every record, every
 conversation event (streamed text, reasoning and tool arguments included) and
 every JSON answer under `/api/` except those under `/api/secrets`,
 `/api/recovery` and `/api/settings` (`RegisteredSecretValues` in
 `swage-core/src/secret_masking.rs`). It is no promise about logs, and is
 separate from the pattern-based filtering of tool results. The gateway reads
-it before the start records anything. A secret that cannot be read keeps the
+the initial set before recording starts. [Command-backed values](#another-password-store)
+are read separately in the background. A secret that cannot be read keeps the
 last value read for it and leaves the others alone. `store_value` holds a new
 value in the set from before the store is written. Readings are ordered by
 when they began, so one that a change or a newer reading overtook never drops
 a stored value, nor calls a secret unreadable that has been given a value since.
-A value handed to a program or a tool (`keep_given`) stays in the set until the
-process ends, whatever becomes of its secret. A value under four characters
+`keep_given` keeps a value supplied to a program or tool masked until the
+process ends, except for [one-time codes](#fetching-one-from-a-program). A value under four characters
 (`SHORTEST_MASKED_SECRET`) is not masked, because it occurs by chance in
 ordinary text.
 
@@ -4841,7 +4849,9 @@ from `secrets`. A person's `DELETE` on that id clears only the notice.
 
 `POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
 `material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,
-`metadata?`, `details?`) generates a managed secret and answers `201` with a
+`metadata?`, `details?`) uses the same storage rules as creation with
+`backend_kind: "managed"`, including [another password store](#another-password-store)
+for logins. It answers `201` with a
 `SecretResponse`. `length` is the total length, default 32; above 1024
 (`MAX_GENERATED_SECRET_LENGTH`) it is refused with `validation_error`
 ("generated secret length must be at most 1024 characters"), and below the
@@ -4891,12 +4901,14 @@ value is `LoginDetails`:
 
 | Detail | Meaning |
 |---|---|
-| `agents` | Ids of the agents that may use it. Absent, any agent may, as far as its preset goes; an empty list lets none. Rows from 0.4.0 and earlier have no agent list. Under the `workspace` preset a login that names no agent is asked about, and refused where nobody can answer |
-| `waits_for_yes` | The person is asked before an agent uses it, except under the `unrestricted` preset |
+| `agents` | Ids of the agents that may use it. Absent, any agent may, as far as its preset goes; an empty list lets none. Logins carried from 0.4.0 have no agent list. Under `workspace` they need approval unless questions are skipped or permission has already been given |
+| `waits_for_yes` | The person is asked before an agent uses it, except under `unrestricted` or with questions skipped, including scheduled runs. Neither overrides exclusion from `agents` |
 | `kept_until` | `{kind: "date", at}`, `{kind: "conversation", session_id}` or `{kind: "schedule", schedule_id}`. The login is refused from its end on (`SecretManager::active_secret`), and `login::spawn_removal_loop_until_cancelled` checks for removals every minute. `ended_at` keeps that it has ended, so a conversation reopened or a schedule run again by hand brings none back. Changing the end to one still to come does. A provider's key that ends leaves the running provider |
 
-`last_used_at` is written where a value is read to be used. A login's name is
-unique among logins without regard to case. An agent changes neither `agents`,
+`last_used_at` is written where a value is read to be used. New names must be unique
+among logins without regard to case. Duplicate names can survive an upgrade.
+`login::named` refuses both until the name is unique.
+An agent changes neither `agents`,
 `waits_for_yes` nor `kept_until` of a stored login, and removes only a secret
 owned by `agent`.
 
@@ -4938,9 +4950,8 @@ refusal is a `resource_decided` event and is told in the `refused` field of
 the result of the call whose program asked, which `SWAGE_LOGIN_CALL` names. One
 from a program that names no running call, such as a Python program, is told
 with the output that names the login. The refusal of a login
-the agent may not use says that it exists. The value is registered for masking
-when it is stored, so a printed one is blanked, one under four characters
-excepted. A one-time code is registered while the turn goes on and until ten
+the agent may not use says that it exists. Masking a printed value requires a
+registered value of at least four characters. A one-time code is registered while the turn goes on and until ten
 minutes after the next code takes its place.
 
 #### Asking the person for one
@@ -5006,11 +5017,13 @@ approval stands, and rereads the list on `session_updated`. The same
 
 `[logins]` (`LoginsConfig`) names `save_command`, `read_command` and
 `remove_command`, all or none, which only the person sets. Where they are set,
-a managed login that is created is saved with the first and listed with
+a newly created or generated login is saved with the first and listed with
 `backend_kind` `command` and `read_command` as its `external_reference`. Its
-value is read at each use, once as the gateway starts and as it is restored
-(`SecretManager::read_other_stores`), and the last value read stays in memory
-for masking. Listing the secrets reads none, and `problems` names one by what
+value is read at use and on restoration. At startup
+`SecretManager::read_other_stores` runs in the background over active
+`command` records. The first failed read ends the pass. Neither that value
+nor later unread values are masked until read successfully. Listing the
+secrets reads none, and `problems` names one by what
 came of its last reading. Logins stored earlier stay where they are. One saved
 before any of the three commands changed is not removed at its end:
 `SecretListResponse.problems` names it as `left_in_own_store`. A command that
@@ -5272,7 +5285,7 @@ four target kinds:
 | `channel` | `integration`, `account`, `conversation` | An external channel (Telegram). The development `dev_dm`/`dev_thread` integrations send nothing and record `not_sent` |
 | `local_storage` | — | The gateway's local store, as a log record |
 | `surface` | `surface_id` | For a workflow, a surface owned by a session in the run's topic. For a schedule, a surface owned by the session it continues, given through the HTTP routes: the `schedule` tool takes no `surface` target. |
-| `webhook` | `url` | An HTTP endpoint, sent `POST` with `{"session_id": <uuid or null>, "content": <text>}`; any 2xx within 15 seconds is `sent` |
+| `webhook` | `url` | HTTP `POST`. Schedules and chats send `session_id` (UUID or null) and `content`. Workflow `deliver()` sends `effect_id` (UUID), `content` and `metadata`, with the same UUID in `Idempotency-Key`. Both expect 2xx within 15 seconds |
 
 `store_local_output` on the routing request adds a `local_storage` target
 alongside any explicit targets, so the output is always retained locally
@@ -6991,9 +7004,10 @@ seconds), and an optional `needs`, the names of what the command needs that is
 not the turn's own ([what a run may
 use](agents-and-permissions.md#what-a-run-may-use)). `timeout_secs` overrides
 `[tools].shell_timeout_secs` (default 300) for one call, and is
-`tools.shell_timeout_secs` in Settings → Tools and `change_settings`. A
-command stopped at a folder, a local service or a site it did not name carries
-`refused` in its result, and `about_refused` with what to do next. Python
+`tools.shell_timeout_secs` in Settings → Tools and `change_settings`. When Swage
+recognises a sandbox error for an unnamed folder, service or site, the
+result carries `refused` and `about_refused`. A login fetch refused for
+the call is reported even if the command suppresses the error. Python
 exposes `swage.shell(command, timeout_secs=None, *, needs=None)`. Each call
 runs a fresh non-interactive `sh -c` in the working directory.
 
@@ -7695,7 +7709,8 @@ every running turn ends.
 
 #### Records of a wrapped call
 
-Each event but `provider_call_leaving` is filed against the plugin with
+Except for `provider_call_leaving` and `provider_call_reply_compared`,
+events are filed against the plugin with
 `call_id`, `wrapper`, `revision`, `provider`, `url`, `turn_id` and the
 session, in order. Registered secrets are masked in recorded headers and
 bytes, in base64 and across reply parts too.
@@ -7707,6 +7722,7 @@ bytes, in base64 and across reply parts too.
 | `provider_call_rewrite_proposed` | A request rewrite as it was answered |
 | `provider_call_rewritten` | A rewrite that was accepted: `body` as passed on (null where it was not replaced) and the `headers` set, and `change`, the parts that differ `before` and `after` |
 | `provider_call_leaving` | For a turn's attempt, the masked request ready to be sent: `call_id`, `body`, `body_bytes` and `headers`, filed under the `provider_attempt` by its id. Neither the bytes on the wire nor a sign that they were sent |
+| `provider_call_reply_compared` | Filed under `provider_call` by `call_id` when any wrapper rewrote the reply. `turn_id`, `attempt_id`, `stopped` and `changes` in reader order, with `null` for an unchanged reply at that reader |
 | `provider_call_reply_rewritten` | `parts`, each `part` and `passed`, with `handed` for a `body` part, committed before the adapter reads the changed bytes. One event for each part of the reply as it arrives |
 | `provider_call_reply_rewrite_proposed` | The same, for a reply rewrite that never reached the adapter |
 | `provider_call_stopped` | A stop: `stopped_at` (`request` or `reply`) and `reason`. A refused rewrite is filed against the wrapper that made the refused change |

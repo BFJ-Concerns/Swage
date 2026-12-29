@@ -356,16 +356,17 @@ conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 stores, changes, rotates, revokes, restores, removes and checks them. It
 removes only a secret an agent stored. Once a login is stored, which agents may
 use it, whether it waits for your yes and how long it is kept are yours to
-change, under Settings → Logins. The secrets an agent
-stores are managed ones whose value it gives or has generated, owned by
-`agent`, an owner Swage gives to no secret anyone else stores. No answer gives
+change, under Settings → Logins. Secrets an agent supplies or generates are owned by
+`agent`. New logins go to [your password
+store](interfaces-and-tooling.md#your-own-password-store)
+if you set one up. No answer gives
 the agent a value, one it had generated included, and nobody is shown a value
 an agent had generated, so it is used only through the secret: by a plugin
 granted it, by a tool given its `secret://` reference, or by a program that
 [fetches it by name](interfaces-and-tooling.md#logins-in-programs).
 Registering a secret read from the gateway's environment, a file on its host
-or a command, or changing where one is read from, stays yours. It can rotate a managed secret you
-stored by giving its new value, so it can put a new key you give it in place.
+or a command, or changing where one is read from, stays yours. It can rotate a
+managed secret or a login in your own store by giving its new value, so it can put a new key you give it in place.
 A secret an agent stored becomes yours once you give it a new value, and any
 plugin an agent had granted it to loses the grant. In a
 session that reviews actions you are asked before a rotation or a

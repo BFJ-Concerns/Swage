@@ -1025,7 +1025,7 @@ one's own turn, so the limit carries to every depth.
 or as recorded for a session since deleted. Work that 0.2.0 or an earlier
 release recorded names no holder: its nearest session holds it, under the
 choice that session had at the upgrade once it is deleted
-(`release_steps/from_0_2_0.rs`, and `from_0_3_0.rs` for a preset since
+(`release_steps/from_0_2_0.rs`, and `from_0_4_0.rs` for a preset since
 retired). Loosening a session gives nothing more to
 work it has already handed on.
 
