@@ -2969,7 +2969,8 @@ or import one.
 A bundle holds topics, attached folders (path, permissions, trust), sessions
 (agent, metadata, `permission_preset` and `ask_before_changes`, without
 messages), secrets, channel links, devices and schedules (with
-`limits_handed_on`). A `managed` secret carries its value in clear; an `env`, `file` or
+`limits_handed_on` and `work_behind`, whose sessions the import renames to the
+ones it makes). A `managed` secret carries its value in clear; an `env`, `file` or
 `command` secret, a login in the person's own password store included, carries
 its reference alone. Messages, memory, the knowledge base,
 `config.toml` and the audit trail are not in it.

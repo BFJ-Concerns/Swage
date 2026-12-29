@@ -34,6 +34,7 @@ async fn workflow_composition_resolves_a_shipped_carried_child() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("parent");
@@ -118,6 +119,7 @@ async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("parent");
@@ -173,6 +175,7 @@ async fn composed_run_executes_the_child_and_journals_its_output() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("child script");
@@ -186,6 +189,7 @@ async fn composed_run_executes_the_child_and_journals_its_output() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("parent script");
@@ -278,6 +282,7 @@ async fn a_child_run_cannot_compose_further() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("grandchild script");
@@ -292,6 +297,7 @@ async fn a_child_run_cannot_compose_further() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("child script");
@@ -305,6 +311,7 @@ async fn a_child_run_cannot_compose_further() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("parent script");
@@ -345,6 +352,7 @@ return { got: args.target };"#
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("child script");
@@ -366,6 +374,7 @@ return { got: args.target };"#
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("parent script");
@@ -490,6 +499,7 @@ return workerModel("reviewer");"#;
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
                 limits_handed_on: None,
+                held_by: None,
             })
             .await
             .expect("primary child");
@@ -507,6 +517,7 @@ return workerModel("reviewer");"#;
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("fallback child");
@@ -697,6 +708,7 @@ async fn a_parked_child_is_waited_for_and_ends_with_its_stopped_parent() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("child script");
@@ -710,6 +722,7 @@ async fn a_parked_child_is_waited_for_and_ends_with_its_stopped_parent() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("parent script");
@@ -804,6 +817,7 @@ async fn a_child_left_running_by_a_returned_parent_finishes_before_the_parent_en
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("child script");
@@ -817,6 +831,7 @@ async fn a_child_left_running_by_a_returned_parent_finishes_before_the_parent_en
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("parent script");
@@ -871,6 +886,7 @@ async fn a_child_whose_stop_fails_to_write_is_stopped_before_its_parent_ends() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("child script");
@@ -884,6 +900,7 @@ async fn a_child_whose_stop_fails_to_write_is_stopped_before_its_parent_ends() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("parent script");
@@ -1178,6 +1195,7 @@ async fn a_running_child_whose_stop_cannot_be_recorded_ends_in_its_parent_s_name
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("child script");
@@ -1191,6 +1209,7 @@ async fn a_running_child_whose_stop_cannot_be_recorded_ends_in_its_parent_s_name
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("parent script");
@@ -1365,6 +1384,7 @@ async fn a_caught_child_failure_is_journalled() {
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
                 limits_handed_on: None,
+                held_by: None,
             })
             .await
             .expect("script")

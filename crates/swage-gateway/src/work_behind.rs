@@ -35,8 +35,8 @@ use swage_protocol::client::{
     schedule::ScheduleCreator,
 };
 use swage_storage::{
-    AuditEvent, AuditEventFilter, NewAuditEvent, Schedule, Session, SessionOrigin,
-    WorkflowRunRecord,
+    AuditEvent, AuditEventFilter, NewAuditEvent, QueuedTurnOptions, Schedule, Session,
+    SessionOrigin, WorkflowRunRecord,
 };
 use uuid::Uuid;
 
@@ -190,6 +190,14 @@ impl Behind {
         self.requested_by.as_ref().unwrap_or(&self.sessions)
     }
 
+    /// This work held by `holders` too, whose own work it is not.
+    fn also_held_by(mut self, holders: Vec<HeldBy>) -> Self {
+        if !holders.is_empty() {
+            self.held_by = Some(joined(self.held_by(), holders));
+        }
+        self
+    }
+
     /// Take in what else was behind the same thing.
     pub(crate) fn add(&mut self, other: Self) {
         if self.schedule_id != other.schedule_id {
@@ -204,13 +212,7 @@ impl Behind {
         // Read before the sessions are joined, while each side's nearest
         // session is its own.
         if self.held_by.is_some() || !self.sessions.is_empty() || other != Self::NOTHING {
-            let mut held_by = self.held_by();
-            for holder in other.held_by() {
-                if !held_by.contains(&holder) {
-                    held_by.push(holder);
-                }
-            }
-            self.held_by = Some(held_by);
+            self.held_by = Some(joined(self.held_by(), other.held_by()));
         }
         for session in other.sessions {
             if !self.sessions.contains(&session) {
@@ -234,6 +236,44 @@ impl Behind {
             || self.sessions.iter().any(|id| other.sessions.contains(id))
             || self.runs.iter().any(|id| other.runs.contains(id))
     }
+}
+
+fn joined(mut holders: Vec<HeldBy>, more: Vec<HeldBy>) -> Vec<HeldBy> {
+    for holder in more {
+        if !holders.contains(&holder) {
+            holders.push(holder);
+        }
+    }
+    holders
+}
+
+/// The sessions that hold a script an agent saved, once the agent at work in
+/// `author` has written it: those that hold that agent's own work, and
+/// `before`, those that held the script already.
+pub(crate) async fn holding_script(
+    state: &AppState,
+    author: Uuid,
+    before: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, GatewayError> {
+    let holders = joined(holders(state, author).await?, script_held_by(before)?);
+    serde_json::to_value(holders).map_err(|error| GatewayError::RuntimeError(error.to_string()))
+}
+
+/// The sessions stored as holding a script. One whose holders cannot be read
+/// is not run without them.
+pub(crate) fn script_held_by(
+    stored: Option<&serde_json::Value>,
+) -> Result<Vec<HeldBy>, GatewayError> {
+    stored.map_or_else(
+        || Ok(Vec::new()),
+        |stored| {
+            Vec::<HeldBy>::deserialize(stored).map_err(|error| {
+                GatewayError::ConfigError(format!(
+                    "the conversations that hold this workflow cannot be read: {error}"
+                ))
+            })
+        },
+    )
 }
 
 /// The work a session was opened in, where other work opened it. A
@@ -371,13 +411,25 @@ pub(crate) async fn started_from(
 }
 
 /// The work behind a workflow worker's calls: that of the session that
-/// dispatched the run its chain began with.
+/// dispatched the run its chain began with, held also by the conversations
+/// whose agents saved the scripts along the chain.
 pub(crate) async fn of_workers_run(state: &AppState, run_id: Uuid) -> Result<Behind, GatewayError> {
     let Some(run) = state.storage.get_workflow_run(run_id).await? else {
         return Ok(Behind::NOTHING);
     };
+    let mut scripts_held_by = Vec::new();
+    let mut in_chain = Some(run.clone());
+    while let Some(run) = in_chain.take() {
+        for event in kept_events(state, "workflow_run", run.id).await? {
+            let of_script = script_held_by(event.metadata.get(SCRIPT_HELD_BY))?;
+            scripts_held_by = joined(scripts_held_by, of_script);
+        }
+        if let Some(parent) = run.parent_run_id {
+            in_chain = state.storage.get_workflow_run(parent).await?;
+        }
+    }
     let Some(run) = crate::workflow::originating_run(state, &run).await? else {
-        return Ok(Behind::NOTHING);
+        return Ok(Behind::NOTHING.also_held_by(scripts_held_by));
     };
     let mut behind = of_run(state, &run).await?;
     // A run whose record could not be kept still names who dispatched it.
@@ -386,7 +438,7 @@ pub(crate) async fn of_workers_run(state: &AppState, run_id: Uuid) -> Result<Beh
     {
         behind.add(Behind::of_one(dispatching));
     }
-    Ok(behind)
+    Ok(behind.also_held_by(scripts_held_by))
 }
 
 async fn follow(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayError> {
@@ -566,6 +618,39 @@ pub(crate) async fn of_continued_turn(
     })
 }
 
+/// Whether any of `turns`, or of the turns those went on from, took up a
+/// message that no schedule sent. What goes on from such a turn goes on with
+/// both, so it is no more the schedule's own work than the turn was.
+async fn had_a_message_of_its_own(state: &AppState, turns: &[Uuid]) -> Result<bool, GatewayError> {
+    let mut left = turns.to_vec();
+    let mut seen = Vec::new();
+    while let Some(turn) = left.pop() {
+        if seen.contains(&turn) {
+            continue;
+        }
+        seen.push(turn);
+        let sources = state.storage.admitted_queued_sources(turn).await?;
+        for source in sources.into_iter().flatten() {
+            if source.schedule_run_id.is_some() {
+                continue;
+            }
+            match source.queue.and_then(|queue| queue.turn_options) {
+                Some(options) if !options.resume_schedules.is_empty() => {
+                    left.extend(options.resume_turns);
+                }
+                // An agent's reserved submission keeps its turn id in the
+                // queue, and the schedule it was sent for with its work.
+                _ if source.queued_id == turn
+                    && kept(state, TURN, turn)
+                        .await?
+                        .is_some_and(|work| work.schedule_id.is_some()) => {}
+                _ => return Ok(true),
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Only the inputs admitted to this turn decide whose answers it has. A
 /// batch that also contains independent work has no schedule of its own.
 /// A direct hand-off carries the schedule that made the request, even if
@@ -575,8 +660,29 @@ pub(crate) async fn schedule_of_turn(
     turn: Uuid,
     inherited: Option<Uuid>,
 ) -> Result<Option<Uuid>, GatewayError> {
+    let sources = state.storage.admitted_queued_sources(turn).await?;
+    schedule_of_inputs(state, turn, sources, inherited).await
+}
+
+/// As [`schedule_of_turn`], for a turn whose inputs have yet to be admitted:
+/// whose answers it has if all of them are.
+pub(crate) async fn schedule_before_admission(
+    state: &AppState,
+    turn: Uuid,
+    inherited: Option<Uuid>,
+) -> Result<Option<Uuid>, GatewayError> {
+    let sources = state.storage.unrefused_queued_sources(turn).await?;
+    schedule_of_inputs(state, turn, sources, inherited).await
+}
+
+async fn schedule_of_inputs(
+    state: &AppState,
+    turn: Uuid,
+    sources: Option<Vec<swage_storage::turn_input_account::QueuedInputSource>>,
+    inherited: Option<Uuid>,
+) -> Result<Option<Uuid>, GatewayError> {
     let runs = state.storage.schedule_runs_of_turn(turn).await?;
-    let Some(sources) = state.storage.admitted_queued_sources(turn).await? else {
+    let Some(sources) = sources else {
         return Ok(match runs.first() {
             Some(first) if runs.iter().all(|run| run.schedule_id == first.schedule_id) => {
                 Some(first.schedule_id)
@@ -596,11 +702,16 @@ pub(crate) async fn schedule_of_turn(
             inherited
         } else {
             let options = source.queue.and_then(|queue| queue.turn_options);
-            match options
-                .as_ref()
-                .map(|options| options.resume_schedules.as_slice())
-            {
-                Some([id]) => Some(*id),
+            match &options {
+                Some(QueuedTurnOptions {
+                    resume_schedules,
+                    resume_turns,
+                    ..
+                }) if resume_schedules.len() == 1
+                    && !had_a_message_of_its_own(state, resume_turns).await? =>
+                {
+                    resume_schedules.first().copied()
+                }
                 _ => None,
             }
         };
@@ -685,6 +796,35 @@ pub(crate) async fn of_schedule(
     Ok(behind)
 }
 
+/// The work behind `schedule`, for a recovery bundle to carry: every record
+/// it was worked out from stays behind with the gateway that exports it.
+pub(crate) async fn exported(
+    state: &AppState,
+    schedule: &Schedule,
+) -> Result<Option<serde_json::Value>, GatewayError> {
+    let behind = of_schedule(state, schedule).await?;
+    Ok((behind != Behind::NOTHING).then(|| serde_json::json!(behind)))
+}
+
+/// Keep with an imported schedule the work behind it as `exported`, naming
+/// each session by the one the import made of it. One the bundle lacks keeps
+/// its old id, and counts as a deleted one does.
+pub(crate) async fn keep_imported(
+    state: &AppState,
+    schedule_id: Uuid,
+    exported: serde_json::Value,
+    sessions: &std::collections::HashMap<Uuid, Uuid>,
+) -> Result<(), GatewayError> {
+    let mut behind = read(exported);
+    let named = |id: &mut Uuid| *id = sessions.get(id).copied().unwrap_or(*id);
+    behind.sessions.iter_mut().for_each(named);
+    behind.requested_by.iter_mut().flatten().for_each(named);
+    for holder in behind.held_by.iter_mut().flatten() {
+        named(&mut holder.session);
+    }
+    keep(state, None, "schedule", schedule_id, &behind).await
+}
+
 /// Keep `behind` with the thing `entity_kind` and `entity_id` name, filed
 /// under `session_id` where the record is of no use once that session is
 /// gone. The person's own work is not recorded.
@@ -700,17 +840,6 @@ pub(crate) async fn keep(
     }
     let metadata = serde_json::to_value(behind)
         .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
-    write(state, session_id, entity_kind, entity_id, behind, metadata).await
-}
-
-async fn write(
-    state: &AppState,
-    session_id: Option<Uuid>,
-    entity_kind: &str,
-    entity_id: Uuid,
-    behind: &Behind,
-    metadata: serde_json::Value,
-) -> Result<(), GatewayError> {
     let event = record(session_id, entity_kind, entity_id, behind, metadata);
     state.storage.create_audit_event(event).await?;
     Ok(())
@@ -738,11 +867,18 @@ fn record(
     }
 }
 
-/// What a run keeps of the session that dispatches it: the work behind it,
-/// and the lineage its workers' sessions have above them.
+/// The key, in the record a run keeps, of the sessions that hold the script
+/// it runs. They hold the run's workers and led to nothing, so they are kept
+/// apart from the work behind the run.
+const SCRIPT_HELD_BY: &str = "script_held_by";
+
+/// What a run keeps of how it was started: the work behind it, and the
+/// lineage its workers' sessions have above them where a session dispatched
+/// it, and what holds the script it runs.
 pub(crate) struct Dispatch {
     behind: Behind,
-    started_in: session_lineage::StartedIn,
+    started_in: Option<session_lineage::StartedIn>,
+    script_held_by: Vec<HeldBy>,
 }
 
 impl Dispatch {
@@ -754,16 +890,49 @@ impl Dispatch {
     ) -> Result<Self, GatewayError> {
         Ok(Self {
             behind: of_request(state, session_id, asker).await?,
-            started_in: session_lineage::StartedIn::beneath(state, session_id).await?,
+            started_in: Some(session_lineage::StartedIn::beneath(state, session_id).await?),
+            script_held_by: Vec::new(),
         })
     }
 
-    /// Keep it with the run, under no session, since the run outlasts the
-    /// one that dispatched it.
-    pub(crate) async fn keep(&self, state: &AppState, run_id: Uuid) -> Result<(), GatewayError> {
+    /// Of a run no session dispatches itself: the person's own, or one a
+    /// script composes.
+    pub(crate) const FROM_NO_SESSION: Self = Self {
+        behind: Behind::NOTHING,
+        started_in: None,
+        script_held_by: Vec::new(),
+    };
+
+    /// Of a run whose script is held by `holders`.
+    pub(crate) fn of_script(self, holders: Vec<HeldBy>) -> Self {
+        Self {
+            script_held_by: holders,
+            ..self
+        }
+    }
+
+    /// The event that keeps it with the run, which the run is recorded with.
+    /// It is filed under no session, since the run outlasts the one that
+    /// dispatched it. `None` where there is nothing to keep.
+    pub(crate) fn record(&self) -> Option<NewAuditEvent> {
+        if self.started_in.is_none() && self.script_held_by.is_empty() {
+            return None;
+        }
         let mut metadata = serde_json::json!(self.behind);
-        metadata[session_lineage::STARTED_IN] = serde_json::json!(self.started_in);
-        write(state, None, "workflow_run", run_id, &self.behind, metadata).await
+        if let Some(started_in) = &self.started_in {
+            metadata[session_lineage::STARTED_IN] = serde_json::json!(started_in);
+        }
+        if !self.script_held_by.is_empty() {
+            metadata[SCRIPT_HELD_BY] = serde_json::json!(self.script_held_by);
+        }
+        // The store gives the event the id of the run it records.
+        Some(record(
+            None,
+            "workflow_run",
+            Uuid::nil(),
+            &self.behind,
+            metadata,
+        ))
     }
 }
 
@@ -871,10 +1040,17 @@ pub(crate) async fn for_schedule(
 #[cfg(test)]
 pub(crate) async fn keep_as_dispatched(state: &AppState, run: &WorkflowRunRecord) {
     if let Some(session_id) = run.dispatching_session_id {
-        Dispatch::from_session(state, session_id, None)
+        let event = Dispatch::from_session(state, session_id, None)
             .await
             .expect("its work")
-            .keep(state, run.id)
+            .record()
+            .expect("there is work to keep");
+        state
+            .storage
+            .create_audit_event(NewAuditEvent {
+                entity_id: run.id.to_string(),
+                ..event
+            })
             .await
             .expect("the record is kept");
     }

@@ -219,6 +219,34 @@ impl RecordedCall {
 }
 
 impl TurnAccess {
+    /// What work of `agent_id` may use that has not begun, in a topic and the
+    /// session it goes on in, where it goes on in one. It has no folder of its
+    /// own yet.
+    pub(super) fn before_it_begins(
+        state: &AppState,
+        config: swage_config::ResolvedConfig,
+        agent_id: String,
+        (topic_id, session): (Uuid, Option<&swage_storage::Session>),
+        place: QuestionPlace,
+        handed_on: Option<HandedOn>,
+    ) -> Self {
+        Self {
+            state: state.clone(),
+            config,
+            agent_config: AgentConfig::new(agent_id),
+            session_metadata: session.and_then(|session| session.metadata.clone()),
+            topic_id: Some(topic_id),
+            active_workspace_attachment_id: session
+                .and_then(|session| session.active_workspace_attachment_id),
+            session_id: session.map(|session| session.id),
+            place: Some(place),
+            handed_on,
+            delegated_session: Default::default(),
+            taken: Default::default(),
+            logins: Default::default(),
+        }
+    }
+
     /// What a turn of `session_id` may use under the installed
     /// configuration, run as `choice` says.
     #[cfg(test)]
@@ -228,6 +256,7 @@ impl TurnAccess {
         choice: impl Into<swage_protocol::client::permission::PermissionChoice>,
     ) -> Self {
         let mut config = state.active_config();
+        config.dangerously_skip_permissions |= state.config.dangerously_skip_permissions;
         config.set_permission_choice(choice.into());
         Self {
             state: state.clone(),
@@ -276,6 +305,12 @@ impl TurnAccess {
     /// How freely the turn runs, held to what its work came with.
     pub(crate) fn permission_choice(&self) -> swage_protocol::client::permission::PermissionChoice {
         self.config.permission_choice()
+    }
+
+    /// How freely the turn may run by the limits its work came with; `None`
+    /// where the person asked for it.
+    pub(crate) fn came_with(&self) -> Option<swage_protocol::client::permission::PermissionChoice> {
+        self.handed_on.as_ref().map(HandedOn::choice)
     }
 
     /// What the turn may use as the record stands now.
@@ -327,8 +362,16 @@ impl TurnAccess {
         // Immediate work has what the turn had. Work saved for later
         // starts without any yes, including a page the person handed back.
         let mut now = hand_on(self.with_answers(base.clone(), &policy, &answers), &taken);
-        taken.retain(|held| held.unasked);
         base.handed_on = base.handed_on.map(|by| Box::new(by.without_answers()));
+        // What was taken only because of a yes given to whoever handed the
+        // turn its work goes with that yes.
+        taken.retain(|held| {
+            held.unasked
+                && base
+                    .handed_on
+                    .as_ref()
+                    .is_none_or(|by| by.standing(&held.resource) <= Standing::CanTake)
+        });
         now.keep_independent(hand_on(base, &taken));
         if now.independent.is_some() {
             now.earlier_answers = answers
@@ -572,7 +615,7 @@ impl TurnAccess {
 
     /// Whether what waits for a yes is had without one, as the person set the
     /// gateway or the agent to run.
-    fn skips_questions(&self) -> bool {
+    pub(crate) fn skips_questions(&self) -> bool {
         super::session_policy(&self.config).skip_questions
     }
 

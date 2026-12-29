@@ -260,6 +260,26 @@ describe("SchedulesPage", () => {
     expect(pausedItem.textContent).not.toContain(momentWords(nextRun));
   });
 
+  it("shows the whole of a schedule's check without editing it", async () => {
+    const criteria = "There is a letter nobody has answered.\nLeave out the newsletters.";
+    const checked = makeSchedule({
+      id: "checked",
+      message: "Answer the letters",
+      gate: {
+        model: "cheap",
+        criteria,
+        observations: [{ kind: "file", path: "inbox/today.txt" }, { kind: "file", path: "inbox/late.txt" }],
+      },
+    });
+    const plain = makeSchedule({ id: "plain", message: "Water the plants", gate: { model: "cheap", criteria: null } });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [checked, plain] });
+    render();
+    await flushUi();
+    const check = fact(scheduleItem("Answer the letters"), "Check")!;
+    for (const part of ["cheap", criteria, "inbox/today.txt", "inbox/late.txt"]) expect(check).toContain(part);
+    expect(fact(scheduleItem("Water the plants"), "Check")).toContain("from the instructions");
+  });
+
   it("lists schedules with their status and run history", async () => {
     render();
     await flushUi();
@@ -784,8 +804,6 @@ describe("SchedulesPage", () => {
     const seeingItem = scheduleItem("Watch the inbox.");
     expect(flaggedItem.querySelector('[role="note"]')?.textContent?.trim()).toBe(message);
     expect(seeingItem.querySelector('[role="note"]')).toBeNull();
-    expect(fact(flaggedItem, "Check")).toBe("Checked first by cheap");
-    expect(fact(seeingItem, "Check")).toBe("Checked first by cheap, which reads 1 file");
   });
 
   it("blocks a ticked gate with a blank model before submitting", async () => {

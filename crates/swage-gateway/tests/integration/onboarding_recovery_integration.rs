@@ -355,7 +355,10 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
         .update_schedule(
             sweep.id,
             swage_storage::UpdateSchedule {
-                limits_handed_on: Some(Some(limits.clone())),
+                limits_handed_on: Some(swage_storage::LimitsChange::Hold {
+                    to: limits.clone(),
+                    worked_out_from: None,
+                }),
                 ..Default::default()
             },
         )

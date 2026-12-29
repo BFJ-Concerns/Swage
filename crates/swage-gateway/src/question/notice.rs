@@ -2,14 +2,22 @@
 
 use swage_core::GatewayError;
 use swage_protocol::client::schedule::SessionPolicy;
-use swage_storage::{MessageOrigin, Schedule};
+use swage_storage::{AuditEventFilter, MessageOrigin, NewAuditEvent, Schedule};
 use uuid::Uuid;
 
+use crate::session_lineage::Root;
 use crate::state::AppState;
+
+/// The audit event that names, against a schedule, the conversation opened to
+/// tell the person about it. Filed under that conversation, so it goes when
+/// the conversation is deleted.
+const TOLD_IN: &str = "schedule_told_in";
 
 /// A run's transcript is not a conversation the person follows. Use the
 /// conversation making the change, the one the schedule continues or the
-/// one that set it going. A standalone schedule can have none of these.
+/// one that set it going. A standalone schedule can have none of these, and
+/// has one opened for it the first time, which every later notice about it
+/// uses. With no `schedule` named, the one whose run `session_id` is stands.
 pub(crate) async fn conversation(
     state: &AppState,
     session_id: Option<Uuid>,
@@ -24,6 +32,7 @@ pub(crate) async fn conversation(
             && crate::turn::is_person_conversation(&session.origin)
             && !state.storage.list_by_session(id).await?.is_empty())
     }
+    let mut found_under = None;
     if let Some(id) = session_id {
         let id = crate::resumption::conversation_of(state, id).await?;
         if visible(state, id).await? {
@@ -36,7 +45,15 @@ pub(crate) async fn conversation(
                 }
             }
         }
+        if schedule.is_none()
+            && let Some(session) = state.storage.get_session(id).await?
+            && let Root::Schedule(run_of) =
+                Box::pin(crate::session_lineage::root_of(state, &session)).await?
+        {
+            found_under = state.storage.get_schedule(run_of).await?;
+        }
     }
+    let schedule = schedule.or(found_under.as_ref());
     if let Some(schedule) = schedule {
         if let SessionPolicy::Continuation { session_id } = schedule.session_policy
             && visible(state, session_id).await?
@@ -52,13 +69,63 @@ pub(crate) async fn conversation(
             }
         }
     }
-    // No conversation survived, or the person created a standalone
-    // schedule on the Schedules page. Give the notice a visible home.
+    // No conversation survived, or none was ever the schedule's. Give the
+    // notice a visible home. Boxed, since the turns that come through here
+    // seldom need it and would all carry its size.
+    Box::pin(told_apart(state, schedule)).await
+}
+
+/// The conversation kept for notices about `schedule`, opened where it has
+/// none, or a new one where there is no schedule to keep it for.
+async fn told_apart(state: &AppState, schedule: Option<&Schedule>) -> Result<Uuid, GatewayError> {
+    if let Some(schedule) = schedule
+        && let Some(id) = told_in(state, schedule.id).await?
+    {
+        return Ok(id);
+    }
     let service =
         crate::service::ConversationService::new(state.storage.clone(), state.topic_store.clone())
             .with_config(state.active_config(), state.config_root.clone())
             .with_broadcast(state.broadcast.clone());
-    Ok(service.create_conversation().await?.id)
+    let opened = service.create_conversation().await?.id;
+    if let Some(schedule) = schedule {
+        state
+            .storage
+            .create_audit_event(NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Some(opened),
+                entity_kind: "schedule".into(),
+                entity_id: schedule.id.to_string(),
+                event_kind: TOLD_IN.into(),
+                summary: "Opened a conversation for notices about a schedule".into(),
+                metadata: serde_json::json!({}),
+            })
+            .await?;
+    }
+    Ok(opened)
+}
+
+/// The conversation opened earlier for notices about the schedule, back in
+/// the recent list where it had been archived, or `None` where there is none
+/// or the person has deleted it.
+async fn told_in(state: &AppState, schedule_id: Uuid) -> Result<Option<Uuid>, GatewayError> {
+    let opened = state
+        .storage
+        .list_audit_events_filtered(AuditEventFilter {
+            entity_kind: Some("schedule".into()),
+            entity_id: Some(schedule_id.to_string()),
+            event_kind: Some(TOLD_IN.into()),
+            limit: usize::MAX,
+            ..Default::default()
+        })
+        .await?;
+    for id in opened.into_iter().filter_map(|event| event.session_id) {
+        if state.storage.get_session(id).await?.is_some() {
+            state.storage.unarchive_session(id).await?;
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) async fn tell(

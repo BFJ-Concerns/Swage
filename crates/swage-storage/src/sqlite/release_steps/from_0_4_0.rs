@@ -45,6 +45,11 @@
 //! it recorded what held a schedule at the upgrade, whenever the agent's part
 //! was. A record it made of an agent's part from before the person's change
 //! is carried as holding the schedule to nobody.
+//!
+//! 0.4.0 held a saved workflow to nothing, and the next form keeps with it
+//! the conversations whose agents last wrote it. They are read from the
+//! record of its changes: each conversation there still is that saved it
+//! since a person last changed it, as freely as it runs at the upgrade.
 
 use super::{ColumnValue, LeftBehind, Step};
 
@@ -167,6 +172,25 @@ const AFTERWARDS: &str = concat!(
         WHERE event_kind = 'work_behind'
           AND EXISTS (SELECT 1 FROM json_each(metadata_json, '$.held_by') AS holder
                       WHERE json_extract(holder.value, '$.preset') = 'read_only');
+
+        UPDATE workflow_scripts AS script
+        SET held_by_json = nullif((
+            SELECT json_group_array(json_object(
+                'session', author.id, 'preset', author.permission_preset,
+                'ask_before_changes', json(iif(author.ask_before_changes, 'true', 'false'))))
+            FROM sessions AS author
+            WHERE author.id IN (
+                SELECT change.session_id FROM audit_events AS change
+                WHERE change.entity_kind = 'workflow_script' AND change.entity_id = script.id
+                  AND change.event_kind = 'configuration_change'
+                  AND change.rowid > (
+                      SELECT coalesce(max(theirs.rowid), 0) FROM audit_events AS theirs
+                      WHERE theirs.entity_kind = 'workflow_script'
+                        AND theirs.entity_id = script.id AND theirs.session_id IS NULL
+                        AND theirs.event_kind = 'configuration_change'
+                        AND json_extract(theirs.metadata_json, '$.action')
+                            = 'update_workflow_script'))
+        ), '[]');
 
         UPDATE sessions
         SET metadata_json = json_remove(metadata_json, '$.opened_in_work.held_by')
@@ -406,6 +430,71 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(left, 0);
+        }
+    }
+
+    /// A workflow an agent saved is held to its conversation from the upgrade
+    /// on. One the person changed since is their own.
+    #[test]
+    fn a_saved_workflow_is_held_to_the_conversations_that_wrote_it() {
+        let mut rows = "
+            INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
+            VALUES ('topic', 'topic', 'topic', 1, 'now', 'now');
+            INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at,
+                                  permission_preset)
+            VALUES ('reads', 'topic', 'gateway', 'now', 'now', 'read_only'),
+                   ('works', 'topic', 'gateway', 'now', 'now', 'workspace');"
+            .to_owned();
+        let reads =
+            json!({ "session": "reads", "preset": "workspace", "ask_before_changes": true });
+        let works =
+            json!({ "session": "works", "preset": "workspace", "ask_before_changes": false });
+        // Who saved each in turn, `None` for the person, and what holds it.
+        let cases = [
+            ("agents", vec![Some("reads")], Some(json!([reads]))),
+            (
+                "two-agents",
+                vec![Some("reads"), Some("works")],
+                Some(json!([reads, works])),
+            ),
+            ("persons", vec![None], None),
+            ("taken-over", vec![Some("reads"), None], None),
+            (
+                "given-back",
+                vec![Some("reads"), None, Some("works")],
+                Some(json!([works])),
+            ),
+        ];
+        for (id, savings, _) in &cases {
+            rows += &format!(
+                "INSERT INTO workflow_scripts (id, topic_id, name, description, created_at,
+                                               updated_at)
+                 VALUES ('{id}', 'topic', '{id}', '', 'now', 'now');"
+            );
+            for (at, session) in savings.iter().enumerate() {
+                let action = ["create_workflow_script", "update_workflow_script"][at.min(1)];
+                let session = session.map_or("NULL".to_owned(), |id| format!("'{id}'"));
+                rows += &format!(
+                    "INSERT INTO audit_events (id, session_id, entity_kind, entity_id, event_kind,
+                                               summary, metadata_json, created_at)
+                     VALUES ('{id}-{at}', {session}, 'workflow_script', '{id}',
+                             'configuration_change', '', '{{\"action\":\"{action}\"}}', 'then');"
+                );
+            }
+        }
+        for version in ["0.3.0", "0.4.0"] {
+            let (_directory, store) = carried(version, &rows);
+            for (id, _, held_by) in &cases {
+                let kept: Option<String> = store
+                    .query_row(
+                        "SELECT held_by_json FROM workflow_scripts WHERE id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let kept = kept.map(|kept| serde_json::from_str::<Value>(&kept).unwrap());
+                assert_eq!(&kept, held_by, "{version} {id}");
+            }
         }
     }
 

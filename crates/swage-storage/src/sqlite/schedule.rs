@@ -6,8 +6,8 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use crate::model::{
-    GateConfig, GateDecision, NewDeliveryRecord, NewSchedule, NewScheduleRun, Schedule,
-    ScheduleCreator, ScheduleRun, ScheduleRunState, ScheduleRunUpdate, ScheduleScript,
+    GateConfig, GateDecision, LimitsChange, NewDeliveryRecord, NewSchedule, NewScheduleRun,
+    Schedule, ScheduleCreator, ScheduleRun, ScheduleRunState, ScheduleRunUpdate, ScheduleScript,
     ScheduleTrouble, ScriptRun, SessionPolicy, UpdateSchedule,
 };
 use crate::sqlite::SqliteStorage;
@@ -492,7 +492,13 @@ impl ScheduleStore for SqliteStorage {
         let gate = update.gate.flatten();
         let (gate_model, gate_criteria, gate_observations) = gate_columns(gate.as_ref());
         let limits_set = update.limits_handed_on.is_some();
-        let limits = super::json_text(update.limits_handed_on.flatten().as_ref());
+        let (limits, worked_out_from) = match update.limits_handed_on {
+            Some(LimitsChange::Hold {
+                to,
+                worked_out_from,
+            }) => (super::json_text(Some(&to)), Some(worked_out_from)),
+            Some(LimitsChange::Lift) | None => (None, None),
+        };
         let script_json = json_column(update.script.flatten().as_ref())?;
         let next_run_at = update.next_run_at.map(serialise_optional_dt);
         let last_run_at = update.last_run_at.map(serialise_optional_dt);
@@ -504,6 +510,18 @@ impl ScheduleStore for SqliteStorage {
             .with_conn(move |conn| {
                 super::secret::keep_ends_reached(conn, Utc::now())?;
                 let tx = conn.unchecked_transaction()?;
+                if let Some(worked_out_from) = worked_out_from {
+                    let held_to = tx
+                        .query_row(
+                            "SELECT limits_handed_on_json FROM schedules WHERE id = ?1",
+                            params![&id_text],
+                            |row| super::optional_json(row, 0),
+                        )
+                        .optional()?;
+                    if held_to.is_some_and(|held_to| held_to != worked_out_from) {
+                        return Ok(None);
+                    }
+                }
                 let affected = tx.execute(
                     "UPDATE schedules
                  SET message = CASE WHEN ?1 THEN ?2 ELSE message END,
@@ -552,9 +570,12 @@ impl ScheduleStore for SqliteStorage {
                     super::audit::insert_audit_event(&tx, event)?;
                 }
                 tx.commit()?;
-                Ok(affected)
+                Ok(Some(affected))
             })
-            .await?;
+            .await?
+            .ok_or_else(|| StorageError::Superseded {
+                entity: "schedule".into(),
+            })?;
         if affected == 0
             && update.expected_delivery_routing.is_some()
             && self.get_schedule(id).await?.is_some()

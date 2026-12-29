@@ -902,7 +902,9 @@ A new install asks the person how its agents run (`setup.rs`,
 `host` record, with no `permission_preset` in the install's `config.toml`,
 the gateway records `setup_waiting`; the answer, or
 `PermissionPreset::NEW_INSTALL` where it is skipped, is saved as the install's
-security setting and `setup_answered` recorded. No agent answers it.
+security setting and `setup_answered` recorded. No agent answers it. The first
+answer stands: a later one is refused with 409 and saves nothing. Both the
+`GET` and the `POST` answer with `in_force`, the install's preset now.
 
 `SessionPolicy` (`swage-tool/src/session_policy.rs`) applies it to every
 call after the grants, through the `TurnCallPolicy` attached to the main,
@@ -1034,12 +1036,15 @@ or as recorded for a session since deleted. Work that 0.2.0 or an earlier
 release recorded names no holder: its nearest session holds it, under the
 choice that session had at the upgrade once it is deleted
 (`release_steps/from_0_2_0.rs`, and `from_0_3_0.rs` for a preset since
-retired). Loosening a session gives nothing more to
+retired). A saved workflow keeps the sessions whose agents wrote it
+(`workflow_scripts.held_by_json`), and they hold every worker of its runs,
+whoever starts them (`Dispatch::of_script`, `of_workers_run`). A recovery
+bundle carries what holds a schedule (`work_behind::exported`). Loosening a session gives nothing more to
 work it has already handed on.
 
 | Work | Choice |
 |---|---|
-| A new delegated child, a conversation an agent opens, a schedule's fresh session | Scope default narrowed to the limit, and stored (`for_session_opened_by`) |
+| A new delegated child, a conversation an agent opens, a schedule's fresh session | Scope default narrowed to the limit and to the limits the opening turn's own work came with, and stored (`for_session_opened_by`) |
 | A schedule's script | As the session its schedule would open or continue (`turn::run_unattended_command`), and not stored |
 | A continued named child, a message to another conversation, a schedule's continuation, a reply control an agent runs | The session's own narrowed to the limit for that turn or call, and not stored (`limit_in`) |
 | A workflow worker | The limit itself, set again at every call |
@@ -1125,7 +1130,12 @@ re-exported by `swage-config/src/model.rs`) is:
 
 **No limits** (`unrestricted`) itself asks nothing, even when an agent
 changes the limits or the list of what waits. Swage tells the person what
-changed afterwards. The separate `ask_before_changes` choice still makes
+changed afterwards where the change went through one of its own tools
+(`tools_question::tell`). An edit of `config.toml` by a file tool or a command
+raises no notice; it is recorded when the file is next read
+(`read_security_settings_file`). A notice of a security save compares what is
+written before and after it, and says which of it a restart has yet to load
+(`wording::saved_security`). The separate `ask_before_changes` choice still makes
 each change wait for the person's yes under any preset.
 
 When the turn reviews calls, three things make a call wait, whoever attends:
@@ -1136,11 +1146,14 @@ When the turn reviews calls, three things make a call wait, whoever attends:
 - `Tool::changes_limits`: the call changes what holds an agent. It asks
   each time (`Resource::is_the_limits`) and offers `once` alone. A resource
   tool names such operations in its `limits`. Where only what is stored tells
-  whether a call does so, the tool asks as it runs: `agent_definition` does
-  for a `create` or `delete` that changes the tools an existing agent of that
-  id may call (`changed_tools`), and `task_definition` for an `upsert` of a task
-  that exists. A session that asks before changes asks about such a call as it
-  does about any change, and then about the limits.
+  whether a call does so, the review looks (`tools_question::changed_by`):
+  `agent_definition` does so with a `create` or `delete` that changes the
+  tools an existing agent of that id may call, or the tools of the
+  conversations a deleted one left behind (`changed_tools`), and
+  `task_definition` with an `upsert` of a task that exists. Such a call raises
+  one question, in a session that asks before changes too, and its yes covers
+  the change that the question named. If what is stored has changed by the time
+  the call runs, so that it would leave other tools, the tool asks again.
 - The list `waits_for_yes` (install, topic; `WaitsForYes` in
   `swage-protocol/src/client/resource.rs`): resources by their
   [`Resource`] name, or `private` for the private places together. Shipped:
@@ -1446,7 +1459,13 @@ not held by them, and queued messages are drained into one turn only where
 their limits are the same. `Limits` (`swage-gateway/src/turn/handed_on.rs`) is
 the stored form and says how two accounts meet: the smaller of the two holds
 where more than one agent had a hand in the work, and a person who changes a
-schedule or a saved workflow lifts what it kept.
+schedule or a saved workflow lifts what it kept. A person's change that leaves
+it as it was, and their resume of a schedule, lift nothing.
+
+Limits are written with the thing they limit, in one transaction, and only over
+the ones they were worked out from (`LimitsChange::Hold`). The store refuses any
+other write as `StorageError::Superseded`, and the change is worked out again,
+so two agents changing one schedule at once leave both their limits.
 
 `HandedWork::take_up` is the one place a turn takes them up, and there they
 meet what the sessions that hold the work are set to now
@@ -1473,7 +1492,7 @@ asked for is refused. That holds in each place that opens something:
 | Commands outside the sandbox, their network, `allow_degraded_execution` | `HandedWork::take_up` takes the narrower |
 | Stored logins | `login::hold_to`, over the account in `RunAccess::handed_on`, by each login as it stands: one the person keeps from any agent the work came through (`RunAccess::agents`) is refused, and one marked since (`RunAccess::login_marks`) waits for a new yes |
 | Answers about one act of a tool, a skill or a secret | `HandedOn::leaves`, by the answers in `RunAccess::answers` |
-| Files a schedule's gate looks at | `withheld_from_gate` (`schedule.rs`): shown as `unobservable`, and recorded as refused on the `schedule_run` |
+| Files a schedule's gate looks at | `withheld_from_gate` (`schedule.rs`), which goes by the answers that stand for the schedule as the script and the agent do: shown as `unobservable`, and recorded as refused on the `schedule_run` |
 
 What a program that runs the turn's model needs for its own commands and
 changes is settled by the same account: its adapter turns what the program says
@@ -1823,7 +1842,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `site { host }` | Driving the browser on a site | every one but `once` and `topic` |
 | `resource { resource }` | Anything else an agent names and does not have: something on the list, or a change to what holds agents, which offers `once` alone | every one |
 | `schedule_needs { schedule_id, needs }` | What the runs of a schedule will need, asked as it is made (`question/for_schedule.rs`). One yes is remembered as an answer for each | `schedule` |
-| `keep_change { change }` | Whether a change to the model or the voice stays (`question/keep_change.rs`). A no, or ten minutes without an answer, undoes it | `once` |
+| `keep_change { change }` | Whether a change to the model, what it depends on, or the voice stays (`question/keep_change.rs`). A no, or ten minutes without an answer, undoes it | `once` |
 | `sign_in { site, session_id }` | The person using a page of the agent's browser themselves (`browser_hand_over`). `session_id` is the session whose page it is. Raised under every preset, answered by closing the page ([Pages the person uses](interfaces-and-tooling.md#pages-the-person-uses)), never remembered. Timed by the `site` table | `once` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to **No limits** | `once`, `everywhere` |
@@ -1867,7 +1886,8 @@ may be allowed later (`waiting::allowable_after_all`):
 `GET /api/approvals?refused_in={session_id}` lists those of a session and
 `POST /api/approvals/{id}` allows one. `asked_in_turn` says which turn's call
 met it. `GET /api/approvals?refused_to_schedules=true` lists the latest one for
-each thing a schedule asked for and does not have (`for_schedule::refused`). A
+each thing a schedule asked for and does not have (`for_schedule::refused`).
+`agent_id` narrows either listing, as it does the one of what waits. A
 question withdrawn, since it asks for nothing any more, offers no scope and
 cannot be allowed. Remembered answers of every kind are rows of the
 `remembered_answers` table, written by `question::remember_answer` in the
@@ -1980,33 +2000,73 @@ given: `Limits::for_schedule` names the schedule in the limits a run takes up,
 and `RunAccess::hand_on` leaves the name out, so work the run hands on, or an
 agent's message into the same conversation, has only what its sender had
 (`question::Given::reaches`). When a new run starts, `for_schedule::limits_now`
-and `EffectiveWorkflow::limits` use `Limits::start_kept_work` to apply
-remembered answers still in force where the run works, including those
-that reached the maker and those given later. Forget takes an answer away
+and `EffectiveWorkflow::hold` apply remembered answers still in force where the
+run works, including those that reached the maker and those given later. A
+workflow's workers can each be another agent on another task, so an answer for
+one of those is looked up as the worker starts (`Limits::for_worker`). Remembered
+answers that cannot be read start nothing and change no stored limits
+(`SessionAnswers::read_at`). Forget takes an answer away
 from future runs. A run already under way, even one parked, keeps the
-limits it started with.
+limits it started with, and asks again for what it had only by that answer.
 
 A schedule has one open `schedule_needs` question at most. `for_schedule::ask`
 replaces it, in one write, by one with everything still asked for whenever the
 schedule's needs, message or script change, and deleting the schedule withdraws
-it. An agent that changes a schedule's message or script leaves its answers
-standing, and `for_schedule::say_kept` says so in the conversation and the linked
-chats, with the new script.
+it. What it asks for is what a run would have to ask for if it began then
+(`schedule::access_of_runs`), its maker's limits included. An agent that changes
+a schedule's message, script or check leaves its answers standing, and
+`for_schedule::say_kept` says so in a conversation and its linked chats, with
+the new script and what of the check changed (`wording::check_changes`).
+`notice::conversation` picks the conversation: the one making the change, else
+one the schedule continues or came from, else one opened for the schedule and
+named by its `schedule_told_in` audit event, which later notices use again. A
+change through the API is the person's own and is told nowhere, since the
+Schedules page shows all of it.
 
-`keep_change::ask_after_settings` compares the default model and the voice
-settings (`keep_change::ways_in`), with whose choice the model was and the
-default provider, before and after an agent's change;
-`set_conversation_model` asks the same for a conversation's own model. What
-was changed is kept in the question's `context`, so the deadline undoes it
-after a restart too. The default model and each voice setting go back by
-themselves, and one the person has changed since is left alone
-(`keep_change::still_there`). A model goes back with the effort chosen for it. A
-change whose question cannot be put is undone at once and the agent told, and
-one whose conversation is deleted goes back with it.
+An undo puts back each value that nobody has set since the agent did, and it is
+over for a value as soon as that value is put back, kept, or set again. The
+`unsettled_changes` table holds this rule: one row for each value an agent
+changed that nobody has settled, with what it was before the first such change
+(`was`), what the agent made it (`made`), the conversation asked and the
+question that asks. The values are `keep_change::Way`:
+
+- the default model, with whose choice it was and the default provider beside it;
+- each voice setting;
+- a provider's connection, which is its protocol, API, adapter, address and key
+  reference as one value, so that a key never goes back beside an address it was
+  not given for;
+- the provider and the model behind a model's name;
+- whether a model is there and offered;
+- the model of one conversation, with the effort chosen for it.
+
+A change of a provider or a model is asked about where an answer depends on it:
+for the default model, the model chosen for the conversation the agent works in,
+and what an unsettled change goes back to.
+
+| What happens | What becomes of the rows |
+|---|---|
+| An agent saves | A value with a row keeps its `was`; another takes what stood just before. They belong to the new question, and an earlier question asks only about what it has left, by its own deadline. A value that is again what it was has none |
+| Anybody else sets the value | Its row goes, also where they picked what the agent had. Only what the request names counts, or what the save changed (`named_in`, `named_on_a_page`) |
+| Swage follows a listing or a model check | `made` follows; nothing is settled |
+| A yes | The question's rows go in the write that stores the answer |
+| A no, or time up | Each is put back by itself under the settings writer lock, and the rows go in the write that keeps the outcome in the question's `context`. A value no longer as `made` is left alone. Telling the person can be tried again after a restart; the undo is not |
+| The conversation or topic is deleted | The rows lose their question and are undone after the deletion, which they cannot stop. What stays is named in `changes_kept` of the deletion's answer |
+
+`keep_change::Save` wraps every save of the settings and `ModelChoice` every
+choice of a conversation's model. An agent's save writes its rows before
+anything else, marked `being_saved`. One still marked when the lock is free was
+left by a gateway that stopped before it could ask, and
+`undo_what_nobody_can_answer` puts it back as the gateway starts. A change whose
+question cannot be put is undone at once and the agent told. An agent's new key
+for a provider that is asked about is stored as a new secret
+(`Save::keeps_the_key_of`), so the earlier reference can go back. No row holds a
+key's value. A row holds the provider's whole address, as `config.toml` does,
+and the question shows its server alone.
 
 The question goes to the conversation the agent works in, or to a linked chat
 where the change is to that chat's model. A change to the model of any other
-conversation is not asked about.
+conversation is asked about only where a question about that model is open
+already.
 
 ### Timeout and rejection
 

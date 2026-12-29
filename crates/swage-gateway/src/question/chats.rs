@@ -597,8 +597,10 @@ fn taken(answered: &Answered) -> String {
             "Kept.".to_owned()
         } else if answered.keep_change_undone == Some(false) {
             "Nothing was changed back; your later choice stays.".to_owned()
-        } else {
+        } else if answered.keep_change_undone == Some(true) {
             "It goes back to how it was.".to_owned()
+        } else {
+            "Your answer was recorded.".to_owned()
         };
     }
     let what = if answered.allowed {

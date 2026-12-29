@@ -1048,7 +1048,7 @@ async fn asked_about(
             .get_schedule(schedule.id)
             .await?
             .ok_or_else(|| GatewayError::ValidationError("the schedule is gone".into()))?;
-        crate::question::for_schedule::ask(
+        Box::pin(crate::question::for_schedule::ask(
             state,
             session_id,
             agent_id,
@@ -1056,7 +1056,7 @@ async fn asked_about(
             &stored,
             needs,
             (SCHEDULE_TOOL.to_owned(), params.clone()),
-        )
+        ))
         .await
     }
     .await

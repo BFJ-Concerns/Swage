@@ -11,7 +11,7 @@ use swage_protocol::client::question::{
 
 use crate::model::{
     ActingAgent, ApprovalRequest, ApprovalState, NewApprovalRequest, NewAuditEvent,
-    StoredRememberedAnswer,
+    StoredRememberedAnswer, UnsettledChange, UnsettledChangesEdit,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::ApprovalStore;
@@ -700,6 +700,28 @@ impl SqliteStorage {
     }
 }
 
+fn unsettled_changes(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<UnsettledChange>> {
+    conn.prepare(
+        "SELECT value, being_saved, was, made, asked_in, question_id
+         FROM unsettled_changes ORDER BY value, being_saved",
+    )?
+    .query_map([], |row| {
+        let json = |column| parse_str::<serde_json::Value>(&row.get::<_, String>(column)?, column);
+        Ok(UnsettledChange {
+            value: row.get(0)?,
+            being_saved: row.get(1)?,
+            was: json(2)?,
+            made: json(3)?,
+            asked_in: parse_uuid(&row.get::<_, String>(4)?)?,
+            question_id: row
+                .get::<_, Option<String>>(5)?
+                .map(|id| parse_uuid(&id))
+                .transpose()?,
+        })
+    })?
+    .collect()
+}
+
 /// End an open question of the session's for `reason`, with nothing to follow
 /// from it. Returns whether it was open.
 fn withdraw(
@@ -827,6 +849,10 @@ impl ApprovalStore for SqliteStorage {
                             for answer in remember {
                                 store_remembered_answer(tx, answer, Some(id))?;
                             }
+                            tx.execute(
+                                "DELETE FROM unsettled_changes WHERE question_id = ?1",
+                                [id.to_string()],
+                            )?;
                             (ApprovalState::Approved, reason)
                         }
                         SessionQuestionDecision::AllowPreset {
@@ -1331,6 +1357,80 @@ impl ApprovalStore for SqliteStorage {
             let asked = insert_question(&tx, Uuid::new_v4(), &question, digest.as_deref())?;
             tx.commit()?;
             Ok(Some(asked))
+        })
+        .await
+    }
+
+    async fn unsettled_changes(&self) -> Result<Vec<UnsettledChange>, StorageError> {
+        self.with_conn(unsettled_changes).await
+    }
+
+    async fn replace_unsettled_changes(
+        &self,
+        read: Vec<UnsettledChange>,
+        mut edit: UnsettledChangesEdit,
+    ) -> Result<bool, StorageError> {
+        let digest = edit.ask.as_ref().and_then(|(_, question)| {
+            call_digest(
+                question.tool_name.as_deref(),
+                question.tool_arguments.as_ref(),
+            )
+        });
+        edit.ask = edit
+            .ask
+            .map(|(id, question)| (id, self.masked_question(question)));
+        for (_, _, prompt) in &mut edit.reworded {
+            self.mask(prompt);
+        }
+        if let Some((_, outcome)) = &mut edit.outcome {
+            self.mask(outcome);
+        }
+        self.with_conn(move |conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            if unsettled_changes(&tx)? != read {
+                return Ok(false);
+            }
+            if let Some((id, question)) = &edit.ask {
+                insert_question(&tx, *id, question, digest.as_deref())?;
+            }
+            tx.execute("DELETE FROM unsettled_changes", [])?;
+            for row in &edit.now {
+                tx.execute(
+                    "INSERT INTO unsettled_changes
+                     (value, being_saved, was, made, asked_in, question_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        row.value,
+                        row.being_saved,
+                        to_json_text(&row.was)?,
+                        to_json_text(&row.made)?,
+                        row.asked_in.to_string(),
+                        row.question_id.map(|id| id.to_string()),
+                    ],
+                )?;
+            }
+            for (id, subject, prompt) in &edit.reworded {
+                tx.execute(
+                    "UPDATE approval_requests SET subject = ?2, prompt = ?3
+                     WHERE id = ?1 AND state = 'pending'",
+                    params![id.to_string(), to_json_text(subject)?, prompt],
+                )?;
+            }
+            for (session_id, id) in &edit.closed {
+                withdraw(&tx, *session_id, *id, "nothing is left of it to ask")?;
+            }
+            if let Some((id, outcome)) = &edit.outcome {
+                tx.execute(
+                    "UPDATE approval_requests SET context = json_object('outcome', ?2)
+                     WHERE id = ?1",
+                    params![id.to_string(), outcome],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
         })
         .await
     }

@@ -27,6 +27,7 @@ use crate::device::RegisteredDevice;
 use crate::plugin::reply_control::ReplyAction;
 use crate::secret::SecretManager;
 use crate::state::AppState;
+use crate::tool::tools_question::{self, DefinedTools};
 use crate::websocket::ServerEvent;
 
 /// Where a turn's Python runs: the boundary its shell commands run under,
@@ -113,6 +114,9 @@ pub struct GatewayToolContext {
     /// A context built around another call's context starts without one,
     /// so a wrapper never reports for the call it wraps.
     call_admission: Option<swage_tool::admission::Admission>,
+    /// What the person was told this context's call changes, and said yes to
+    /// (`swage_tool::admission::Admission::allowed_change`).
+    pub(crate) allowed_change: Option<Value>,
     /// The stop of the call this context serves (`swage_tool::call_stop`),
     /// set where an execution strategy builds the context for the call it
     /// was handed, so the strategy or the tool it runs the call with can
@@ -183,6 +187,7 @@ impl GatewayToolContext {
             taken_places: Vec::new(),
             plugin_completion_config: None,
             call_admission: None,
+            allowed_change: None,
             call_stop: None,
             program_environment: Vec::new(),
             call_environment: Vec::new(),
@@ -339,6 +344,15 @@ impl GatewayToolContext {
     /// What the turn may use, when this context was built inside one.
     pub(crate) fn turn_access(&self) -> Option<&Arc<crate::turn::TurnAccess>> {
         self.turn_access.as_ref()
+    }
+
+    /// Give a context built outside a turn what its caller may use.
+    #[cfg(test)]
+    pub(crate) fn of_turn(mut self, access: crate::turn::TurnAccess) -> Self {
+        let access = Arc::new(access);
+        self.turn_access = Some(Arc::clone(&access));
+        self.access = Some(access);
+        self
     }
 
     pub(crate) fn plugin_completion_config(&self) -> Option<&Arc<ResolvedConfig>> {
@@ -774,7 +788,10 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
     /// that would act in the person's place on the agent's own work, which no
     /// answer allows. A call naming something it cannot have alongside the
     /// tool is refused here before the person is asked to approve a call that
-    /// cannot run. A sandboxed call of a skill is asked about as the skill.
+    /// cannot run. One that would change the tools of a task or an agent is
+    /// asked about as a change of limits, with the tools it would leave them,
+    /// so that the tool need not ask again as it runs. A sandboxed call of a
+    /// skill is asked about as the skill.
     async fn review_subject(
         &self,
         tool: &dyn Tool,
@@ -803,6 +820,16 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         }
         if let Some(state) = &self.app_state {
             crate::tool::resource::refuse_own_work(state, tool.name(), params, ctx).await?;
+            let changed =
+                tools_question::changed_by(state, ctx.session_id(), tool.name(), params).await?;
+            if let Some(admission) = ctx.call_admission() {
+                admission.bind_change(changed.as_ref().map(DefinedTools::as_change));
+            }
+            if changed.is_some() {
+                return Ok(Some(QuestionSubject::for_resource(
+                    &swage_protocol::client::resource::Resource::the_limits(),
+                )));
+            }
         }
         if let Some(access) = &self.access {
             self.check_needs_before_review(tool, params, ctx, access)
@@ -1070,6 +1097,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         }
         // What the call was given is among the places its context reaches.
         let mut gateway_ctx = self.file_access_context(ctx).await;
+        gateway_ctx.allowed_change = ctx
+            .call_admission()
+            .and_then(|admission| admission.allowed_change());
         // Leaving the sandbox is for the call that names it. The next one is
         // held again.
         let unconfined = needs

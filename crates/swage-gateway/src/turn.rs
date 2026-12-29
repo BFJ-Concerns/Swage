@@ -82,7 +82,7 @@ mod turn_input;
 pub(crate) mod turn_release;
 mod unattended_command;
 pub(crate) use unattended_command::{
-    CommandEnding, CommandPlace, UnattendedCommand, handed_on_at, run_unattended_command,
+    CommandEnding, CommandPlace, UnattendedCommand, access_at, run_unattended_command,
 };
 mod workspace;
 
@@ -966,7 +966,6 @@ async fn coordinate_turn(
         )?,
         (None, None) => Limits::NONE,
     };
-    let limits_handed_on = limits.stored();
 
     // Step 3: Resolve the topic for this session so we can load per-topic config
     // and build the ToolContext passed to each tool invocation.
@@ -978,6 +977,14 @@ async fn coordinate_turn(
         .await?
         .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
     let scope = topic.location();
+    let limits = match (existing_turn_id, workflow_run_id) {
+        (None, Some(_)) => {
+            let place = crate::question::session_question_place(&session, &topic, None);
+            limits.for_worker(state, &place).await?
+        }
+        _ => limits,
+    };
+    let limits_handed_on = limits.stored();
 
     // What an agent set this turn going for, kept before the turn began or,
     // for a workflow's, with its run.
@@ -1354,8 +1361,9 @@ async fn coordinate_turn(
     );
     // Where this cannot be read, the turn is told of it below.
     let schedule = work.behind.schedule_id;
-    let schedule = (crate::work_behind::schedule_of_turn(state, prepared_turn_id, schedule).await)
-        .unwrap_or(schedule);
+    let schedule =
+        (crate::work_behind::schedule_before_admission(state, prepared_turn_id, schedule).await)
+            .unwrap_or(schedule);
     let waits_at = crate::question::session_question_place(&session, &topic, schedule);
     let workspace_policy = if worker_placement.is_none()
         && worker_placement_metadata_present(session.metadata.as_ref())

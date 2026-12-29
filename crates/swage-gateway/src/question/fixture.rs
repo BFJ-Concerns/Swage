@@ -98,6 +98,11 @@ impl Fixture {
         let (events, _) = tokio::sync::mpsc::unbounded_channel();
         GatewayToolContext::new(&base, events, Arc::clone(&self.storage) as Arc<dyn Storage>)
             .with_app_state(Some(self.state.clone()))
+            .of_turn(crate::turn::TurnAccess::for_tests(
+                &self.state,
+                self.session_id,
+                self.state.active_config().permission_choice(),
+            ))
     }
 
     pub(crate) async fn waiting(&self) -> Vec<ApprovalRequest> {

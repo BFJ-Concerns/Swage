@@ -24,25 +24,19 @@ pub use swage_protocol::hosting::{
 /// `refused_in` and `refused_to_schedules`, the settled ones of a session or
 /// of every schedule that can still be allowed.
 ///
-/// Optionally filtered by agent_id.
+/// With `agent_id`, only those that agent asked.
 pub async fn list_approvals(
     State(state): State<AppState>,
     Query(query): Query<ApprovalListQuery>,
 ) -> Result<Json<ApprovalListResponse>, ApiError> {
     let storage = |error: swage_core::StorageError| ApiError::internal(error.to_string());
-    let approvals = if let Some(session_id) = query.refused_in {
+    let mut approvals = if let Some(session_id) = query.refused_in {
         let mut refused = state
             .storage
             .list_session_approvals(session_id)
             .await
             .map_err(storage)?;
-        refused.retain(|question| {
-            query
-                .agent_id
-                .as_ref()
-                .is_none_or(|agent_id| question.agent_id == *agent_id)
-                && crate::question::waiting::allowable_after_all(question)
-        });
+        refused.retain(crate::question::waiting::allowable_after_all);
         refused
     } else if query.refused_to_schedules == Some(true) {
         crate::question::for_schedule::refused(&state)
@@ -56,6 +50,10 @@ pub async fn list_approvals(
         .map_err(storage)?;
         crate::question::deadline::pending_questions(&state, pending).await?
     };
+
+    if let Some(agent_id) = &query.agent_id {
+        approvals.retain(|question| question.agent_id == *agent_id);
+    }
 
     let summaries = approvals.into_iter().map(summary).collect();
 
@@ -193,4 +191,45 @@ pub async fn decide_approval(
         }))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::question::fixture::started;
+    use crate::tool::{Tool, schedule::ScheduleTool};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_schedules_were_refused_is_listed_for_the_agent_asked_for() {
+        let gateway = started().await;
+        let schedule = json!({
+            "action": "create", "message": "Back up the photos",
+            "timing": "every", "every": "every 1 days",
+            "session": "fresh", "agent_id": gateway.agent_id,
+            "runs_need": ["administrator"],
+        });
+        ScheduleTool
+            .execute(schedule, &gateway.context())
+            .await
+            .unwrap();
+        gateway.say("don't allow").await;
+
+        for (agent_id, count) in [
+            (None, 1),
+            (Some(gateway.agent_id.as_str()), 1),
+            (Some("somebody-else"), 0),
+        ] {
+            let query = ApprovalListQuery {
+                agent_id: agent_id.map(str::to_owned),
+                refused_to_schedules: Some(true),
+                ..Default::default()
+            };
+            let Json(listed) = list_approvals(State(gateway.state.clone()), Query(query))
+                .await
+                .unwrap();
+            assert_eq!(listed.approvals.len(), count, "{agent_id:?}");
+        }
+    }
 }

@@ -40,6 +40,7 @@ async fn workflow_run_task_identity_is_persisted_and_filters_the_listing() {
             captured_sources_grant: false,
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("script");
@@ -260,6 +261,7 @@ async fn saved_run_projects_script_version_and_parallel_failure_log() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("script");

@@ -1272,6 +1272,7 @@ async fn fresh_author_errors_fail_without_starting_a_worker_or_child() {
                 captured_sources_grant: false,
                 authoring_session_id: None,
                 limits_handed_on: None,
+                held_by: None,
             })
             .await
             .expect("script");
@@ -1345,6 +1346,7 @@ async fn unknown_agent_option_run_records_its_name_without_worker_dispatch() {
             captured_sources_grant: false,
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("script");
@@ -1405,6 +1407,7 @@ async fn a_caught_missing_workflow_keeps_positional_replay_dense() {
             captured_sources_grant: false,
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("child script");
@@ -1424,6 +1427,7 @@ async fn a_caught_missing_workflow_keeps_positional_replay_dense() {
             captured_sources_grant: false,
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("parent script");
@@ -1542,6 +1546,7 @@ async fn invalid_placed_agent_schema_fails_before_worktree_provisioning() {
             captured_sources_grant: false,
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("script");

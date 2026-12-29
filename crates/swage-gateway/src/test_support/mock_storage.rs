@@ -12,7 +12,7 @@ use swage_protocol::hosting::SecretProblem;
 use swage_storage::model::{
     ActiveSkillRecord, AgentMessage, AppendMessage, ApprovalRequest, ApprovalState, Attachment,
     AttachmentScopeKind, AttachmentStatus, BackgroundJob, ChannelLink, DeviceRegistration,
-    LoginAnswer, Material, MaterialStatus, MaterialTitle, Message, NewAgentMessage,
+    LimitsChange, LoginAnswer, Material, MaterialStatus, MaterialTitle, Message, NewAgentMessage,
     NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelLink,
     NewDeviceRegistration, NewMaterial, NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun,
     NewSession, NewThread, NewToolCall, NewTopic, NewTurn, NewWorkspaceAttachment,
@@ -271,23 +271,10 @@ impl swage_storage::WorkflowStore for MockStorage {
     > {
         unimplemented!()
     }
-    async fn append_workflow_script_version(
-        &self,
-        _: Uuid,
-        _: &str,
-    ) -> Result<swage_storage::WorkflowScriptVersion, StorageError> {
-        unimplemented!()
-    }
     async fn get_workflow_script(
         &self,
         _: Uuid,
     ) -> Result<Option<swage_storage::WorkflowScriptRecord>, StorageError> {
-        unimplemented!()
-    }
-    async fn get_workflow_script_head(
-        &self,
-        _: Uuid,
-    ) -> Result<Option<swage_storage::WorkflowScriptVersion>, StorageError> {
         unimplemented!()
     }
     async fn get_workflow_script_version(
@@ -299,11 +286,7 @@ impl swage_storage::WorkflowStore for MockStorage {
     async fn update_workflow_script(
         &self,
         _: Uuid,
-        _: Option<&str>,
-        _: Option<serde_json::Value>,
-        _: Option<bool>,
-        _: Option<Uuid>,
-        _: Option<Option<serde_json::Value>>,
+        _: swage_storage::UpdateWorkflowScript,
     ) -> Result<swage_storage::WorkflowScriptRecord, StorageError> {
         unimplemented!()
     }
@@ -313,10 +296,11 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<Vec<swage_storage::WorkflowScriptRecord>, StorageError> {
         unimplemented!()
     }
-    async fn create_workflow_run_for_turn(
+    async fn record_workflow_run(
         &self,
         _: swage_storage::NewWorkflowRun,
         _: Option<Uuid>,
+        _: Option<swage_storage::NewAuditEvent>,
     ) -> Result<swage_storage::WorkflowRunRecord, StorageError> {
         unimplemented!()
     }
@@ -2298,6 +2282,21 @@ impl ScheduleStore for MockStorage {
                 "schedule destinations changed".into(),
             ));
         }
+        match update.limits_handed_on {
+            None => {}
+            Some(LimitsChange::Lift) => schedule.limits_handed_on = None,
+            Some(LimitsChange::Hold {
+                to,
+                worked_out_from,
+            }) => {
+                if schedule.limits_handed_on != worked_out_from {
+                    return Err(StorageError::Superseded {
+                        entity: "schedule".into(),
+                    });
+                }
+                schedule.limits_handed_on = Some(to);
+            }
+        }
         if let Some(message) = update.message {
             schedule.message = message;
         }
@@ -2324,9 +2323,6 @@ impl ScheduleStore for MockStorage {
         }
         if let Some(last_run_at) = update.last_run_at {
             schedule.last_run_at = last_run_at;
-        }
-        if let Some(limits) = update.limits_handed_on {
-            schedule.limits_handed_on = limits;
         }
         schedule.updated_at = chrono::Utc::now();
         let updated = schedule.clone();

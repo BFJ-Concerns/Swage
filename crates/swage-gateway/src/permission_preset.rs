@@ -153,14 +153,16 @@ pub(crate) fn narrowest(
 }
 
 /// How a new session runs where the work `behind` opens it: as its scope's
-/// default says, or as freely as that work may if that is less.
+/// default says, or as freely as that work may if that is less. `came_with`
+/// is what the turn opening it was held to by the limits its own work came
+/// with, which can be less than the sessions behind it may use by now.
 pub(crate) async fn for_session_opened_by(
     state: &AppState,
     default: PermissionChoice,
     behind: &Behind,
+    came_with: Option<PermissionChoice>,
 ) -> Result<PermissionChoice, GatewayError> {
-    Ok(limit_of(state, behind)
-        .await?
+    Ok(narrowest(limit_of(state, behind).await?, came_with)
         .map_or(default, |limit| default.narrower(limit)))
 }
 
@@ -387,7 +389,7 @@ pub(crate) async fn admit_start(
     // A turn of this conversation may itself be held to less than the
     // conversation is.
     let work = crate::work_behind::of_session(state, agent.session_id).await?;
-    let own = match limit_of(state, &work).await? {
+    let own = match narrowest(limit_of(state, &work).await?, agent.came_with()) {
         Some(limit) => limit,
         None => session_choice(state, &read_session(state, agent.session_id).await?).await?,
     };
@@ -397,7 +399,7 @@ pub(crate) async fn admit_start(
         || (own.ask_before_changes && named.1 == Some(false))
     {
         return Err(ApiError::conflict(format!(
-            "this conversation runs with {}, and you can start one only as free as that or less. \
+            "this turn runs with {}, and you can start one only as free as that or less. \
              Name such a way, or leave out `permission_preset` and `ask_before_changes`. If the \
              person wants a freer one, they choose it from the new conversation's Permissions menu",
             own.describe()
