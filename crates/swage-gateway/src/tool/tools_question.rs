@@ -1,7 +1,9 @@
 //! How a person hears about a change to limits. A call known to change them
-//! at dispatch is reviewed there. A tool that learns of the change only
-//! from a stored definition checks here. Under No limits the person hears
-//! about a completed change in their conversation.
+//! at dispatch is reviewed there. Whether one that writes a task or an agent
+//! does depends on what is stored: a review of it says what it finds
+//! ([`changed_by`]), and the tool asks as it runs only where the person has
+//! not said yes to that ([`yes_to`]). Under No limits the person hears about
+//! a completed change in their conversation.
 
 use crate::{question::wording, state::AppState};
 use serde_json::Value;
@@ -16,16 +18,47 @@ use swage_tool::session_policy::SessionPolicy;
 #[derive(Debug, PartialEq)]
 pub(crate) struct DefinedTools(pub(crate) Option<Value>);
 
+impl DefinedTools {
+    /// These tools as a call's review keeps what it is about.
+    pub(crate) fn as_change(&self) -> Value {
+        serde_json::json!({ "tools": self.0 })
+    }
+}
+
+/// The tools a call of `tool` with `params`, made in `session_id`, would
+/// leave a task or an agent with, where those are not the ones it has.
+pub(crate) async fn changed_by(
+    state: &AppState,
+    session_id: &str,
+    tool: &str,
+    params: &Value,
+) -> Result<Option<DefinedTools>, ToolError> {
+    match (tool, session_id.parse()) {
+        (super::task_definition::NAME, _) => {
+            super::task_definition::changed_tools(state, params).await
+        }
+        (super::agent_definition::NAME, Ok(session_id)) => {
+            super::agent_definition::changed_tools(state, session_id, params).await
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Have the person's yes to `changed`, what `tool` called with `params`
-/// would make of the tools. Nothing is asked where they stay as they are, or
-/// where the session skips questions.
+/// would make of the tools. Nothing is asked where they stay as they are,
+/// where the yes that let the call run was to that change, or where the
+/// session skips questions.
 pub(crate) async fn yes_to(
     changed: Option<&DefinedTools>,
     tool: &str,
     params: &Value,
     ctx: &dyn ToolContext,
 ) -> Result<(), ToolError> {
-    if changed.is_none()
+    let Some(changed) = changed else {
+        return Ok(());
+    };
+    let allowed = gateway_context(ctx).and_then(|context| context.allowed_change.as_ref());
+    if allowed == Some(&changed.as_change())
         || session(ctx).is_some_and(|policy| !policy.ask_before_changes && !policy.reviews_calls())
     {
         return Ok(());
@@ -46,9 +79,12 @@ pub(crate) async fn yes_to(
     Ok(())
 }
 
+fn gateway_context(ctx: &dyn ToolContext) -> Option<&crate::tool_executor::GatewayToolContext> {
+    ctx.as_any().downcast_ref()
+}
+
 fn session(ctx: &dyn ToolContext) -> Option<SessionPolicy> {
-    ctx.as_any()
-        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+    gateway_context(ctx)
         .and_then(|context| context.call_policy())
         .map(|policy| policy.session)
 }

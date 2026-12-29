@@ -21,7 +21,10 @@ struct Working {
 impl Turn {
     /// Its agent at work, whose questions the person answers with `answers`,
     /// in order. Nobody attends it where the turn has no person.
-    async fn at_work(mut self, answers: Vec<(ApprovalDecisionValue, AnswerScope)>) -> Working {
+    async fn at_work<A>(mut self, answers: A) -> Working
+    where
+        A: IntoIterator<Item = (ApprovalDecisionValue, AnswerScope), IntoIter: Send + 'static>,
+    {
         let state = self.state.clone();
         let session_id = self.ctx.session_id().parse().unwrap();
         let threads = state.storage.list_by_session(session_id).await.unwrap();
@@ -678,4 +681,161 @@ async fn a_question_left_about_another_tool_only_names_the_command_when_it_too_w
         );
         working.end().await;
     }
+}
+
+fn a_task(instructions: &str, tools: &[&str]) -> Value {
+    json!({
+        "action": "upsert", "id": "review", "instructions": instructions,
+        "tool_permissions": {
+            "allow": tools, "deny": [], "bundles": {}, "require_approval": [],
+        },
+    })
+}
+
+/// A call that is asked about as a change, and that also changes what a task
+/// or an agent may do, is asked about once, and the question says what the
+/// tools would be.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_a_tasks_or_an_agents_tools_asks_once() {
+    let asks_about_definitions = |config: &mut swage_config::ResolvedConfig| {
+        config.runtime.tools.permissions.require_approval = ["task_definition", "agent_definition"]
+            .map(|tool| serde_json::from_value(json!(tool)).unwrap())
+            .to_vec();
+    };
+    type Adjust = fn(&mut swage_config::ResolvedConfig);
+    let ways: [(PermissionChoice, Adjust); 2] = [
+        (ASKS_BEFORE_CHANGES, |_| {}),
+        (PermissionPreset::Workspace.into(), asks_about_definitions),
+    ];
+    for (choice, adjust) in ways {
+        let heron = json!({
+            "action": "create", "id": "heron", "display_name": "Heron",
+            "description": "Watches the pond.", "instructions": "Watch the pond.",
+            "tool_permissions": {"allow": ["file_read"], "deny": [], "bundles": {}},
+        });
+        let calls = [
+            (
+                "task_definition",
+                a_task("Review it.", &["file_read"]),
+                None,
+            ),
+            (
+                "task_definition",
+                a_task("Review it.", &["mail"]),
+                Some("mail"),
+            ),
+            ("task_definition", a_task("Review it all.", &["mail"]), None),
+            ("agent_definition", heron, None),
+            (
+                "agent_definition",
+                json!({
+                    "action": "update", "id": "heron",
+                    "tool_permissions": {"allow": ["mail"], "deny": [], "bundles": {}},
+                }),
+                Some("mail"),
+            ),
+            (
+                "agent_definition",
+                json!({"action": "delete", "id": "heron"}),
+                Some("every tool"),
+            ),
+        ];
+        let Some(turn) = turn_with(choice, ATTENDED, None, adjust).await else {
+            return;
+        };
+        let answers = vec![(Approved, AnswerScope::Once); calls.len()];
+        let working = turn.at_work(answers).await;
+        for (at, (tool, call, tools)) in calls.into_iter().enumerate() {
+            let result = working.call(tool, call).await;
+            assert!(!result.is_error, "{at}: {}", result.content);
+            let asked = working.asked();
+            assert_eq!(asked.len(), at + 1, "{asked:?}");
+            if let Some(tools) = tools {
+                assert!(asked[at].contains(tools), "{}", asked[at]);
+            }
+        }
+        working.end().await;
+    }
+}
+
+/// The no to that one question leaves the tools as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_to_the_one_question_changes_no_tools() {
+    let Some(turn) = turn_with(ASKS_BEFORE_CHANGES, ATTENDED, None, |_| {}).await else {
+        return;
+    };
+    let working = turn
+        .at_work(vec![
+            (Approved, AnswerScope::Once),
+            (Rejected, AnswerScope::Once),
+        ])
+        .await;
+    let made = a_task("Review it.", &["file_read"]);
+    working.call("task_definition", made.clone()).await;
+    let result = working
+        .call("task_definition", a_task("Review it.", &["mail"]))
+        .await;
+    assert!(result.is_error, "{}", result.content);
+    let storage = working.turn.state.storage.clone();
+    let kept = storage.get_task_definition("review").await.unwrap();
+    assert_eq!(
+        kept.unwrap().tool_permissions.unwrap(),
+        made["tool_permissions"]
+    );
+    assert_eq!(working.asked().len(), 2);
+    working.end().await;
+}
+
+/// A yes is for the tools the question named. Where somebody else's change
+/// has the call come to other tools by the time it runs, the person is asked
+/// about those.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_is_for_the_tools_its_question_named() {
+    let heron = |topic_id, tools: &str| swage_storage::NewAgentDefinition {
+        id: "heron".into(),
+        topic_id,
+        display_name: "Heron".into(),
+        description: "Watches the pond".into(),
+        instructions: "Watch the pond.".into(),
+        model_id: None,
+        tool_permissions: Some(json!({ "allow": [tools] })),
+        skills: Vec::new(),
+        output_schema: None,
+        output_max_retries: None,
+        light_work: false,
+    };
+    let Some(turn) = turn_with(ASKS_BEFORE_CHANGES, ATTENDED, None, |_| {}).await else {
+        return;
+    };
+    let state = turn.state.clone();
+    let topic = state.topic_store.general_scope().await.unwrap().id;
+    for definition in [heron(None, "mail"), heron(Some(topic), "file_read")] {
+        state
+            .storage
+            .upsert_agent_definition(definition)
+            .await
+            .unwrap();
+    }
+    let changed = state.clone();
+    let answers = [Some("shell"), None].into_iter().map(move |tools| {
+        // While the first question waits, the agent's other definition
+        // changes.
+        if let Some(tools) = tools {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(changed.storage.upsert_agent_definition(heron(None, tools)))
+            })
+            .unwrap();
+        }
+        (Approved, AnswerScope::Once)
+    });
+    let working = turn.at_work(answers).await;
+    let delete = json!({"action": "delete", "id": "heron", "scope": "topic"});
+    let result = working.call("agent_definition", delete).await;
+    assert!(!result.is_error, "{}", result.content);
+    let asked = working.asked();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains("mail"), "{}", asked[0]);
+    assert!(asked[1].contains("shell"), "{}", asked[1]);
+    working.end().await;
 }
