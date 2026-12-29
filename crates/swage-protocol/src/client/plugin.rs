@@ -269,6 +269,7 @@ pub struct ProvidedWebAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ProvidedReplyControl {
+    pub shared: bool,
     pub name: String,
     pub label: String,
     /// When present, the button comes with a text field of this label.
@@ -278,18 +279,6 @@ pub struct ProvidedReplyControl {
     pub installation_choice: Option<String>,
     /// Who serves it in the requested topic, before agent overrides.
     pub topic_choice: Option<String>,
-}
-
-impl From<PluginReplyControl> for ProvidedReplyControl {
-    fn from(control: PluginReplyControl) -> Self {
-        Self {
-            name: control.name,
-            label: control.label,
-            text_label: control.text_label,
-            installation_choice: None,
-            topic_choice: None,
-        }
-    }
 }
 
 /// Include browser control settings for the topic shown in Settings.
@@ -304,8 +293,22 @@ pub struct PluginListQuery {
 /// each with who serves it once the package is installed and enabled as
 /// asked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
 pub struct PluginControlPreview {
     pub name: String,
+    pub version: String,
+    /// SHA-384 of the package tree, including process commands and helpers.
+    pub package_digest: String,
+    pub grants: Vec<String>,
+    pub provider_wrappers: Vec<String>,
+    pub replaced_revision: Option<u32>,
+    /// The effective change and the resulting scopes, including existing overrides.
+    pub enable: PluginInstallEnablement,
+    pub enabled_for_install: bool,
+    pub enabled_topics: Vec<Uuid>,
+    pub disabled_topics: Vec<Uuid>,
+    pub removed_web_actions: Vec<ProvidedWebAction>,
+    pub removed_reply_controls: Vec<ProvidedReplyControl>,
     pub web_actions: Vec<ProvidedWebAction>,
     pub reply_controls: Vec<ProvidedReplyControl>,
 }

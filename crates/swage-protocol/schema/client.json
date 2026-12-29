@@ -8633,14 +8633,74 @@
     "PluginControlPreview": {
       "description": "The controls of the page a package on disk offers, before installation:\neach with who serves it once the package is installed and enabled as\nasked.",
       "properties": {
+        "disabled_topics": {
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enable": {
+          "$ref": "#/$defs/PluginInstallEnablement",
+          "description": "The effective change and the resulting scopes, including existing overrides."
+        },
+        "enabled_for_install": {
+          "type": "boolean"
+        },
+        "enabled_topics": {
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "grants": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "name": {
           "type": "string"
+        },
+        "package_digest": {
+          "description": "SHA-384 of the package tree, including process commands and helpers.",
+          "type": "string"
+        },
+        "provider_wrappers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "removed_reply_controls": {
+          "items": {
+            "$ref": "#/$defs/ProvidedReplyControl"
+          },
+          "type": "array"
+        },
+        "removed_web_actions": {
+          "items": {
+            "$ref": "#/$defs/ProvidedWebAction"
+          },
+          "type": "array"
+        },
+        "replaced_revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "reply_controls": {
           "items": {
             "$ref": "#/$defs/ProvidedReplyControl"
           },
           "type": "array"
+        },
+        "version": {
+          "type": "string"
         },
         "web_actions": {
           "items": {
@@ -8651,6 +8711,16 @@
       },
       "required": [
         "name",
+        "version",
+        "package_digest",
+        "grants",
+        "provider_wrappers",
+        "enable",
+        "enabled_for_install",
+        "enabled_topics",
+        "disabled_topics",
+        "removed_web_actions",
+        "removed_reply_controls",
         "web_actions",
         "reply_controls"
       ],
@@ -9412,6 +9482,9 @@
         "name": {
           "type": "string"
         },
+        "shared": {
+          "type": "boolean"
+        },
         "text_label": {
           "description": "When present, the button comes with a text field of this label.",
           "type": [
@@ -9428,6 +9501,7 @@
         }
       },
       "required": [
+        "shared",
         "name",
         "label"
       ],

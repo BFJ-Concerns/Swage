@@ -121,27 +121,6 @@ impl ControlSettings {
             .over(&state.plugins, prospect)
     }
 
-    /// The control named `name` of `kind` that `plugin` declares. A browser
-    /// control is one control whoever offers it. A button is its package's
-    /// own unless the package shares it.
-    fn control(&self, plugin: &str, kind: FunctionKind, name: &str) -> Function {
-        if kind == FunctionKind::WebAction {
-            return Function::shared(kind, name);
-        }
-        self.standings
-            .plugins
-            .iter()
-            .find(|offering| offering.name == plugin)
-            .and_then(|offering| {
-                offering
-                    .functions
-                    .iter()
-                    .find(|function| function.kind == kind && function.name == name)
-            })
-            .cloned()
-            .unwrap_or_else(|| Function::private(kind, name, plugin))
-    }
-
     fn installation_choice(&self, control: &Function) -> String {
         self.standings
             .account(&self.layers.installation, control, None)
@@ -152,14 +131,19 @@ impl ControlSettings {
         Some(self.standings.account(config, control, Some(*id)))
     }
 
-    /// Who serves `plugin`'s control in the topic read, where it was read.
     pub(crate) fn topic_choice(
         &self,
         plugin: &str,
         kind: FunctionKind,
         name: &str,
+        shared: bool,
     ) -> Option<String> {
-        self.topic_choice_of(&self.control(plugin, kind, name))
+        let control = if shared {
+            Function::shared(kind, name)
+        } else {
+            Function::private(kind, name, plugin)
+        };
+        self.topic_choice_of(&control)
     }
 
     /// Say of each control `plugin` declares who serves it.
@@ -170,38 +154,99 @@ impl ControlSettings {
         buttons: &mut [ProvidedReplyControl],
     ) {
         for action in actions {
-            let control = self.control(plugin, FunctionKind::WebAction, &action.name);
+            let control = Function::shared(FunctionKind::WebAction, &action.name);
             action.installation_choice = Some(self.installation_choice(&control));
             action.topic_choice = self.topic_choice_of(&control);
         }
         for button in buttons {
-            let control = self.control(plugin, FunctionKind::ReplyControl, &button.name);
+            let control = if button.shared {
+                Function::shared(FunctionKind::ReplyControl, &button.name)
+            } else {
+                Function::private(FunctionKind::ReplyControl, &button.name, plugin)
+            };
             button.installation_choice = Some(self.installation_choice(&control));
             button.topic_choice = self.topic_choice_of(&control);
         }
     }
 
-    /// The controls the package of `manifest` declares, each with who
-    /// serves it.
-    pub(crate) fn preview(&self, manifest: &swage_plugin::PluginManifest) -> PluginControlPreview {
+    /// Include controls the old revision offered, with who will serve them
+    /// once the replacement has withdrawn them.
+    pub(crate) fn preview(
+        &self,
+        manifest: &swage_plugin::PluginManifest,
+        package_digest: String,
+        enable: PluginInstallEnablement,
+        previous: Option<swage_protocol::client::plugin::PluginSummary>,
+    ) -> PluginControlPreview {
+        let offering = self
+            .standings
+            .plugins
+            .iter()
+            .find(|offering| offering.name == manifest.name)
+            .expect("the prospect includes the package");
+        let web_actions = super::web_action::offers(manifest);
+        let reply_controls = buttons(manifest);
+        let replaced_revision = previous.as_ref().map(|plugin| plugin.revision);
+        let mut removed = previous.map(|plugin| plugin.provides).unwrap_or_default();
+        removed
+            .web_actions
+            .retain(|old| !web_actions.iter().any(|new| new.name == old.name));
+        removed
+            .reply_controls
+            .retain(|old| !reply_controls.contains(old));
         let mut preview = PluginControlPreview {
             name: manifest.name.clone(),
-            web_actions: super::web_action::offers(manifest),
-            reply_controls: manifest
-                .provides
-                .reply_controls
+            version: manifest.version.clone(),
+            package_digest,
+            enable,
+            enabled_for_install: offering.enabled_for_install,
+            enabled_topics: offering.enabled_topics.iter().copied().collect(),
+            disabled_topics: offering.disabled_topics.iter().copied().collect(),
+            replaced_revision,
+            grants: manifest
+                .grants
                 .iter()
-                .cloned()
-                .map(Into::into)
+                .map(|grant| grant.as_str().to_owned())
                 .collect(),
+            provider_wrappers: manifest
+                .provides
+                .provider_wrappers
+                .iter()
+                .map(|wrapper| wrapper.name.clone())
+                .collect(),
+            removed_web_actions: removed.web_actions,
+            removed_reply_controls: removed.reply_controls,
+            web_actions,
+            reply_controls,
         };
         self.describe(
             &manifest.name,
             &mut preview.web_actions,
             &mut preview.reply_controls,
         );
+        self.describe(
+            &manifest.name,
+            &mut preview.removed_web_actions,
+            &mut preview.removed_reply_controls,
+        );
         preview
     }
+}
+
+pub(super) fn buttons(manifest: &swage_plugin::PluginManifest) -> Vec<ProvidedReplyControl> {
+    manifest
+        .provides
+        .reply_controls
+        .iter()
+        .map(|button| ProvidedReplyControl {
+            shared: manifest.shares_location(&FunctionKind::ReplyControl.location(&button.name)),
+            name: button.name.clone(),
+            label: button.label.clone(),
+            text_label: button.text_label.clone(),
+            installation_choice: None,
+            topic_choice: None,
+        })
+        .collect()
 }
 
 /// Why a plugin cannot serve a control in a scope.
@@ -306,13 +351,6 @@ impl Standings {
                 offering.functions = provided(manifest);
                 // Whether the new revision loads is known only once it is installed.
                 offering.loads = true;
-                // A package with a wrapper for provider calls is installed
-                // with its enablement left as it is, whatever was asked.
-                let enable = if manifest.provides.provider_wrappers.is_empty() {
-                    enable
-                } else {
-                    &PluginInstallEnablement::Unchanged
-                };
                 match enable {
                     PluginInstallEnablement::Install => offering.switch(None, true),
                     PluginInstallEnablement::Topic { topic_id } => {

@@ -342,6 +342,18 @@ an agent's address is at it, so the service stays reachable.
 No tool lists the models of a provider not yet saved, reads a provider's
 sign-in, or signs a provider in or out.
 
+### Installing a plugin
+
+Use `plugin_package` with `action: install` and `source_path`. If the package
+or what it would change differs from what the person approved, Swage refuses
+the install. Tell the person nothing was installed. Submit a new `install`
+call for fresh approval of the current package and its effects.
+
+Check `changed` and the returned `plugin` for the result. Installing a provider
+wrapper package leaves enablement unchanged whatever `scope` you requested.
+A wrapper takes effect only when its revision is in the
+[saved list](#editing-provider-call-wrappers) and the gateway restarts.
+
 ### Editing plugin settings
 
 Use `plugin_settings` to `list` sections and catalogue keys. Read the
@@ -383,8 +395,14 @@ reading's `unreadable_revision` into `replace_unreadable` alongside
 `replaces: []` and `wrappers`. Without that string replacement is refused.
 
 Swage refuses a save if the list changes or becomes unreadable, or if
-someone edits or repairs the unreadable file. Read again and rebuild the
-request, preserving other edits. Ask the person about conflicts and get a
+someone edits or repairs the unreadable file. If Swage cannot check whether
+a write took effect, it records the outcome as uncertain and returns a
+conflict. Tell the person the save is unconfirmed.
+
+After a conflict, call `get_provider_wrappers` again. If the requested
+change is already there, report what the file holds and leave it alone.
+Otherwise apply only what is still needed to the fresh list, preserving
+other edits. Ask the person which edit to keep if they conflict and get a
 fresh decision before replacing a different unreadable revision.
 
 A save is `Admit`. Changing the list or replacing an unreadable file leaves
@@ -1814,6 +1832,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | Subject | Asked about | Scopes an allowing answer may take |
 |---|---|---|
 | `tool_call { tool, action }` | A call of a granted tool that needs review: `require_approval`, a hook's request, an `Admit` call, or an `Act` or `Run` call outside a sandbox that is enabled. `tool` is the registered name; `action` is present only for a tool asked about one action at a time | every one |
+| `tool_version { tool, arguments_hash, digest }` | A call bound to what the tool inspected. For a plugin install this covers the package and the changes shown to the person. Timed by the `tool_call` table | every one |
 | `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | every one |
 | `skill { name, directory, digest }` | In a sandboxed turn, a call that needs review and either is `skill_activate` or is a `shell` call running a script of an active skill directly (`skill/trust.rs`). `directory` is the skill's directory under the data root; `digest` is the SHA-384 of the whole bundle as it was asked about; the copy that runs is checked against it. Timed by the `tool_call` table | every one |
 | `secret { secret_id, name, site }` | A call that needs review and would hand a stored secret to a website: `browser_act` typing a `secret://` reference. `site` is the origin of the document holding the field. A secret whose scope does not cover the site is refused with no question ([Where a tool may use a secret](interfaces-and-tooling.md#where-a-tool-may-use-a-secret)). Timed by the `tool_call` table | every one |
@@ -1844,9 +1863,9 @@ argument is then a subject of its own, under the same registered name.
 `ToolError::RequiresApproval`, and the agent loop, a Python program's
 nested runtime and a plugin's reply action ask about that subject; a
 pre-tool hook's request, which precedes dispatch, takes it from
-`ToolDispatcher::review_subject`, narrowed to a `secret` or `skill` as
-`dispatch` narrows it, with the tool's `approval_note` beneath the hook's
-prompt.
+`ToolDispatcher::review_subject`. Either route can narrow the subject to a
+`secret`, `skill` or `tool_version`. For `tool_version`, the note beneath
+the question comes from the same inspection as the digest.
 
 The scopes are `once`, `session`, `schedule`, `task`, `topic`, `agent` and
 `everywhere`. `schedule`, `task` and `topic` are offered only where the work
@@ -1880,9 +1899,10 @@ survives a gateway restart.
 A remembered answer covers a later question only by the subject's own rule
 (`QuestionSubject::covers`), and never a question of another kind:
 
-- a tool answer covers calls of that tool, and where the question named an
-  action, calls of that tool taking that action; an answer for a whole tool
-  never covers a question that names an action, nor the reverse;
+- a `tool_call` answer covers the same tool and action. An answer for a
+  whole tool never covers a question that names an action, nor the reverse.
+- a `tool_version` answer requires the same tool, canonical arguments and
+  inspection digest, even when the answer is remembered everywhere.
 - a location answer covers the directory and what lies inside it, for the
   access it was given: `write` includes `read`, `read` never includes
   `write`;
@@ -1899,9 +1919,9 @@ A turn applies remembered answers in three places. When it is configured,
 `SessionAnswers::load` reads those that apply to the session: a tool they
 cover as a whole leaves `require_approval`
 (`SessionAnswers::cover_every_call_of`), and a location allowed for writing
-joins the allowed paths. A tool asked about by action stays in
-`require_approval` whatever is remembered, and each of its calls is weighed
-against the answers where the call is held, once its action is known. Work with
+joins the allowed paths. A tool asked about by action or version stays in
+`require_approval` whatever is remembered. Its calls are checked against
+the answers once the subject of each call is known. Work with
 no session of its own when it is built, a delegated turn's, reads those given
 for its topic, agent, task and schedule and for every session
 (`question::place_without_session`, `SessionAnswers::load_at`), never one given
@@ -7186,17 +7206,26 @@ its plugin is enabled. `list` is
 `source_path` resolves through `resolve_context_path`, or
 through the root a remembered read answer opens
 (`question::remembered_location_root`); any other place is refused with
-`InvalidParameters`, naming no more of the filesystem than the request did,
-and the note says the install will be refused. The tool raises no
-`RequiresLocationApproval`: a place granted after the install's question would
-let the install read a package the question never showed.
-`Tool::approval_note` reads the package there (or the installed plugin,
-without composing the turn graph) and puts its name, version, profile, grants,
-tools, hooks, placements, browser controls and reply controls offered and
-what serves each once the change is made, secrets and target scope beneath an
-install or enable question. A disable's note and a removal's name the plugin,
-what stops or is cleared and what serves each of those controls afterwards, a
-grant's the plugin and the secret; a revocation has none. Each control is
+`InvalidParameters`, naming no more of the filesystem than the request did.
+The tool raises no `RequiresLocationApproval`. Granting access after
+approval would let the install read a package the person never saw.
+
+An install question covers the package at `source_path` and what installing
+it would change. The same inspection supplies the note and the identity
+checked at execution (`VersionReview`). If the copy to install or its effects
+differ from what was approved, tell the person nothing was installed. Make a
+new `install` call so the person can review and approve what would happen now.
+A provider wrapper package leaves enablement unchanged whatever the requested
+`scope`. Its wrapper takes effect only after [placement](#placing-wrappers)
+of that revision and a gateway restart.
+
+The note for an install or enablement gives the plugin's name, version,
+profile, grants, tools, hooks, placements, browser controls and reply controls
+offered and what serves each once the change is made, secrets and scope of
+any enablement. For `enable`, `Tool::approval_note` reads the installed plugin
+without composing the turn graph. For `disable` and `remove`, the note names
+the plugin, what stops or is cleared and what serves each control afterwards.
+A grant names the plugin and the secret. A revocation has no note. Each control is
 accounted for in the topic a change is made in, or else under the
 installation's settings with the calling conversation's topic beside them.
 `ToolDispatcher::approval_prompt` builds that question for the agent loop and
@@ -7674,14 +7703,19 @@ overwrite the file named in `file`. Only if the person chooses to replace it,
 copy that reading's `unreadable_revision` into `replace_unreadable` alongside
 `replaces: []` and the complete `wrappers` array.
 
-The save is refused (HTTP 409) if the list has changed, the file has become
-unreadable, the bytes marked for replacement have changed, another program
-holds the file's lock, or the file was edited while the save was writing it,
-when the refusal says what the file then lists. After a refusal
-or repair, read again. For a readable list, use the fresh `saved` for
-`replaces` and rebuild `wrappers` from it with only the requested change. Ask
-the person which edit to keep if they conflict. A decision to replace an
-unreadable file covers only the bytes that reading identified.
+A conflict (HTTP 409) can mean the file changed, became unreadable or was
+locked. An edit or repair also invalidates a request to replace an unreadable
+file. If Swage cannot check whether a write took effect, it records the
+outcome as uncertain and returns a conflict. Tell the person the save could
+not be confirmed.
+
+After a conflict or repair, call `get_provider_wrappers` again. For a readable
+file, compare the requested change with the fresh list, including revisions
+and order. If the change is already present, report what the file holds
+without saving again. Otherwise use the fresh `saved` for `replaces` and
+build `wrappers` from it with only the changes still needed. Preserve other
+edits and ask the person which to keep if they conflict. A decision to
+replace an unreadable file covers only the bytes that reading identified.
 
 Check `restart_required` after saving. The gateway keeps using the wrappers
 in force until it restarts. Restart only with the person's agreement, since
