@@ -40,6 +40,7 @@ pub(crate) async fn yes_to(
         timeout_policy: None,
         hook_name: None,
         under_way: None,
+        gone: None,
     })
     .await
     .map_err(ToolError::before_execution)?;

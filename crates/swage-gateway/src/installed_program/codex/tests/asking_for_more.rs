@@ -207,6 +207,7 @@ async fn a_command_names_the_session_s_own_folder_and_the_person_is_asked_about_
             .read_only_path(&own)
             .build()
             .unwrap(),
+        has_its_folders: true,
         grants_change_at_a_question: true,
         answers: vec![(Approved, Once), (Approved, Once)],
         ..Scripted::new(json!({"steps": [
@@ -220,6 +221,44 @@ async fn a_command_names_the_session_s_own_folder_and_the_person_is_asked_about_
     .await;
     ran.done();
     assert_eq!(ran.questions().len(), 2, "one for each command");
+}
+
+/// A yes to a command opens to it what waits only because the session asks
+/// before changes, and not a folder the person took away as the question
+/// was open.
+#[tokio::test]
+async fn a_folder_taken_away_during_the_question_is_not_opened_by_the_yes() {
+    let (_folder, own) = notes();
+    let ran = Scripted {
+        dispatcher: dispatcher_for(
+            own_action_tools(),
+            permissions(&["*"], &[]),
+            ASKS_BEFORE_CHANGES,
+            TurnAttendance::Attended,
+        ),
+        config: AgentConfig {
+            ask_before_changes: true,
+            ..AgentConfig::new("gateway").with_workspace(&own, vec![own.clone().into()])
+        },
+        reach: swage_sandbox::SandboxConfig::builder()
+            .working_directory(&own)
+            .read_only_path(&own)
+            .build()
+            .unwrap(),
+        has_its_folders: true,
+        loses_them_at_a_question: true,
+        grants_change_at_a_question: true,
+        answers: vec![(Approved, Once)],
+        ..Scripted::new(json!({"steps": [
+            opening(),
+            turn_sending(command_naming("first", to_write(&own))),
+            answered("first", "decline", successful_turn_notifications()),
+        ]}))
+    }
+    .run()
+    .await;
+    ran.done();
+    assert_eq!(ran.questions().len(), 1);
 }
 
 /// A folder with something in it that stays shut is given for the turn with

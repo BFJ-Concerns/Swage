@@ -4093,14 +4093,17 @@ async fn stopping_the_browser_releases_the_pending_sign_in() {
     let Some(binary) = browser_binary_or_skip() else {
         return;
     };
-    for replace in [false, true] {
+    for killed in [false, true] {
         let site = SignInSite::spawn().await;
         let temp = TempDir::new().unwrap();
         let mut config = swage_config::ResolvedConfig::default();
         config.runtime.tools.browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+        // A turn ends where a question's time runs out, which it does not here.
+        config.runtime.hitl.timeout = Some(3600);
+        config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
         let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
         let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
-        let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+        let (finish, finish_round) = tokio::sync::mpsc::channel(4);
         let state = browser_tool_state(
             temp.path(),
             ChannelProvider::new(
@@ -4122,34 +4125,9 @@ async fn stopping_the_browser_releases_the_pending_sign_in() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{page}");
-        if replace {
+        if killed {
             let pid = host.browser_pid_for_tests().await.expect("a browser");
             unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let (status, replacement) = send_json(
-                &router,
-                "/api/browser-pages",
-                json!({"session_id": conversation, "address": site.url("/fields")}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{replacement}");
-            let (status, body) = send_json(
-                &router,
-                &format!(
-                    "/api/browser-pages/{}/close",
-                    replacement["id"].as_str().unwrap()
-                ),
-                json!({"finished": true}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            let (_, waiting) = http(&router, "GET", "/api/approvals").await;
-            assert!(
-                waiting
-                    .to_string()
-                    .contains(asked["approval_id"].as_str().unwrap()),
-                "{waiting}"
-            );
         } else {
             host.shutdown().await;
             let (status, _) = http(
@@ -4160,18 +4138,6 @@ async fn stopping_the_browser_releases_the_pending_sign_in() {
             .await;
             assert_ne!(status, StatusCode::OK);
         }
-        swage_gateway::handlers::browser_pages::close_unseen_pages(
-            &state,
-            std::time::Instant::now(),
-        )
-        .await;
-        let (_, waiting) = http(&router, "GET", "/api/approvals").await;
-        assert!(
-            !waiting
-                .to_string()
-                .contains(asked["approval_id"].as_str().unwrap()),
-            "{waiting}"
-        );
         let result = soon(
             "the sign-in call",
             ws_recv_until(&mut ws_read, |event| {
@@ -4180,8 +4146,92 @@ async fn stopping_the_browser_releases_the_pending_sign_in() {
         )
         .await;
         assert_ne!(result["status"], "success");
+        let (_, waiting) = http(&router, "GET", "/api/approvals").await;
+        assert!(
+            !waiting
+                .to_string()
+                .contains(asked["approval_id"].as_str().unwrap()),
+            "{waiting}"
+        );
+        // The agent goes on from there.
+        for chunk in [
+            StreamChunk::Delta {
+                content: "The browser stopped.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ] {
+            finish.send(chunk).await.expect("the turn goes on");
+        }
+        soon(
+            "the reply",
+            ws_recv_until(&mut ws_read, |event| {
+                event.to_string().contains("The browser stopped.")
+            }),
+        )
+        .await;
         host.shutdown().await;
     }
+}
+
+/// A call that waits for the person's answer about a site keeps its own page,
+/// and holds up neither the closing of pages left lying nor what comes after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_left_lying_closes_though_another_sessions_question_waits() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    let mut asks_first = config.runtime.tools.browser.clone();
+    asks_first.allow_hosts.clear();
+    let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+    let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+    let state = browser_tool_state(
+        temp.path(),
+        ChannelProvider::new(
+            "browser-channel-model",
+            vec![navigate_round, hand_over_round],
+        ),
+        config,
+        Arc::new(SqliteStorage::in_memory().unwrap()),
+    );
+    let (router, addr, host) = serve_browser_tools(state.clone()).await;
+    let (conversation, _kept_up, mut ws_read) =
+        agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over).await;
+    ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+    // Another call of the same session's is on the page, asking about its
+    // site.
+    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let _hold = host.hold_sites(&conversation, asker, true, unrestricted());
+    let reading = BrowserTurn::new(host.clone(), conversation, &asks_first);
+    let _reading = AbortOnDropHandle::new(tokio::spawn(async move { reading.snapshot().await }));
+    let _unanswered = soon("the site question", requests.recv()).await;
+
+    for _ in 0..2 {
+        let (_, left) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"address": site.url("/fields")}),
+        )
+        .await;
+        let left = left["id"].as_str().expect("page id").to_owned();
+        soon(
+            "the pages left lying",
+            Box::pin(swage_gateway::handlers::browser_pages::close_unseen_pages(
+                &state,
+                std::time::Instant::now() + std::time::Duration::from_secs(31 * 60),
+            )),
+        )
+        .await;
+        let (_, open) = http(&router, "GET", "/api/browser-pages").await;
+        assert!(!open.to_string().contains(&left), "{open}");
+    }
+    host.shutdown().await;
 }
 
 /// An agent that needs nobody's leave still cannot sign in for the person, so
@@ -5439,6 +5489,105 @@ async fn typing_on_the_picture_follows_a_code_along_its_parts() {
     pages.host.shutdown().await;
 }
 
+/// A digit too many for one number is not typed in the next field, which
+/// takes another number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_number_too_long_for_its_field_goes_into_no_other() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/pin-and-account").await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "field", "PIN").is_some()
+    })
+    .await;
+    let got = try_to(
+        &pages.router,
+        &page,
+        json!([{"kind": "text", "text": "12345", "into": reference(&shown, "field", "PIN")}]),
+    )
+    .await;
+    assert_eq!(
+        (&got["done"], &got["typed"]),
+        (&json!(0), &json!(4)),
+        "{got}"
+    );
+    assert!(got["stopped"].is_string(), "{got}");
+    let after = view_until(&pages.router, &page, |view| {
+        part(view, "field", "PIN").is_some_and(|pin| pin["value"] == "1234")
+    })
+    .await;
+    assert_eq!(
+        part(&after, "field", "Account number").unwrap()["value"],
+        "",
+        "{after}"
+    );
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
+/// A secret is known again by itself, though the site moved the cursor to the
+/// field where the next was typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_is_masked_by_itself_where_the_site_moved_on_to_the_next() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let read = pages
+        .used(
+            "/password-and-answer",
+            &[
+                &|view| {
+                    json!([
+                        {"kind": "text", "text": "hunter22", "into": reference(view, "field", "Password")},
+                    ])
+                },
+                &|view| {
+                    json!([
+                        {"kind": "text", "text": "swordfish", "into": reference(view, "field", "Answer")},
+                    ])
+                },
+            ],
+        )
+        .await
+        .read;
+    assert!(read.contains("Your password was"), "{read}");
+    assert!(!read.contains("hunter22"), "{read}");
+    pages.host.shutdown().await;
+}
+
+/// Boxes a site gives no names are told apart by their place in their group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boxes_with_no_names_are_told_apart_by_their_place() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/code-row?first-takes-all").await;
+    let shown = view_until(&pages.router, &page, |view| fields(view).count() == 6).await;
+    let places: Vec<_> = fields(&shown).map(|field| field["place"].clone()).collect();
+    let expected: Vec<_> = (1..=6)
+        .map(|number| json!({"number": number, "of": 6}))
+        .collect();
+    assert_eq!(places, expected);
+    close_page(&pages.router, &page, false).await;
+
+    // One the site names goes by its name.
+    let page = pages.open("/pin-and-account").await;
+    let shown = view_until(&pages.router, &page, |view| fields(view).count() == 2).await;
+    assert!(
+        fields(&shown).all(|field| field["place"].is_null()),
+        "{shown}"
+    );
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
 /// The first box of a code often has room for all of it, for a phone to fill
 /// in. Typing goes along such a row, on from a digit taken back too, and the
 /// agent reads none of it.
@@ -6549,6 +6698,62 @@ async fn a_page_is_not_handed_back_from_under_a_window_or_a_message() {
     pages.host.shutdown().await;
 }
 
+/// An address put right is waited for as any other is: nothing goes on saying
+/// that the one before it did not open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_put_right_is_not_called_a_failure_while_it_loads() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let answers = Arc::new(tokio::sync::Notify::new());
+    let answering = Arc::clone(&answers);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let slow = format!("http://{}/", listener.local_addr().unwrap());
+    let server = Router::new().route(
+        "/",
+        get(async move || {
+            answering.notified().await;
+            Html("<h1>Here at last</h1>")
+        }),
+    );
+    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, server).await.unwrap()
+    }));
+
+    let page = pages.open("/boxes").await;
+    // Chromium refuses this port without making a request.
+    let open = |address: &str| json!([{"kind": "open", "address": address}]);
+    act(&pages.router, &page, open("http://127.0.0.1:1/")).await;
+    view_until(&pages.router, &page, |view| {
+        view["problem"].is_string() && view["address"] == "http://127.0.0.1:1/"
+    })
+    .await;
+    act(&pages.router, &page, open(&slow)).await;
+    for _ in 0..4 {
+        let view = http(
+            &pages.router,
+            "GET",
+            &format!("/api/browser-pages/{page}/view"),
+        )
+        .await
+        .1;
+        assert!(view["problem"].is_null(), "{}", view["problem"]);
+        assert_eq!(parts(&view).count(), 0, "{}", view["parts"]);
+        assert!(view["picture"].is_null(), "a picture of the failure");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    answers.notify_one();
+    let opened = view_until(&pages.router, &page, |view| {
+        part(view, "heading", "Here at last").is_some()
+    })
+    .await;
+    assert!(opened["problem"].is_null(), "{}", opened["problem"]);
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn back_from_an_address_that_did_not_open_shows_the_site_again() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
@@ -7082,6 +7287,157 @@ async fn a_page_takes_each_touch_where_its_picture_shows_it() {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
     host.shutdown().await;
+}
+
+/// A page that is always at work hears late that a picture of it is done. It
+/// takes each touch where that shows it all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_at_work_takes_each_touch_where_its_picture_shows_it() {
+    const TOUCHES: usize = 20;
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/touch-at-work").await;
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind": "resize", "width": 390, "height": 600, "scale": 3.0}]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["text"] == "390 wide")
+    })
+    .await;
+    let _watching = watching(&pages.router, &page);
+    for _ in 0..TOUCHES {
+        act(
+            &pages.router,
+            &page,
+            json!([
+                {"kind": "pointer", "phase": "down", "x": 340.0, "y": 30.0},
+                {"kind": "pointer", "phase": "up", "x": 340.0, "y": 30.0},
+            ]),
+        )
+        .await;
+    }
+    let touched = format!("Touched {TOUCHES}");
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["text"] == touched)
+    })
+    .await;
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
+/// A page that was too busy to be drawn in time takes a touch where its
+/// picture shows it once it is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_slow_to_draw_takes_a_touch_where_its_picture_shows_it() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/touch-once-free").await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "button", "Press").is_some()
+    })
+    .await;
+    let _watching = watching(&pages.router, &page);
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind": "resize", "width": 390, "height": 600, "scale": 3.0}]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["text"].to_string().contains("Free again"))
+            && view["picture"]["width"] == 390
+    })
+    .await;
+    act(
+        &pages.router,
+        &page,
+        json!([
+            {"kind": "pointer", "phase": "down", "x": 340.0, "y": 30.0},
+            {"kind": "pointer", "phase": "up", "x": 340.0, "y": 30.0},
+        ]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["text"].to_string().contains("Touched 1"))
+    })
+    .await;
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
+/// A page taken again while it is still being handed back is the person's
+/// from then on, and nobody else's page waits for it meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_taken_again_as_it_goes_back_stays_with_the_person() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let other = pages.open("/fields").await;
+    view_until(&pages.router, &other, |view| fields(view).count() > 0).await;
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().expect("conversation id").to_owned();
+    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+    let address = pages.site.url("/busy-in-a-moment");
+    agent.navigate(&address).await.expect("open");
+    let take = json!({"session_id": session, "address": pages.site.url("/fields")});
+    let (_, first) = send_json(&pages.router, "/api/browser-pages", take.clone()).await;
+    let first = first["id"].as_str().expect("page id").to_owned();
+    let shown = view_until(&pages.router, &first, |view| fields(view).count() == 1).await;
+    act(
+        &pages.router,
+        &first,
+        json!([{"kind": "text", "text": SITE_PASSWORD, "into": reference(&shown, "field", "Password")}]),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let (closed, again, ()) = tokio::join!(
+        close_page(&pages.router, &first, true),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            send_json(&pages.router, "/api/browser-pages", take).await
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            let uri = format!("/api/browser-pages/{other}/view");
+            let looked = http(&pages.router, "GET", &uri);
+            tokio::time::timeout(std::time::Duration::from_secs(2), looked)
+                .await
+                .expect("another page is not kept waiting");
+        }
+    );
+    assert_eq!(closed.0, StatusCode::OK, "{}", closed.1);
+    assert_eq!(again.0, StatusCode::OK, "{}", again.1);
+    let again = again.1["id"].as_str().expect("page id").to_owned();
+    assert_ne!(first, again);
+    let kept = view_until(&pages.router, &again, |view| fields(view).count() > 0).await;
+    assert_eq!(
+        kept["address"], address,
+        "the page they had is the one they get"
+    );
+    let turned_away = agent.snapshot().await.expect_err("the person has the page");
+    assert!(
+        turned_away
+            .to_string()
+            .contains("using this session's browser page"),
+        "{turned_away}"
+    );
+    let (status, body) = close_page(&pages.router, &again, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    agent.snapshot().await.expect("the page is back");
+    close_page(&pages.router, &other, false).await;
+    pages.host.shutdown().await;
 }
 
 /// The person opens a site themselves, with no agent asking, and signs in
@@ -9136,6 +9492,7 @@ impl SignInSite {
             .route("/swaps-fields", get(swaps_fields_page))
             .route("/long-field", get(long_field_page))
             .route("/busy", get(busy_page))
+            .route("/busy-in-a-moment", get(busy_in_a_moment_page))
             .route("/around-boxes", get(|| around_own_frame("/framed-boxes")))
             .route("/framed-boxes", get(framed_boxes_page))
             .route(
@@ -9144,6 +9501,10 @@ impl SignInSite {
             )
             .route("/framed-email", get(framed_email_page))
             .route("/touch", get(touch_page))
+            .route("/touch-once-free", get(touch_once_free_page))
+            .route("/touch-at-work", get(touch_at_work_page))
+            .route("/pin-and-account", get(pin_and_account_page))
+            .route("/password-and-answer", get(password_and_answer_page))
             .route("/opens-touch", get(|| async {
                 Html(r#"<title>Opens a window</title>
                     <button onclick="open('/touch', '_blank', 'width=300,height=300')">Open</button>
@@ -9685,6 +10046,22 @@ async fn busy_page() -> Html<&'static str> {
     )
 }
 
+/// Answers nothing for a while, soon after something is typed.
+async fn busy_in_a_moment_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Busy in a moment</title>
+        <h1>Busy in a moment</h1>
+        <label>Password <input type="password"></label>
+        <script>
+        addEventListener("input", () => setTimeout(() => {
+            const until = Date.now() + 3000;
+            while (Date.now() < until);
+        }, 300), { once: true });
+        </script>"#,
+    )
+}
+
 /// A frame of the website's own, at the top of the page.
 async fn around_own_frame(source: &'static str) -> Html<String> {
     Html(format!(
@@ -9752,6 +10129,71 @@ async fn touch_page() -> Html<&'static str> {
         const say = () => { wide.textContent = innerWidth + " wide"; };
         addEventListener("resize", say);
         say();
+        </script>"#,
+    )
+}
+
+/// The same button, on a page that is at work nearly all the time.
+async fn touch_at_work_page() -> Html<String> {
+    let Html(touch) = touch_page().await;
+    Html(touch.replace(
+        "</script>",
+        r#"setInterval(() => {
+            const until = Date.now() + 40;
+            while (Date.now() < until);
+            work.textContent = "Work " + Date.now();
+        }, 45);
+        </script><p id="work"></p>"#,
+    ))
+}
+
+/// The same button, on a page too busy to draw itself for a second at a time
+/// once it is given its room, and free again a few seconds later.
+async fn touch_once_free_page() -> Html<String> {
+    let Html(touch) = touch_page().await;
+    Html(touch.replace(
+        "</script>",
+        r#"addEventListener("resize", () => {
+            let spells = 4;
+            const work = () => {
+                const until = Date.now() + 1000;
+                while (Date.now() < until);
+                if (--spells > 0) setTimeout(work, 30);
+                else document.body.append("Free again");
+            };
+            setTimeout(work, 200);
+        }, { once: true });
+        </script>"#,
+    ))
+}
+
+/// Two numbers of different lengths, which are no one code though the page
+/// moves the cursor from the first to the second.
+async fn pin_and_account_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>PIN and account</title>
+        <label>PIN <input id="pin" maxlength="4" inputmode="numeric"></label>
+        <label>Account number <input id="account" maxlength="8" inputmode="numeric"></label>
+        <script>
+        pin.addEventListener("input", () => { if (pin.value.length === 4) account.focus(); });
+        </script>"#,
+    )
+}
+
+/// Two secrets, the cursor moved on from the first once it is whole, and the
+/// first said again by the page.
+async fn password_and_answer_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Password and answer</title>
+        <h1>Two secrets</h1>
+        <label>Password <input id="first" type="password"></label>
+        <label>Answer <input id="second" type="password"></label>
+        <p id="told"></p>
+        <script>
+        first.addEventListener("input", () => { if (first.value.length === 8) second.focus(); });
+        second.addEventListener("input", () => { told.textContent = "Your password was " + first.value; });
         </script>"#,
     )
 }

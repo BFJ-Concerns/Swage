@@ -172,6 +172,9 @@ pub enum BrowserPagePart {
         invalid: bool,
         /// Whether typing on the page goes to it now.
         focused: bool,
+        /// Where it comes among the fields it belongs with, for one the page
+        /// gives no name, so that they can be told apart.
+        place: Option<BrowserPageFieldPlace>,
     },
     /// Something that is on or off.
     Check {
@@ -196,6 +199,13 @@ pub struct BrowserPageOption {
     pub text: String,
     pub chosen: bool,
     pub disabled: bool,
+}
+
+/// A field's place in a group, counted from one.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct BrowserPageFieldPlace {
+    pub number: u32,
+    pub of: u32,
 }
 
 /// A message a page is showing through the browser.

@@ -2013,6 +2013,19 @@ impl TurnApprovalScope {
         }
     }
 
+    /// Drop the answers the person has taken back since they were kept here.
+    async fn follow_what_was_taken_back(&mut self, dispatcher: Option<&ToolDispatcher>) {
+        if self.allowed.is_empty() {
+            return;
+        }
+        if let Some(dispatcher) = dispatcher
+            && let Some(in_force) = dispatcher.answers_in_force().await
+        {
+            self.allowed
+                .retain(|kept| in_force.iter().any(|allowed| allowed.covers(kept)));
+        }
+    }
+
     /// Whether what `asked` asks about is already allowed: the gateway
     /// bypasses permissions, or an answer the person gave covers it.
     fn allows(&self, asked: &QuestionSubject) -> bool {
@@ -4663,7 +4676,7 @@ impl Agent {
             ApprovalGateOutcome::Rejected { feedback } => {
                 Ok((feedback, true, "rejected".to_string()).into())
             }
-            ApprovalGateOutcome::Expired { feedback } => {
+            ApprovalGateOutcome::Expired { feedback, .. } => {
                 Ok((feedback, true, "expired".to_string()).into())
             }
             ApprovalGateOutcome::Waiting { feedback } => {
@@ -5270,7 +5283,7 @@ impl Agent {
                     ApprovalGateOutcome::Rejected { feedback } => {
                         Ok((feedback, true, "rejected".to_string()).into())
                     }
-                    ApprovalGateOutcome::Expired { feedback } => {
+                    ApprovalGateOutcome::Expired { feedback, .. } => {
                         Ok((feedback, true, "expired".to_string()).into())
                     }
                     ApprovalGateOutcome::Waiting { feedback } => {
@@ -5765,6 +5778,7 @@ impl Agent {
                             timeout_policy: clock.timer.map(|timer| timer.policy),
                             hook_name,
                             under_way: None,
+                            gone: None,
                         },
                         &ctx,
                     )
@@ -5777,6 +5791,7 @@ impl Agent {
                         feedback: crate::approval::user_denied_feedback(),
                     },
                     QuestionError::Expired
+                    | QuestionError::Gone
                     | QuestionError::Unavailable
                     | QuestionError::UnsupportedSubject => ApprovalGateOutcome::NobodyToAsk {
                         feedback: "This needs the user's yes, and they cannot be asked from \
@@ -5885,11 +5900,13 @@ impl Agent {
         });
 
         // 5. Race the oneshot receiver against the clock and cancellation.
-        // Three outcomes: human decision arrives, timeout fires, or the turn
-        // is cooperatively cancelled (e.g. inter-agent Cancel message).
+        // The human decision arrives, the timeout fires, what was asked about
+        // goes away, or the turn is cooperatively cancelled (e.g. inter-agent
+        // Cancel message).
         enum GateResult {
             Decision(crate::approval::ApprovalDecision),
             Timeout,
+            Gone(&'static str),
             /// The sender was dropped with no decision. Where the question is
             /// still the turn's, the request was abandoned, as at a timeout.
             LetGo,
@@ -5904,8 +5921,10 @@ impl Agent {
                     Ok(d) => GateResult::Decision(d),
                     Err(_) => GateResult::LetGo,
                 },
-                change = clock.change() => if change == ClockChange::RanOut {
-                    break GateResult::Timeout;
+                change = clock.change() => match change {
+                    ClockChange::RanOut => break GateResult::Timeout,
+                    ClockChange::Gone(why) => break GateResult::Gone(why),
+                    ClockChange::Stopped | ClockChange::Running => {}
                 },
             }
             // An answer is weighed against the stored deadline too.
@@ -5953,14 +5972,16 @@ impl Agent {
         // polled again; that committed answer owns the gate. A dropped sender
         // has nothing more to deliver, and its receiver cannot be read twice.
         let delivers = !matches!(gate_result, GateResult::LetGo);
-        let expiry_reason = match gate_result {
-            GateResult::LetGo => "approval wait ended before a decision",
-            _ => "approval timed out",
+        let unanswered = match gate_result {
+            GateResult::LetGo => Some("approval wait ended before a decision"),
+            GateResult::Timeout => Some("approval timed out"),
+            GateResult::Gone(why) => Some(why),
+            GateResult::Decision(_) | GateResult::Cancelled => None,
         };
-        let gate_result = if matches!(gate_result, GateResult::Timeout | GateResult::LetGo)
+        let gate_result = if let Some(why) = unanswered
             && !self
                 .storage
-                .update_approval_state(approval.id, ApprovalState::Expired, Some(expiry_reason))
+                .update_approval_state(approval.id, ApprovalState::Expired, Some(why))
                 .await?
         {
             match self.storage.get_approval(approval.id).await? {
@@ -6000,7 +6021,7 @@ impl Agent {
                         feedback: crate::approval::still_waiting_feedback(),
                     });
                 }
-                _ => GateResult::Timeout,
+                _ => gate_result,
             }
         } else {
             gate_result
@@ -6076,6 +6097,29 @@ impl Agent {
                 );
                 Ok(ApprovalGateOutcome::Rejected { feedback })
             }
+            GateResult::Gone(why) => {
+                // No limit was reached, so the timeout's policy has no say:
+                // the turn goes on.
+                let _ = event_tx.send(AgentEvent::ApprovalExpired {
+                    approval_id: approval.id,
+                    timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+                });
+                if !self
+                    .resume_after_approval_decision(
+                        approval.id,
+                        execution.turn_id,
+                        ApprovalState::Expired,
+                        Some(why),
+                    )
+                    .await?
+                {
+                    return Ok(ApprovalGateOutcome::Interrupted);
+                }
+                Ok(ApprovalGateOutcome::Expired {
+                    feedback: format!("Tool call rejected: {why}"),
+                    gone: true,
+                })
+            }
             GateResult::Timeout | GateResult::LetGo => {
                 // Timeout or channel dropped — apply policy.
                 let _ = event_tx.send(AgentEvent::ApprovalExpired {
@@ -6109,6 +6153,7 @@ impl Agent {
                         }
                         Ok(ApprovalGateOutcome::Expired {
                             feedback: feedback.into(),
+                            gone: false,
                         })
                     }
                     swage_core::ApprovalTimeoutPolicy::Interrupt => {
@@ -6759,6 +6804,63 @@ mod judge_seam_tests {
         (agent, execution, storage)
     }
 
+    /// A yes kept for the turn lets a call through only while it stands: one
+    /// the person has taken back since is no yes to the next.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_yes_taken_back_during_the_turn_lets_no_further_call_through() {
+        struct Remembers(Vec<QuestionSubject>);
+
+        #[async_trait]
+        impl swage_tool::dispatch::ToolExecutionStrategy for Remembers {
+            async fn answers_in_force(&self) -> Option<Vec<QuestionSubject>> {
+                Some(self.0.clone())
+            }
+            async fn execute(
+                &self,
+                tool: &dyn Tool,
+                _tool_name: &str,
+                params: &Value,
+                ctx: &dyn ToolContext,
+            ) -> Result<Value, ToolError> {
+                tool.execute(params.clone(), ctx).await
+            }
+        }
+
+        let plan = QuestionSubject::Location {
+            path: "/elsewhere/plan".into(),
+            access: LocationAccess::Read,
+        };
+        for (stands, passes) in [(vec![plan.clone()], true), (Vec::new(), false)] {
+            let (mut agent, execution, _storage) = unattended_fixture(None).await;
+            let dispatcher = agent.tool_dispatcher.take().unwrap();
+            agent.tool_dispatcher =
+                Some(dispatcher.with_execution_strategy(Arc::new(Remembers(stands))));
+            let mut scope = TurnApprovalScope::default();
+            scope.mark_unattended();
+            scope.remember(plan.clone());
+            let call = ToolCall {
+                call_id: "call-1".into(),
+                name: "outside_read".into(),
+                arguments: json!({ "path": "/elsewhere/plan" }),
+            };
+            let settled = agent
+                .run_tool_call(
+                    &call,
+                    0,
+                    0,
+                    &execution,
+                    &[],
+                    &tokio::sync::mpsc::unbounded_channel().0,
+                    &tokio_util::sync::CancellationToken::new(),
+                    &mut scope,
+                    &mut Vec::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(!settled.is_error, passes, "{}", settled.content);
+        }
+    }
+
     async fn dispatch_outside_read(
         agent: &Agent,
         execution: &TurnExecutionContext,
@@ -6950,6 +7052,7 @@ mod judge_seam_tests {
                 timeout_policy: None,
                 hook_name: None,
                 under_way: None,
+                gone: None,
             })
             .await?;
             Ok(json!({ "answered": true }))

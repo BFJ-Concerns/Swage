@@ -2603,6 +2603,7 @@ impl Tool for AskingTool {
             timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
             hook_name: None,
             under_way: None,
+            gone: None,
         })
         .await?;
         Ok(json!("answered"))
@@ -4694,6 +4695,7 @@ impl Tool for LimitChangingTool {
             timeout_policy: None,
             hook_name: None,
             under_way: None,
+            gone: None,
         })
         .await?;
         Ok(json!("changed"))

@@ -5016,7 +5016,7 @@ impl ApprovalStore for MockStorage {
         Ok(true)
     }
 
-    async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+    async fn answers_not_ended(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
         use swage_protocol::client::question::QuestionOwner;
         let db = self.db.lock().await;
         Ok(db
@@ -5031,7 +5031,7 @@ impl ApprovalStore for MockStorage {
             .collect())
     }
 
-    async fn end_unused_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
+    async fn end_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
         let mut db = self.db.lock().await;
         for id in ids {
             if let Some(answer) = db.approvals.get_mut(&id) {

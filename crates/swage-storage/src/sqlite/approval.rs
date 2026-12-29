@@ -519,14 +519,11 @@ fn scope_column(scope: AnswerScope) -> rusqlite::Result<String> {
     Ok(to_json_text(&scope)?.trim_matches('"').to_owned())
 }
 
-/// Take back the single use that `forgotten` would leave behind it: that of
-/// every question it was given to. The answer is kept with the first of them
+/// End the single use that `forgotten` would leave behind it: that of every
+/// question it was given to. The answer is kept with the first of them
 /// alone, so the others are known by what was allowed, how far and where.
-fn spend_uses_of(
-    conn: &rusqlite::Connection,
-    forgotten: &RememberedAnswer,
-) -> rusqlite::Result<()> {
-    spend_unused_answers(conn, |question| {
+fn end_uses_of(conn: &rusqlite::Connection, forgotten: &RememberedAnswer) -> rusqlite::Result<()> {
+    end_answers(conn, |question| {
         let (Some(scope), Some(session_id)) = (question.allowed_for, question.session_id) else {
             return false;
         };
@@ -543,26 +540,28 @@ fn spend_uses_of(
     })
 }
 
-/// The questions whose yes waits for its work to take it up.
-fn unused_answers(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<ApprovalRequest>> {
+/// The questions whose yes the person has not ended. Its work has still to
+/// take it up, or has done and may give it back.
+fn answers_not_ended(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<ApprovalRequest>> {
     conn.prepare(&format!(
         "SELECT {APPROVAL_COLUMNS} FROM session_questions
-         WHERE state = 'approved' AND used_at IS NULL AND owner_session_id IS NOT NULL"
+         WHERE state = 'approved' AND ended_at IS NULL AND owner_session_id IS NOT NULL"
     ))?
     .query_map([], row_to_approval)?
     .collect()
 }
 
-/// Take back the single use of each yes that waits for its work to take it
-/// up, where it was given to a question `ended` holds of.
-pub(super) fn spend_unused_answers(
+/// End the single use of each yes given to a question `ended` holds of, so
+/// that no work takes it up, nor gives it back to be taken up again.
+pub(super) fn end_answers(
     conn: &rusqlite::Connection,
     ended: impl Fn(&ApprovalRequest) -> bool,
 ) -> rusqlite::Result<()> {
-    let given = unused_answers(conn)?;
+    let given = answers_not_ended(conn)?;
     for question in given.iter().filter(|question| ended(question)) {
         conn.execute(
-            "UPDATE approval_requests SET used_at = ?1 WHERE id = ?2",
+            "UPDATE approval_requests SET used_at = COALESCE(used_at, ?1), ended_at = ?1
+             WHERE id = ?2",
             params![Utc::now().to_rfc3339(), question.id.to_string()],
         )?;
     }
@@ -610,7 +609,7 @@ pub(super) fn forget_remembered_answer(
     )?;
     // The yes it was kept from is not left to be used once, as one given to a
     // question of the conversation's own can be.
-    spend_uses_of(conn, &kept.answer)?;
+    end_uses_of(conn, &kept.answer)?;
     let mut metadata = serde_json::json!({
         "kind": kept.answer.subject.kind(),
         "subject": kept.answer.subject,
@@ -1209,15 +1208,13 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
-        self.with_conn(unused_answers).await
+    async fn answers_not_ended(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+        self.with_conn(answers_not_ended).await
     }
 
-    async fn end_unused_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
-        self.with_conn(move |conn| {
-            spend_unused_answers(conn, |question| ids.contains(&question.id))
-        })
-        .await
+    async fn end_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
+        self.with_conn(move |conn| end_answers(conn, |question| ids.contains(&question.id)))
+            .await
     }
 
     async fn give_back_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
@@ -1232,7 +1229,7 @@ impl ApprovalStore for SqliteStorage {
                     .query_row(
                         &format!(
                             "SELECT {APPROVAL_COLUMNS} FROM session_questions
-                             WHERE id = ?1 AND state = 'approved' AND used_at IS NOT NULL"
+                             WHERE id = ?1 AND state = 'approved' AND used_at IS NOT NULL AND ended_at IS NULL"
                         ),
                         params![id.to_string()],
                         row_to_approval,
@@ -2791,6 +2788,53 @@ mod tests {
             used.iter()
                 .any(|event| event.metadata["turn_id"] == turn_id.to_string())
         );
+    }
+
+    /// Work can hold a yes while it waits on another question, and give it
+    /// back when that is refused. What the person did meanwhile stands.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_that_ended_while_work_held_it_is_not_given_back() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (_, session_id) = make_session(&storage, "ended").await;
+        for (path, scope) in [
+            ("/srv/listed", AnswerScope::Once),
+            ("/srv/forgotten", AnswerScope::Session),
+        ] {
+            let asked = storage
+                .create_approval(left_in(session_id, read_of(path)))
+                .await
+                .unwrap();
+            let remember = (scope == AnswerScope::Session).then(|| RememberedAnswer {
+                subject: read_of(path),
+                remembered_for: RememberedFor::Session { session_id },
+                leaves_out: Vec::new(),
+            });
+            storage
+                .decide_session_question(
+                    session_id,
+                    asked.id,
+                    allow(scope, remember.into_iter().collect()),
+                )
+                .await
+                .unwrap();
+            let take = async || {
+                let sessions = vec![session_id];
+                storage
+                    .use_answer(sessions, None, read_of(path), None, Vec::new())
+                    .await
+                    .unwrap()
+            };
+            assert!(take().await.is_some(), "{path}");
+            if scope == AnswerScope::Session {
+                for kept in storage.every_remembered_answer().await.unwrap() {
+                    storage.forget_answer(kept.id, "test", None).await.unwrap();
+                }
+            } else {
+                storage.end_answers(vec![asked.id]).await.unwrap();
+            }
+            storage.give_back_answers(vec![asked.id]).await.unwrap();
+            assert!(take().await.is_none(), "{path}");
+        }
     }
 
     /// The same answer given to two questions is kept once, and forgotten for

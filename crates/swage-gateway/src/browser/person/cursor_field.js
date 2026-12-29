@@ -35,7 +35,10 @@
     // The whole group is masked, but the cursor is followed only through
     // consecutive boxes already known to the person, starting with this one.
     const inputs = code?.inputs ?? Array.from((element.form ?? element.getRootNode()).querySelectorAll("input"));
+    // The parts of one code are as long as each other: a number of another
+    // length, as an account's beside a PIN, is asked for by itself.
     const limited = (field) => field.maxLength > 1 && field.type !== "password"
+      && field.maxLength === element.maxLength
       && field.type === element.type && field.inputMode === element.inputMode && kindOf(field) === "kept";
     if (!code && !(input && limited(element))) return [];
     const belongs = (field) => code ? code.group.includes(field) : limited(field);

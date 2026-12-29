@@ -1,5 +1,6 @@
 //! Questions a running tool can put to the person after its policy calls for an answer.
 
+use std::pin::Pin;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,7 +30,14 @@ pub struct ToolQuestion {
     /// Whether the person is doing now what the question asks of them, where
     /// it asks for more than a yes. Its time stands still while they are.
     pub under_way: Option<watch::Receiver<bool>>,
+    /// Ends once what the question is about is gone, so that no answer could
+    /// serve, and gives the reason that is recorded. The question is then
+    /// taken back, which is neither an answer nor its time running out.
+    pub gone: Option<Gone>,
 }
+
+/// Ends, with the reason to record, once what a question is about is gone.
+pub type Gone = Pin<Box<dyn Future<Output = &'static str> + Send>>;
 
 /// A yes the person gave while nothing was waiting on it, taken for one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +52,11 @@ pub struct TakenYes {
 /// The time a question has for its answer.
 pub struct QuestionClock {
     pub timer: Option<QuestionTimer>,
+    time: TimeLeft,
+    gone: Option<Gone>,
+}
+
+struct TimeLeft {
     /// The time left when the clock last stood still or was set.
     left: Option<Duration>,
     under_way: Option<watch::Receiver<bool>>,
@@ -59,6 +72,8 @@ pub enum ClockChange {
     Running,
     /// The question's time is over.
     RanOut,
+    /// What the question is about is gone, for this reason.
+    Gone(&'static str),
 }
 
 fn date_after(time: Duration) -> Option<DateTime<Utc>> {
@@ -76,22 +91,49 @@ impl QuestionClock {
         // A timer too long to end on a date is no timer.
         let timer = timer.filter(|timer| date_after(timer.after).is_some());
         Self {
-            left: timer.as_ref().map(|timer| timer.after),
+            time: TimeLeft {
+                left: timer.as_ref().map(|timer| timer.after),
+                under_way,
+                stopped: false,
+            },
             timer,
-            under_way,
-            stopped: false,
+            gone: None,
         }
+    }
+
+    /// Have the question end once `gone` does, where it is given.
+    pub fn until(mut self, gone: Option<Gone>) -> Self {
+        self.gone = gone;
+        self
     }
 
     /// When the question's time runs out as the clock now stands: `None`
     /// where it stands still, and where it has no timer.
     pub fn deadline(&self) -> Option<DateTime<Utc>> {
-        self.left.filter(|_| !self.stopped).and_then(date_after)
+        self.time
+            .left
+            .filter(|_| !self.time.stopped)
+            .and_then(date_after)
     }
 
-    /// Wait for the clock's next change, which never comes where the
-    /// question has no timer.
+    /// Wait for the clock's next change. None comes where the question has no
+    /// timer and what it is about stays.
     pub async fn change(&mut self) -> ClockChange {
+        let Some(gone) = &mut self.gone else {
+            return self.time.change().await;
+        };
+        let why = tokio::select! {
+            biased;
+            why = gone => why,
+            change = self.time.change() => return change,
+        };
+        self.gone = None;
+        ClockChange::Gone(why)
+    }
+}
+
+impl TimeLeft {
+    async fn change(&mut self) -> ClockChange {
         let Some(left) = self.left else {
             return std::future::pending().await;
         };
@@ -133,6 +175,8 @@ pub enum QuestionError {
     Rejected,
     #[error("The question expired before the action was approved")]
     Expired,
+    #[error("What the question was about is gone")]
+    Gone,
     /// The question stays with the person, who has not answered it. The asker
     /// goes on without it, and the model reads this whole.
     #[error(
@@ -220,6 +264,24 @@ mod tests {
         drop(doing);
         assert_eq!(clock.change().await, ClockChange::Running);
         assert_eq!(clock.change().await, ClockChange::RanOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_ends_when_what_it_is_about_goes_whatever_its_time() {
+        for timer in [None, a_minute()] {
+            let (_doing, under_way) = watch::channel(false);
+            let gone = Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                "it went"
+            });
+            let mut clock = QuestionClock::new(timer, Some(under_way)).until(Some(gone));
+            let began = Instant::now();
+            // Whoever waits may look elsewhere meanwhile.
+            let looked = tokio::time::timeout(Duration::from_secs(5), clock.change()).await;
+            assert!(looked.is_err());
+            assert_eq!(clock.change().await, ClockChange::Gone("it went"));
+            assert_eq!(began.elapsed(), Duration::from_secs(20));
+        }
     }
 
     #[tokio::test(start_paused = true)]

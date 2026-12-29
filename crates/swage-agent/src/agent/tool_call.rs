@@ -191,6 +191,9 @@ impl Agent {
         );
 
         let start = std::time::Instant::now();
+        approval_scope
+            .follow_what_was_taken_back(self.tool_dispatcher.as_ref())
+            .await;
 
         // PreToolUse hook — may block, request approval, or proceed.
         let dispatch_result = async {
@@ -287,7 +290,7 @@ impl Agent {
                                 ApprovalGateOutcome::Rejected { feedback } => {
                                     (feedback, true, "rejected".to_string()).into()
                                 }
-                                ApprovalGateOutcome::Expired { feedback } => {
+                                ApprovalGateOutcome::Expired { feedback, .. } => {
                                     (feedback, true, "expired".to_string()).into()
                                 }
                                 ApprovalGateOutcome::Waiting { feedback } => {

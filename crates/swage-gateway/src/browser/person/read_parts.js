@@ -8,9 +8,13 @@
 //
 // `kindOf` tells a field's kind, and remembers one it has seen hide what is
 // typed in it.
-(controls, limit, kindOf) => {
+//
+// `boxesOf` gives the fields a code is spread over, where one is among them.
+(controls, limit, kindOf, boxesOf) => {
   const LONGEST_TEXT = 2000;
   const MOST_OPTIONS = 400;
+  // A page with more fields without names than this is asking for no code.
+  const MOST_BOXES = 40;
 
   controls.shown = new Map();
 
@@ -93,11 +97,14 @@
       disabled: isDisabled(element),
     });
 
+  // The part of each field, for those with no name to be told apart by.
+  const fields = new Map();
+
   const field = (element, value, type, multiline) => {
     // Hidden as it is typed, by the field's kind or by how the page draws it.
     const secret = type === "password" || (getComputedStyle(element).webkitTextSecurity || "none") !== "none";
     kindOf(element);
-    add({
+    const part = {
       kind: "field",
       reference: referenceTo(element),
       label: nameOf(element, false),
@@ -114,7 +121,24 @@
       disabled: isDisabled(element) || element.readOnly === true,
       invalid: element.getAttribute("aria-invalid") === "true",
       focused: element === focused,
-    });
+      place: null,
+    };
+    fields.set(element, part);
+    add(part);
+  };
+
+  // Give each field without a name its place among the boxes of its code, or
+  // else among the fields without names that are asked for with it.
+  const placeUnnamed = () => {
+    const unnamed = Array.from(fields.keys()).filter((element) => !fields.get(element).label);
+    const together = Map.groupBy(unnamed, (element) => element.form ?? element.getRootNode());
+    for (const element of unnamed) {
+      const code = unnamed.length <= MOST_BOXES ? boxesOf(element, kindOf) : null;
+      const group = code?.group.filter((box) => fields.has(box))
+        ?? together.get(element.form ?? element.getRootNode());
+      if (group.length < 2) continue;
+      fields.get(element).place = { number: group.indexOf(element) + 1, of: group.length };
+    }
   };
 
   const BUTTON_ROLES = new Set(["button", "tab", "menuitem", "option"]);
@@ -264,6 +288,7 @@
 
   if (document.body) walk(document.body, false);
   endText();
+  placeUnnamed();
   return {
     parts,
     missing,

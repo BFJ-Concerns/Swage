@@ -2437,7 +2437,9 @@ are three ways to it:
 
 The page is shown as a picture, which you use with a pointer or by touch, and
 below it as a list of the page's own text, fields and buttons, which work
-from a keyboard, with a screen reader or by voice. To type straight onto the
+from a keyboard, with a screen reader or by voice. Fields the website gives no
+names, as with a row of boxes for a code, are numbered there, and the one with
+the cursor says so. To type straight onto the
 picture, click it or press Enter on it; Escape gives the keyboard back. A
 part of the page that belongs to another website, as some "I am not a robot"
 checks do, is in the picture only. A phone's keyboard types in the box under
@@ -2540,7 +2542,9 @@ given it, and is told that nobody said the step was done. That counts as no
 answer. **Hand back to agent** tells the agent you have finished. If the page
 stops responding during handover, it closes and the agent hears that you
 finished but the page could not be read. If you have set a time limit on
-questions, it does not run while you have the page open.
+questions, it does not run while you have the page open. If the browser stops
+before you hand the page back, the agent hears that at once. It can
+open the website again and ask you once more if the step is still to be done.
 
 The browser runs on the gateway's machine, so a passkey kept on your phone or
 computer cannot be used there; choose another way to sign in. Nor can you

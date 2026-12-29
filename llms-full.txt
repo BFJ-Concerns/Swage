@@ -6671,7 +6671,9 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   to 20 seconds for a view with another stamp. Frames of other origins and
   closed shadow roots are in the picture alone. `parts_missing` says so of
   such a frame, a file input, a list of more than 400 options and a page of
-  more than 600 parts, and not of a closed shadow root.
+  more than 600 parts, and not of a closed shadow root. A field with no name
+  has its `place` among the boxes of its code, or else among the unnamed fields
+  of its form.
 - Inputs are pointer, wheel, key and text events, or act on a part by its
   `reference`. `text` with `into` gives that field the cursor where it has
   lost it and checks it before each stroke. Both `text` and `fill` follow
@@ -6702,7 +6704,14 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   (`approval_scope::decide_approval`).
 - The timer of a `sign_in` question stands still while the person has the
   page (`ToolQuestion::under_way`, `QuestionClock`), and its stored
-  `timeout_at` is null meanwhile. It runs on if the browser stops.
+  `timeout_at` is null meanwhile.
+- Where the browser stops, or the page is gone some other way before it is
+  handed back, the question is taken back at once (`ToolQuestion::gone`,
+  `PageUse::gone`): it expires with that reason, `approval_expired` carries
+  the policy `reject`, and the call fails while its turn goes on, whatever
+  the timeout policy. An ending the person gave the page first is told before
+  that. A page closed by the person answers only the questions that waited
+  as it began to close.
 - What the agent is kept from is decided by the field typed in
   (`person/field_kind.js`), asked before and after the typing, in Swage's
   isolated world of the document, which the page's scripts can neither see nor

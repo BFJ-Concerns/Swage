@@ -827,6 +827,26 @@
           }
         ]
       },
+      "BrowserPageFieldPlace": {
+        "description": "A field's place in a group, counted from one.",
+        "properties": {
+          "number": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "of": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "number",
+          "of"
+        ],
+        "type": "object"
+      },
       "BrowserPageInput": {
         "description": "One thing the person does on a page.",
         "oneOf": [
@@ -1371,6 +1391,17 @@
               },
               "multiline": {
                 "type": "boolean"
+              },
+              "place": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BrowserPageFieldPlace"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Where it comes among the fields it belongs with, for one the page\ngives no name, so that they can be told apart."
               },
               "reference": {
                 "type": "string"

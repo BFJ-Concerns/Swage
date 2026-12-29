@@ -101,7 +101,7 @@ async fn read_document(
 ) -> Result<DocumentReading, CdpError> {
     let context = world_in(page, frame).await?;
     let read = format!(
-        "({READ_PARTS})({}, {room}, {FIELD_KIND})",
+        "({READ_PARTS})({}, {room}, {FIELD_KIND}, {CODE_BOXES})",
         controls_of(context)
     );
     let read = run(page, context, read, false).await?;
@@ -470,7 +470,8 @@ mod tests {
                 {"kind": "field", "reference": "1-a-1", "label": "Password", "hint": null,
                  "value": null, "filled": true, "secret": true, "input_type": "password",
                  "autocomplete": "current-password", "input_mode": null, "multiline": false,
-                 "required": true, "disabled": false, "invalid": false, "focused": false},
+                 "required": true, "disabled": false, "invalid": false, "focused": false,
+                 "place": null},
                 {"kind": "check", "reference": "1-a-2", "label": "Keep me signed in",
                  "checked": false, "single": false, "disabled": false},
                 {"kind": "choice", "reference": "1-a-3", "label": "Country", "disabled": false,

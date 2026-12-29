@@ -292,11 +292,14 @@ impl FromStr for Resource {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let unreadable = || UnreadableName(text.to_owned());
-        // A login name may start with a colon. The listed local reference
-        // takes precedence even when the rest looks like another resource.
+        // A login name may start with a colon, and an IPv6 address does. The
+        // listed local reference takes precedence even when the rest looks
+        // like another resource.
         let (machine, name) = match text.split_once("::") {
             Some((machine, name))
-                if !machine.is_empty() && machine != "login" && !machine.contains(':') =>
+                if !machine.is_empty()
+                    && !matches!(machine, "login" | "site")
+                    && !machine.contains(':') =>
             {
                 (Some(machine.to_owned()), name)
             }
@@ -508,6 +511,7 @@ mod tests {
             ("site:BÜCHER.example", "site:xn--bcher-kva.example"),
             ("site:*.bücher.example", "site:*.xn--bcher-kva.example"),
             ("site:[0:0:0:0:0:0:0:1]", "site:[::1]"),
+            ("site:::1", "site:[::1]"),
             ("site:Bank.example.", "site:bank.example"),
             ("site:*.bank.example.", "site:*.bank.example"),
         ] {

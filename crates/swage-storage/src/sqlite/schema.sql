@@ -666,6 +666,10 @@ CREATE TABLE approval_requests (
     -- given: a question that belongs to its session is answered for one
     -- time, and the work it was asked for uses that once.
     used_at         TEXT,
+    -- When the person ended the yes, by forgetting it or by having what it
+    -- allowed wait for a new one. Work that had taken it up can no longer
+    -- give it back to be used.
+    ended_at        TEXT,
     -- How far the yes to a question that belongs to its session reaches, an
     -- AnswerScope as the wire names it.
     allowed_for     TEXT,
@@ -684,6 +688,7 @@ CREATE TABLE approval_requests (
     CHECK (allowed_for IS NULL OR state = 'approved'),
     CHECK (follow_up_due = 0 OR (state <> 'pending' AND owner_session_id IS NOT NULL)),
     CHECK (used_at IS NULL OR (state = 'approved' AND owner_session_id IS NOT NULL)),
+    CHECK (ended_at IS NULL OR used_at IS NOT NULL),
     CHECK ((turn_id IS NOT NULL) + (reply_message_id IS NOT NULL) + (owner_session_id IS NOT NULL) = 1),
     CHECK ((reply_message_id IS NOT NULL) = (json_extract(owner, '$.reply_action.invocation_id') IS NOT NULL))
 );

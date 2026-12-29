@@ -188,7 +188,8 @@ pub(crate) async fn save_under_lock(
 }
 
 /// End the yeses given before to what `current` has wait for the person's yes
-/// and `prior` did not. `prior` is the reading last recorded: a file can have
+/// and `prior` did not, and have what `prior` alone had wait no longer.
+/// `prior` is the reading last recorded: a file can have
 /// been edited by hand since, and what it lists counts from when Swage reads
 /// it.
 async fn end_yeses_to_what_is_listed(
@@ -201,6 +202,11 @@ async fn end_yeses_to_what_is_listed(
     let entries = |reading: &Reading| reading.response.effective.waits_for_yes.clone();
     let before = entries(prior);
     let mut entries = entries(current);
+    let mut off = before.clone();
+    off.retain(|entry| !entries.contains(entry));
+    let mut tools_off = prior.gated_tools.clone();
+    tools_off.retain(|tool| !current.gated_tools.contains(tool));
+    crate::turn::access::listed::take_off_the_list(state, scope, &off, &tools_off);
     entries.retain(|entry| !before.contains(entry));
     let mut tools = current.gated_tools.clone();
     tools.retain(|tool| !prior.gated_tools.contains(tool));
