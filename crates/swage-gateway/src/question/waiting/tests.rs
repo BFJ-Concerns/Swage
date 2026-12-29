@@ -448,6 +448,7 @@ async fn a_call_tried_again_while_its_question_is_open_asks_nothing_more() {
         timeout_policy: None,
         hook_name: None,
         under_way: None,
+        gone: None,
     };
     assert!(matches!(
         leave(
@@ -735,6 +736,7 @@ async fn a_schedules_pending_or_refused_folder_or_site_is_not_asked_again_for_ot
             timeout_policy: None,
             hook_name: None,
             under_way: None,
+            gone: None,
         };
         assert!(matches!(
             leave(
