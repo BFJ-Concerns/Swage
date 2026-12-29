@@ -437,6 +437,12 @@ fn same_remembered_target(a: &QuestionSubject, b: &QuestionSubject) -> bool {
                 ResourceItem::Login { id: Some(id_a), .. },
                 ResourceItem::Login { id: Some(id_b), .. },
             ) => ra.machine == rb.machine && id_a == id_b,
+            // Forget the same permission, even under a different login
+            // name. A wider answer covers an exact one, but only one way.
+            (
+                ResourceItem::AdministratorCommand { .. },
+                ResourceItem::AdministratorCommand { .. },
+            ) => ra.covers(rb) && rb.covers(ra),
             _ => ra == rb,
         },
         (
@@ -719,21 +725,40 @@ fn login_stands(conn: &rusqlite::Connection, id: Uuid, marks: u32) -> rusqlite::
 }
 
 impl SqliteStorage {
+    /// Apply the same masking to the question and to a call taking up
+    /// its one use. A schedule can ask for several commands at once.
+    fn mask_administrator_arguments(&self, subject: &mut QuestionSubject) -> bool {
+        use swage_protocol::client::resource::ResourceItem;
+
+        let resources = match subject {
+            QuestionSubject::Resource { resource } => std::slice::from_mut(resource),
+            QuestionSubject::ScheduleNeeds { needs, .. } => needs.as_mut_slice(),
+            _ => return false,
+        };
+        let mut changed = false;
+        for resource in resources {
+            if let ResourceItem::AdministratorCommand { call } = &mut resource.item {
+                changed |= call.mask_arguments(|text| self.secret_values.mask(text));
+            }
+        }
+        changed
+    }
+
     /// `approval` with every registered secret's value taken out of it.
     fn masked_question(&self, mut approval: NewApprovalRequest) -> NewApprovalRequest {
         self.mask(&mut approval.prompt);
         for subject in std::iter::once(&mut approval.subject).chain(&mut approval.alternatives) {
-            if let QuestionSubject::ToolCall {
-                action: Some(action),
-                ..
-            } = subject
-            {
-                let original = action.clone();
-                self.mask(action);
-                // A masked or missing action cannot identify a reusable grant.
-                if *action != original || action.is_empty() {
-                    approval.offered.retain(|scope| scope.is_once());
-                }
+            // A masked command or a missing or masked action cannot
+            // identify a reusable permission.
+            let once = match subject {
+                QuestionSubject::ToolCall {
+                    action: Some(action),
+                    ..
+                } => action.is_empty() || self.secret_values.mask(action),
+                _ => self.mask_administrator_arguments(subject),
+            };
+            if once {
+                approval.offered.retain(AnswerScope::is_once);
             }
         }
         if approval.offered.iter().all(AnswerScope::is_once) {
@@ -1255,7 +1280,7 @@ impl ApprovalStore for SqliteStorage {
         sessions: Vec<Uuid>,
         turn_id: Option<Uuid>,
         schedule_id: Option<Uuid>,
-        asked: QuestionSubject,
+        mut asked: QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<AlsoOpens>,
         expected_change_digest: Option<String>,
@@ -1267,6 +1292,7 @@ impl ApprovalStore for SqliteStorage {
             .and_then(|(tool, arguments)| call_digest(Some(tool), Some(arguments)));
         // A question's arguments are kept masked, so the call is compared as
         // it would be kept.
+        let masked_command = self.mask_administrator_arguments(&mut asked);
         let call = call.map(|(tool, mut arguments)| {
             self.mask_json(&mut arguments);
             (tool, arguments)
@@ -1335,7 +1361,8 @@ impl ApprovalStore for SqliteStorage {
                 let digest_matches = !masked_without_digest
                     && match (stored_digest.as_deref(), incoming_digest.as_deref()) {
                         (Some(stored), Some(incoming)) => stored == incoming,
-                        _ => true,
+                        // Masked arguments alone cannot tell two commands apart.
+                        _ => !masked_command,
                     };
                 if digest_matches
                     && answer.allows_once(
@@ -2086,6 +2113,69 @@ mod tests {
             stored.tool_arguments.unwrap()["action"],
             swage_core::secret_masking::REDACTED_SECRET
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_masked_administrator_command_allows_only_its_original_call_once() {
+        use crate::store::SecretStore;
+        use swage_protocol::client::resource::AdministratorCommand;
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (_, session) = make_session(&storage, "masked-command").await;
+        storage
+            .registered_secret_values()
+            .replace(vec!["private-alpha".into(), "private-beta".into()]);
+        let request = |argument: &str| {
+            let command = vec!["/bin/echo".to_owned(), argument.to_owned()];
+            let arguments = serde_json::json!({"command": command});
+            let subject = QuestionSubject::for_resource(&Resource::here(
+                ResourceItem::AdministratorCommand {
+                    call: Box::new(AdministratorCommand {
+                        destination: None,
+                        login: None,
+                        login_id: None,
+                        times_marked: None,
+                        command,
+                        script: None,
+                        digest: None,
+                    }),
+                },
+            ));
+            NewApprovalRequest {
+                alternatives: subject.alternatives(),
+                tool_name: Some("administrator_command".into()),
+                tool_arguments: Some(arguments),
+                ..left_in(session, subject)
+            }
+        };
+        let asked = storage
+            .create_approval(request("private-alpha"))
+            .await
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&asked)
+                .unwrap()
+                .contains("private-alpha")
+        );
+        assert_eq!(asked.offered, [AnswerScope::Once]);
+        assert!(asked.alternatives.is_empty());
+        storage
+            .decide_session_question(session, asked.id, allow(AnswerScope::Once, vec![]))
+            .await
+            .unwrap();
+        for (argument, allowed) in [
+            ("private-beta", false),
+            ("private-alpha", true),
+            ("private-alpha", false),
+        ] {
+            let incoming = request(argument);
+            let call = incoming.tool_name.zip(incoming.tool_arguments);
+            let used = storage
+                .use_answer(vec![session], None, None, incoming.subject, call, vec![])
+                .await
+                .unwrap();
+            assert_eq!(used.is_some(), allowed, "{argument}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

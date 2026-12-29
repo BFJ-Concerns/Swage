@@ -161,12 +161,30 @@ fi
     kill -TERM -- "-$watcher" 2>/dev/null
     wait "$watcher" 2>/dev/null
 
+    # On Linux, kill -0 also sees dead children left by a container
+    # init that does not reap them. Keep the normal deadline unless
+    # we find the group and every member has already exited.
+    only_zombies() {
+        [[ -r /proc/self/stat ]] || return 1
+        local file stat state parent group found=0
+        for file in /proc/[0-9]*/stat; do
+            stat=$(<"$file") || continue
+            # The name in parentheses can contain spaces and even ")".
+            read -r state parent group _ <<< "${stat##*) }"
+            [[ $group == "$job" ]] || continue
+            [[ $state == Z ]] || return 1
+            found=1
+        done
+        (( found ))
+    }
+
     # A shell can return while background children still hold its
     # output. Such children often ignore INT. Ask the remaining group
     # to terminate even on ordinary exit, then enforce the deadline.
     if kill -TERM -- "-$job" 2>/dev/null; then
         until_time=$((SECONDS + 60))
         while kill -0 -- "-$job" 2>/dev/null; do
+            only_zombies 2>/dev/null && break
             if (( SECONDS >= until_time )); then
                 kill -KILL -- "-$job" 2>/dev/null
                 break
