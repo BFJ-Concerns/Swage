@@ -126,12 +126,18 @@ async fn list_operator_sessions(
         })
         .await?;
     let mut scheduled_turns = HashMap::new();
+    let mut opened_by_schedule = HashMap::new();
     for schedule in state.storage.list_schedules().await? {
         for run in state.storage.list_schedule_runs(schedule.id).await? {
+            if let Some(session_id) = run.session_id {
+                opened_by_schedule
+                    .entry((schedule.id, session_id))
+                    .or_insert(run.trigger);
+            }
             if run.state == swage_protocol::client::schedule::ScheduleRunState::Running
                 && let Some(turn_id) = run.turn_id
             {
-                scheduled_turns.insert(turn_id, schedule.id);
+                scheduled_turns.insert(turn_id, (schedule.id, run.trigger));
             }
         }
     }
@@ -144,13 +150,19 @@ async fn list_operator_sessions(
         let session = activity.session;
         if let Some(topic) = scopes.get(&session.topic_id) {
             let current_turn = activity.active_turn.or(activity.latest_turn);
-            let origin = current_turn
+            let running = current_turn
                 .as_ref()
-                .and_then(|turn| scheduled_turns.get(&turn.id))
-                .map(|schedule_id| SessionOrigin::ScheduleRun {
-                    schedule_id: *schedule_id,
-                })
-                .unwrap_or_else(|| session.origin.clone());
+                .and_then(|turn| scheduled_turns.get(&turn.id));
+            let origin = running.map_or_else(
+                || session.origin.clone(),
+                |&(schedule_id, _)| SessionOrigin::ScheduleRun { schedule_id },
+            );
+            let schedule_trigger = match origin {
+                SessionOrigin::ScheduleRun { schedule_id } => running
+                    .map(|&(_, trigger)| trigger)
+                    .or_else(|| opened_by_schedule.get(&(schedule_id, session.id)).copied()),
+                _ => None,
+            };
             // Ownership lasts through terminal delivery. Only an active
             // turn in this snapshot is evidence of work still executing.
             if matches!(session.origin, SessionOrigin::MemoryCuration { .. })
@@ -248,7 +260,11 @@ async fn list_operator_sessions(
                 ending,
                 agent_id: session.agent_id.clone(),
                 agent_display_name: names.agent(&session.agent_id, session.topic_id).await?,
-                parent_session_id: crate::session_lineage::parent_session(state, &origin).await?,
+                parent_session_id: crate::session_lineage::parent_session(state, &origin)
+                    .await?
+                    .filter(|parent| *parent != session.id),
+                origin: Some(crate::recent_sessions::wire_origin(&origin)),
+                schedule_trigger,
                 activity: if has_running_turn {
                     current_turn
                         .as_ref()

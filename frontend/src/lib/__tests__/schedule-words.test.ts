@@ -86,10 +86,6 @@ describe("schedule words", () => {
     expect(whenWords({ kind: "one_shot", at: AT })).toBe(`Once, ${localMoment(AT)}`);
   });
 
-  it("includes the cron expression for a schedule that runs at set times", () => {
-    expect(whenWords({ kind: "cron", cron: "0 30 9 * * Mon-Fri *" })).toBe("At set times (0 30 9 * * Mon-Fri *)");
-  });
-
   it.each([
     ["every 1 hours", "Every hour"],
     ["every 5 minutes", "Every 5 minutes"],

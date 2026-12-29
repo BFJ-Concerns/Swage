@@ -16,6 +16,8 @@
 
 #[cfg(test)]
 mod check_tests;
+#[cfg(test)]
+mod crossing;
 mod delivery;
 mod script;
 
@@ -449,59 +451,26 @@ pub(crate) async fn update_schedule_change(
         script::refuse_stored_secret(state, script)?;
     }
     let by_a_person = asked_in.is_none() && limits == Limits::NONE;
-    let (intended, before, prior) = loop {
-        let (intended, mut update) =
-            resolve_update_schedule(state, schedule_id, request.clone(), limits.clone()).await?;
-        validate_schedule_shape(&intended)?;
-        validate_resolved_schedule(state, &intended).await?;
-
-        let before = get_schedule(state, schedule_id).await?;
-        // Sending a schedule back as it is makes nothing in it the person's
-        // own. A timing sent again starts it afresh.
-        if by_a_person && request.spec.is_none() && does_the_same(&intended, &before) {
-            return Ok(get_schedule_wire(state, schedule_id).await?);
-        }
-        let prior = schedule_snapshot(state, schedule_id).await?;
-        update.beside = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
-        let replacing_destinations = update.expected_delivery_routing.is_some();
-        match state.storage.update_schedule(schedule_id, update).await {
-            // Another agent changed it since the limits were worked out.
-            Err(StorageError::Superseded { .. }) => {}
-            Err(StorageError::ConstraintViolation(_)) if replacing_destinations => {
-                return Err(GatewayError::ValidationError(DESTINATIONS_CHANGED.into()).into());
-            }
-            result => {
-                result?;
-                break (intended, before, prior);
-            }
-        }
-    };
-    let continued = continued_session(&intended.session_policy);
-    let summary = format!("updated schedule '{}'", intended.message);
-    notify_schedules_changed(state);
-    let new_state = schedule_snapshot(state, schedule_id)
-        .await
-        .map_err(ScheduleChangeError::Applied)?;
-
-    record_schedule_change(
+    let before = read_for_change(state, schedule_id).await?;
+    let (intended, mut update) = resolve_update_schedule(state, &before, request, limits).await?;
+    validate_schedule_shape(&intended)?;
+    validate_resolved_schedule(state, &intended).await?;
+    // Only an effective edit makes the schedule the person's own. Sending
+    // an interval again can re-arm it, but a paused schedule stays paused.
+    if by_a_person && does_the_same(&intended, &before) {
+        return Ok(get_schedule_wire(state, schedule_id).await?);
+    }
+    update.beside = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
+    let changed = save_change(
         state,
-        continued,
-        ConfigChange {
-            entity_kind: "schedule",
-            entity_id: &schedule_id.to_string(),
-            action: "update_schedule",
-            source,
-            session_id,
-            summary: &summary,
-            prior_state: prior,
-            new_state,
-        },
+        &before,
+        update,
+        "update_schedule",
+        source,
+        session_id,
+        format!("updated schedule '{}'", intended.message),
     )
-    .await
-    .map_err(ScheduleChangeError::Applied)?;
-    let changed = get_schedule(state, schedule_id)
-        .await
-        .map_err(ScheduleChangeError::Applied)?;
+    .await?;
     crate::question::for_schedule::say_kept(state, session_id, &before, &changed)
         .await
         .map_err(ScheduleChangeError::Applied)?;
@@ -512,7 +481,9 @@ pub(crate) async fn update_schedule_change(
 
 /// Whether a schedule as `intended` does what it does now, when it does now.
 fn does_the_same(intended: &NewSchedule, now: &Schedule) -> bool {
-    intended.message == now.message
+    intended.status == now.status
+        && intended.next_run_at == now.next_run_at
+        && intended.message == now.message
         && intended.kind == now.kind
         && intended.expression == now.expression
         && intended.delivery_routing == now.delivery_routing
@@ -526,12 +497,24 @@ const DESTINATIONS_CHANGED: &str = "The destinations changed while you were edit
 /// supplied. A tick or another client can change the rest during validation.
 async fn resolve_update_schedule(
     state: &AppState,
-    schedule_id: Uuid,
-    request: wire::UpdateScheduleRequest,
+    existing: &Schedule,
+    mut request: wire::UpdateScheduleRequest,
     limits: Limits,
 ) -> Result<(NewSchedule, UpdateSchedule), GatewayError> {
-    let existing = get_schedule(state, schedule_id).await?;
-    let limits = crate::question::for_schedule::keep_limits(state, &existing, limits).await?;
+    if request
+        .expected_updated_at
+        .is_some_and(|at| at != existing.updated_at)
+    {
+        return Err(StorageError::Superseded {
+            entity: "schedule".into(),
+        }
+        .into());
+    }
+    state
+        .storage
+        .registered_secret_values()
+        .mask_option(&mut request.message);
+    let limits = crate::question::for_schedule::keep_limits(state, existing, limits).await?;
 
     let now = Utc::now();
     let parsed = request.spec.as_ref().map(ParsedSpec::parse).transpose()?;
@@ -578,10 +561,8 @@ async fn resolve_update_schedule(
         kind: parsed.as_ref().map(ParsedSpec::kind),
         expression: parsed.as_ref().map(ParsedSpec::expression),
         delivery_routing: request.routing.as_ref().map(routing_to_value).transpose()?,
-        expected_delivery_routing: request
-            .routing
-            .as_ref()
-            .map(|_| existing.delivery_routing.clone()),
+        expected_updated_at: Some(existing.updated_at),
+        audit: None,
         gate,
         limits_handed_on: Some(limits),
         script,
@@ -590,22 +571,27 @@ async fn resolve_update_schedule(
         beside: None,
     };
     let intended = NewSchedule {
-        id: existing.id,
-        message: update.message.clone().unwrap_or(existing.message),
+        message: update.message.as_ref().unwrap_or(&existing.message).clone(),
         status: update.status.unwrap_or(existing.status),
         kind: update.kind.unwrap_or(existing.kind),
-        expression: update.expression.clone().unwrap_or(existing.expression),
-        session_policy: existing.session_policy,
-        creator: existing.creator,
+        expression: update
+            .expression
+            .as_ref()
+            .unwrap_or(&existing.expression)
+            .clone(),
         delivery_routing: update
             .delivery_routing
-            .clone()
-            .unwrap_or(existing.delivery_routing),
-        gate: update.gate.clone().unwrap_or(existing.gate),
-        script: update.script.clone().unwrap_or(existing.script),
+            .as_ref()
+            .unwrap_or(&existing.delivery_routing)
+            .clone(),
+        gate: update.gate.as_ref().unwrap_or(&existing.gate).clone(),
+        script: update.script.as_ref().unwrap_or(&existing.script).clone(),
         next_run_at: update.next_run_at.unwrap_or(existing.next_run_at),
+        id: existing.id,
+        session_policy: existing.session_policy.clone(),
+        creator: existing.creator.clone(),
         last_run_at: existing.last_run_at,
-        limits_handed_on: None,
+        limits_handed_on: existing.limits_handed_on.clone(),
     };
     Ok((intended, update))
 }
@@ -625,50 +611,28 @@ pub(crate) async fn pause_schedule_change(
     source: &str,
     session_id: Option<Uuid>,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
-    let intended = resolve_pause_schedule(state, schedule_id).await?;
-    // Shape only: pausing is a recovery action, and a schedule whose
-    // environment has drifted (its gate model unregistered, its
-    // continuation session gone) must still be pausable. Resume re-arms
-    // execution and keeps the full resolved validation.
+    let before = read_for_change(state, schedule_id).await?;
+    // A pause must remain possible even if the agent, gate or session has gone.
+    let mut intended = new_schedule_from_existing(before.clone());
+    intended.status = ScheduleStatus::Paused;
     validate_schedule_shape(&intended)?;
-
-    let prior = schedule_snapshot(state, schedule_id).await?;
-    let continued = continued_session(&intended.session_policy);
-    let summary = format!("paused schedule '{}'", intended.message);
-    apply_schedule_pause(state, &intended).await?;
-    notify_schedules_changed(state);
-    let new_state = schedule_snapshot(state, schedule_id)
-        .await
-        .map_err(ScheduleChangeError::Applied)?;
-
-    record_schedule_change(
+    let pause = UpdateSchedule {
+        status: Some(ScheduleStatus::Paused),
+        ..Default::default()
+    };
+    save_change(
         state,
-        continued,
-        ConfigChange {
-            entity_kind: "schedule",
-            entity_id: &schedule_id.to_string(),
-            action: "pause_schedule",
-            source,
-            session_id,
-            summary: &summary,
-            prior_state: prior,
-            new_state,
-        },
+        &before,
+        pause,
+        "pause_schedule",
+        source,
+        session_id,
+        format!("paused schedule '{}'", before.message),
     )
-    .await
-    .map_err(ScheduleChangeError::Applied)?;
+    .await?;
     get_schedule_wire(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)
-}
-
-pub(crate) async fn resolve_pause_schedule(
-    state: &AppState,
-    schedule_id: Uuid,
-) -> Result<NewSchedule, GatewayError> {
-    let mut intended = new_schedule_from_existing(get_schedule(state, schedule_id).await?);
-    intended.status = ScheduleStatus::Paused;
-    Ok(intended)
 }
 
 /// Resume a paused schedule, re-arming it from its stored spec.
@@ -698,75 +662,78 @@ pub(crate) async fn resume_schedule_change(
     limits: Limits,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
     let session_id = asked_in.map(|asked_in| asked_in.session_id);
-    let intended = resolve_resume_schedule(state, schedule_id).await?;
+    let before = read_for_change(state, schedule_id).await?;
+    let parsed = ParsedSpec::parse_stored(before.kind, &before.expression)?;
+    let mut intended = new_schedule_from_existing(before.clone());
+    (intended.status, intended.next_run_at) = parsed.arm(Utc::now());
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
-    let prior = schedule_snapshot(state, schedule_id).await?;
-    let continued = continued_session(&intended.session_policy);
-    let summary = format!("resumed schedule '{}'", intended.message);
-    loop {
-        let kept = if limits == Limits::NONE {
+    let resume = UpdateSchedule {
+        status: Some(intended.status),
+        next_run_at: Some(intended.next_run_at),
+        limits_handed_on: if limits == Limits::NONE {
             None
         } else {
-            let existing = get_schedule(state, schedule_id).await?;
-            Some(
-                crate::question::for_schedule::keep_limits(state, &existing, limits.clone())
-                    .await?,
-            )
-        };
-        let resume = UpdateSchedule {
-            status: Some(intended.status),
-            next_run_at: Some(intended.next_run_at),
-            limits_handed_on: kept,
-            beside: crate::work_behind::for_schedule(state, schedule_id, asked_in).await?,
-            ..Default::default()
-        };
-        match state.storage.update_schedule(schedule_id, resume).await {
-            Err(StorageError::Superseded { .. }) => {}
-            result => {
-                result?;
-                break;
-            }
-        }
-    }
-    notify_schedules_changed(state);
-    let new_state = schedule_snapshot(state, schedule_id)
-        .await
-        .map_err(ScheduleChangeError::Applied)?;
-
-    record_schedule_change(
-        state,
-        continued,
-        ConfigChange {
-            entity_kind: "schedule",
-            entity_id: &schedule_id.to_string(),
-            action: "resume_schedule",
-            source,
-            session_id,
-            summary: &summary,
-            prior_state: prior,
-            new_state,
+            Some(crate::question::for_schedule::keep_limits(state, &before, limits).await?)
         },
+        beside: crate::work_behind::for_schedule(state, schedule_id, asked_in).await?,
+        ..Default::default()
+    };
+    save_change(
+        state,
+        &before,
+        resume,
+        "resume_schedule",
+        source,
+        session_id,
+        format!("resumed schedule '{}'", before.message),
     )
-    .await
-    .map_err(ScheduleChangeError::Applied)?;
+    .await?;
     get_schedule_wire(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)
 }
 
-pub(crate) async fn resolve_resume_schedule(
+async fn read_for_change(state: &AppState, id: Uuid) -> Result<Schedule, GatewayError> {
+    let schedule = get_schedule(state, id).await?;
+    #[cfg(test)]
+    crossing::after_read().await;
+    Ok(schedule)
+}
+
+/// The record of a person's edit releases earlier agents' holds on this
+/// schedule. Write it atomically with the change, using the actual stored
+/// snapshots, even if the caller is interrupted.
+async fn save_change(
     state: &AppState,
-    schedule_id: Uuid,
-) -> Result<NewSchedule, GatewayError> {
-    let existing = get_schedule(state, schedule_id).await?;
-    let parsed = ParsedSpec::parse_stored(existing.kind, &existing.expression)?;
-    let (status, next_run_at) = parsed.arm(Utc::now());
-    let mut intended = new_schedule_from_existing(existing);
-    intended.status = status;
-    intended.next_run_at = next_run_at;
-    Ok(intended)
+    before: &Schedule,
+    mut update: UpdateSchedule,
+    action: &'static str,
+    source: &str,
+    session_id: Option<Uuid>,
+    summary: String,
+) -> Result<Schedule, GatewayError> {
+    let source = source.to_owned();
+    update.expected_updated_at = Some(before.updated_at);
+    update.audit = Some(Box::new(move |prior, saved| {
+        schedule_change_event(
+            continued_session(&saved.session_policy),
+            ConfigChange {
+                entity_kind: "schedule",
+                entity_id: &saved.id.to_string(),
+                action,
+                source: &source,
+                session_id,
+                summary: &summary,
+                prior_state: Some(serde_json::json!(prior)),
+                new_state: Some(serde_json::json!(saved)),
+            },
+        )
+    }));
+    let saved = state.storage.update_schedule(before.id, update).await?;
+    notify_schedules_changed(state);
+    Ok(saved)
 }
 
 fn new_schedule_from_existing(schedule: Schedule) -> NewSchedule {
@@ -877,11 +844,19 @@ async fn record_schedule_change(
     continued: Option<Uuid>,
     change: ConfigChange<'_>,
 ) -> Result<(), GatewayError> {
+    write_change(
+        state.storage.as_ref(),
+        schedule_change_event(continued, change),
+    )
+    .await
+}
+
+fn schedule_change_event(continued: Option<Uuid>, change: ConfigChange<'_>) -> NewAuditEvent {
     let mut event = config_change_event(change);
     if let Some(session_id) = continued {
         swage_storage::name_acted_on(session_id, &mut event.metadata);
     }
-    write_change(state.storage.as_ref(), event).await
+    event
 }
 
 /// The schedule's current stored state, `None` when absent — the snapshots
@@ -895,23 +870,6 @@ pub(crate) async fn schedule_snapshot(
         .get_schedule(schedule_id)
         .await?
         .map(|schedule| serde_json::to_value(schedule).unwrap_or(serde_json::Value::Null)))
-}
-
-async fn apply_schedule_pause(
-    state: &AppState,
-    schedule: &NewSchedule,
-) -> Result<Schedule, GatewayError> {
-    state
-        .storage
-        .update_schedule(
-            schedule.id,
-            UpdateSchedule {
-                status: Some(schedule.status),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(Into::into)
 }
 
 pub async fn delete_schedule(state: &AppState, schedule_id: Uuid) -> Result<bool, GatewayError> {
@@ -1488,6 +1446,8 @@ pub async fn tick_once(
     now: DateTime<Utc>,
 ) -> Result<Vec<JoinHandle<()>>, GatewayError> {
     let schedules = state.storage.list_due_schedules(now).await?;
+    #[cfg(test)]
+    crossing::after_read().await;
     let mut handles = Vec::with_capacity(schedules.len());
     for schedule in schedules {
         let parsed = ParsedSpec::parse_stored(schedule.kind, &schedule.expression)?;
@@ -1495,18 +1455,19 @@ pub async fn tick_once(
             ScheduleKind::OneShot => ScheduleStatus::Completed,
             _ => ScheduleStatus::Active,
         };
-        state
-            .storage
-            .update_schedule(
-                schedule.id,
-                UpdateSchedule {
-                    status: Some(next_status),
-                    last_run_at: Some(Some(now)),
-                    next_run_at: Some(parsed.next_run_after(now)),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let claim = UpdateSchedule {
+            expected_updated_at: Some(schedule.updated_at),
+            status: Some(next_status),
+            last_run_at: Some(Some(now)),
+            next_run_at: Some(parsed.next_run_after(now)),
+            ..Default::default()
+        };
+        match state.storage.update_schedule(schedule.id, claim).await {
+            Ok(_) => notify_schedules_changed(state),
+            // The next tick will pick up any work that is still due.
+            Err(StorageError::Superseded { .. } | StorageError::NotFound { .. }) => continue,
+            Err(error) => return Err(error.into()),
+        }
 
         // One schedule's bad day must not stall the rest of the tick: the
         // failure lands on the run record, so the detached task logs it and
@@ -1545,11 +1506,14 @@ async fn prune_schedule_run_history(
             .run_history_max_age_days
             .saturating_mul(24 * 60 * 60),
     );
-    state
+    let removed = state
         .storage
         .prune_schedule_runs(now, max_age, retention.run_history_max_per_schedule)
-        .await
-        .map_err(Into::into)
+        .await?;
+    if removed > 0 {
+        notify_schedules_changed(state);
+    }
+    Ok(removed)
 }
 
 pub fn spawn_schedule_loop(state: AppState) -> JoinHandle<()> {
@@ -3820,6 +3784,29 @@ async fn map_schedule(
             }
             run
         });
+    // A maker and its target can belong to different topics, where even
+    // the same agent id may have a different meaning.
+    let creator_display_name = if let ScheduleCreator::Agent { agent_id } = &schedule.creator
+        && let Some(maker) = crate::session_lineage::parent_session(
+            state,
+            &swage_storage::SessionOrigin::ScheduleRun {
+                schedule_id: schedule.id,
+            },
+        )
+        .await?
+        && let Some(session) = state.storage.get_session(maker).await?
+    {
+        Some(
+            crate::workflow::session_agent_display_name(
+                state.storage.as_ref(),
+                agent_id,
+                session.topic_id,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     Ok(wire::Schedule {
         allowed: crate::question::for_schedule::allowed(state, schedule.id).await?,
         id: schedule.id,
@@ -3828,6 +3815,7 @@ async fn map_schedule(
         spec: ParsedSpec::parse_stored(schedule.kind, &schedule.expression)?.into_spec(),
         session,
         creator: schedule.creator,
+        creator_display_name,
         routing: serde_json::from_value(schedule.delivery_routing).map_err(|error| {
             GatewayError::ValidationError(format!("invalid stored delivery routing: {error}"))
         })?,
@@ -4025,6 +4013,68 @@ mod gate_tests;
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn activity_names_the_maker_in_its_own_topic_and_a_manual_start() {
+        let fixture = script::tests::fixture(1, |_| {}).await;
+        let state = &fixture.state;
+        let topic = state
+            .topic_store
+            .create(swage_storage::NewTopic {
+                name: "News".into(),
+                slug: "news".into(),
+            })
+            .await
+            .unwrap();
+        let maker = state
+            .storage
+            .create_session(swage_storage::NewSession {
+                agent_id: "reader".into(),
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
+        for (topic_id, name) in [(None, "Book reader"), (Some(topic.id), "News reader")] {
+            let agent = swage_storage::NewAgentDefinition {
+                topic_id,
+                display_name: name.into(),
+                ..script::tests::reader()
+            };
+            crate::service::upsert_agent_definition(state, agent, "test", None)
+                .await
+                .unwrap();
+        }
+        let schedule = create_schedule_change(
+            state,
+            wire::CreateScheduleRequest {
+                script: None,
+                ..script::tests::request("true", ScriptFollowUp::WakeAgent)
+            },
+            ScheduleCreator::Agent {
+                agent_id: maker.agent_id,
+            },
+            "schedule",
+            Some(AskedIn::session(maker.id)),
+            Limits::NONE,
+        )
+        .await
+        .unwrap();
+        let run = fixture.run(schedule.id).await;
+        let overview = crate::operator::operator_overview(state).await.unwrap();
+        assert_eq!(
+            overview.schedules.schedules[0]
+                .creator_display_name
+                .as_deref(),
+            Some("News reader")
+        );
+        let session = overview
+            .sessions
+            .iter()
+            .find(|s| Some(s.id) == run.session_id)
+            .unwrap();
+        assert_eq!(session.parent_session_id, Some(maker.id));
+        assert_eq!(session.schedule_trigger, Some(ScheduleRunTrigger::Manual));
+    }
+
     #[test]
     fn parses_natural_language_interval() {
         let parsed = ParsedSpec::parse(&wire::ScheduleSpec::Interval {
@@ -4082,17 +4132,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let (_, edit) = resolve_update_schedule(
-            &state,
-            schedule.id,
-            wire::UpdateScheduleRequest {
-                message: Some("Read again".into()),
-                ..Default::default()
-            },
-            Limits::NONE,
-        )
-        .await
-        .unwrap();
+        let edit = wire::UpdateScheduleRequest {
+            message: Some("Read again".into()),
+            ..Default::default()
+        };
+        let before = get_schedule(&state, schedule.id).await.unwrap();
+        let (_, validated) = resolve_update_schedule(&state, &before, edit.clone(), Limits::NONE)
+            .await
+            .unwrap();
         let concurrent = UpdateSchedule {
             expression: Some("every 2 hours".into()),
             gate: Some(Some(GateConfig {
@@ -4107,9 +4154,17 @@ mod tests {
             .update_schedule(schedule.id, concurrent)
             .await
             .unwrap();
+        assert!(matches!(
+            state.storage.update_schedule(schedule.id, validated).await,
+            Err(StorageError::Superseded { .. })
+        ));
+        let latest = get_schedule(&state, schedule.id).await.unwrap();
+        let (_, retried) = resolve_update_schedule(&state, &latest, edit, Limits::NONE)
+            .await
+            .unwrap();
         let saved = state
             .storage
-            .update_schedule(schedule.id, edit)
+            .update_schedule(schedule.id, retried)
             .await
             .unwrap();
         assert_eq!(saved.message, "Read again");

@@ -909,6 +909,7 @@ pub async fn import_gateway_recovery_bundle(
         // re-resolve and re-arm it, changing what was exported. The record
         // still reads the stored state back like every other mutation.
         state.storage.create_schedule(imported).await?;
+        crate::schedule::notify_schedules_changed(state);
         for (_, id, name, details) in
             kept_for_a_schedule.extract_if(.., |(kept_for, ..)| *kept_for == schedule_id)
         {
@@ -1397,9 +1398,16 @@ mod tests {
             })
             .await
             .unwrap();
+        let mut signals = state.broadcast.subscribe();
         import_gateway_recovery_bundle(&state, bundle)
             .await
             .unwrap_err();
+        assert!(
+            std::iter::from_fn(|| signals.try_recv().ok()).any(|event| matches!(
+                event,
+                swage_protocol::client::websocket::ServerEvent::SchedulesChanged
+            ))
+        );
         let schedule = state.storage.list_schedules().await.unwrap()[0].id;
         for login in state.storage.list_secrets().await.unwrap() {
             match (login.name.as_str(), login.details.kept_until) {
