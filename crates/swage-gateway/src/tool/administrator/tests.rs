@@ -497,7 +497,15 @@ async fn updates_outlast_the_shell_limit_and_background_work_ends_with_the_comma
             ..Default::default()
         });
         let ctx = gateway.context().with_questions(Some(person));
-        let result = run.execute(&tool, NAME, &args, &ctx).await.unwrap();
+        // With a non-reaping container init the child can remain a
+        // zombie. Its exit should still end the wait for the group.
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            run.execute(&tool, NAME, &args, &ctx),
+        )
+        .await
+        .expect("the exited child should not cost the full minute of cleanup")
+        .unwrap();
         assert_eq!(result["success"], true, "{result}");
         let output = result["output"].as_str().unwrap();
         assert!(output.contains("started\nupdated\nclosing"), "{result}");

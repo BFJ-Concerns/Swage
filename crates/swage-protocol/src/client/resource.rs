@@ -121,6 +121,22 @@ impl AdministratorCommand {
     pub fn allows_any_command(&self) -> bool {
         self.command.is_empty() && self.script.is_none()
     }
+
+    /// Mask the parts supplied in the call. The resolved login identity,
+    /// marks and script version must still match independently of its arguments.
+    pub fn mask_arguments(&mut self, mut mask: impl FnMut(&mut String) -> bool) -> bool {
+        let mut changed = false;
+        for text in self
+            .command
+            .iter_mut()
+            .chain(&mut self.destination)
+            .chain(&mut self.script)
+            .chain(&mut self.login)
+        {
+            changed |= mask(text);
+        }
+        changed
+    }
 }
 
 /// How a run stands towards one resource, freest first.
