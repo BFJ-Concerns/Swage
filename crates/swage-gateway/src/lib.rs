@@ -166,8 +166,7 @@ pub(crate) mod test_support {
     pub(crate) use mock_providers::*;
     pub(crate) use mock_storage::*;
     pub(crate) use mock_tools::*;
-    pub(crate) type ProcessEnvGuard =
-        crate::fixtures::ProcessEnvGuard<tokio::sync::MutexGuard<'static, ()>>;
+    pub(crate) type ProcessEnvGuard = crate::fixtures::ProcessEnvGuard<ProcessEnvLock>;
     pub(crate) use waiting::*;
 
     /// A workspace session that asks the person before it changes anything.
@@ -358,7 +357,35 @@ pub(crate) mod test_support {
     thread_local! {
         // A std mutex guard cannot move to another thread. Check before
         // blocking so a second hold here cannot wait on itself.
+        static ENV_HELD: Cell<bool> = const { Cell::new(false) };
         static HOME_HELD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    // Keep the async guard on the acquiring thread, just like the home
+    // guard, so its thread-local marker always describes the current hold.
+    pub(crate) struct ProcessEnvLock {
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+        _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    impl Drop for ProcessEnvLock {
+        fn drop(&mut self) {
+            ENV_HELD.set(false);
+        }
+    }
+
+    impl ProcessEnvGuard {
+        /// Take SwageHomeGuard first if the test needs both.
+        pub(crate) async fn lock() -> Self {
+            static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            assert!(!ENV_HELD.get(), "this thread already holds ProcessEnvGuard");
+            let guard = LOCK.lock().await;
+            ENV_HELD.set(true);
+            Self::holding(ProcessEnvLock {
+                _guard: guard,
+                _thread_bound: std::marker::PhantomData,
+            })
+        }
     }
 
     /// Serialises tests that mutate `SWAGE_HOME`, which is process-wide state.
@@ -382,6 +409,10 @@ pub(crate) mod test_support {
 
         pub(crate) fn set_to(path: impl AsRef<Path>) -> Self {
             assert!(!HOME_HELD.get(), "this thread already holds SwageHomeGuard");
+            assert!(
+                !ENV_HELD.get(),
+                "acquire SwageHomeGuard before ProcessEnvGuard (including with_secret_env)"
+            );
             let lock = SWAGE_HOME_LOCK
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
@@ -447,11 +478,32 @@ pub(crate) mod test_support {
 
         use super::{SwageHomeGuard, XdgRuntimeDirGuard};
 
-        const CHILD_TIMEOUT: Duration = Duration::from_secs(2);
+        const CHILD_TIMEOUT: Duration = super::HANG_BOUND;
+
+        #[tokio::test]
+        #[ignore = "run in an isolated child process by environment_guard_order"]
+        #[should_panic(expected = "acquire SwageHomeGuard before ProcessEnvGuard")]
+        async fn secret_before_home_is_refused() {
+            // With the home occupied, checking only after taking the
+            // lock would deadlock. The parent bounds the child process.
+            let _secret = crate::secret::tests::with_secret_env().await;
+            thread::scope(|scope| {
+                let (ready, held) = std::sync::mpsc::channel();
+                let (_release, wait) = std::sync::mpsc::channel::<()>();
+                scope.spawn(move || {
+                    let _home = SwageHomeGuard::new();
+                    ready.send(()).unwrap();
+                    let _ = wait.recv();
+                });
+                held.recv().unwrap();
+                let _home = SwageHomeGuard::new();
+            });
+        }
 
         #[test]
-        fn guards_can_be_acquired_in_either_order() {
+        fn environment_guard_order() {
             for child_test in [
+                "test_support::tests::secret_before_home_is_refused",
                 "test_support::tests::nested_home_child",
                 "test_support::tests::home_then_runtime_child",
                 "test_support::tests::runtime_then_home_child",
@@ -509,7 +561,7 @@ pub(crate) mod test_support {
         }
 
         #[test]
-        #[ignore = "run in an isolated child process by guards_can_be_acquired_in_either_order"]
+        #[ignore = "run in an isolated child process by environment_guard_order"]
         fn nested_home_child() {
             let home = SwageHomeGuard::new();
             let error = std::panic::catch_unwind(|| {
@@ -530,7 +582,7 @@ pub(crate) mod test_support {
         }
 
         #[test]
-        #[ignore = "run in an isolated child process by guards_can_be_acquired_in_either_order"]
+        #[ignore = "run in an isolated child process by environment_guard_order"]
         fn home_then_runtime_child() {
             let home = SwageHomeGuard::new();
             assert_eq!(
@@ -549,7 +601,7 @@ pub(crate) mod test_support {
         }
 
         #[test]
-        #[ignore = "run in an isolated child process by guards_can_be_acquired_in_either_order"]
+        #[ignore = "run in an isolated child process by environment_guard_order"]
         fn runtime_then_home_child() {
             let runtime = XdgRuntimeDirGuard::new();
             assert_eq!(

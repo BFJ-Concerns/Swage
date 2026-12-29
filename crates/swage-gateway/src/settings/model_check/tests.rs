@@ -916,7 +916,12 @@ async fn every_request_of_a_check_is_recorded_with_what_it_was_for() {
     let checked = gateway.check_again().await;
     assert_eq!(checked.failed, None);
     assert_eq!(checked.requests as usize, endpoint.asked());
-    let recorded = gateway.recorded().await;
+    let recorded = crate::test_support::observe_until(async || {
+        let calls = gateway.recorded().await;
+        (calls.len() >= checked.requests as usize).then_some(calls)
+    })
+    .await
+    .expect("each request of the completed check should be recorded");
     assert_eq!(recorded.len(), endpoint.asked());
     let purpose = serde_json::to_value(ModelCallPurpose::ModelCheck).unwrap();
     assert!(

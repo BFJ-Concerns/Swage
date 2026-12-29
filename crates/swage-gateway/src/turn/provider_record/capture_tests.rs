@@ -21,6 +21,22 @@ use crate::turn::{
     process_turn_with_existing_turn,
 };
 
+async fn snapshot_turn(state: &crate::state::AppState, session_id: Uuid) -> Uuid {
+    let thread = &state.storage.list_by_session(session_id).await.unwrap()[0];
+    state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: thread.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: Some("test request".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap()
+        .id
+}
+
 #[test]
 fn provider_response_witness_is_appended_without_content_fields() {
     let mut report = serde_json::json!({});
@@ -55,7 +71,7 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     let storage = Arc::new(MockStorage::new());
     let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
     let ordinary_turn_id = Uuid::new_v4();
-    let delegated_turn_id = Uuid::new_v4();
+    let delegated_turn_id = snapshot_turn(&state, session_id).await;
     let mut ordinary_report = serde_json::json!({"assembly": "same input"});
     let delegated_report = serde_json::json!({"assembly": "same input"});
 
@@ -403,7 +419,7 @@ async fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_word
             let storage = Arc::new(MockStorage::new());
             let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
             let ordinary_turn_id = Uuid::new_v4();
-            let delegated_turn_id = Uuid::new_v4();
+            let delegated_turn_id = snapshot_turn(&state, session_id).await;
             let mut ordinary_report = serde_json::json!({"assembly": "same input"});
             let delegated_report = serde_json::json!({"assembly": "same input"});
             let expected_provider_visible = serde_json::json!({
@@ -935,7 +951,7 @@ async fn streaming_reasoning_and_usage_deltas_do_not_rewrite_snapshot_or_tokens_
 async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
     let storage = Arc::new(MockStorage::new());
     let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
-    let turn_id = Uuid::new_v4();
+    let turn_id = snapshot_turn(&state, session_id).await;
     let mut report_json = serde_json::json!({
         "assembly_name": "default",
         "elements": [],

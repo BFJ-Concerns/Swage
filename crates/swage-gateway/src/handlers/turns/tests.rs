@@ -914,12 +914,12 @@ async fn get_turn_context_returns_404_for_unknown_turn() {
     assert_eq!(body["code"].as_str().unwrap(), "not_found");
 }
 
-#[tokio::test]
-async fn a_running_turns_context_says_its_record_is_still_being_written() {
-    use swage_storage::model::{NewSession, NewTurn, TurnState};
-    use swage_storage::store::{ContextSnapshotStore, TurnStore};
+async fn context_turn(
+    storage: &MockStorage,
+    state: swage_storage::TurnState,
+) -> swage_storage::Turn {
+    use swage_storage::model::{NewSession, NewTurn};
 
-    let (router, storage) = make_router();
     let topic = storage.general_scope().await.unwrap();
     let session = storage
         .create_session(NewSession {
@@ -929,7 +929,7 @@ async fn a_running_turns_context_says_its_record_is_still_being_written() {
         .await
         .unwrap();
     let thread = swage_storage::ThreadStore::create(
-        storage.as_ref(),
+        storage,
         swage_storage::model::NewThread {
             session_id: session.id,
             agent_id: "operator".into(),
@@ -937,16 +937,25 @@ async fn a_running_turns_context_says_its_record_is_still_being_written() {
     )
     .await
     .unwrap();
-    let turn = storage
+    storage
         .create_turn(NewTurn {
             thread_id: thread.id,
             agent_id: "operator".into(),
-            state: TurnState::Processing,
-            user_input: Some("still going".into()),
+            state,
+            user_input: Some("test request".into()),
             parent_turn_id: None,
         })
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_running_turns_context_says_its_record_is_still_being_written() {
+    use swage_storage::TurnState;
+    use swage_storage::store::ContextSnapshotStore;
+
+    let (router, storage) = make_router();
+    let turn = context_turn(&storage, TurnState::Processing).await;
     storage
         .store_snapshot(
             turn.id,
@@ -981,7 +990,9 @@ async fn get_turn_context_returns_200_with_report() {
     use swage_storage::store::ContextSnapshotStore;
 
     let (router, storage) = make_router();
-    let turn_id = Uuid::new_v4();
+    let turn_id = context_turn(&storage, swage_storage::TurnState::Completed)
+        .await
+        .id;
     let report = swage_protocol::client::context::AssemblyReport {
         total_tokens: 1024,
         tool_scope: Some(swage_protocol::client::context::ToolScope {
@@ -1011,7 +1022,7 @@ async fn get_turn_context_returns_200_with_report() {
     assert_eq!(body["report"]["total_tokens"].as_i64().unwrap(), 1024);
     assert_eq!(
         body["running"], false,
-        "a turn with no live record has ended"
+        "a completed turn is no longer running"
     );
     assert_eq!(
         body["report"]["tool_scope"]["effective_root"],
