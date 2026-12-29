@@ -123,7 +123,7 @@ async fn reply(gateway: &Fixture, words: &str) -> String {
 
 fn decision(reply: Reply) -> Answer {
     match reply {
-        Reply::Answer(answer) => *answer,
+        Reply::Answer(answer) => answer.answer,
         Reply::Notice(text) => panic!("expected the chat to choose a question, got {text}"),
     }
 }
@@ -1743,4 +1743,209 @@ async fn failed_provisional_delivery_record_skips_chat_send_and_keeps_question_o
         .await
         .unwrap();
     assert_eq!(ok_records.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_allow_never_passes_over_closed_later_question_past_ten_seconds_unless_answered_in_chat()
+ {
+    use chrono::Duration;
+    use swage_storage::model::SessionQuestionDecision;
+
+    // 1. Withdrawal, expiry, and an answer given in Swage — each well past 10s
+    //    — must still block a bare "allow" from landing on an earlier open
+    //    question, say that the later question is closed, and name the open
+    //    question with its number.
+    for closure in ["withdrawn", "expired", "answered_in_swage"] {
+        let gateway = started().await;
+        let own = linked(
+            &gateway,
+            &format!("own-{closure}"),
+            Some(gateway.session_id),
+        )
+        .await;
+        let first = put(&gateway).await;
+        let second = put(&gateway).await;
+
+        let first_code = gateway
+            .state
+            .storage
+            .chat_code_of(first.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let second_code = gateway
+            .state
+            .storage
+            .chat_code_of(second.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        match closure {
+            "withdrawn" => {
+                gateway
+                    .state
+                    .storage
+                    .withdraw_session_question(gateway.session_id, second.id, "schedule edited")
+                    .await
+                    .unwrap();
+            }
+            "expired" => {
+                let past = Utc::now() - Duration::seconds(60);
+                gateway
+                    .state
+                    .storage
+                    .set_approval_deadline(second.id, Some(past))
+                    .await
+                    .unwrap();
+            }
+            "answered_in_swage" => {
+                gateway
+                    .state
+                    .storage
+                    .decide_session_question(
+                        gateway.session_id,
+                        second.id,
+                        SessionQuestionDecision::Allow {
+                            scope: AnswerScope::Once,
+                            alternative: None,
+                            remember: Vec::new(),
+                            reason: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        // Reply well past the 10-second JUST_NOW window.
+        let reply_time = Utc::now() + Duration::seconds(60);
+        let given = answer(
+            &gateway.state,
+            &own,
+            gateway.session_id,
+            "allow",
+            reply_time,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        match given {
+            Reply::Notice(notice) => {
+                assert!(
+                    notice.contains(&format!("#{second_code}"))
+                        && notice.contains("already closed"),
+                    "{closure}: notice must state #{second_code} is closed: {notice}"
+                );
+                assert!(
+                    notice.contains(&format!("#{first_code}")),
+                    "{closure}: notice must name still-open #{first_code}: {notice}"
+                );
+            }
+            Reply::Answer(_) => {
+                panic!(
+                    "{closure}: bare allow past 10s must not answer earlier question #{first_code}"
+                );
+            }
+        }
+        assert_eq!(
+            gateway
+                .state
+                .storage
+                .get_approval(first.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Pending,
+            "{closure}: earlier question must remain pending"
+        );
+    }
+
+    // 2. Answering the later question FROM THIS CHAT still blocks within 10s,
+    //    but once past 10s it no longer stands in the way of the earlier open
+    //    question.
+    let gateway = started().await;
+    let own = linked(&gateway, "own-chat", Some(gateway.session_id)).await;
+    let first = put(&gateway).await;
+    let second = put(&gateway).await;
+    let second_code = gateway
+        .state
+        .storage
+        .chat_code_of(second.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let answer_time = Utc::now() + Duration::seconds(1);
+    let reply_second = answer(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        &format!("allow #{second_code}"),
+        answer_time,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let _ = reply_second
+        .give_discarding(&gateway.state, None)
+        .await
+        .unwrap();
+
+    // Inside 10 seconds: still blocked by JUST_NOW.
+    let too_soon = answer(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        answer_time + Duration::seconds(2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(too_soon, Reply::Notice(_)),
+        "within 10s of chat answer, bare allow must still ask which question"
+    );
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .get_approval(first.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
+
+    // Well past 10 seconds: now bare "allow" answers the earlier open question.
+    let later = answer(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        answer_time + Duration::seconds(60),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(later, Reply::Answer(_)),
+        "past 10s of an answer given in this chat, bare allow must answer the earlier open question"
+    );
+    let _ = later.give_discarding(&gateway.state, None).await.unwrap();
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .get_approval(first.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Approved
+    );
 }

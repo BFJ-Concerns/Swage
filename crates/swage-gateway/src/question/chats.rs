@@ -269,7 +269,7 @@ async fn text_of(state: &AppState, question: &ApprovalRequest) -> String {
 }
 
 /// The question as a chat shows it, with the words that answer it.
-fn as_text_with_code(question: &ApprovalRequest, label: &str) -> String {
+pub(crate) fn as_text_with_code(question: &ApprovalRequest, label: &str) -> String {
     let mut text = format!("#{label} {}\n\n{}", question.prompt, replies(question, ""));
     let needs_length = question.offered.len() > 1
         || question
@@ -414,14 +414,30 @@ pub(crate) fn reaches(scope: AnswerScope) -> &'static str {
     }
 }
 
+pub(crate) struct ChatAnswer {
+    pub(super) answer: Answer,
+    chat: ChannelOrigin,
+}
+
 /// A reply is consumed from the inbox before any decision is made, including
 /// when all we do is ask which question the person meant.
 pub(crate) enum Reply {
-    Answer(Box<Answer>),
+    Answer(Box<ChatAnswer>),
     Notice(String),
 }
 
 impl Reply {
+    fn answer(
+        question: ApprovalRequest,
+        decision: Result<swage_protocol::client::approval::ApprovalDecision, String>,
+        chat: &ChannelOrigin,
+    ) -> Self {
+        Self::Answer(Box::new(ChatAnswer {
+            answer: Answer::new(question, decision),
+            chat: chat.clone(),
+        }))
+    }
+
     pub(crate) async fn give_discarding(
         self,
         state: &AppState,
@@ -429,8 +445,30 @@ impl Reply {
     ) -> Result<String, GatewayError> {
         match self {
             Self::Notice(text) => Ok(text),
-            Self::Answer(answer) => match answer.give_discarding(state, discard_inbox_id).await? {
-                Ok(answered) => Ok(taken(&answered)),
+            Self::Answer(reply) => match reply
+                .answer
+                .give_discarding(state, discard_inbox_id)
+                .await?
+            {
+                Ok(answered) => {
+                    if let Err(error) = state
+                        .storage
+                        .mark_chat_delivery_answered(
+                            answered.question.id,
+                            reply.chat.integration.as_metadata_value(),
+                            &reply.chat.account,
+                            &reply.chat.conversation,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            approval_id = %answered.question.id,
+                            %error,
+                            "could not mark chat delivery answered"
+                        );
+                    }
+                    Ok(taken(&answered))
+                }
                 Err(told) => Ok(told),
             },
         }
@@ -510,7 +548,7 @@ fn which(choices: &[(ApprovalRequest, String)], said: Said, full: bool) -> Reply
             label.clone()
         };
         let how = if question.state != ApprovalState::Pending {
-            "This question has just closed.".to_owned()
+            "This question is already closed.".to_owned()
         } else if said.allows()
             && let Some(scope) = said.scope()
             && !question.offered.contains(&scope)
@@ -566,6 +604,19 @@ fn wrong_words(question: &ApprovalRequest, reference: &str) -> String {
         "That answer does not apply to #{reference}, so nothing has changed. {}",
         replies(question, &format!(" #{reference}"))
     )
+}
+
+fn delivery_order(a: &ChatQuestionDelivery, b: &ChatQuestionDelivery) -> std::cmp::Ordering {
+    if let (Some(a_id), Some(b_id)) = (a.external_message_id, b.external_message_id)
+        && a_id != b_id
+    {
+        return a_id.cmp(&b_id);
+    }
+    (a.sent_at, a.started_at, a.question.created_at).cmp(&(
+        b.sent_at,
+        b.started_at,
+        b.question.created_at,
+    ))
 }
 
 fn closed_just_now(question: &ApprovalRequest, received_at: DateTime<Utc>) -> bool {
@@ -796,9 +847,7 @@ pub(crate) async fn answer_with_origin_meta(
             .map(|n| n.to_string())
             .unwrap_or_else(|| hex_code(&question));
         return match said.addressed().to(&question) {
-            Some(decision) => Ok(Some(Reply::Answer(Box::new(Answer::new(
-                question, decision,
-            ))))),
+            Some(decision) => Ok(Some(Reply::answer(question, decision, chat))),
             None => Ok(Some(Reply::Notice(wrong_words(&question, &label)))),
         };
     }
@@ -806,13 +855,29 @@ pub(crate) async fn answer_with_origin_meta(
     // No explicit code: consider every delivered (or in-flight/overlapping)
     // question that is still open or closed/withdrawn just before/around this
     // message — including ones no longer meant for this chat after relinking —
-    // so that "allow" never silently redirects to a remaining question.
+    // plus the latest fitting question shown to this chat if it closed
+    // elsewhere (withdrawn, expired, or answered in Swage) rather than from
+    // this chat, however long ago it closed, so a bare answer never passes over
+    // a closed later question onto an earlier open one.
+    let fits_said = |d: &ChatQuestionDelivery| {
+        d.question.subject != QuestionSubject::Unrestricted
+            && (said.to(&d.question).is_some()
+                || (d.question.offered.is_empty() && said.matches_question_kind(&d.question)))
+    };
+    let latest_closed_elsewhere: Option<Uuid> = delivered
+        .iter()
+        .filter(|(d, _, _)| fits_said(d))
+        .max_by(|(a, _, _), (b, _, _)| delivery_order(a, b))
+        .filter(|(d, _, _)| d.question.state != ApprovalState::Pending && !d.answered_here)
+        .map(|(d, _, _)| d.question.id);
+
     let mut visible: Vec<(ChatQuestionDelivery, bool, bool, String)> = delivered
         .into_iter()
         .filter(|(d, _, _)| {
             d.question.subject != QuestionSubject::Unrestricted
                 && (d.question.state == ApprovalState::Pending
-                    || closed_just_now(&d.question, effective_time))
+                    || closed_just_now(&d.question, effective_time)
+                    || latest_closed_elsewhere == Some(d.question.id))
         })
         .map(|(d, still_for_chat, completely_delivered)| {
             let label = d
@@ -827,10 +892,7 @@ pub(crate) async fn answer_with_origin_meta(
 
     let applicable: Vec<(ChatQuestionDelivery, bool, bool, String)> = visible
         .into_iter()
-        .filter(|(d, _, _, _)| {
-            said.to(&d.question).is_some()
-                || (d.question.offered.is_empty() && said.matches_question_kind(&d.question))
-        })
+        .filter(|(d, _, _, _)| fits_said(d))
         .collect();
     // If nothing applicable is still meant for this chat (for instance after
     // relinking to a fresh conversation with no open questions), treat the
@@ -838,6 +900,15 @@ pub(crate) async fn answer_with_origin_meta(
     if applicable.is_empty() || !applicable.iter().any(|(_, still, _, _)| *still) {
         return Ok(None);
     }
+
+    let closed_for_chat: Vec<(ApprovalRequest, String)> = applicable
+        .iter()
+        .filter(|(d, still_for_chat, _, _)| {
+            (*still_for_chat || latest_closed_elsewhere == Some(d.question.id))
+                && d.question.state != ApprovalState::Pending
+        })
+        .map(|(d, _, _, label)| (d.question.clone(), label.clone()))
+        .collect();
 
     if said.is_bare()
         && let Some(thread) = in_words::waiting_agent(state, session_id, None).await?
@@ -858,9 +929,11 @@ pub(crate) async fn answer_with_origin_meta(
         if turn_waiting.len() == 1 && applicable.len() == 1 {
             let (q, _) = turn_waiting.into_iter().next().expect("single");
             let decision = said.to(&q).expect("checked applicable");
-            return Ok(Some(Reply::Answer(Box::new(Answer::new(q, decision)))));
+            return Ok(Some(Reply::answer(q, decision, chat)));
         }
-        return Ok(Some(which(&turn_waiting, said, false)));
+        let mut shown = turn_waiting;
+        shown.extend(closed_for_chat);
+        return Ok(Some(which(&shown, said, false)));
     }
 
     if applicable.len() == 1 {
@@ -874,21 +947,22 @@ pub(crate) async fn answer_with_origin_meta(
             return Ok(None);
         }
         if delivery.question.state != ApprovalState::Pending {
+            if said.is_bare() && !closed_just_now(&delivery.question, effective_time) {
+                return Ok(None);
+            }
             return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
         }
         let Some(decision) = said.to(&delivery.question) else {
             return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
         };
-        return Ok(Some(Reply::Answer(Box::new(Answer::new(
-            delivery.question,
-            decision,
-        )))));
+        return Ok(Some(Reply::answer(delivery.question, decision, chat)));
     }
 
-    // Two or more questions were open (or one just closed/withdrawn, belonged
-    // to the chat before relinking, or had uncertain/overlapping delivery
-    // beside another): ask which confirmed question still meant for this chat
-    // they mean rather than silently answering the remaining one.
+    // Two or more questions were open (or a later question closed elsewhere,
+    // closed just now, belonged to the chat before relinking, or had
+    // uncertain/overlapping delivery beside another): ask which confirmed
+    // question still meant for this chat they mean rather than silently
+    // answering the remaining one.
     let pending_confirmed: Vec<_> = applicable
         .iter()
         .filter(|(d, still_for_chat, completely_delivered, _)| {
@@ -910,7 +984,9 @@ pub(crate) async fn answer_with_origin_meta(
             in_words::TOO_LATE.into()
         })));
     }
-    Ok(Some(which(&pending_confirmed, said, false)))
+    let mut shown = pending_confirmed;
+    shown.extend(closed_for_chat);
+    Ok(Some(which(&shown, said, false)))
 }
 
 /// Say in the chat how its answer was taken.

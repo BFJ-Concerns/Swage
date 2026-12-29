@@ -1525,6 +1525,28 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
+    async fn mark_chat_delivery_answered(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+    ) -> Result<(), StorageError> {
+        let integration = integration.to_owned();
+        let account = account.to_owned();
+        let conversation = conversation.to_owned();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE approval_chat_deliveries
+                 SET answered_here = 1
+                 WHERE approval_id = ?1 AND integration = ?2 AND account = ?3 AND conversation = ?4",
+                params![approval_id.to_string(), integration, account, conversation],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn chat_delivery_records_for(
         &self,
         integration: &str,
@@ -1536,7 +1558,7 @@ impl ApprovalStore for SqliteStorage {
         let conversation = conversation.to_owned();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS}, q.chat_code, COALESCE(d.started_at, d.sent_at) AS delivery_started_at, d.sent_at, d.delivery_status, d.first_external_message_id, d.external_message_id
+                "SELECT {APPROVAL_COLUMNS}, q.chat_code, COALESCE(d.started_at, d.sent_at) AS delivery_started_at, d.sent_at, d.delivery_status, d.first_external_message_id, d.external_message_id, d.answered_here
                  FROM approval_chat_deliveries d
                  JOIN session_questions q ON q.id = d.approval_id
                  WHERE d.integration = ?1 AND d.account = ?2 AND d.conversation = ?3
@@ -1553,6 +1575,7 @@ impl ApprovalStore for SqliteStorage {
                 let first_external_message_id: Option<i64> =
                     row.get("first_external_message_id")?;
                 let external_message_id: Option<i64> = row.get("external_message_id")?;
+                let answered_here = row.get::<_, i64>("answered_here")? != 0;
                 Ok(crate::model::ChatQuestionDelivery {
                     question,
                     chat_code,
@@ -1561,6 +1584,7 @@ impl ApprovalStore for SqliteStorage {
                     status: crate::model::ChatDeliveryStatus::from_column(&status_str),
                     first_external_message_id,
                     external_message_id,
+                    answered_here,
                 })
             })?;
             rows.collect()

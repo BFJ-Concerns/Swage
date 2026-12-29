@@ -65,6 +65,75 @@ pub(crate) async fn changed_tools(
     }))
 }
 
+/// Format every field that `params` sets or changes on a task definition,
+/// with its new value, for the review note and limits-change question.
+pub(crate) fn format_task_changes(
+    params: &Value,
+    existing: Option<&swage_storage::TaskDefinition>,
+    include_tools: bool,
+) -> String {
+    let mut lines = Vec::new();
+    let json_text =
+        |value: &Value| serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    if let Some(instructions) = params.get("instructions").and_then(Value::as_str)
+        && existing.is_none_or(|prev| prev.instructions != instructions)
+    {
+        lines.push(format!("- Instructions:\n\n{instructions}"));
+    }
+    let new_model = params.get("model_id").and_then(Value::as_str);
+    if existing.is_none_or(|prev| prev.model_id.as_deref() != new_model) {
+        match new_model {
+            Some(model) => lines.push(format!("- Model: “{model}”")),
+            None if existing.is_some() || params.get("model_id").is_some() => {
+                lines.push("- Model: cleared (keep delegating context’s model)".to_owned());
+            }
+            None => {}
+        }
+    }
+    if include_tools {
+        let new_tools = tool_permissions(params);
+        if existing.is_none_or(|prev| prev.tool_permissions != new_tools) {
+            match new_tools {
+                Some(tools) => lines.push(format!("- Tool permissions:\n\n{}", json_text(&tools))),
+                None if existing.is_some() || params.get("tool_permissions").is_some() => {
+                    lines.push(
+                        "- Tool permissions: cleared (every tool the delegating agent has)"
+                            .to_owned(),
+                    );
+                }
+                None => {}
+            }
+        }
+    }
+    let new_schema = params
+        .get("output_schema")
+        .filter(|value| !value.is_null())
+        .cloned();
+    if existing.is_none_or(|prev| prev.output_schema != new_schema) {
+        match new_schema {
+            Some(schema) => lines.push(format!("- Output schema:\n\n{}", json_text(&schema))),
+            None if existing.is_some() || params.get("output_schema").is_some() => {
+                lines.push("- Output schema: cleared (free-form reply)".to_owned());
+            }
+            None => {}
+        }
+    }
+    let new_retries = params
+        .get("output_max_retries")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok());
+    if existing.is_none_or(|prev| prev.output_max_retries != new_retries) {
+        match new_retries {
+            Some(n) => lines.push(format!("- Output max retries: {n}")),
+            None if existing.is_some() || params.get("output_max_retries").is_some() => {
+                lines.push("- Output max retries: cleared (use default)".to_owned());
+            }
+            None => {}
+        }
+    }
+    lines.join("\n")
+}
+
 async fn version_identity(
     state: &AppState,
     params: &Value,
@@ -88,12 +157,19 @@ async fn version_identity(
         "existing": existing,
         "params": params,
     });
-    let note = match (action, existing.is_some()) {
+    let mut note = match (action, existing.is_some()) {
         ("upsert", true) => format!("Replace task definition '{id}'."),
         ("upsert", false) => format!("Create task definition '{id}'."),
         ("delete", _) => format!("Delete task definition '{id}'."),
         _ => unreachable!(),
     };
+    if action == "upsert" {
+        let details = format_task_changes(params, existing.as_ref(), true);
+        if !details.is_empty() {
+            note.push_str("\n\n");
+            note.push_str(&details);
+        }
+    }
     Ok(Some((identity, note)))
 }
 

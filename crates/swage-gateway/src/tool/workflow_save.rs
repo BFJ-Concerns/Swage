@@ -210,10 +210,7 @@ async fn resolve_plan(
         "action": action,
         "topic_id": session.topic_id,
         "resolved_name": resolved_name,
-        "existing_id": existing_id,
-        "existing_version": existing.as_ref().map(|script| script.head.version),
-        "existing_source": existing.as_ref().map(|script| &script.head.source),
-        "existing_description": existing.as_ref().map(|script| &script.description),
+        "existing": existing.as_ref().map(workflow_script_record_snapshot),
         "resulting_source": resulting_source,
         "resulting_description": resulting_description,
     });
@@ -244,6 +241,54 @@ async fn resolve_plan(
         description,
         identity,
         note,
+    })
+}
+
+/// Whole-record snapshot of a stored workflow script for `workflow_save`
+/// review identity. Destructures `WorkflowScriptRecord` and
+/// `WorkflowScriptVersion` exhaustively with no `..` so any field added later
+/// must be explicitly decided.
+pub(crate) fn workflow_script_record_snapshot(
+    record: &swage_storage::WorkflowScriptRecord,
+) -> Value {
+    let swage_storage::WorkflowScriptRecord {
+        // Excluded: row/version timestamps alone do not change the workflow.
+        created_at: _,
+        updated_at: _,
+        id,
+        topic_id,
+        name,
+        description,
+        delivery_grant,
+        captured_sources_grant,
+        authoring_session_id,
+        limits_handed_on,
+        held_by,
+        head:
+            swage_storage::WorkflowScriptVersion {
+                created_at: _,
+                id: head_id,
+                script_id,
+                version,
+                source,
+            },
+    } = record;
+    json!({
+        "id": id,
+        "topic_id": topic_id,
+        "name": name,
+        "description": description,
+        "delivery_grant": delivery_grant,
+        "captured_sources_grant": captured_sources_grant,
+        "authoring_session_id": authoring_session_id,
+        "limits_handed_on": limits_handed_on,
+        "held_by": held_by,
+        "head": {
+            "id": head_id,
+            "script_id": script_id,
+            "version": version,
+            "source": source,
+        },
     })
 }
 

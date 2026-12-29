@@ -2479,4 +2479,1312 @@ mod tests {
             );
         }
     }
+
+    /// Mutate every field of a stored `Schedule`, `EffectiveWorkflow`, and
+    /// `WorkflowScriptRecord` in turn, verifying that every field not left out
+    /// by name invalidates an earlier yes, and also verifying end-to-end that
+    /// changing a workflow's delivery grant (webhook or surface) or a topic's
+    /// default agent selector while approval waits causes refusal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stored_schedule_and_workflow_field_mutations_invalidate_earlier_yes() {
+        use std::sync::Arc;
+
+        use chrono::{Duration, Utc};
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_protocol::client::schedule::{
+            GateConfig, ScheduleScript, ScheduleStatus, ScriptFollowUp, SessionPolicy,
+        };
+        use swage_storage::{
+            AgentDefinitionStore, NewAgentDefinition, NewSurface, NewWorkflowScript, Schedule,
+            ScheduleCreator, ScheduleKind, SurfaceStore, TopicStore, UpdateWorkflowScript,
+            WorkflowScriptLimits, WorkflowScriptRecord, WorkflowScriptVersion, WorkflowStore,
+        };
+        use swage_tool::admission::Admission;
+        use uuid::Uuid;
+
+        // --- Part 1: Every field of `Schedule` ---
+        let base_time = Utc::now();
+        let base_schedule = Schedule {
+            id: Uuid::new_v4(),
+            message: "Original message".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "every 1 hours".into(),
+            session_policy: SessionPolicy::Fresh {
+                topic_id: Some(Uuid::new_v4()),
+                agent_id: "assistant".into(),
+            },
+            creator: ScheduleCreator::User,
+            delivery_routing: json!({"deliver_to_origin": false, "store_local_output": true}),
+            gate: Some(GateConfig {
+                model: "local:fast".into(),
+                criteria: Some("Check A".into()),
+                observations: vec![],
+            }),
+            limits_handed_on: Some(json!({"preset": "workspace"})),
+            script: Some(ScheduleScript {
+                command: "echo a".into(),
+                timeout_secs: Some(30),
+                then: ScriptFollowUp::WakeAgent,
+                needs: vec![],
+            }),
+            next_run_at: Some(base_time + Duration::hours(1)),
+            last_run_at: Some(base_time - Duration::hours(1)),
+            created_at: base_time - Duration::days(1),
+            updated_at: base_time,
+        };
+        let base_digest = swage_storage::model::schedule_work_digest(&base_schedule);
+
+        type FieldMutation<'a, T> = (&'static str, bool, Box<dyn Fn(&mut T) + 'a>);
+
+        // Exhaustive list matching every field of `Schedule`:
+        // (field_name, expected_excluded, mutator)
+        let schedule_fields: Vec<FieldMutation<'_, Schedule>> = vec![
+            ("id", true, Box::new(|s| s.id = Uuid::new_v4())),
+            (
+                "status",
+                true,
+                Box::new(|s| s.status = ScheduleStatus::Paused),
+            ),
+            (
+                "next_run_at",
+                true,
+                Box::new(|s| s.next_run_at = Some(base_time + Duration::hours(2))),
+            ),
+            (
+                "last_run_at",
+                true,
+                Box::new(|s| s.last_run_at = Some(base_time)),
+            ),
+            (
+                "created_at",
+                true,
+                Box::new(|s| s.created_at = base_time - Duration::days(2)),
+            ),
+            (
+                "updated_at",
+                true,
+                Box::new(|s| s.updated_at = base_time + Duration::seconds(5)),
+            ),
+            (
+                "message",
+                false,
+                Box::new(|s| s.message = "Edited message".into()),
+            ),
+            ("kind", false, Box::new(|s| s.kind = ScheduleKind::Cron)),
+            (
+                "expression",
+                false,
+                Box::new(|s| s.expression = "every 5 minutes".into()),
+            ),
+            (
+                "session_policy",
+                false,
+                Box::new(|s| {
+                    s.session_policy = SessionPolicy::Continuation {
+                        session_id: Uuid::new_v4(),
+                    };
+                }),
+            ),
+            (
+                "creator",
+                false,
+                Box::new(|s| {
+                    s.creator = ScheduleCreator::Agent {
+                        agent_id: "writer".into(),
+                    };
+                }),
+            ),
+            (
+                "delivery_routing",
+                false,
+                Box::new(|s| {
+                    s.delivery_routing = json!({
+                        "deliver_to_origin": false,
+                        "store_local_output": false,
+                        "explicit_targets": [{"kind": "webhook", "url": "https://hooks.example.com/a"}]
+                    });
+                }),
+            ),
+            ("gate", false, Box::new(|s| s.gate = None)),
+            (
+                "limits_handed_on",
+                false,
+                Box::new(|s| s.limits_handed_on = None),
+            ),
+            ("script", false, Box::new(|s| s.script = None)),
+        ];
+        // Guard against drift if a field is added to `Schedule`.
+        let schedule_json_keys: std::collections::BTreeSet<String> =
+            serde_json::to_value(&base_schedule)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+        let tested_schedule_keys: std::collections::BTreeSet<String> = schedule_fields
+            .iter()
+            .map(|(name, _, _)| (*name).to_owned())
+            .collect();
+        assert_eq!(
+            tested_schedule_keys, schedule_json_keys,
+            "every Schedule field must be listed in schedule_fields"
+        );
+        for (name, excluded, mutate) in schedule_fields {
+            let mut mutated = base_schedule.clone();
+            mutate(&mut mutated);
+            let digest = swage_storage::model::schedule_work_digest(&mutated);
+            if excluded {
+                assert_eq!(
+                    digest, base_digest,
+                    "excluded Schedule field `{name}` must not invalidate schedule_work_digest"
+                );
+            } else {
+                assert_ne!(
+                    digest, base_digest,
+                    "mutating Schedule field `{name}` must invalidate schedule_work_digest"
+                );
+            }
+        }
+
+        // --- Part 2: Every field of `EffectiveWorkflow` and `WorkflowScriptRecord` ---
+        let base_wf = crate::workflow::resolution::EffectiveWorkflow {
+            id: Uuid::new_v4(),
+            topic_id: Uuid::new_v4(),
+            name: "audit".into(),
+            description: "Desc A".into(),
+            head_version: 1,
+            source: "export default async () => 1;".into(),
+            script_version_id: Some(Uuid::new_v4()),
+            delivery_grant: Some(json!([{"kind": "webhook", "url": "https://a.example.com/hook"}])),
+            captured_sources_grant: false,
+            created_at: base_time - Duration::days(1),
+            updated_at: base_time,
+            immutable: false,
+            carrying_skill: Some("skill-a".into()),
+            argument_schema: Some(json!({"type": "object"})),
+            task: Some("task-a".into()),
+            held: WorkflowScriptLimits {
+                limits_handed_on: Some(json!({"preset": "workspace"})),
+                held_by: Some(json!([{"session_id": Uuid::new_v4()}])),
+            },
+        };
+        let base_wf_hash =
+            swage_core::canonical_json_hash(&base_wf.reviewed_run_identity(&json!({}), None));
+        let wf_fields: Vec<FieldMutation<'_, crate::workflow::resolution::EffectiveWorkflow>> = vec![
+            (
+                "created_at",
+                true,
+                Box::new(|w| w.created_at = base_time - Duration::days(3)),
+            ),
+            (
+                "updated_at",
+                true,
+                Box::new(|w| w.updated_at = base_time + Duration::seconds(10)),
+            ),
+            ("id", false, Box::new(|w| w.id = Uuid::new_v4())),
+            ("topic_id", false, Box::new(|w| w.topic_id = Uuid::new_v4())),
+            ("name", false, Box::new(|w| w.name = "audit-2".into())),
+            (
+                "description",
+                false,
+                Box::new(|w| w.description = "Desc B".into()),
+            ),
+            ("head_version", false, Box::new(|w| w.head_version = 2)),
+            (
+                "source",
+                false,
+                Box::new(|w| w.source = "export default async () => 2;".into()),
+            ),
+            (
+                "script_version_id",
+                false,
+                Box::new(|w| w.script_version_id = Some(Uuid::new_v4())),
+            ),
+            (
+                "delivery_grant",
+                false,
+                Box::new(|w| {
+                    w.delivery_grant =
+                        Some(json!([{"kind": "webhook", "url": "https://b.example.com/hook"}]));
+                }),
+            ),
+            (
+                "captured_sources_grant",
+                false,
+                Box::new(|w| w.captured_sources_grant = true),
+            ),
+            ("immutable", false, Box::new(|w| w.immutable = true)),
+            (
+                "carrying_skill",
+                false,
+                Box::new(|w| w.carrying_skill = Some("skill-b".into())),
+            ),
+            (
+                "argument_schema",
+                false,
+                Box::new(|w| w.argument_schema = Some(json!({"type": "string"}))),
+            ),
+            ("task", false, Box::new(|w| w.task = Some("task-b".into()))),
+            (
+                "held.limits_handed_on",
+                false,
+                Box::new(|w| w.held.limits_handed_on = None),
+            ),
+            ("held.held_by", false, Box::new(|w| w.held.held_by = None)),
+        ];
+        for (name, excluded, mutate) in wf_fields {
+            let mut mutated = base_wf.clone();
+            mutate(&mut mutated);
+            let hash =
+                swage_core::canonical_json_hash(&mutated.reviewed_run_identity(&json!({}), None));
+            if excluded {
+                assert_eq!(
+                    hash, base_wf_hash,
+                    "excluded EffectiveWorkflow field `{name}` must not invalidate review"
+                );
+            } else {
+                assert_ne!(
+                    hash, base_wf_hash,
+                    "mutating EffectiveWorkflow field `{name}` must invalidate review"
+                );
+            }
+        }
+
+        // Also check every field of `WorkflowScriptRecord` for `workflow_save`.
+        let base_record = WorkflowScriptRecord {
+            id: Uuid::new_v4(),
+            topic_id: Uuid::new_v4(),
+            name: "saved-wf".into(),
+            description: "Desc A".into(),
+            delivery_grant: Some(json!([{"kind": "webhook", "url": "https://a.example.com"}])),
+            captured_sources_grant: false,
+            authoring_session_id: Some(Uuid::new_v4()),
+            limits_handed_on: Some(json!({"preset": "workspace"})),
+            held_by: Some(json!([])),
+            head: WorkflowScriptVersion {
+                id: Uuid::new_v4(),
+                script_id: Uuid::new_v4(),
+                version: 1,
+                source: "export default async () => 1;".into(),
+                created_at: base_time - Duration::hours(2),
+            },
+            created_at: base_time - Duration::days(1),
+            updated_at: base_time,
+        };
+        let base_rec_hash = swage_core::canonical_json_hash(
+            &crate::tool::workflow_save::workflow_script_record_snapshot(&base_record),
+        );
+        let rec_fields: Vec<FieldMutation<'_, WorkflowScriptRecord>> = vec![
+            (
+                "created_at",
+                true,
+                Box::new(|r| r.created_at = base_time - Duration::days(5)),
+            ),
+            (
+                "updated_at",
+                true,
+                Box::new(|r| r.updated_at = base_time + Duration::seconds(5)),
+            ),
+            (
+                "head.created_at",
+                true,
+                Box::new(|r| r.head.created_at = base_time),
+            ),
+            ("id", false, Box::new(|r| r.id = Uuid::new_v4())),
+            ("topic_id", false, Box::new(|r| r.topic_id = Uuid::new_v4())),
+            ("name", false, Box::new(|r| r.name = "renamed".into())),
+            (
+                "description",
+                false,
+                Box::new(|r| r.description = "Desc B".into()),
+            ),
+            (
+                "delivery_grant",
+                false,
+                Box::new(|r| r.delivery_grant = None),
+            ),
+            (
+                "captured_sources_grant",
+                false,
+                Box::new(|r| r.captured_sources_grant = true),
+            ),
+            (
+                "authoring_session_id",
+                false,
+                Box::new(|r| r.authoring_session_id = None),
+            ),
+            (
+                "limits_handed_on",
+                false,
+                Box::new(|r| r.limits_handed_on = None),
+            ),
+            ("held_by", false, Box::new(|r| r.held_by = None)),
+            ("head.id", false, Box::new(|r| r.head.id = Uuid::new_v4())),
+            (
+                "head.script_id",
+                false,
+                Box::new(|r| r.head.script_id = Uuid::new_v4()),
+            ),
+            ("head.version", false, Box::new(|r| r.head.version = 2)),
+            (
+                "head.source",
+                false,
+                Box::new(|r| r.head.source = "export default async () => 2;".into()),
+            ),
+        ];
+        for (name, excluded, mutate) in rec_fields {
+            let mut mutated = base_record.clone();
+            mutate(&mut mutated);
+            let hash = swage_core::canonical_json_hash(
+                &crate::tool::workflow_save::workflow_script_record_snapshot(&mutated),
+            );
+            if excluded {
+                assert_eq!(hash, base_rec_hash, "excluded `{name}`");
+            } else {
+                assert_ne!(hash, base_rec_hash, "included `{name}`");
+            }
+        }
+
+        // --- Part 3: End-to-end SQLite tests for workflow delivery_grant change
+        //     and schedule `agent_id: "default"` selector change while waiting ---
+        let gateway = started().await;
+        let ctx = gateway.context();
+        let topic_id = gateway.storage.general_scope().await.unwrap().id;
+        let surface_a = gateway
+            .storage
+            .create_page(NewSurface {
+                session_id: gateway.session_id,
+                title: "Board Alpha".into(),
+            })
+            .await
+            .unwrap();
+        let surface_b = gateway
+            .storage
+            .create_page(NewSurface {
+                session_id: gateway.session_id,
+                title: "Board Beta".into(),
+            })
+            .await
+            .unwrap();
+
+        let saved = gateway
+            .storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id,
+                name: "deliver-report".into(),
+                description: "Send report".into(),
+                source: "export default async function({ args }) { return await deliver({ content: args.text }); }".into(),
+                delivery_grant: Some(json!([
+                    {"kind": "webhook", "name": "alerts", "url": "https://a.example.com/secret?k=1"},
+                    {"kind": "surface", "name": "board", "surface_id": surface_a.id.to_string()}
+                ])),
+                captured_sources_grant: false,
+                authoring_session_id: None,
+                limits_handed_on: None,
+                held_by: None,
+            })
+            .await
+            .unwrap();
+
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        reg.register_builtin(Arc::new(crate::tool::workflow_run::WorkflowRunTool))
+            .unwrap();
+        reg.register_builtin(Arc::new(crate::tool::schedule::ScheduleTool))
+            .unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![
+                    swage_tool::permission::RequireApprovalEntry {
+                        tool_name: "workflow_run".into(),
+                        ..Default::default()
+                    },
+                    swage_tool::permission::RequireApprovalEntry {
+                        tool_name: "schedule".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+
+        let wf_params = json!({"name": "deliver-report", "args": {"text": "hello"}});
+        let wf_ctx = ctx.clone().with_call_admission(Admission::default());
+        let paused = dispatcher
+            .dispatch(
+                "workflow_run",
+                wf_params.clone(),
+                &wf_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            paused,
+            swage_core::ToolError::RequiresApproval { ref call }
+                if matches!(call.subject, QuestionSubject::ToolVersion { .. })
+        ));
+        let wf_prompt = dispatcher
+            .approval_prompt("workflow_run", None, &wf_params, &wf_ctx)
+            .await;
+        assert!(
+            wf_prompt.contains("Webhook “alerts” (https://a.example.com)")
+                && wf_prompt.contains("Board Alpha")
+                && !wf_prompt.contains("secret?k=1"),
+            "named workflow prompt must show delivery grants with redacted webhook: {wf_prompt}"
+        );
+
+        // Mutate ONLY delivery_grant in SQLite (source and head_version unchanged).
+        gateway
+            .storage
+            .update_workflow_script(
+                saved.0.id,
+                UpdateWorkflowScript {
+                    delivery_grant: Some(json!([
+                        {"kind": "webhook", "name": "alerts", "url": "https://b.example.com/other"},
+                        {"kind": "surface", "name": "board", "surface_id": surface_b.id.to_string()}
+                    ])),
+                    ..UpdateWorkflowScript::BY_A_PERSON
+                },
+            )
+            .await
+            .unwrap();
+        let err = crate::tool::workflow_run::WorkflowRunTool
+            .execute(wf_params, &wf_ctx)
+            .await
+            .expect_err("workflow_run must refuse when delivery_grant changed while waiting");
+        assert!(err.to_string().contains("changed while waiting"), "{err}");
+
+        // Changing a topic's default agent while a `schedule(create, agent_id: "default")`
+        // waits must invalidate the earlier yes because `"default"` resolves once before asking.
+        gateway
+            .storage
+            .upsert_agent_definition(NewAgentDefinition {
+                id: "alpha-agent".into(),
+                topic_id: None,
+                display_name: "Alpha Agent".into(),
+                description: "First".into(),
+                instructions: "Be Alpha".into(),
+                model_id: None,
+                light_work: false,
+                tool_permissions: None,
+                skills: vec![],
+                output_schema: None,
+                output_max_retries: None,
+            })
+            .await
+            .unwrap();
+        gateway
+            .storage
+            .upsert_agent_definition(NewAgentDefinition {
+                id: "beta-agent".into(),
+                topic_id: None,
+                display_name: "Beta Agent".into(),
+                description: "Second".into(),
+                instructions: "Be Beta".into(),
+                model_id: None,
+                light_work: false,
+                tool_permissions: None,
+                skills: vec![],
+                output_schema: None,
+                output_max_retries: None,
+            })
+            .await
+            .unwrap();
+        crate::service::default_agent::save(
+            &gateway.state,
+            Some(topic_id),
+            Some("alpha-agent".into()),
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+
+        let sched_params = json!({
+            "action": "create",
+            "message": "Check inbox",
+            "timing": "every",
+            "every": "every 1 hours",
+            "session": "fresh",
+            "agent_id": "default",
+        });
+        let sched_ctx = ctx.clone().with_call_admission(Admission::default());
+        let _ = dispatcher
+            .dispatch(
+                "schedule",
+                sched_params.clone(),
+                &sched_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let sched_prompt = dispatcher
+            .approval_prompt("schedule", None, &sched_params, &sched_ctx)
+            .await;
+        assert!(
+            sched_prompt.contains("Alpha Agent"),
+            "schedule create with agent_id=default must show the resolved agent name: {sched_prompt}"
+        );
+
+        crate::service::default_agent::save(
+            &gateway.state,
+            Some(topic_id),
+            Some("beta-agent".into()),
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+        let err = crate::tool::schedule::ScheduleTool
+            .execute(sched_params, &sched_ctx)
+            .await
+            .expect_err(
+                "schedule create with agent_id=default must refuse when default agent changed",
+            );
+        assert!(err.to_string().contains("changed while waiting"), "{err}");
+    }
+
+    /// Take every argument in the JSON schema of `schedule` (create and update),
+    /// `workflow_run`, `workflow_save`, `agent_definition`, and
+    /// `task_definition`, vary each one alone, and verify that the question as
+    /// a linked chat receives it reads differently (with any no-effect or
+    /// other-action arguments accounted for explicitly by name).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_schema_argument_changes_chat_question_wording() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        use serde_json::Value;
+        use swage_protocol::client::delivery::{
+            DeliveryRoutingRequest, DeliveryTarget, ExternalChannelIntegration,
+        };
+        use swage_protocol::client::question::QuestionOwner;
+        use swage_protocol::client::schedule::{
+            CreateScheduleRequest, GateConfig, RunDeliveryStatus, ScheduleRunState,
+            ScheduleRunTrigger, ScheduleScript, ScheduleSpec, ScriptFollowUp, SessionPolicy,
+        };
+        use swage_storage::{
+            AgentDefinitionStore, ApprovalRequest, ApprovalState, DeliveryStore,
+            NewAgentDefinition, NewScheduleDeliveries, NewScheduleRun, NewTaskDefinition, NewTopic,
+            ScheduleCreator, ScheduleRunUpdate, ScheduleStore, SessionStore, TaskDefinitionStore,
+            TopicStore,
+        };
+        use swage_tool::admission::Admission;
+        use swage_tool::tool::Tool;
+        use uuid::Uuid;
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        let general_id = gateway.storage.general_scope().await.unwrap().id;
+        let topic_b = gateway
+            .storage
+            .create(NewTopic {
+                name: "Research".into(),
+                slug: "research".into(),
+            })
+            .await
+            .unwrap();
+
+        // Create two conversations, two agents, one task, two saved workflows,
+        // and two schedules (one with a failed run delivery for send_again).
+        let conv_a = gateway
+            .storage
+            .create_session(swage_storage::fixtures::new_session(general_id))
+            .await
+            .unwrap();
+        let conv_b = gateway
+            .storage
+            .create_session(swage_storage::fixtures::new_session(general_id))
+            .await
+            .unwrap();
+
+        for (id, display) in [("writer", "Writer Bot"), ("reviewer", "Reviewer Bot")] {
+            gateway
+                .storage
+                .upsert_agent_definition(NewAgentDefinition {
+                    id: id.into(),
+                    topic_id: None,
+                    display_name: display.into(),
+                    description: format!("Desc for {id}"),
+                    instructions: format!("Instructions for {id}"),
+                    model_id: None,
+                    light_work: false,
+                    tool_permissions: None,
+                    skills: vec![],
+                    output_schema: None,
+                    output_max_retries: None,
+                })
+                .await
+                .unwrap();
+        }
+        gateway
+            .storage
+            .upsert_task_definition(NewTaskDefinition {
+                id: "existing-task".into(),
+                instructions: "Initial task".into(),
+                model_id: None,
+                tool_permissions: None,
+                output_schema: None,
+                output_max_retries: None,
+            })
+            .await
+            .unwrap();
+
+        let save_tool = crate::tool::workflow_save::WorkflowSaveTool;
+        for (name, body) in [
+            ("wf-one", "export default async () => 'ONE';"),
+            ("wf-two", "export default async () => 'TWO';"),
+        ] {
+            save_tool
+                .execute(
+                    json!({"action": "save", "name": name, "source": body, "description": format!("Desc {name}")}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+        }
+
+        let sched_a = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: "Schedule Alpha".into(),
+                spec: ScheduleSpec::Interval {
+                    every: "every 1 hours".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: "writer".into(),
+                },
+                routing: Some(DeliveryRoutingRequest::local_only()),
+                gate: Some(GateConfig {
+                    model: "local:first".into(),
+                    criteria: Some("Old criteria".into()),
+                    observations: vec![],
+                }),
+                script: Some(ScheduleScript {
+                    command: "echo old".into(),
+                    timeout_secs: Some(30),
+                    then: ScriptFollowUp::WakeAgent,
+                    needs: vec![],
+                }),
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+        let sched_b = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: "Schedule Beta".into(),
+                spec: ScheduleSpec::Interval {
+                    every: "every 2 hours".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: "reviewer".into(),
+                },
+                routing: None,
+                gate: None,
+                script: None,
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+
+        let mut created_runs = Vec::new();
+        for _ in 0..2 {
+            let run = gateway
+                .storage
+                .create_schedule_run(NewScheduleRun::pending(
+                    sched_a.id,
+                    ScheduleRunTrigger::Manual,
+                    None,
+                ))
+                .await
+                .unwrap();
+            gateway
+                .storage
+                .update_schedule_run(
+                    run.id,
+                    ScheduleRunUpdate {
+                        state: Some(ScheduleRunState::Failed),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let mut deliveries = gateway
+                .storage
+                .begin_schedule_deliveries(NewScheduleDeliveries {
+                    run_id: run.id,
+                    session_id: None,
+                    turn_id: None,
+                    targets: vec![
+                        serde_json::to_value(DeliveryTarget::Channel {
+                            integration: ExternalChannelIntegration::Telegram,
+                            account: "bot-1".into(),
+                            conversation: "chat-a".into(),
+                        })
+                        .unwrap(),
+                        serde_json::to_value(DeliveryTarget::Webhook {
+                            url: "https://hooks.example.com/b".into(),
+                        })
+                        .unwrap(),
+                    ],
+                    content: "out".into(),
+                    is_output: true,
+                })
+                .await
+                .unwrap();
+            for delivery in &mut deliveries {
+                delivery.status = RunDeliveryStatus::Failed;
+                gateway
+                    .storage
+                    .record_schedule_progress(delivery, false)
+                    .await
+                    .unwrap();
+            }
+            created_runs.push(run);
+        }
+        let [run_a, run_b] = <[_; 2]>::try_from(created_runs).unwrap();
+
+        let tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(crate::tool::schedule::ScheduleTool),
+            Arc::new(crate::tool::workflow_run::WorkflowRunTool),
+            Arc::new(crate::tool::workflow_save::WorkflowSaveTool),
+            Arc::new(crate::tool::agent_definition::AgentDefinitionTool),
+            Arc::new(crate::tool::task_definition::TaskDefinitionTool),
+        ];
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        for tool in &tools {
+            reg.register_builtin(Arc::clone(tool)).unwrap();
+        }
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: tools
+                    .iter()
+                    .map(|t| swage_tool::permission::RequireApprovalEntry {
+                        tool_name: t.name().into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+
+        let chat_text = |tool_name: &'static str, params: Value| {
+            let dispatcher = &dispatcher;
+            let ctx = &ctx;
+            let gateway = &gateway;
+            async move {
+                let call_ctx = ctx.clone().with_call_admission(Admission::default());
+                let paused = dispatcher
+                    .dispatch(tool_name, params.clone(), &call_ctx, &gateway.agent_id)
+                    .await
+                    .unwrap_err();
+                let swage_core::ToolError::RequiresApproval { call } = paused else {
+                    panic!("{tool_name}({params}): expected RequiresApproval, got {paused:?}");
+                };
+                let asked = dispatcher
+                    .approval_prompt(tool_name, None, &params, &call_ctx)
+                    .await;
+                let prompt = crate::question::wording::in_words_for_schedule(
+                    &gateway.state,
+                    gateway.session_id,
+                    &gateway.agent_id,
+                    None,
+                    &call.subject,
+                    Some(&(tool_name.to_owned(), params)),
+                    asked,
+                )
+                .await;
+                let place = swage_protocol::client::question::QuestionPlace::default();
+                let req = ApprovalRequest {
+                    id: Uuid::new_v4(),
+                    owner: QuestionOwner::Session(gateway.session_id),
+                    session_id: Some(gateway.session_id),
+                    agent_id: gateway.agent_id.clone(),
+                    subject: call.subject.clone(),
+                    offered: call.subject.offered_scopes(&place),
+                    alternatives: Vec::new(),
+                    tool_name: Some(tool_name.into()),
+                    tool_arguments: None,
+                    hook_name: None,
+                    prompt,
+                    context: None,
+                    state: ApprovalState::Pending,
+                    decision_reason: None,
+                    allowed_for: None,
+                    alternative: None,
+                    timeout_at: None,
+                    timeout_policy: Default::default(),
+                    created_at: chrono::Utc::now(),
+                    decided_at: None,
+                    used_at: None,
+                    place: Some(place),
+                };
+                crate::question::chats::as_text_with_code(&req, "1")
+            }
+        };
+
+        let schema_keys = |tool: &dyn Tool| -> BTreeSet<String> {
+            tool.parameters()["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+
+        // --- 1. `schedule` (create + update + send_again cover every schema property) ---
+        let sched_schema = schema_keys(&crate::tool::schedule::ScheduleTool);
+        let sched_base_create = json!({
+            "action": "create",
+            "message": "Base job",
+            "timing": "every",
+            "every": "every 1 hours",
+            "session": "fresh",
+            "topic_id": null,
+            "agent_id": "writer",
+            "runs_need": ["site:a.example.com"],
+            "administrator_commands": [{"command": ["/usr/bin/id"]}],
+            "gate_model": "local:first",
+            "gate_criteria": "Criteria A",
+            "gate_observe_files": ["a.txt"],
+            "script": "echo script-a",
+            "script_then": "wake_agent",
+            "script_timeout_secs": 30,
+            "script_needs": ["site:s1.example.com"],
+            "routing": {
+                "deliver_to_origin": false,
+                "store_local_output": true,
+                "explicit_targets": {}
+            }
+        });
+        let sched_pairs: Vec<(&str, Value, Value)> = vec![
+            (
+                "action",
+                sched_base_create.clone(),
+                json!({"action": "pause", "schedule_id": sched_a.id.to_string()}),
+            ),
+            (
+                "schedule_id",
+                json!({"action": "pause", "schedule_id": sched_a.id.to_string()}),
+                json!({"action": "pause", "schedule_id": sched_b.id.to_string()}),
+            ),
+            (
+                "run_id",
+                json!({"action": "send_again", "schedule_id": sched_a.id.to_string(), "run_id": run_a.id.to_string()}),
+                json!({"action": "send_again", "schedule_id": sched_a.id.to_string(), "run_id": run_b.id.to_string()}),
+            ),
+            (
+                "destination",
+                json!({"action": "send_again", "schedule_id": sched_a.id.to_string(), "run_id": run_a.id.to_string(), "destination": 0}),
+                json!({"action": "send_again", "schedule_id": sched_a.id.to_string(), "run_id": run_a.id.to_string(), "destination": 1}),
+            ),
+            ("message", sched_base_create.clone(), {
+                let mut v = sched_base_create.clone();
+                v["message"] = json!("Different job");
+                v
+            }),
+            (
+                "timing",
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "fresh", "agent_id": "writer"}),
+                json!({"action": "create", "message": "T", "timing": "once", "at": "2028-01-01T00:00:00Z", "session": "fresh", "agent_id": "writer"}),
+            ),
+            (
+                "at",
+                json!({"action": "create", "message": "T", "timing": "once", "at": "2028-01-01T00:00:00Z", "session": "fresh", "agent_id": "writer"}),
+                json!({"action": "create", "message": "T", "timing": "once", "at": "2028-02-02T00:00:00Z", "session": "fresh", "agent_id": "writer"}),
+            ),
+            (
+                "every",
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "fresh", "agent_id": "writer"}),
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 5 minutes", "session": "fresh", "agent_id": "writer"}),
+            ),
+            (
+                "cron",
+                json!({"action": "create", "message": "T", "timing": "cron", "cron": "0 0 9 * * *", "session": "fresh", "agent_id": "writer"}),
+                json!({"action": "create", "message": "T", "timing": "cron", "cron": "0 0 18 * * *", "session": "fresh", "agent_id": "writer"}),
+            ),
+            (
+                "session",
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "fresh", "agent_id": "writer"}),
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "continuation", "continuation_session_id": conv_a.id.to_string()}),
+            ),
+            (
+                "topic_id",
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "fresh", "topic_id": null, "agent_id": "writer"}),
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "fresh", "topic_id": topic_b.id.to_string(), "agent_id": "writer"}),
+            ),
+            (
+                "agent_id",
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "fresh", "agent_id": "writer"}),
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "fresh", "agent_id": "reviewer"}),
+            ),
+            (
+                "continuation_session_id",
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "continuation", "continuation_session_id": conv_a.id.to_string()}),
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "continuation", "continuation_session_id": conv_b.id.to_string()}),
+            ),
+            ("administrator_commands", sched_base_create.clone(), {
+                let mut v = sched_base_create.clone();
+                v["administrator_commands"] = json!([{"command": ["/usr/bin/whoami"]}]);
+                v
+            }),
+            ("runs_need", sched_base_create.clone(), {
+                let mut v = sched_base_create.clone();
+                v["runs_need"] = json!(["site:b.example.com"]);
+                v
+            }),
+            ("gate_model", sched_base_create.clone(), {
+                let mut v = sched_base_create.clone();
+                v["gate_model"] = json!("local:slow");
+                v
+            }),
+            ("gate_criteria", sched_base_create.clone(), {
+                let mut v = sched_base_create.clone();
+                v["gate_criteria"] = json!("Criteria B");
+                v
+            }),
+            ("gate_observe_files", sched_base_create.clone(), {
+                let mut v = sched_base_create.clone();
+                v["gate_observe_files"] = json!(["b.txt"]);
+                v
+            }),
+            (
+                "gate_action",
+                json!({"action": "update", "schedule_id": sched_a.id.to_string(), "gate_action": "set", "gate_model": "local:fast"}),
+                json!({"action": "update", "schedule_id": sched_a.id.to_string(), "gate_action": "clear"}),
+            ),
+            ("script", sched_base_create.clone(), {
+                let mut v = sched_base_create.clone();
+                v["script"] = json!("echo script-b");
+                v
+            }),
+            (
+                "script_then",
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "fresh", "agent_id": "writer", "script": "echo hi", "script_then": "wake_agent"}),
+                json!({"action": "create", "message": "T", "timing": "every", "every": "every 1 hours", "session": "fresh", "agent_id": "writer", "script": "echo hi", "script_then": "deliver_output"}),
+            ),
+            ("script_timeout_secs", sched_base_create.clone(), {
+                let mut v = sched_base_create.clone();
+                v["script_timeout_secs"] = json!(90);
+                v
+            }),
+            ("script_needs", sched_base_create.clone(), {
+                let mut v = sched_base_create.clone();
+                v["script_needs"] = json!(["site:s2.example.com"]);
+                v
+            }),
+            (
+                "remove_script",
+                json!({"action": "update", "schedule_id": sched_a.id.to_string(), "remove_script": false}),
+                json!({"action": "update", "schedule_id": sched_a.id.to_string(), "remove_script": true}),
+            ),
+            ("routing", sched_base_create.clone(), {
+                let mut v = sched_base_create.clone();
+                v["routing"] = json!({
+                    "deliver_to_origin": false,
+                    "store_local_output": true,
+                    "explicit_targets": {
+                        "hook": {"kind": "webhook", "url": "https://hooks.example.com/x"}
+                    }
+                });
+                v
+            }),
+        ];
+        let sched_tested: BTreeSet<String> = sched_pairs
+            .iter()
+            .map(|(k, _, _)| (*k).to_owned())
+            .collect();
+        assert_eq!(
+            sched_tested, sched_schema,
+            "every schedule schema parameter must be tested"
+        );
+        for (arg, a, b) in sched_pairs {
+            let text_a = chat_text("schedule", a).await;
+            let text_b = chat_text("schedule", b).await;
+            assert_ne!(
+                text_a, text_b,
+                "changing schedule `{arg}` alone must change the chat question"
+            );
+        }
+
+        // Also check `schedule` update for every update-applicable parameter.
+        let sched_update_pairs: Vec<(&str, Value, Value)> = vec![
+            (
+                "message",
+                json!({"action": "update", "schedule_id": sched_a.id.to_string(), "message": "Msg A"}),
+                json!({"action": "update", "schedule_id": sched_a.id.to_string(), "message": "Msg B"}),
+            ),
+            (
+                "timing/every",
+                json!({"action": "update", "schedule_id": sched_a.id.to_string(), "timing": "every", "every": "every 10 minutes"}),
+                json!({"action": "update", "schedule_id": sched_a.id.to_string(), "timing": "every", "every": "every 20 minutes"}),
+            ),
+            (
+                "routing",
+                json!({"action": "update", "schedule_id": sched_a.id.to_string(), "routing": {"deliver_to_origin": false, "store_local_output": true, "explicit_targets": {}}}),
+                json!({"action": "update", "schedule_id": sched_a.id.to_string(), "routing": {"deliver_to_origin": false, "store_local_output": true, "explicit_targets": {"w": {"kind": "webhook", "url": "https://hooks.example.com/u"}}}}),
+            ),
+        ];
+        for (arg, a, b) in sched_update_pairs {
+            assert_ne!(
+                chat_text("schedule", a).await,
+                chat_text("schedule", b).await,
+                "changing schedule update `{arg}` alone must change the chat question"
+            );
+        }
+
+        // --- 2. `workflow_run` ---
+        let wf_run_schema = schema_keys(&crate::tool::workflow_run::WorkflowRunTool);
+        // `wait` only controls whether the tool call waits for completion and
+        // changes nothing about what runs.
+        let wf_run_ignored = ["wait"];
+        let wf_run_pairs: Vec<(&str, Value, Value)> = vec![
+            ("name", json!({"name": "wf-one"}), json!({"name": "wf-two"})),
+            (
+                "source",
+                json!({"source": "export default async () => 'A';"}),
+                json!({"source": "export default async () => 'B';"}),
+            ),
+            (
+                "args",
+                json!({"name": "wf-one", "args": {"k": "v1"}}),
+                json!({"name": "wf-one", "args": {"k": "v2"}}),
+            ),
+            (
+                "budget",
+                json!({"name": "wf-one", "budget": {"max_agent_calls": 2}}),
+                json!({"name": "wf-one", "budget": {"max_agent_calls": 5}}),
+            ),
+        ];
+        let mut wf_run_covered: BTreeSet<String> = wf_run_pairs
+            .iter()
+            .map(|(k, _, _)| (*k).to_owned())
+            .collect();
+        wf_run_covered.extend(wf_run_ignored.iter().map(|k| (*k).to_owned()));
+        assert_eq!(
+            wf_run_covered, wf_run_schema,
+            "every workflow_run schema parameter must be tested or excluded by name"
+        );
+        for (arg, a, b) in wf_run_pairs {
+            assert_ne!(
+                chat_text("workflow_run", a).await,
+                chat_text("workflow_run", b).await,
+                "changing workflow_run `{arg}` alone must change the chat question"
+            );
+        }
+
+        // --- 3. `workflow_save` ---
+        let wf_save_schema = schema_keys(&crate::tool::workflow_save::WorkflowSaveTool);
+        let wf_save_pairs: Vec<(&str, Value, Value)> = vec![
+            (
+                "action",
+                json!({"action": "save", "name": "wf-one", "source": "export default async () => 1;"}),
+                json!({"action": "update", "name": "wf-one", "source": "export default async () => 1;"}),
+            ),
+            (
+                "name",
+                json!({"action": "save", "name": "fresh-a", "source": "export default async () => 1;"}),
+                json!({"action": "save", "name": "fresh-b", "source": "export default async () => 1;"}),
+            ),
+            (
+                "source",
+                json!({"action": "save", "name": "fresh-a", "source": "export default async () => 1;"}),
+                json!({"action": "save", "name": "fresh-a", "source": "export default async () => 2;"}),
+            ),
+            (
+                "description",
+                json!({"action": "save", "name": "fresh-a", "source": "export default async () => 1;", "description": "Desc A"}),
+                json!({"action": "save", "name": "fresh-a", "source": "export default async () => 1;", "description": "Desc B"}),
+            ),
+        ];
+        let wf_save_tested: BTreeSet<String> = wf_save_pairs
+            .iter()
+            .map(|(k, _, _)| (*k).to_owned())
+            .collect();
+        assert_eq!(
+            wf_save_tested, wf_save_schema,
+            "every workflow_save schema parameter must be tested"
+        );
+        for (arg, a, b) in wf_save_pairs {
+            assert_ne!(
+                chat_text("workflow_save", a).await,
+                chat_text("workflow_save", b).await,
+                "changing workflow_save `{arg}` alone must change the chat question"
+            );
+        }
+
+        // --- 4. `agent_definition` ---
+        let agent_schema = schema_keys(&crate::tool::agent_definition::AgentDefinitionTool);
+        let agent_base = json!({
+            "action": "create",
+            "id": "custom-a",
+            "scope": "global",
+            "display_name": "Custom A",
+            "description": "Desc A",
+            "instructions": "Do A",
+            "model_id": "local:fast",
+            "light_work": false,
+            "tool_permissions": {"allow": ["file_read"], "deny": [], "bundles": {}},
+            "skills": ["skill-a"],
+            "output_schema": {"type": "object"},
+            "output_max_retries": 1,
+        });
+        let agent_pairs: Vec<(&str, Value, Value)> = vec![
+            (
+                "action",
+                json!({"action": "update", "id": "writer", "description": "New"}),
+                json!({"action": "delete", "id": "writer"}),
+            ),
+            ("id", agent_base.clone(), {
+                let mut v = agent_base.clone();
+                v["id"] = json!("custom-b");
+                v
+            }),
+            ("scope", agent_base.clone(), {
+                let mut v = agent_base.clone();
+                v["scope"] = json!("topic");
+                v
+            }),
+            ("display_name", agent_base.clone(), {
+                let mut v = agent_base.clone();
+                v["display_name"] = json!("Custom B");
+                v
+            }),
+            ("description", agent_base.clone(), {
+                let mut v = agent_base.clone();
+                v["description"] = json!("Desc B");
+                v
+            }),
+            ("instructions", agent_base.clone(), {
+                let mut v = agent_base.clone();
+                v["instructions"] = json!("Do B");
+                v
+            }),
+            ("model_id", agent_base.clone(), {
+                let mut v = agent_base.clone();
+                v["model_id"] = json!("local:slow");
+                v
+            }),
+            ("light_work", agent_base.clone(), {
+                let mut v = agent_base.clone();
+                v["light_work"] = json!(true);
+                v
+            }),
+            ("tool_permissions", agent_base.clone(), {
+                let mut v = agent_base.clone();
+                v["tool_permissions"] = json!({"allow": ["shell"], "deny": [], "bundles": {}});
+                v
+            }),
+            ("skills", agent_base.clone(), {
+                let mut v = agent_base.clone();
+                v["skills"] = json!(["skill-b"]);
+                v
+            }),
+            ("output_schema", agent_base.clone(), {
+                let mut v = agent_base.clone();
+                v["output_schema"] = json!({"type": "array"});
+                v
+            }),
+            ("output_max_retries", agent_base.clone(), {
+                let mut v = agent_base.clone();
+                v["output_max_retries"] = json!(4);
+                v
+            }),
+        ];
+        let agent_tested: BTreeSet<String> = agent_pairs
+            .iter()
+            .map(|(k, _, _)| (*k).to_owned())
+            .collect();
+        assert_eq!(
+            agent_tested, agent_schema,
+            "every agent_definition schema parameter must be tested"
+        );
+        for (arg, a, b) in agent_pairs {
+            assert_ne!(
+                chat_text("agent_definition", a).await,
+                chat_text("agent_definition", b).await,
+                "changing agent_definition `{arg}` alone must change the chat question"
+            );
+        }
+
+        // --- 5. `task_definition` ---
+        let task_schema = schema_keys(&crate::tool::task_definition::TaskDefinitionTool);
+        let task_base = json!({
+            "action": "upsert",
+            "id": "task-a",
+            "instructions": "Task A",
+            "model_id": "local:fast",
+            "tool_permissions": {"allow": ["file_read"], "deny": [], "bundles": {}, "require_approval": []},
+            "output_schema": {"type": "object"},
+            "output_max_retries": 1,
+        });
+        let task_pairs: Vec<(&str, Value, Value)> = vec![
+            (
+                "action",
+                json!({"action": "upsert", "id": "existing-task", "instructions": "Updated"}),
+                json!({"action": "delete", "id": "existing-task"}),
+            ),
+            ("id", task_base.clone(), {
+                let mut v = task_base.clone();
+                v["id"] = json!("task-b");
+                v
+            }),
+            ("instructions", task_base.clone(), {
+                let mut v = task_base.clone();
+                v["instructions"] = json!("Task B");
+                v
+            }),
+            ("model_id", task_base.clone(), {
+                let mut v = task_base.clone();
+                v["model_id"] = json!("local:slow");
+                v
+            }),
+            ("tool_permissions", task_base.clone(), {
+                let mut v = task_base.clone();
+                v["tool_permissions"] =
+                    json!({"allow": ["shell"], "deny": [], "bundles": {}, "require_approval": []});
+                v
+            }),
+            ("output_schema", task_base.clone(), {
+                let mut v = task_base.clone();
+                v["output_schema"] = json!({"type": "string"});
+                v
+            }),
+            ("output_max_retries", task_base.clone(), {
+                let mut v = task_base.clone();
+                v["output_max_retries"] = json!(3);
+                v
+            }),
+        ];
+        let task_tested: BTreeSet<String> =
+            task_pairs.iter().map(|(k, _, _)| (*k).to_owned()).collect();
+        assert_eq!(
+            task_tested, task_schema,
+            "every task_definition schema parameter must be tested"
+        );
+        for (arg, a, b) in task_pairs {
+            assert_ne!(
+                chat_text("task_definition", a).await,
+                chat_text("task_definition", b).await,
+                "changing task_definition `{arg}` alone must change the chat question"
+            );
+        }
+    }
 }

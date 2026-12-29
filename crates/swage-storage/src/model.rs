@@ -697,6 +697,8 @@ pub struct ChatQuestionDelivery {
     pub first_external_message_id: Option<i64>,
     /// Platform message ID of the final delivered chunk.
     pub external_message_id: Option<i64>,
+    /// Whether this question was answered from this linked chat.
+    pub answered_here: bool,
 }
 
 /// A durable audit-trail event for operator inspection.
@@ -3122,20 +3124,50 @@ pub fn with_tool_call_id(
     Some(serde_json::Value::Object(map))
 }
 
-/// The SHA-384 digest of a schedule's work (timing, instructions, script,
-/// check and delivery routing), kept on questions about that schedule so an
-/// edit invalidates an earlier card's yes.
+/// The SHA-384 digest of a schedule's stored work definition, kept on
+/// questions about that schedule so an edit invalidates an earlier card's yes.
+///
+/// Destructures [`Schedule`] exhaustively with no `..` so any field added later
+/// must be explicitly included or justified for exclusion.
 pub fn schedule_work_digest(schedule: &Schedule) -> serde_json::Value {
     use sha2::{Digest, Sha384};
+    let Schedule {
+        // Excluded: immutable row identity and audit timestamps.
+        id: _,
+        created_at: _,
+        updated_at: _,
+        // Excluded: scheduling clock and pause/completion lifecycle state
+        // (ticking `next_run_at`/`last_run_at` or pausing/completing does not
+        // change what the schedule does).
+        status: _,
+        next_run_at: _,
+        last_run_at: _,
+        // Included: every field that determines what runs, when, where, as
+        // whom, under what handed-on limits, and where output goes.
+        // (`limits_handed_on` is only written on create/update/resume, never
+        // when answering a schedule's own questions, so it stays included.)
+        message,
+        kind,
+        expression,
+        session_policy,
+        creator,
+        delivery_routing,
+        gate,
+        limits_handed_on,
+        script,
+    } = schedule;
     let definition = serde_json::to_vec(&(
-        &schedule.kind,
-        &schedule.expression,
-        &schedule.message,
-        &schedule.script,
-        &schedule.gate,
-        &schedule.delivery_routing,
+        message,
+        kind,
+        expression,
+        session_policy,
+        creator,
+        delivery_routing,
+        gate,
+        limits_handed_on,
+        script,
     ))
-    .expect("schedule timing, instructions, script, check and routing serialise as JSON");
+    .expect("schedule definition serialises as JSON");
     serde_json::json!(Sha384::digest(definition).as_slice())
 }
 

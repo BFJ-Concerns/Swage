@@ -866,7 +866,7 @@ fn prepare_script_excerpts(state: &AppState, schedules: &mut [wire::Schedule]) {
 
 /// Resolve a wire-level absence to the general scope before a policy reaches
 /// storage. Fresh policies in storage always name a scope row.
-async fn resolve_session_policy(
+pub(crate) async fn resolve_session_policy(
     state: &AppState,
     policy: SessionPolicy,
 ) -> Result<SessionPolicy, GatewayError> {

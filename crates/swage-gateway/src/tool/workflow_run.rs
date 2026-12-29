@@ -30,6 +30,72 @@ fn append_workflow_inputs(note: &mut String, args: &Value, budget: Option<&Workf
     }
 }
 
+async fn append_workflow_grants(
+    state: &crate::state::AppState,
+    note: &mut String,
+    script: &crate::workflow::resolution::EffectiveWorkflow,
+) {
+    let mut destinations = Vec::new();
+    if let Some(targets) = script.delivery_grant.as_ref().and_then(Value::as_array) {
+        for target in targets {
+            let label = match target.get("kind").and_then(Value::as_str) {
+                Some("webhook") => {
+                    let origin = target
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .and_then(|url| reqwest::Url::parse(url).ok())
+                        .map(|parsed| parsed.origin().ascii_serialization())
+                        .unwrap_or_else(|| "unreadable address".to_owned());
+                    match target.get("name").and_then(Value::as_str) {
+                        Some(name) => format!("Webhook “{name}” ({origin})"),
+                        None => format!("Webhook ({origin})"),
+                    }
+                }
+                Some("surface") => {
+                    let surface_label = match target
+                        .get("surface_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                    {
+                        Some(id) => match state.storage.get_page(id).await.ok().flatten() {
+                            Some(surface) => format!("Surface “{}” ({id})", surface.title),
+                            None => format!("Surface {id}"),
+                        },
+                        None => "Surface".to_owned(),
+                    };
+                    match target.get("name").and_then(Value::as_str) {
+                        Some(name) => format!("{surface_label} as “{name}”"),
+                        None => surface_label,
+                    }
+                }
+                Some(other) => match target.get("name").and_then(Value::as_str) {
+                    Some(name) => format!("{other} “{name}”"),
+                    None => other.to_owned(),
+                },
+                None => target.to_string(),
+            };
+            destinations.push(format!("- {label}"));
+        }
+    }
+    if destinations.is_empty() {
+        note.push_str("\n\nMay send results to: Swage only (no external delivery grants).");
+    } else {
+        note.push_str(&format!(
+            "\n\nMay send results to:\n\n{}",
+            destinations.join("\n")
+        ));
+    }
+    if script.captured_sources_grant {
+        note.push_str("\n\nMay read captured sources from this topic.");
+    }
+    if let Some(skill) = &script.carrying_skill {
+        note.push_str(&format!("\n\nCarried by skill: “{skill}”."));
+    }
+    if let Some(task) = &script.task {
+        note.push_str(&format!("\n\nRuns under task: “{task}”."));
+    }
+}
+
 #[async_trait]
 impl VersionReview for WorkflowRunTool {
     async fn inspect(
@@ -62,11 +128,11 @@ impl VersionReview for WorkflowRunTool {
                 message: error.to_string(),
             })?;
         if let Some(source) = source {
-            let identity = json!({
-                "source": source,
-                "args": args,
-                "budget": budget,
-            });
+            let identity = crate::workflow::resolution::EffectiveWorkflow::inline_run_identity(
+                source,
+                &args,
+                budget.as_ref(),
+            );
             let mut note = format!("Inline workflow script:\n\n{source}");
             append_workflow_inputs(&mut note, &args, budget.as_ref());
             return Ok(Some(ReviewedVersion::new(&identity, note)));
@@ -138,14 +204,9 @@ impl VersionReview for WorkflowRunTool {
                 ),
             });
         };
-        let identity = json!({
-            "name": name,
-            "script_version_id": script.script_version_id,
-            "source": script.source,
-            "args": args,
-            "budget": budget,
-        });
+        let identity = script.reviewed_run_identity(&args, budget.as_ref());
         let mut note = format!("Workflow “{name}”:\n\n{}", script.source);
+        append_workflow_grants(state, &mut note, &script).await;
         append_workflow_inputs(&mut note, &args, budget.as_ref());
         Ok(Some(ReviewedVersion::new(&identity, note)))
     }
@@ -324,20 +385,22 @@ impl Tool for WorkflowRunTool {
                     .await
             }
             (None, Some(source)) => {
-                if let Some(expected) = reviewed.as_deref()
-                    && swage_core::canonical_json_hash(&json!({
-                        "source": source,
-                        "args": &args,
-                        "budget": &budget,
-                    })) != expected
-                {
-                    return Err(ToolError::ExecutionFailed {
-                        name: self.name().into(),
-                        message: "the inline workflow script changed while waiting for your \
-                                  answer, so nothing was started. Review it again before \
-                                  retrying."
-                            .into(),
-                    });
+                if let Some(expected) = reviewed.as_deref() {
+                    let identity =
+                        crate::workflow::resolution::EffectiveWorkflow::inline_run_identity(
+                            source,
+                            &args,
+                            budget.as_ref(),
+                        );
+                    if swage_core::canonical_json_hash(&identity) != expected {
+                        return Err(ToolError::ExecutionFailed {
+                            name: self.name().into(),
+                            message: "the inline workflow script changed while waiting for your \
+                                      answer, so nothing was started. Review it again before \
+                                      retrying."
+                                .into(),
+                        });
+                    }
                 }
                 launcher
                     .start_inline(session_id, source, args, budget, wait)

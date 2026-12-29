@@ -495,6 +495,61 @@ struct SendAgainPlan {
     note: String,
 }
 
+/// Human-readable description of where and as whom a schedule's runs execute,
+/// naming the topic or conversation and agent by their display names.
+pub(crate) async fn append_session_policy(
+    state: &AppState,
+    text: &mut String,
+    policy: &wire::SessionPolicy,
+) {
+    match policy {
+        wire::SessionPolicy::Fresh { topic_id, agent_id } => {
+            let general_id = state
+                .topic_store
+                .general_scope()
+                .await
+                .ok()
+                .map(|topic| topic.id);
+            let (topic_label, lookup_topic) = match topic_id {
+                Some(id) if Some(*id) != general_id => {
+                    let label = match state.topic_store.get(*id).await.ok().flatten() {
+                        Some(topic) => format!("the topic “{}”", topic.name),
+                        None => format!("topic {id}"),
+                    };
+                    (label, *id)
+                }
+                Some(id) => ("the general scope".to_owned(), *id),
+                None => ("the general scope".to_owned(), Uuid::nil()),
+            };
+            let agent =
+                crate::question::wording::agent_name_in(state, agent_id, lookup_topic).await;
+            text.push_str(&format!(
+                "\n\nRuns as: a fresh session for {agent} in {topic_label}."
+            ));
+        }
+        wire::SessionPolicy::Continuation { session_id } => {
+            let conv = crate::question::wording::conversation_name(state, *session_id)
+                .await
+                .unwrap_or_else(|| session_id.to_string());
+            let agent_part = match state.storage.get_session(*session_id).await.ok().flatten() {
+                Some(session) => {
+                    let agent = crate::question::wording::agent_name_in(
+                        state,
+                        &session.agent_id,
+                        session.topic_id,
+                    )
+                    .await;
+                    format!(" as {agent}")
+                }
+                None => String::new(),
+            };
+            text.push_str(&format!(
+                "\n\nRuns as: continues the conversation {conv}{agent_part}."
+            ));
+        }
+    }
+}
+
 async fn resolve_existing_action_plan(
     state: &AppState,
     action: &str,
@@ -518,6 +573,7 @@ async fn resolve_existing_action_plan(
         "\n\nTiming: {}.",
         describe_timing(existing.kind, &existing.expression)
     ));
+    append_session_policy(state, &mut note, &existing.session_policy).await;
     append_resolved_work(
         &mut note,
         existing.script.as_ref(),
@@ -683,13 +739,19 @@ async fn resolve_create_plan(
 ) -> Result<CreateSchedulePlan, ToolError> {
     let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
     let spec = build_spec(params)?;
-    let session = build_session(
+    let raw_session = build_session(
         state.storage.as_ref(),
         state.topic_store.as_ref(),
         params,
         calling_session_id,
     )
     .await?;
+    // Resolve selectors such as `agent_id: "default"` and omitted `topic_id`
+    // once before asking so the question, the reviewed digest, and the saved
+    // schedule all name the exact same concrete agent and topic.
+    let session = crate::schedule::resolve_session_policy(state, raw_session)
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
     let gate = build_gate(params)?;
     let routing = build_routing(params)?;
     let needs = runs_need(state, params).await?;
@@ -715,6 +777,7 @@ async fn resolve_create_plan(
     });
     let mut note = format!("Instructions:\n\n{message}");
     note.push_str(&format!("\n\nTiming: {}.", describe_spec(&spec)));
+    append_session_policy(state, &mut note, &session).await;
     append_resolved_work(&mut note, script.as_ref(), false, gate.as_ref(), false);
     let effective_routing = routing
         .clone()
@@ -831,6 +894,7 @@ async fn resolve_update_plan(
             ));
         }
     }
+    append_session_policy(state, &mut note, &existing.session_policy).await;
     append_resolved_work(
         &mut note,
         resulting_script.as_ref(),

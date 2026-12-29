@@ -2364,6 +2364,18 @@ pub trait ApprovalStore: Send + Sync {
         Ok(())
     }
 
+    /// Record that `approval_id` was answered from the linked chat
+    /// `(integration, account, conversation)`.
+    async fn mark_chat_delivery_answered(
+        &self,
+        _approval_id: Uuid,
+        _integration: &str,
+        _account: &str,
+        _conversation: &str,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Every question delivery recorded for the linked chat identified by
     /// `(integration, account, conversation)`, including delivery status and
     /// external message id.
@@ -2387,6 +2399,7 @@ pub trait ApprovalStore: Send + Sync {
                     status: crate::model::ChatDeliveryStatus::Delivered,
                     first_external_message_id: None,
                     external_message_id: None,
+                    answered_here: false,
                 },
             )
             .collect())

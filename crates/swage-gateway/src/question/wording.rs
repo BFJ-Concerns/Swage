@@ -144,6 +144,38 @@ pub(crate) async fn in_words_for_schedule(
                     _ => "save a workflow".to_owned(),
                 }
             }
+            Some((name, arguments)) if name == "agent_definition" => {
+                let agent = match (
+                    arguments["action"].as_str(),
+                    arguments["display_name"].as_str(),
+                ) {
+                    (Some("create"), Some(display)) => quoted(display),
+                    _ => match arguments["id"].as_str() {
+                        Some(id) if arguments["scope"] != "topic" => {
+                            agent_name_in(state, id, Uuid::nil()).await
+                        }
+                        Some(id) => agent_name(state, id, session_id).await,
+                        None => "an agent".to_owned(),
+                    },
+                };
+                match arguments["action"].as_str() {
+                    Some("create") => format!("create the agent {agent}"),
+                    Some("update") => format!("change the agent {agent}"),
+                    Some("delete") => format!("delete the agent {agent}"),
+                    _ => call_words(state, session_id, name, arguments).await,
+                }
+            }
+            Some((name, arguments)) if name == "task_definition" => {
+                let task = arguments["id"]
+                    .as_str()
+                    .map(quoted)
+                    .unwrap_or_else(|| "a task".to_owned());
+                match arguments["action"].as_str() {
+                    Some("delete") => format!("delete the task {task}"),
+                    Some("upsert") => format!("save the task {task}"),
+                    _ => call_words(state, session_id, name, arguments).await,
+                }
+            }
             Some((name, arguments)) => call_words(state, session_id, name, arguments).await,
             None => format!("use {}", spaced(tool)),
         },
@@ -1401,26 +1433,43 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
     let renamed = given.filter(|_| action == "update");
     Some(match action {
         "set_default" => format!("start {place} with {agent}"),
-        "update" if arguments.get("tool_permissions").is_some() => format!(
-            "{}\n\n{}",
-            match renamed {
-                Some(name) =>
-                    format!("call the agent {agent} {name} and change which tools it may use"),
-                None => format!("change which tools {agent} may use"),
-            },
-            tool_lines(
-                DefinedTools::new(
-                    Value::Null,
-                    None,
-                    Some(arguments["tool_permissions"].clone()).filter(|tools| !tools.is_null()),
-                ),
-                "every tool your settings allow"
-            )
-        ),
-        "update" => match renamed {
-            Some(name) => format!("change the agent {agent}, and call it {name}"),
-            None => format!("change the agent {agent}"),
-        },
+        "update" if arguments.get("tool_permissions").is_some() => {
+            let mut text = format!(
+                "{}\n\n{}",
+                match renamed {
+                    Some(name) =>
+                        format!("call the agent {agent} {name} and change which tools it may use"),
+                    None => format!("change which tools {agent} may use"),
+                },
+                tool_lines(
+                    DefinedTools::new(
+                        Value::Null,
+                        None,
+                        Some(arguments["tool_permissions"].clone())
+                            .filter(|tools| !tools.is_null()),
+                    ),
+                    "every tool your settings allow"
+                )
+            );
+            let other = crate::tool::agent_definition::format_agent_changes(arguments, None, false);
+            if !other.is_empty() {
+                text.push('\n');
+                text.push_str(&other);
+            }
+            text
+        }
+        "update" => {
+            let mut text = match renamed {
+                Some(name) => format!("change the agent {agent}, and call it {name}"),
+                None => format!("change the agent {agent}"),
+            };
+            let other = crate::tool::agent_definition::format_agent_changes(arguments, None, true);
+            if !other.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&other);
+            }
+            text
+        }
         action => {
             let act = format!("{} the agent {agent}", spaced(action));
             match changed_tools(state, session_id, arguments).await {
@@ -1441,10 +1490,16 @@ async fn task_words(state: &AppState, arguments: &Value) -> Option<String> {
         .await
         .ok()
         .flatten()?;
-    Some(format!(
+    let mut text = format!(
         "change the task {task}, which changes the tools whoever does it has\n\n{}",
         tool_lines(tools, "every tool the agent that hands it on has")
-    ))
+    );
+    let other = crate::tool::task_definition::format_task_changes(arguments, None, false);
+    if !other.is_empty() {
+        text.push('\n');
+        text.push_str(&other);
+    }
+    Some(text)
 }
 
 /// The tools a definition would allow, or `without`, for one with no list.
@@ -1642,7 +1697,7 @@ async fn topic_name(state: &AppState, id: Uuid) -> Option<String> {
 
 /// A conversation by the words it opened with, which is how the sidebar
 /// shows one.
-async fn conversation_name(state: &AppState, id: Uuid) -> Option<String> {
+pub(crate) async fn conversation_name(state: &AppState, id: Uuid) -> Option<String> {
     let thread =
         crate::thread_selection::resolve_thread_for_session(state.storage.as_ref(), id, None)
             .await
@@ -1669,7 +1724,7 @@ pub(crate) async fn agent_name(state: &AppState, agent_id: &str, session_id: Uui
 
 /// The agent's name as conversations of the topic see it, or of no topic
 /// where `topic_id` is nil.
-async fn agent_name_in(state: &AppState, agent_id: &str, topic_id: Uuid) -> String {
+pub(crate) async fn agent_name_in(state: &AppState, agent_id: &str, topic_id: Uuid) -> String {
     crate::service::effective_agent_definitions(state.storage.as_ref(), topic_id)
         .await
         .ok()

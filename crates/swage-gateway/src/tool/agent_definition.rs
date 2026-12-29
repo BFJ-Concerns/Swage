@@ -283,6 +283,104 @@ pub(crate) async fn changed_tools(
     Ok((force_review || now != then).then_some(DefinedTools::new(target, now, then)))
 }
 
+/// Format every field that `params` sets or changes on an agent definition,
+/// with its new value, for the review note and limits-change question.
+pub(crate) fn format_agent_changes(
+    params: &Value,
+    existing: Option<&AgentDefinition>,
+    include_tools: bool,
+) -> String {
+    let mut lines = Vec::new();
+    let json_text =
+        |value: &Value| serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    if let Some(name) = params.get("display_name").and_then(Value::as_str)
+        && existing.is_none_or(|prev| prev.display_name != name)
+    {
+        lines.push(format!("- Display name: “{name}”"));
+    }
+    if let Some(description) = params.get("description").and_then(Value::as_str)
+        && existing.is_none_or(|prev| prev.description != description)
+    {
+        lines.push(format!("- Description: {description}"));
+    }
+    if let Some(instructions) = params.get("instructions").and_then(Value::as_str)
+        && existing.is_none_or(|prev| prev.instructions != instructions)
+    {
+        lines.push(format!("- Instructions:\n\n{instructions}"));
+    }
+    if let Some(model_val) = params.get("model_id") {
+        let new_model = model_val.as_str();
+        if existing.is_none_or(|prev| prev.model_id.as_deref() != new_model) {
+            match new_model {
+                Some(model) => lines.push(format!("- Model: “{model}”")),
+                None => lines.push("- Model: cleared (use default)".to_owned()),
+            }
+        }
+    }
+    if let Some(light_work) = params.get("light_work").and_then(Value::as_bool)
+        && existing.is_none_or(|prev| prev.light_work != light_work)
+    {
+        lines.push(format!(
+            "- Light work: {}",
+            if light_work { "yes" } else { "no" }
+        ));
+    }
+    if include_tools && let Some(tools) = params.get("tool_permissions") {
+        let new_tools = if tools.is_null() {
+            None
+        } else {
+            Some(tools.clone())
+        };
+        if existing.is_none_or(|prev| prev.tool_permissions != new_tools) {
+            match new_tools {
+                Some(tools) => lines.push(format!("- Tool permissions:\n\n{}", json_text(&tools))),
+                None => lines.push(
+                    "- Tool permissions: cleared (every tool your settings allow)".to_owned(),
+                ),
+            }
+        }
+    }
+    if let Some(skills) = params.get("skills") {
+        let new_skills: Vec<String> = if skills.is_null() {
+            Vec::new()
+        } else {
+            serde_json::from_value(skills.clone()).unwrap_or_default()
+        };
+        if existing.is_none_or(|prev| prev.skills != new_skills) {
+            if !new_skills.is_empty() {
+                lines.push(format!("- Skills: {}", new_skills.join(", ")));
+            } else if skills.is_null() {
+                lines.push("- Skills: cleared".to_owned());
+            } else {
+                lines.push("- Skills: none".to_owned());
+            }
+        }
+    }
+    if let Some(schema) = params.get("output_schema") {
+        let new_schema = if schema.is_null() {
+            None
+        } else {
+            Some(schema.clone())
+        };
+        if existing.is_none_or(|prev| prev.output_schema != new_schema) {
+            match new_schema {
+                Some(schema) => lines.push(format!("- Output schema:\n\n{}", json_text(&schema))),
+                None => lines.push("- Output schema: cleared (free-form reply)".to_owned()),
+            }
+        }
+    }
+    if let Some(retries) = params.get("output_max_retries") {
+        let new_retries = retries.as_u64().and_then(|v| u32::try_from(v).ok());
+        if existing.is_none_or(|prev| prev.output_max_retries != new_retries) {
+            match new_retries {
+                Some(n) => lines.push(format!("- Output max retries: {n}")),
+                None => lines.push("- Output max retries: cleared (use default)".to_owned()),
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 /// Snapshot of a non-limits `agent_definition` mutation for [`VersionReview`],
 /// binding both the stored definition (if any) and the proposed fields.
 async fn version_identity(
@@ -305,12 +403,19 @@ async fn version_identity(
         "params": params,
     });
     let scope_text = scope_phrase(topic_id);
-    let note = match action {
+    let mut note = match action {
         "create" => format!("Create agent definition '{id}' {scope_text}."),
         "update" => format!("Update agent definition '{id}' {scope_text}."),
         "delete" => format!("Delete agent definition '{id}' {scope_text}."),
         _ => unreachable!(),
     };
+    if matches!(action, "create" | "update") {
+        let details = format_agent_changes(params, existing.as_ref(), true);
+        if !details.is_empty() {
+            note.push_str("\n\n");
+            note.push_str(&details);
+        }
+    }
     Ok(Some((identity, note)))
 }
 

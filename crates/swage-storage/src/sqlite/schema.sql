@@ -717,6 +717,7 @@ CREATE TABLE approval_chat_deliveries (
     delivery_status TEXT NOT NULL DEFAULT 'delivered' CHECK (delivery_status IN ('delivered', 'uncertain')),
     first_external_message_id INTEGER,
     external_message_id INTEGER,
+    answered_here INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (approval_id, integration, account, conversation)
 );
 

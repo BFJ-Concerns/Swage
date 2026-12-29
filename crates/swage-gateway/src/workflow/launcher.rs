@@ -99,13 +99,7 @@ impl GatewayWorkflowLauncher {
             .await?
             .ok_or_else(|| format!("workflow script {name:?} was not found"))?;
         if let Some(expected) = expected_version_digest {
-            let identity = serde_json::json!({
-                "name": name,
-                "script_version_id": script.script_version_id,
-                "source": script.source,
-                "args": &args,
-                "budget": &budget,
-            });
+            let identity = script.reviewed_run_identity(&args, budget.as_ref());
             if swage_core::canonical_json_hash(&identity) != expected {
                 return Err(
                     "this workflow changed while waiting for your answer, so nothing was started. \
