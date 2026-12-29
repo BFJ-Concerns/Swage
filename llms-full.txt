@@ -1124,7 +1124,12 @@ re-exported by `swage-config/src/model.rs`) is:
 
 **No limits** (`unrestricted`) itself asks nothing, even when an agent
 changes the limits or the list of what waits. Swage tells the person what
-changed afterwards. The separate `ask_before_changes` choice still makes
+changed afterwards where the change went through one of its own tools
+(`tools_question::tell`). An edit of `config.toml` by a file tool or a command
+raises no notice; it is recorded when the file is next read
+(`read_security_settings_file`). A notice of a security save compares what is
+written before and after it, and says which of it a restart has yet to load
+(`wording::saved_security`). The separate `ask_before_changes` choice still makes
 each change wait for the person's yes under any preset.
 
 When the turn reviews calls, three things make a call wait, whoever attends:

@@ -718,8 +718,12 @@ takes in a configuration file.
   can do anything you can do on the machine, and asks you only about the short
   list of [what waits for your yes](#what-waits-for-your-yes).
 - **No limits** (`unrestricted`). It runs as you: it can change anything you
-  can, Swage's own files included. It asks nothing. Swage tells you when
-  it changes how freely agents run or what waits for your yes. **Ask me
+  can, Swage's own files included. It asks nothing. When it uses Swage's own
+  tools to change how freely agents run, what waits for your yes, or the tools
+  an agent or a task has, Swage tells you afterwards what changed. An edit it
+  makes to a file such as `config.toml`, with a file tool or a command, changes
+  the same settings and is not told to you. **Activity** shows a change to the
+  security settings made that way once Swage has read the file. **Ask me
   before it changes anything** still applies if you tick it.
 
 The short list starts as administrator rights, running anything outside
