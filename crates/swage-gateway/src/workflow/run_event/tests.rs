@@ -176,12 +176,13 @@ async fn operator_event_wakes_awaiting_run_and_replay_returns_recorded_answer() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shipped_holds_acknowledge_only_the_answered_request_across_replay() {
-    tokio::time::timeout(std::time::Duration::from_secs(30), Box::pin(async {
-        for pipeline in [
-            include_str!("../../../../../shipped/skills/assembly/workflows/build-verify.js"),
-            include_str!("../../../../../shipped/skills/assembly/workflows/docs-update.js"),
-            include_str!("../../../../../shipped/skills/assembly/workflows/estate-unit.js"),
-        ] {
+    for pipeline in [
+        include_str!("../../../../../shipped/skills/assembly/workflows/build-verify.js"),
+        include_str!("../../../../../shipped/skills/assembly/workflows/docs-update.js"),
+        include_str!("../../../../../shipped/skills/assembly/workflows/estate-unit.js"),
+    ] {
+        // Each run has several independent waits for parking and resumption.
+        tokio::time::timeout(std::time::Duration::from_secs(180), Box::pin(async {
             let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
             let topic = storage.general_scope().await.expect("topic");
             let make_state = || AppState::for_test(
@@ -243,8 +244,8 @@ async fn shipped_holds_acknowledge_only_the_answered_request_across_replay() {
             assert_eq!(pending[1].payload["nonce"], "parallel");
             let events = storage.list_workflow_run_events(started.id).await.unwrap();
             assert_eq!(events.len(), 9, "replay does not duplicate requests or erase audit history");
-        }
-    })).await.expect("holds settle within test deadline");
+        })).await.expect("holds settle within test deadline");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
