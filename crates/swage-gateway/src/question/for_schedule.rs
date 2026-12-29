@@ -214,7 +214,18 @@ pub(super) async fn still_current(
 ) -> Result<bool, GatewayError> {
     let schedule_id = match &question.subject {
         QuestionSubject::ScheduleNeeds { schedule_id, .. } => Some(*schedule_id),
-        _ => question.place.as_ref().and_then(|place| place.schedule_id),
+        QuestionSubject::ToolCall { .. }
+        | QuestionSubject::Skill { .. }
+        | QuestionSubject::Location { .. }
+        | QuestionSubject::Site { .. }
+        | QuestionSubject::Secret { .. }
+        | QuestionSubject::Resource { .. } => {
+            question.place.as_ref().and_then(|place| place.schedule_id)
+        }
+        QuestionSubject::SignIn { .. }
+        | QuestionSubject::Unsandboxed
+        | QuestionSubject::Unrestricted
+        | QuestionSubject::KeepChange { .. } => None,
     };
     let Some(schedule_id) = schedule_id else {
         return Ok(true);
