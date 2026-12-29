@@ -39,8 +39,9 @@ description: Running a gateway in a container — data volume, bind address and 
   person](agents-and-permissions.md#refusing-what-acts-as-the-person).
 
 All presets except `unrestricted` request the sandbox when enabled.
-[Sandbox start failures](agents-and-permissions.md#sandbox-isolation)
-can leave commands without isolation. To turn it off and deny the shell
+If it cannot start, an attended turn can ask to continue without it.
+Unattended turns fail unless `sandbox.allow_degraded_execution` permits
+running without isolation. To switch the sandbox off and deny the shell
 and Python tools, set both:
 
 ```toml
@@ -52,7 +53,7 @@ deny = ["shell", "python_execute"]
 ```
 
 `enabled = false` alone leaves commands free to read and change the data root;
-turns record `sandbox_disabled`. The install's `deny` holds for every turn. `ask_before_changes = true` does not replace it (the person can switch it off
-or allow a call, and a topic's own `permission_preset` replaces it), nor does
-`require_approval` (**No limits** and skipping questions both bypass this
-review).
+turns record `sandbox_disabled`. The install's `deny` holds for every turn.
+With `ask_before_changes = true` a person can still allow a call or turn
+that setting off, and a topic's own `permission_preset` replaces it.
+**No limits** and skipping questions both bypass `require_approval`.

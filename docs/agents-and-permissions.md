@@ -381,8 +381,9 @@ the conversation it worked in.
 export](interfaces-and-tooling.md#recovery-exports) and lists those captured, as
 Settings → Recovery does, each by what it counts. An export carries the value of
 every secret Swage stores itself, so no agent reads one: you download it from
-Settings → Recovery. A login that a command reads, one in your own password
-store included, is in it without its value.
+Settings → Recovery. For a login in your own password store the export
+keeps only the reference. A program fetching a login with `swage-login`
+doesn't change what the export contains.
 
 ### What is recorded
 
@@ -776,8 +777,8 @@ old one is decided again, unless the browser's allowed sites or a remembered
 answer cover it, or you handed its page back to the agent yourself. A process a plugin kept for the session stops, and starts
 under the new choice when it is next needed.
 
-An agent that starts a
-conversation for you can name a way of running for it no freer than its own.
+An agent that starts a conversation for you can choose a way of running
+no freer than its own.
 One you ask to switch a conversation that is already open, its own included,
 normally has Swage put the question to you. Under **No limits** or with
 [questions skipped](#skipping-questions), it can make the switch without
@@ -812,11 +813,12 @@ write to the workspace and anywhere else you can write. A sandboxed command
 can write to the session's own working folder and the folders you allow by
 name with that command. A file tool you allow makes its change where it says.
 
-It goes with any of the four ways, and is chosen wherever they are: tick **Ask
-me before it changes anything**, which the button beside the **Permissions**
-menu opens in a conversation, and which stands under *How agents run in new
-sessions* in the security settings of the install or a topic. In a
-configuration file it is a line beside the way:
+You can use this with any of the four ways of running. In a conversation,
+open the button beside **Permissions**. It shows **?**, **Asks before
+changes** or **Not fully in force**. Tick **Ask me before it changes
+anything**. In the security settings for the installation or a topic,
+choose a specific way under **How agents run in new sessions** to see the
+tick box. In a configuration file, put the two choices together.
 
 ```toml
 permission_preset = "workspace"
@@ -916,9 +918,9 @@ then stays without your saying so.
 
 ### Default grants
 
-A fresh configuration allows all tools (`allow: ["*"]`). It denies none and
-requires approval for none: inside the workspace, the sandbox and the preset
-decide what runs. A tool on the `require_approval` list waits for your yes,
+A fresh configuration allows all tools (`allow: ["*"]`). The deny list
+and the list of tools to ask about start empty. The session's other
+checks still apply. A tool on the `require_approval` list waits for your yes,
 even if the agent gets it by naming it during the run. **No limits** and
 [skipping questions](#skipping-questions) bypass this list.
 
@@ -928,11 +930,10 @@ goes on without the call. A Python program's own calls through the `swage`
 module meet the same review. Each call that needs one asks its own
 question, apart from the answer given for the `python_execute` call.
 A [schedule's script](interfaces-and-tooling.md#scripts-in-schedules)
-that would meet a review
-runs only where you have [allowed the schedule](#what-a-schedule-is-allowed)
-its `shell` tool. A
-`require_approval` list in a global, topic or agent config file replaces it
-rather than adding to it. An agent definition's permission overlay narrows
+that needs approval for `shell` runs only where you have
+[allowed the schedule](#what-a-schedule-is-allowed) to use that tool.
+A `require_approval` list in a global, topic or agent config file replaces
+the inherited list. An agent definition's permission overlay narrows
 grants only; an explicit `require_approval` field is refused before saving.
 
 ### What waits for your yes
@@ -980,9 +981,8 @@ folder or a folder below it. With network access, it can reach a service
 that starts in the writable area during the turn. Keep service folders
 outside the places Codex can write if you rely on that restriction.
 
-A Docker
-or Podman socket you add to **Local sockets** yourself is allowed by that, and
-is not asked about again unless you name that socket on the list.
+A Docker or Podman socket you add to **Local sockets** yourself is allowed
+by that, and is not asked about again unless you name that socket on the list.
 
 Whether a login waits is kept with the login, under **Settings → Logins**: an
 agent then asks each time it would enter it, on its own site too, until you
@@ -1576,12 +1576,14 @@ limits** runs without it by choice. If startup fails, an attended turn asks
 whether to run without isolation, even with ordinary questions skipped.
 If you agree, this turn and later attended turns in the same conversation
 can run without the sandbox whenever it fails to start. A turn whose
-sandbox starts still runs in it. The approval never reaches unattended work. A refusal leaves
-the turn **Failed** and the next message asks again. The question
-waits until you answer it, unless you set it [a timer](#timeout-behaviour). An unattended turn fails, naming what stops
-the sandbox and the ways out. A delegation whose sandbox cannot start is
-refused before the delegated agent runs at all: the delegating turn gets
-the refusal back as the delegation's error, and no delegated turn exists.
+sandbox starts still runs in it. The approval never reaches unattended work.
+A refusal leaves the turn **Failed** and the next message asks again. The
+question waits until you answer it, unless you set it
+[a timer](#timeout-behaviour).
+
+An unattended turn fails, naming what stops the sandbox and the ways out.
+If a delegated agent's sandbox cannot start, the agent that asked for the
+delegation gets the refusal back as an error. No delegated turn starts.
 Setting `allow_degraded_execution` to `true` runs such turns without the
 question, for attended, unattended and delegated turns alike. A topic's or
 agent's own configuration can set either setting differently from the

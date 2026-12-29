@@ -122,9 +122,10 @@ already running, also give it its own port, as in
 
 ### Choose how agents run
 
-Open `http://localhost:5173`. On a new installation Swage asks **How should
-your agents run?** Choose the default for new sessions and press **Use this**.
-Skipping saves **Only what you gave it**.
+Open `http://localhost:5173`. On a new installation with no preset in
+`config.toml`, Swage asks **How should your agents run?** Choose the default
+for new sessions and press **Use this**. Skipping saves **Only what you
+gave it**.
 
 | Choose | When to use it |
 |---|---|
@@ -133,11 +134,12 @@ Skipping saves **Only what you gave it**.
 | **No limits, but asks about the short list** | Give it broad access from the start while keeping the short list of things you want to approve. |
 | **No limits** | Use only for work you trust to run as you. Commands run without the sandbox and can change Swage's own files. This skips the short list too. |
 
-The short list includes private keys and Swage's data by default. You can
+The short list starts with administrator rights, running outside the
+sandbox, private keys and Swage's data. You can
 review it in **Settings → Security** and change the default there. For one
-conversation, open **Permissions** beside the topic. With any of the four,
-select **Ask me before it changes anything** if you want to approve each
-command or edit. Denied tools stay denied. Check any warning beside your
+conversation, choose under **Permissions** beside the topic. To approve
+each command or edit, open the button beside that menu and tick **Ask me
+before it changes anything**. Denied tools stay denied. Check any warning beside your
 choice before relying on it. See [Permission
 presets](docs/agents-and-permissions.md#permission-presets) for the limits
 of each choice.
@@ -274,8 +276,8 @@ ran unconfined by choice rather than degraded:
 enabled = false
 ```
 
-[Tool approvals](docs/agents-and-permissions.md#default-grants) apply even
-when nobody is there to answer. The work continues without the call and
+When a [tool needs approval](docs/agents-and-permissions.md#default-grants)
+and nobody is there to answer, the agent continues without the call and
 leaves the question with you.
 
 ### Optional capabilities

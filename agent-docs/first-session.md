@@ -12,9 +12,9 @@ creation](agents-and-permissions.md#topic-targeted-session-creation).
 
 ## Starting a session
 
-Check [permission presets](agents-and-permissions.md#permission-presets)
-before setting `permission_preset` or `ask_before_changes`. Omit both to
-use the scope default.
+Omit `permission_preset` and `ask_before_changes` to use the scope default.
+Check `session_start` on the effective agent definition for the starting
+permissions and sandbox setting.
 
 Create a session in the general scope, then send to it. For a topic, create
 it with `POST /api/topics/{topic_id}/sessions` instead:

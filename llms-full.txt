@@ -2513,9 +2513,9 @@ creation](agents-and-permissions.md#topic-targeted-session-creation).
 
 ## Starting a session
 
-Check [permission presets](agents-and-permissions.md#permission-presets)
-before setting `permission_preset` or `ask_before_changes`. Omit both to
-use the scope default.
+Omit `permission_preset` and `ask_before_changes` to use the scope default.
+Check `session_start` on the effective agent definition for the starting
+permissions and sandbox setting.
 
 Create a session in the general scope, then send to it. For a topic, create
 it with `POST /api/topics/{topic_id}/sessions` instead:
@@ -7943,8 +7943,9 @@ event alone.
   person](agents-and-permissions.md#refusing-what-acts-as-the-person).
 
 All presets except `unrestricted` request the sandbox when enabled.
-[Sandbox start failures](agents-and-permissions.md#sandbox-isolation)
-can leave commands without isolation. To turn it off and deny the shell
+If it cannot start, an attended turn can ask to continue without it.
+Unattended turns fail unless `sandbox.allow_degraded_execution` permits
+running without isolation. To switch the sandbox off and deny the shell
 and Python tools, set both:
 
 ```toml
@@ -7956,10 +7957,10 @@ deny = ["shell", "python_execute"]
 ```
 
 `enabled = false` alone leaves commands free to read and change the data root;
-turns record `sandbox_disabled`. The install's `deny` holds for every turn. `ask_before_changes = true` does not replace it (the person can switch it off
-or allow a call, and a topic's own `permission_preset` replaces it), nor does
-`require_approval` (**No limits** and skipping questions both bypass this
-review).
+turns record `sandbox_disabled`. The install's `deny` holds for every turn.
+With `ask_before_changes = true` a person can still allow a call or turn
+that setting off, and a topic's own `permission_preset` replaces it.
+**No limits** and skipping questions both bypass `require_approval`.
 
 
 <!-- source: agent-docs/workflow-engine.md -->
