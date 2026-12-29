@@ -1039,7 +1039,7 @@
               </div>
             {/if}
             {#if schedule.gate}
-              <div>
+              <div class="on-its-own-row">
                 <dt>Check</dt>
                 <dd class="check">
                   <p>Checked first by {schedule.gate.model}</p>
@@ -1416,6 +1416,10 @@
 
   .schedule-facts dd {
     color: var(--ink-soft);
+  }
+
+  .schedule-facts .on-its-own-row {
+    flex-basis: 100%;
   }
 
   .check {
