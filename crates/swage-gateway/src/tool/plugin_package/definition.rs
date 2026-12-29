@@ -20,12 +20,18 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      (`placed`), is placed by the turn's own configuration instead (`taken_by_revision`), is \
      declined or refused (with the reason), or is `inactive` because the plugin is enabled \
      nowhere or does not load.\n\n\
-     `install` reads the package, checks it, installs it and enables it in the same call. A \
-     package whose name is already installed becomes that plugin's new revision. `enable` and \
-     `disable` change one scope's answer; a topic's own answer overrides the install's for \
-     that topic. Each returns the plugin as `list` shows it, after the change. A wrapper \
-     around provider calls that a plugin offers does nothing until it is placed through \
-     `settings`.\n\n\
+     `install` checks and installs the package at `source_path`. An existing plugin of the \
+     same name gets a new revision. Approval covers only the package and changes the \
+     person saw. If Swage refuses an install because either has changed, tell the person \
+     nothing was installed. Use a new `install` call to get fresh approval for the current \
+     package and what it would change.\n\n\
+     Installing a provider wrapper package leaves enablement unchanged whatever the scope. \
+     A wrapper takes effect only after you place its revision in the provider call list \
+     with `settings` and the gateway restarts. Installation enables other plugins in the \
+     chosen scope unless `scope` is `none`. `enable` and `disable` change one scope's answer. \
+     A topic's own answer overrides the install's for that topic.\n\n\
+     Each change returns a summary in `changed`. All but `remove` also return the updated \
+     `plugin` as `list` shows it.\n\n\
      `remove` takes an installed plugin out of the whole install: its tools, steps and hooks \
      stop serving everywhere, and its enablement, its secret grants and its saved settings \
      are cleared. A plugin shipped with Swage cannot be removed, only disabled.\n\n\
@@ -40,8 +46,7 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      that, and the secret is then the person's to grant again. The secret you grant must also \
      be active, and scoped `global` or to this plugin. A grant belongs to one revision of the \
      plugin: both actions name the `revision` that `list` gives and are refused for any other, \
-     and a new revision starts with nothing granted. Each returns the plugin as `list` shows \
-     it, after the change.\n\n\
+     and a new revision starts with nothing granted.\n\n\
      It applies when the person asks to install, add, enable, switch on, disable, switch \
      off or remove a plugin, to give a plugin a credential it needs or take one away, or \
      asks which plugins are installed or where one attaches. A plugin's own \
@@ -101,7 +106,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "install", "enable", "disable", "remove", "grant_secret", "revoke_secret"],
-                "description": "list: show the installed plugins. install: install the package at source_path and enable it. enable or disable: change where the installed plugin named by plugin serves. remove: take the installed plugin named by plugin out of the whole install. grant_secret: grant the stored secret secret_id to the secret the plugin asks for as secret_name. revoke_secret: take away what is granted to secret_name."
+                "description": "list: show the installed plugins. install: install the package at source_path. enable or disable: change where the installed plugin named by plugin serves. remove: take the installed plugin named by plugin out of the whole install. grant_secret: grant the stored secret secret_id to the secret the plugin asks for as secret_name. revoke_secret: take away what is granted to secret_name."
             },
             "source_path": {
                 "type": "string",
@@ -131,7 +136,7 @@ pub(super) fn parameters() -> Value {
             "scope": {
                 "type": "string",
                 "enum": ["topic", "install", "none"],
-                "description": "Where the change applies. topic: one topic, this conversation's unless topic_id names another. install: the whole install, every topic that has not switched the plugin off. none, for install only: install without enabling; a plugin installed for the first time is then enabled nowhere, and a new revision serves where the plugin is enabled already. Omitted: the topic topic_id names; without topic_id, this conversation's topic, or the whole install when the conversation has no topic."
+                "description": "Where to enable or disable the plugin. Installing a provider wrapper package leaves enablement unchanged for every scope. topic: one topic, this conversation's unless topic_id names another. install: the whole install, every topic that has not switched the plugin off. none, for install only: keep existing enablement choices. A new plugin is then enabled nowhere. Omitted: the topic topic_id names; without topic_id, this conversation's topic, or the whole install when the conversation has no topic."
             },
             "topic_id": {
                 "type": "string",

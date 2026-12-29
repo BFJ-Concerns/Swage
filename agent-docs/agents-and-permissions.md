@@ -341,6 +341,18 @@ an agent's address is at it, so the service stays reachable.
 No tool lists the models of a provider not yet saved, reads a provider's
 sign-in, or signs a provider in or out.
 
+### Installing a plugin
+
+Use `plugin_package` with `action: install` and `source_path`. If the package
+or what it would change differs from what the person approved, Swage refuses
+the install. Tell the person nothing was installed. Submit a new `install`
+call for fresh approval of the current package and its effects.
+
+Check `changed` and the returned `plugin` for the result. Installing a provider
+wrapper package leaves enablement unchanged whatever `scope` you requested.
+A wrapper takes effect only when its revision is in the
+[saved list](#editing-provider-call-wrappers) and the gateway restarts.
+
 ### Editing plugin settings
 
 Use `plugin_settings` to `list` sections and catalogue keys. Read the
@@ -382,8 +394,14 @@ reading's `unreadable_revision` into `replace_unreadable` alongside
 `replaces: []` and `wrappers`. Without that string replacement is refused.
 
 Swage refuses a save if the list changes or becomes unreadable, or if
-someone edits or repairs the unreadable file. Read again and rebuild the
-request, preserving other edits. Ask the person about conflicts and get a
+someone edits or repairs the unreadable file. If Swage cannot check whether
+a write took effect, it records the outcome as uncertain and returns a
+conflict. Tell the person the save is unconfirmed.
+
+After a conflict, call `get_provider_wrappers` again. If the requested
+change is already there, report what the file holds and leave it alone.
+Otherwise apply only what is still needed to the fresh list, preserving
+other edits. Ask the person which edit to keep if they conflict and get a
 fresh decision before replacing a different unreadable revision.
 
 A save is `Admit`. Changing the list or replacing an unreadable file leaves
@@ -1813,6 +1831,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | Subject | Asked about | Scopes an allowing answer may take |
 |---|---|---|
 | `tool_call { tool, action }` | A call of a granted tool that needs review: `require_approval`, a hook's request, an `Admit` call, or an `Act` or `Run` call outside a sandbox that is enabled. `tool` is the registered name; `action` is present only for a tool asked about one action at a time | every one |
+| `tool_version { tool, arguments_hash, digest }` | A call bound to what the tool inspected. For a plugin install this covers the package and the changes shown to the person. Timed by the `tool_call` table | every one |
 | `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | every one |
 | `skill { name, directory, digest }` | In a sandboxed turn, a call that needs review and either is `skill_activate` or is a `shell` call running a script of an active skill directly (`skill/trust.rs`). `directory` is the skill's directory under the data root; `digest` is the SHA-384 of the whole bundle as it was asked about; the copy that runs is checked against it. Timed by the `tool_call` table | every one |
 | `secret { secret_id, name, site }` | A call that needs review and would hand a stored secret to a website: `browser_act` typing a `secret://` reference. `site` is the origin of the document holding the field. A secret whose scope does not cover the site is refused with no question ([Where a tool may use a secret](interfaces-and-tooling.md#where-a-tool-may-use-a-secret)). Timed by the `tool_call` table | every one |
@@ -1843,9 +1862,9 @@ argument is then a subject of its own, under the same registered name.
 `ToolError::RequiresApproval`, and the agent loop, a Python program's
 nested runtime and a plugin's reply action ask about that subject; a
 pre-tool hook's request, which precedes dispatch, takes it from
-`ToolDispatcher::review_subject`, narrowed to a `secret` or `skill` as
-`dispatch` narrows it, with the tool's `approval_note` beneath the hook's
-prompt.
+`ToolDispatcher::review_subject`. Either route can narrow the subject to a
+`secret`, `skill` or `tool_version`. For `tool_version`, the note beneath
+the question comes from the same inspection as the digest.
 
 The scopes are `once`, `session`, `schedule`, `task`, `topic`, `agent` and
 `everywhere`. `schedule`, `task` and `topic` are offered only where the work
@@ -1879,9 +1898,10 @@ survives a gateway restart.
 A remembered answer covers a later question only by the subject's own rule
 (`QuestionSubject::covers`), and never a question of another kind:
 
-- a tool answer covers calls of that tool, and where the question named an
-  action, calls of that tool taking that action; an answer for a whole tool
-  never covers a question that names an action, nor the reverse;
+- a `tool_call` answer covers the same tool and action. An answer for a
+  whole tool never covers a question that names an action, nor the reverse.
+- a `tool_version` answer requires the same tool, canonical arguments and
+  inspection digest, even when the answer is remembered everywhere.
 - a location answer covers the directory and what lies inside it, for the
   access it was given: `write` includes `read`, `read` never includes
   `write`;
@@ -1898,9 +1918,9 @@ A turn applies remembered answers in three places. When it is configured,
 `SessionAnswers::load` reads those that apply to the session: a tool they
 cover as a whole leaves `require_approval`
 (`SessionAnswers::cover_every_call_of`), and a location allowed for writing
-joins the allowed paths. A tool asked about by action stays in
-`require_approval` whatever is remembered, and each of its calls is weighed
-against the answers where the call is held, once its action is known. Work with
+joins the allowed paths. A tool asked about by action or version stays in
+`require_approval` whatever is remembered. Its calls are checked against
+the answers once the subject of each call is known. Work with
 no session of its own when it is built, a delegated turn's, reads those given
 for its topic, agent, task and schedule and for every session
 (`question::place_without_session`, `SessionAnswers::load_at`), never one given

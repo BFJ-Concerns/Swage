@@ -28,7 +28,8 @@ const CALLING: &str = "Each call runs one operation, named in `operation`. The o
      use a reading to see what stands before changing it.\n\n\
      A call returns what the operation answered: for a reading, what is stored; for a \
      change, usually the item as it now stands, or `status` alone where the operation \
-     answers nothing. An operation that refuses a request says why and has changed nothing.";
+     answers nothing. If an error leaves the outcome uncertain, read the item again \
+     before repeating the change.";
 
 /// A resource tool's description: its own account, how it is called, and
 /// its operations.
