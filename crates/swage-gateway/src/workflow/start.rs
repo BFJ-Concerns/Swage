@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use swage_protocol::client::workflow::{
     StartInlineWorkflowRunRequest, StartWorkflowRunRequest, WorkflowBudget, WorkflowRun,
 };
-use swage_provider::live_work::LiveWork;
+use swage_provider::live_work::{LiveWork, carried};
 use swage_storage::{
     NewWorkflowRun, WorkflowCatalogueScope, WorkflowRunModels, WorkflowRunWorkerPlacement,
 };
@@ -207,11 +207,8 @@ pub(crate) async fn run_saved_workflow_for_slot(
     // detached task owns it through launch and returns the guard for the run.
     let stop = stop.map_or_else(CancellationToken::new, CancellationToken::child_token);
     let stop_start_on_drop = stop.clone().drop_guard();
-    let served = ServedTurn {
-        stop: stop.clone(),
-        work: LiveWork::current(),
-    };
-    let starting = tokio::spawn({
+    let served = ServedTurn { stop: stop.clone() };
+    let starting = tokio::spawn(carried({
         let state = state.clone();
         let stopped = stop.clone();
         async move {
@@ -270,7 +267,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
                 },
             ))
         }
-    });
+    }));
     let (run_id, mut owned) = starting
         .await
         .map_err(|error| host(format!("starting workflow '{name}' failed: {error}")))??;
@@ -354,9 +351,6 @@ pub(super) fn slot_run_cancellation(
 pub(super) struct ServedTurn {
     /// Stops the run with the step.
     stop: CancellationToken,
-    /// The turn's work, which the run goes on with: a key refused to one is
-    /// refused to the other.
-    pub(super) work: Option<LiveWork>,
 }
 
 impl ServedTurn {
@@ -435,6 +429,7 @@ pub(super) async fn start_run(
         }
         None => None,
     };
+    let work = LiveWork::current();
     // Recording the run and launching it run apart from the caller, so a
     // caller that goes away between them cannot leave the run recorded as
     // running with nothing to run it.
@@ -468,6 +463,9 @@ pub(super) async fn start_run(
             }, starting_turn)
             .await
             .map_err(internal)?;
+        if let Some(work) = work {
+            state.workflow_work.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(record.id, work);
+        }
         // The run is recorded as running and is launched whatever comes of
         // this: one with nothing kept is refused to every agent.
         if let Some(dispatch) = dispatch
