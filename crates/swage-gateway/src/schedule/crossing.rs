@@ -562,6 +562,54 @@ async fn a_late_ending_cannot_replace_the_deletion_of_the_runs_conversation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_queued_schedule_ends_even_if_the_settled_inputs_cannot_be_read_at_first() {
+    let storage = Arc::new(crate::test_support::MockStorage::new());
+    let (state, session_id) = crate::test_support::make_state_with_storage(
+        vec![
+            swage_core::StreamChunk::Delta {
+                content: "Read it".into(),
+            },
+            swage_core::StreamChunk::Done {
+                finish_reason: Some(swage_core::FinishReason::Stop),
+            },
+        ],
+        storage.clone(),
+    )
+    .await;
+    let schedule = create_schedule(
+        &state,
+        wire::CreateScheduleRequest {
+            message: "Read".into(),
+            spec: wire::ScheduleSpec::Interval {
+                every: "every 1 hour".into(),
+            },
+            session: SessionPolicy::Continuation { session_id },
+            routing: None,
+            gate: None,
+            script: None,
+        },
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let run = trigger_schedule(&state, schedule.id).await.unwrap().run;
+    assert_eq!(run.state, ScheduleRunState::Pending);
+    state.vacate_session(session_id).await;
+    storage
+        .fail_settled_accounts_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::turn_queue::drain_queue(&state, session_id)
+        .await
+        .unwrap();
+    let ended = fetch_run(&state, run.id).await.unwrap();
+    assert_eq!(ended.state, ScheduleRunState::Completed);
+    assert_eq!(ended.output_text.as_deref(), Some("Read it"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_claimed_one_off_interrupted_before_work_is_on_record_and_never_replayed() {
     let (state, id, _, _) = interval().await;
     let due = Utc::now() + Duration::hours(1);

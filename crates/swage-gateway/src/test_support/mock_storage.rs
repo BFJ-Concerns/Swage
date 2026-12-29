@@ -72,6 +72,7 @@ pub(crate) struct MockStorage {
     /// Hold each queued input once it is committed, until released.
     pause_after_enqueue: AtomicBool,
     fail_next_queue_take: AtomicBool,
+    pub(crate) fail_settled_accounts_once: AtomicBool,
     enqueue_committed: tokio::sync::Notify,
     enqueue_release: tokio::sync::Notify,
     structured_output_write_started: Notify,
@@ -1121,6 +1122,7 @@ impl MockStorage {
             pause_structured_output_writes: AtomicBool::new(false),
             pause_after_enqueue: AtomicBool::new(false),
             fail_next_queue_take: AtomicBool::new(false),
+            fail_settled_accounts_once: AtomicBool::new(false),
             enqueue_committed: tokio::sync::Notify::new(),
             enqueue_release: tokio::sync::Notify::new(),
             structured_output_write_started: Notify::new(),
@@ -6080,10 +6082,20 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         &self,
         batch_turn_id: Uuid,
     ) -> Result<Vec<swage_storage::turn_input_account::TurnInputAccount>, StorageError> {
-        Ok(self
-            .db
-            .lock()
-            .await
+        let db = self.db.lock().await;
+        if db
+            .turns
+            .get(&batch_turn_id)
+            .is_some_and(|turn| turn.state.is_terminal())
+            && self
+                .fail_settled_accounts_once
+                .swap(false, Ordering::SeqCst)
+        {
+            return Err(StorageError::QueryFailed(
+                "could not read settled inputs".into(),
+            ));
+        }
+        Ok(db
             .turn_input_accounts
             .iter()
             .filter(|(batch, _)| *batch == batch_turn_id)
