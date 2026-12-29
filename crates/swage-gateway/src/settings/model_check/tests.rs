@@ -484,6 +484,10 @@ impl Gateway {
     /// A gateway serving one model on `endpoint`, which has `capabilities`
     /// set on its row.
     async fn on(endpoint: &Running, protocol: &str, capabilities: Value) -> Self {
+        Self::at(&endpoint.base_url, protocol, capabilities).await
+    }
+
+    async fn at(url: &str, protocol: &str, capabilities: Value) -> Self {
         let home = SwageHomeGuard::new();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let state = AppState::new_with_config_root(
@@ -504,7 +508,7 @@ impl Gateway {
             .save(json!({
                 "default_provider": "local",
                 "providers": {
-                    "local": { "protocol": protocol, "base_url": endpoint.base_url },
+                    "local": { "protocol": protocol, "base_url": url },
                 },
                 "default_model": KEY,
                 "models": {
@@ -2678,4 +2682,90 @@ async fn a_listing_kept_from_a_working_key_stops_no_check() {
     let (response, ()) = tokio::join!(gateway.check_again(), list_meanwhile);
     assert_eq!(response.failed, None);
     assert_eq!(found(gateway.row().await.checked.reads_images), Some(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsent_greeting_leaves_the_message_to_its_own_wrapper_decision() {
+    use crate::plugin::provider_wrapper::tests::{gateway, placed};
+    use swage_core::{ChatMessage, ProviderError, Role};
+
+    let endpoint = running(CARRIES).await;
+    let wrapper = (
+        r#"
+        name = "selected-calls"
+        version = "1"
+        description = "Allows only messages to the project."
+        script = "plugin.js"
+        [[provides.provider_wrappers]]
+        name = "select"
+        "#,
+        r#"swage.provide.providerWrapper("select", {
+            request(call) {
+                if (call.body.text.includes("project update")) return { action: "continue" };
+                return { action: "veto", reason: "Only project updates are allowed." };
+            },
+        });"#,
+    );
+    let (state, _) = gateway(
+        &endpoint.base_url,
+        &[wrapper],
+        vec![placed("selected-calls", "select", 1)],
+    )
+    .await;
+    state.model_checks.start();
+    let provider =
+        crate::startup::conversation_completion_provider(&state, &state.active_config()).await;
+    let request = |text| swage_core::CompletionRequest {
+        model: None,
+        messages: vec![ChatMessage::new(Role::User, text)],
+        ..completion()
+    };
+    let blocked = provider
+        .complete(request("other message"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(blocked, ProviderError::CallStopped { sent: false, .. }),
+        "{blocked}"
+    );
+    provider.complete(request("project update")).await.unwrap();
+    state.model_checks.drained().await;
+    assert_eq!(endpoint.asked(), 1);
+    assert!(
+        endpoint.asked.lock().unwrap()[0]
+            .1
+            .to_string()
+            .contains("project update")
+    );
+    assert!(
+        state
+            .active_config()
+            .models
+            .default_model()
+            .unwrap()
+            .checked
+            .api
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsent_greeting_allows_the_message_when_the_connection_returns() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let gateway = Gateway::at(&url, "openai", json!({})).await;
+    let state = &gateway.state;
+    state.model_checks.start();
+    let provider =
+        crate::startup::conversation_completion_provider(state, &state.active_config()).await;
+    state.model_checks.drained().await;
+    assert!(gateway.row().await.checked.api.is_none());
+
+    let listener = socket.listen(8).unwrap();
+    let app = axum::Router::new()
+        .fallback(|| async { whole(OpenAiApi::ChatCompletions, "reconnected", &[], None, None) });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let reply = provider.complete(completion()).await.unwrap();
+    assert_eq!(reply.content, "reconnected");
 }

@@ -1,7 +1,8 @@
 //! When a model is asked what it does.
 //!
 //! - **Which of OpenAI's APIs it answers** is asked before anything else is
-//!   sent to it ([`before_use`]), since no request can be made without it.
+//!   sent to it ([`before_use`]). If the greeting cannot leave, the actual
+//!   request still tries the configured route under its own rules.
 //!   What is found stands until the provider's address or key changes, or a
 //!   person asks for a check. Where asking failed, the next use asks again.
 //! - **Everything else** is asked the first time the model is used, or when
@@ -553,16 +554,19 @@ pub(crate) async fn before_use(
                     .await
             })
         };
-        if let Some(api) = asked.await.ok().transpose()?.flatten() {
-            let served = target.clone().with_api(api, current);
-            let current = revised.get_or_insert_with(|| Box::new(config.clone()));
-            for model in current.models.entries.values_mut() {
-                if model.provider_id == target.model.provider_id
-                    && model.model_id == target.model.model_id
-                {
-                    model.served_api = served.model.served_api;
-                    model.checked = served.model.checked.clone();
-                }
+        let Some(api) = asked.await.ok().transpose()?.flatten() else {
+            // Leave discovery for the next use. Queuing the remaining
+            // questions now would immediately repeat an unsent greeting.
+            return Ok(revised);
+        };
+        let served = target.clone().with_api(api, current);
+        let current = revised.get_or_insert_with(|| Box::new(config.clone()));
+        for model in current.models.entries.values_mut() {
+            if model.provider_id == target.model.provider_id
+                && model.model_id == target.model.model_id
+            {
+                model.served_api = served.model.served_api;
+                model.checked = served.model.checked.clone();
             }
         }
     }
@@ -605,7 +609,13 @@ async fn api_for_use(
     if let Err(miss) = &answered
         && let Some(refusal) = miss.held_back()
     {
-        return Err(refusal);
+        // A key failure applies to both calls. A wrapper decision or
+        // connection failure belongs to the greeting alone.
+        return if refusal.is_key_failure() {
+            Err(refusal)
+        } else {
+            Ok(None)
+        };
     }
     let attempt = ApiAttempt::new(&answered);
     checks.held(target, |held| held.api = Some(attempt.clone()));
