@@ -13,10 +13,22 @@ pub(super) const DESCRIPTION: &str = "Run one command with administrator rights 
      call says the question is still open, the command did not run. Leave it undone until \
      they approve it. If they refuse, do not ask again or run it another way. In either \
      case, carry on with independent work and tell them what is waiting or left undone.\n\n\
-     Check `success` and `exit_code` (null if there was no exit code). `output` holds stdout \
-     followed by stderr. `partial` means the command was interrupted or some output could \
-     not be collected. `timed_out` marks a time limit. After a failure, interruption or \
-     lost connection, check what changed on the target before repeating the command.";
+     Without `timeout_secs`, the command runs as long as it needs, independently of \
+     `shell`'s time limit. Stopping the call, hitting a time limit or losing the gateway \
+     requests an orderly end of the command and processes it started before forcing \
+     termination. Check `success` and `exit_code` (null if there was no exit code). \
+     `output` holds stdout followed by stderr. `partial` means the command was \
+     interrupted, the connection was lost or some output could not be collected. \
+     `stopped` marks a stopped call and `timed_out` marks a time limit. When interrupted \
+     or disconnected, `termination` is `ended` (no longer running), `ending` (orderly \
+     shutdown was still in progress when the result returned) or `unconfirmed` (Swage \
+     could not confirm whether it ended).\n\n\
+     After a failure, interruption or lost connection — even if `exit_code` is 0 — check \
+     whether work is still running and what changed on the target before repeating the \
+     command. If it was an update, check the package manager's state as well, since an \
+     orderly end or mid-run disconnect can leave processes running, locks held or changes \
+     half-applied. A command's exit does not establish that a separate system service \
+     finished.";
 
 pub(crate) fn parameters() -> Value {
     json!({
@@ -49,7 +61,7 @@ pub(crate) fn parameters() -> Value {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": MAX_SHELL_TIMEOUT_SECS,
-                "description": format!("Time limit in whole seconds from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit for the configured shell limit.")
+                "description": format!("Time limit in whole seconds from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit to allow the command as long as it needs, independently of `shell`'s time limit.")
             }
         },
         "oneOf": [{ "required": ["command"] }, { "required": ["script"] }],
