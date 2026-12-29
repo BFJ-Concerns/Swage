@@ -345,15 +345,10 @@ sign-in, or signs a provider in or out.
 
 ### Installing a plugin
 
-Use `plugin_package` with `action: install` and `source_path`. If the package
-or what it would change differs from what the person approved, Swage refuses
-the install. Tell the person nothing was installed. Submit a new `install`
-call for fresh approval of the current package and its effects.
-
-Check `changed` and the returned `plugin` for the result. Installing a provider
-wrapper package leaves enablement unchanged whatever `scope` you requested.
-A wrapper takes effect only when its revision is in the
-[saved list](#editing-provider-call-wrappers) and the gateway restarts.
+Use [`plugin_package`](interfaces-and-tooling.md#plugins) with
+`action: install` and `source_path`. Check `changed` and the returned `plugin`.
+See [package approval](interfaces-and-tooling.md#plugin-packages) before
+retrying a refused install.
 
 ### Editing plugin settings
 
@@ -395,16 +390,8 @@ overwrite the file. Only if the person chooses to replace it, copy that
 reading's `unreadable_revision` into `replace_unreadable` alongside
 `replaces: []` and `wrappers`. Without that string replacement is refused.
 
-Swage refuses a save if the list changes or becomes unreadable, or if
-someone edits or repairs the unreadable file. If Swage cannot check whether
-a write took effect, it records the outcome as uncertain and returns a
-conflict. Tell the person the save is unconfirmed.
-
-After a conflict, call `get_provider_wrappers` again. If the requested
-change is already there, report what the file holds and leave it alone.
-Otherwise apply only what is still needed to the fresh list, preserving
-other edits. Ask the person which edit to keep if they conflict and get a
-fresh decision before replacing a different unreadable revision.
+On conflict, [reconcile with the saved list](interfaces-and-tooling.md#saving-wrappers-with-the-settings-tool)
+before retrying. A `save_unconfirmed` response can follow a successful write.
 
 A save is `Admit`. Changing the list or replacing an unreadable file leaves
 a `configuration_change` against the calling session. An identical list
@@ -1127,9 +1114,7 @@ For a registered tool in a gateway turn, follow these checks in order
    An attended turn pauses. An unattended turn leaves the question with the
    person and proceeds without the call.
 5. An allowed call still has to meet the checks for what it uses, including
-   locations. A configured request judge decides location requests in an
-   unattended turn and defers to the person in an attended turn unless
-   confident.
+   locations. See [decisions by a plugin](#requests-beyond-the-grants).
 
 ### Defaults
 
@@ -1833,14 +1818,17 @@ reason (`PythonExecuteTool::unavailable`).
 
 ### Requests beyond the grants
 
-A file request beyond the grants follows `TurnAccess::reach_place`.
-Where a question is needed it goes to the person, and unattended work
-continues without the call. The install's old `[judge] model` is ignored.
+With the built-in `judge`, a file request that needs approval goes to the
+person. Unattended work continues without the call. The installation’s
+`[judge]` table accepts the old string `model` and has no effect. Omit
+`judge` from settings API writes.
 
 An enabled plugin selected for the `judge` slot can decide a file request
 outside the grants or a connection the proxy would refuse. The person's
-list takes precedence. A nested Python call's location request never goes
-to the plugin. See `swage-agent/src/judge.rs` and the gateway's
+list takes precedence. Nested Python calls and turns with
+`ask_before_changes` do not send file requests to the plugin. Selection at
+`slot.judge` follows the session’s variant. Newly enabled revisions cannot
+take over during a turn. See `swage-agent/src/judge.rs` and the gateway's
 `turn/access/judge.rs`. An attended file request goes to the person unless
 the plugin answers confidently. Unattended calls and connections require
 an explicit allow. A decision covers one request and is recorded before
@@ -5870,6 +5858,7 @@ masking returns an empty 500 if it cannot read the body.
 | `forbidden` | 403 | Caller may not perform this operation |
 | `not_found` | 404 | Addressed entity does not exist |
 | `conflict` | 409 | Collides with existing state |
+| `save_unconfirmed` | 409 | Provider wrapper write uncertain. Read `GET /api/settings/provider-wrappers` before retrying. |
 | `turn_in_progress` | 409 | Conversation already has a turn in flight |
 | `already_connected` | 409 | Conversation already has a live connection |
 | `unsupported_media_type` | 415 | Missing `Content-Type: application/json` |
@@ -6064,7 +6053,16 @@ Answer it with `approval_decision` (`approval_id`, `decision` `approved` or
 `reason`). Show any `alternatives` with the original subject. For a remembered
 approval only, send `alternative` as the zero-based index the person chose.
 Omit it for the original request, a one-off answer or a refusal. The same
-fields apply to HTTP approval summaries and decisions. The gateway answers:
+fields apply to HTTP approval summaries and decisions.
+
+For a reviewed plugin install, `subject.kind` is `tool_version`. Preserve
+`tool`, `arguments_hash` and `digest` together. The last two identify the
+arguments and the inspected package and effects. Administrator commands
+use `item.kind: "administrator_command"` within a `resource` or one of
+the `needs` of `schedule_needs`. Show the destination and login even for
+an alternative covering all commands.
+
+The gateway answers with one of these frames.
 
 | Frame | When |
 |---|---|
@@ -6382,7 +6380,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `succession` takes a saved general-scope workflow. A plugin must serve
   the named slot. The built-in `judge` applies the person's rules. An isolate
   plugin serving it receives `JudgeRequest` and returns `JudgeReply`, both
-  in `plugin-isolate.json`.
+  in `plugin-isolate.json`. Return exactly `decision` (`allow` or `refuse`),
+  `confident` (boolean) and a non-blank `reason`. A handler that reads a
+  stored secret cannot decide. See [Requests beyond the grants](agents-and-permissions.md#requests-beyond-the-grants).
 - A step may carry `position: "before"` or `"after"` around a slot's body,
   filled by a plugin (registering the step's ID with
   `swage.provide.slot`) or a saved workflow. Every slot but `judge` takes
@@ -7025,6 +7025,20 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 | `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |
 | `material_read` | `material.rs` — reads an active reference material of the session or its topic by id, in parts past the output limit; see [Reference material](#reference-material) |
 
+### Email
+
+`email` ships off. Enable in **Settings → Skills** and activate with
+`skill_activate`. Follow the skill’s `references/setup.md` for a separate
+Himalaya 3 installation in `~/.local/share/swage-email`. Preserve the
+person’s own installation. Use a global login with `swage-login` or an
+existing password command. For webmail, hand sign-in to the person with
+`browser_hand_over`. Only test mail servers have been tried.
+
+Distinguish drafts (`--save drafts`) from sending (`--send`). With JSON
+output, `"sent": true` confirms sending even if filing the Sent copy fails.
+An interrupted send with no receipt is uncertain. A missing Sent copy
+alone does not establish failure.
+
 ### Delegation
 
 | Tool | Use |
@@ -7278,12 +7292,19 @@ questions give the sentences as they would stand after the change
 for the topic a change is made in, or else under the installation's settings
 with the calling conversation's topic beside them.
 
-With `shown`, `installation::install_as_shown` compares the supplied
-`PluginControlPreview` to one built from the copied manifest and settings
-read before the copy. A mismatch returns a conflict. This compares the
-name and the offered controls, leaving other package contents unchecked
-by the comparison. Keep the source stable from preview through install.
-`plugin_package` reads the source again after approval without `shown`.
+For `POST /api/plugins`, reuse `source_path`, `enable` and `shown_topic_id`
+and pass the entire `PluginControlPreview` as `shown`. Omitting it skips
+comparison. The preview includes `name`, `version`, `package_digest`
+(SHA-384 over the package tree including helpers and file modes), `grants`,
+`provider_wrappers`, `replaced_revision`, effective `enable`,
+`enabled_for_install`, `enabled_topics`, `disabled_topics`, `web_actions`,
+`reply_controls`, `removed_web_actions` and `removed_reply_controls`.
+A reply control’s `shared` distinguishes a shared button from a private one.
+
+The gateway compares the copy and its effects with `shown` before loading
+it. On mismatch (409), get a fresh preview and show it before retrying.
+For [installation by an agent](#plugins), the approval also accounts for
+the agent’s control choices in the conversation’s topic where applicable.
 
 A web action whose chosen plugin cannot serve the session's scope is selected
 as `FunctionSelection::StandIn`: the built-in serves, the session's
@@ -7808,8 +7829,8 @@ outcome.
 `plugin`, `wrapper` and `revision`. Declaring a wrapper places nothing.
 Serialise edits with Settings saves. On filesystems supporting `flock`,
 `swage-config/src/provider_calls.rs` locks the open file. An in-place
-edit outside that lock can be overwritten or truncated during a save
-or its recovery. After a failed save, read the file before restarting.
+edit between the final check and the write can still be overwritten.
+After a failed save, read the file before restarting.
 
 - Placed revisions that list one `provider_wrappers.<name>` in `variant_of` form a
   variant group at its first entry.
@@ -7863,8 +7884,9 @@ copy that reading's `unreadable_revision` into `replace_unreadable` alongside
 
 A conflict (HTTP 409) can mean the file changed, became unreadable or was
 locked. An edit or repair also invalidates a request to replace an unreadable
-file. If Swage cannot check whether a write took effect, it records the
-outcome as uncertain and returns a conflict. Tell the person the save could
+file. If Swage cannot confirm the write it returns
+`save_unconfirmed` (409), sends `settings_changed` and attempts to record
+`configuration_change_attempt` with `outcome: "uncertain"`. Tell the person the save could
 not be confirmed.
 
 After a conflict or repair, call `get_provider_wrappers` again. For a readable
@@ -9693,6 +9715,9 @@ be able to read the executable or script, pass `sudo -k -l` for the command
 and run the Bash supervisor via `sudo`. A rule for the executable alone is
 insufficient. Password mode uses `-S` for the check and `-A` with a temporary
 askpass executable for the supervisor. Without a login both use `-n`.
+Allow execution in the target’s `${TMPDIR:-/tmp}` for askpass and for a
+`script` with a shebang. The `sudo -l` check uses the temporary copy in
+`script` mode.
 
 Find a unique global password with `login` action `list`. If missing, use
 `ask`, kind `password`, with `name` and a `purpose` identifying the account

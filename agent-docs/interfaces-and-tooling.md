@@ -1,5 +1,5 @@
 ---
-description: Provider setup and credentials, protocol selection, Settings, turn inspection, conversations, surfaces, devices, gateway lifecycle, recovery exports, API reference, voice, tools and plugins
+description: Provider setup and credentials, protocol selection, Settings, turn inspection, conversations, surfaces, devices, email, gateway lifecycle, recovery exports, API reference, voice, tools and plugins
 ---
 
 # Interfaces and tooling
@@ -3041,6 +3041,7 @@ masking returns an empty 500 if it cannot read the body.
 | `forbidden` | 403 | Caller may not perform this operation |
 | `not_found` | 404 | Addressed entity does not exist |
 | `conflict` | 409 | Collides with existing state |
+| `save_unconfirmed` | 409 | Provider wrapper write uncertain. Read `GET /api/settings/provider-wrappers` before retrying. |
 | `turn_in_progress` | 409 | Conversation already has a turn in flight |
 | `already_connected` | 409 | Conversation already has a live connection |
 | `unsupported_media_type` | 415 | Missing `Content-Type: application/json` |
@@ -3235,7 +3236,16 @@ Answer it with `approval_decision` (`approval_id`, `decision` `approved` or
 `reason`). Show any `alternatives` with the original subject. For a remembered
 approval only, send `alternative` as the zero-based index the person chose.
 Omit it for the original request, a one-off answer or a refusal. The same
-fields apply to HTTP approval summaries and decisions. The gateway answers:
+fields apply to HTTP approval summaries and decisions.
+
+For a reviewed plugin install, `subject.kind` is `tool_version`. Preserve
+`tool`, `arguments_hash` and `digest` together. The last two identify the
+arguments and the inspected package and effects. Administrator commands
+use `item.kind: "administrator_command"` within a `resource` or one of
+the `needs` of `schedule_needs`. Show the destination and login even for
+an alternative covering all commands.
+
+The gateway answers with one of these frames.
 
 | Frame | When |
 |---|---|
@@ -3553,7 +3563,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `succession` takes a saved general-scope workflow. A plugin must serve
   the named slot. The built-in `judge` applies the person's rules. An isolate
   plugin serving it receives `JudgeRequest` and returns `JudgeReply`, both
-  in `plugin-isolate.json`.
+  in `plugin-isolate.json`. Return exactly `decision` (`allow` or `refuse`),
+  `confident` (boolean) and a non-blank `reason`. A handler that reads a
+  stored secret cannot decide. See [Requests beyond the grants](agents-and-permissions.md#requests-beyond-the-grants).
 - A step may carry `position: "before"` or `"after"` around a slot's body,
   filled by a plugin (registering the step's ID with
   `swage.provide.slot`) or a saved workflow. Every slot but `judge` takes
@@ -4196,6 +4208,20 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 | `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |
 | `material_read` | `material.rs` — reads an active reference material of the session or its topic by id, in parts past the output limit; see [Reference material](#reference-material) |
 
+### Email
+
+`email` ships off. Enable in **Settings → Skills** and activate with
+`skill_activate`. Follow the skill’s `references/setup.md` for a separate
+Himalaya 3 installation in `~/.local/share/swage-email`. Preserve the
+person’s own installation. Use a global login with `swage-login` or an
+existing password command. For webmail, hand sign-in to the person with
+`browser_hand_over`. Only test mail servers have been tried.
+
+Distinguish drafts (`--save drafts`) from sending (`--send`). With JSON
+output, `"sent": true` confirms sending even if filing the Sent copy fails.
+An interrupted send with no receipt is uncertain. A missing Sent copy
+alone does not establish failure.
+
 ### Delegation
 
 | Tool | Use |
@@ -4449,12 +4475,19 @@ questions give the sentences as they would stand after the change
 for the topic a change is made in, or else under the installation's settings
 with the calling conversation's topic beside them.
 
-With `shown`, `installation::install_as_shown` compares the supplied
-`PluginControlPreview` to one built from the copied manifest and settings
-read before the copy. A mismatch returns a conflict. This compares the
-name and the offered controls, leaving other package contents unchecked
-by the comparison. Keep the source stable from preview through install.
-`plugin_package` reads the source again after approval without `shown`.
+For `POST /api/plugins`, reuse `source_path`, `enable` and `shown_topic_id`
+and pass the entire `PluginControlPreview` as `shown`. Omitting it skips
+comparison. The preview includes `name`, `version`, `package_digest`
+(SHA-384 over the package tree including helpers and file modes), `grants`,
+`provider_wrappers`, `replaced_revision`, effective `enable`,
+`enabled_for_install`, `enabled_topics`, `disabled_topics`, `web_actions`,
+`reply_controls`, `removed_web_actions` and `removed_reply_controls`.
+A reply control’s `shared` distinguishes a shared button from a private one.
+
+The gateway compares the copy and its effects with `shown` before loading
+it. On mismatch (409), get a fresh preview and show it before retrying.
+For [installation by an agent](#plugins), the approval also accounts for
+the agent’s control choices in the conversation’s topic where applicable.
 
 A web action whose chosen plugin cannot serve the session's scope is selected
 as `FunctionSelection::StandIn`: the built-in serves, the session's
@@ -4979,8 +5012,8 @@ outcome.
 `plugin`, `wrapper` and `revision`. Declaring a wrapper places nothing.
 Serialise edits with Settings saves. On filesystems supporting `flock`,
 `swage-config/src/provider_calls.rs` locks the open file. An in-place
-edit outside that lock can be overwritten or truncated during a save
-or its recovery. After a failed save, read the file before restarting.
+edit between the final check and the write can still be overwritten.
+After a failed save, read the file before restarting.
 
 - Placed revisions that list one `provider_wrappers.<name>` in `variant_of` form a
   variant group at its first entry.
@@ -5034,8 +5067,9 @@ copy that reading's `unreadable_revision` into `replace_unreadable` alongside
 
 A conflict (HTTP 409) can mean the file changed, became unreadable or was
 locked. An edit or repair also invalidates a request to replace an unreadable
-file. If Swage cannot check whether a write took effect, it records the
-outcome as uncertain and returns a conflict. Tell the person the save could
+file. If Swage cannot confirm the write it returns
+`save_unconfirmed` (409), sends `settings_changed` and attempts to record
+`configuration_change_attempt` with `outcome: "uncertain"`. Tell the person the save could
 not be confirmed.
 
 After a conflict or repair, call `get_provider_wrappers` again. For a readable

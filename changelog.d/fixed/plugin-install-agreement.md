@@ -1,5 +1,3 @@
-- If a plugin changes while you decide whether to install it, Swage asks
-  you to check the new package before it can run. The Plugins page and
-  approval question show where it will be enabled, which buttons it shares
-  and which controls an upgrade removes. Installing a provider wrapper
-  leaves enablement unchanged.
+- An install from **Settings → Plugins** or one you approve for an agent
+  now stops if the copied package or the changes it would make differ
+  from what you saw. Check the new preview before trying again.

@@ -350,17 +350,13 @@ with `secret`, whose value the agent gave or had generated; a secret you
 stored, one you have since given a value of your own, or one read from the
 gateway's environment or a file, is yours to grant on the Plugins page,
 because a plugin's code reads what it is granted and an agent can install the
-plugin it grants to. A plugin runs code outside the sandbox in every turn
-where it is enabled, so you are asked before each install, enablement or
-secret grant in the turns that [the changes
-above](#configuration-in-conversation) are asked about in. The question for an
-install or enablement says how the plugin runs, its grants, tools, hooks,
-placements and secrets. It names the browser controls the plugin can replace
-and the setting for each in the requested scope. For the conversation’s topic
-it also shows any different choice configured for the conversation’s agent. A
-disablement, a removal or taking a grant away is reviewed like any other
-action. See [Installing from a
-conversation](interfaces-and-tooling.md#installing-from-a-conversation).
+plugin it grants to. Installing or enabling a script plugin can run code
+outside the sandbox. In a session that reviews calls you are asked about
+an install, enablement or secret grant unless an answer already covers it.
+An install approval covers the package and the effects shown, including
+the controls an upgrade removes. Disabling or removing a plugin or taking
+a grant away is reviewed like any other action. See
+[Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
 `secret` lists the secrets the gateway keeps, never with their values, and
 stores, changes, rotates, revokes, restores, removes and checks them. It
@@ -994,7 +990,7 @@ ports, including when another address redirects there, and the same host
 written another way, such as with a dot at its end. The list applies to
 the browser, page fetches and commands using Swage's network proxy. Only
 you can allow a listed site there, even if another setting allows it or
-a judge would approve it. **With open networking or without a sandbox,
+a [judging plugin](#requests-beyond-the-grants) would approve it. **With open networking or without a sandbox,
 commands can reach listed sites without asking.**
 
 Where the list applies, each entry takes effect immediately, including
@@ -1922,11 +1918,13 @@ You can give a plugin permission to decide individual file requests and
 connections through the proxy. Enable a plugin that provides the `judge`
 slot, then choose it under **Settings → Turn graph → Decide requests for
 files and sites**. Choose **Use my rules and ask me** to stop using it.
-Swage supplies no judging model. An old `[judge]` table has no effect.
+Swage supplies no judging model. The installation’s old `[judge]` model
+setting has no effect. Start a new turn to use a newly selected plugin.
 
-The plugin sees the task, the request and any reason the agent gave.
-Things on your list still wait for you. For an attended file request the
-plugin can decide when confident. Otherwise you are asked. For an
+The plugin sees the request, the task when available and any reason the
+agent gave. Things on your list still wait for you. With **Ask me before
+it changes anything**, file requests that need approval go to you. For an
+attended file request the plugin can decide when confident. Otherwise you are asked. For an
 unattended file request or a proxy connection the plugin has to give a
 clear yes for the request to go through. A yes applies once. Each
 decision is recorded as a `request_judged` event. File calls made inside

@@ -20,6 +20,9 @@ be able to read the executable or script, pass `sudo -k -l` for the command
 and run the Bash supervisor via `sudo`. A rule for the executable alone is
 insufficient. Password mode uses `-S` for the check and `-A` with a temporary
 askpass executable for the supervisor. Without a login both use `-n`.
+Allow execution in the target’s `${TMPDIR:-/tmp}` for askpass and for a
+`script` with a shebang. The `sudo -l` check uses the temporary copy in
+`script` mode.
 
 Find a unique global password with `login` action `list`. If missing, use
 `ask`, kind `password`, with `name` and a `purpose` identifying the account

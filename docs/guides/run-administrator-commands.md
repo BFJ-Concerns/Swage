@@ -23,6 +23,10 @@ untested.
    allowing just the package manager won’t work. Permission to run arbitrary
    Bash commands as root gives full control of the computer. Keep a restricted
    account restricted if that is more access than you want to give.
+   For a script supplied by path, Swage checks a temporary copy with
+   `sudo`, using `/bin/sh` if the script names no interpreter. The temporary
+   directory must allow execution for a script that names an interpreter
+   and for the helper that supplies a password.
 3. If `sudo` needs a password, open **Settings → Logins → Add a login**.
    Choose **Password**, give it a distinct name such as “Workshop updates”
    and leave **One website** blank. Choose **Only these agents** to limit

@@ -344,15 +344,10 @@ sign-in, or signs a provider in or out.
 
 ### Installing a plugin
 
-Use `plugin_package` with `action: install` and `source_path`. If the package
-or what it would change differs from what the person approved, Swage refuses
-the install. Tell the person nothing was installed. Submit a new `install`
-call for fresh approval of the current package and its effects.
-
-Check `changed` and the returned `plugin` for the result. Installing a provider
-wrapper package leaves enablement unchanged whatever `scope` you requested.
-A wrapper takes effect only when its revision is in the
-[saved list](#editing-provider-call-wrappers) and the gateway restarts.
+Use [`plugin_package`](interfaces-and-tooling.md#plugins) with
+`action: install` and `source_path`. Check `changed` and the returned `plugin`.
+See [package approval](interfaces-and-tooling.md#plugin-packages) before
+retrying a refused install.
 
 ### Editing plugin settings
 
@@ -394,16 +389,8 @@ overwrite the file. Only if the person chooses to replace it, copy that
 reading's `unreadable_revision` into `replace_unreadable` alongside
 `replaces: []` and `wrappers`. Without that string replacement is refused.
 
-Swage refuses a save if the list changes or becomes unreadable, or if
-someone edits or repairs the unreadable file. If Swage cannot check whether
-a write took effect, it records the outcome as uncertain and returns a
-conflict. Tell the person the save is unconfirmed.
-
-After a conflict, call `get_provider_wrappers` again. If the requested
-change is already there, report what the file holds and leave it alone.
-Otherwise apply only what is still needed to the fresh list, preserving
-other edits. Ask the person which edit to keep if they conflict and get a
-fresh decision before replacing a different unreadable revision.
+On conflict, [reconcile with the saved list](interfaces-and-tooling.md#saving-wrappers-with-the-settings-tool)
+before retrying. A `save_unconfirmed` response can follow a successful write.
 
 A save is `Admit`. Changing the list or replacing an unreadable file leaves
 a `configuration_change` against the calling session. An identical list
@@ -1126,9 +1113,7 @@ For a registered tool in a gateway turn, follow these checks in order
    An attended turn pauses. An unattended turn leaves the question with the
    person and proceeds without the call.
 5. An allowed call still has to meet the checks for what it uses, including
-   locations. A configured request judge decides location requests in an
-   unattended turn and defers to the person in an attended turn unless
-   confident.
+   locations. See [decisions by a plugin](#requests-beyond-the-grants).
 
 ### Defaults
 
@@ -1832,14 +1817,17 @@ reason (`PythonExecuteTool::unavailable`).
 
 ### Requests beyond the grants
 
-A file request beyond the grants follows `TurnAccess::reach_place`.
-Where a question is needed it goes to the person, and unattended work
-continues without the call. The install's old `[judge] model` is ignored.
+With the built-in `judge`, a file request that needs approval goes to the
+person. Unattended work continues without the call. The installation’s
+`[judge]` table accepts the old string `model` and has no effect. Omit
+`judge` from settings API writes.
 
 An enabled plugin selected for the `judge` slot can decide a file request
 outside the grants or a connection the proxy would refuse. The person's
-list takes precedence. A nested Python call's location request never goes
-to the plugin. See `swage-agent/src/judge.rs` and the gateway's
+list takes precedence. Nested Python calls and turns with
+`ask_before_changes` do not send file requests to the plugin. Selection at
+`slot.judge` follows the session’s variant. Newly enabled revisions cannot
+take over during a turn. See `swage-agent/src/judge.rs` and the gateway's
 `turn/access/judge.rs`. An attended file request goes to the person unless
 the plugin answers confidently. Unattended calls and connections require
 an explicit allow. A decision covers one request and is recorded before

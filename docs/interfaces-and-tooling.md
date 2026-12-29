@@ -1,5 +1,5 @@
 ---
-description: Provider setup and credentials, protocol selection, network access, Settings, turn inspection, conversations, surfaces, devices, schedules, Telegram, gateway lifecycle, recovery exports, API reference, voice, tools and plugins
+description: Provider setup and credentials, protocol selection, network access, Settings, turn inspection, conversations, surfaces, devices, schedules, email, Telegram, gateway lifecycle, recovery exports, API reference, voice, tools and plugins
 ---
 
 # Interfaces and tooling
@@ -887,27 +887,30 @@ on.
 
 ### Email
 
-Switch on `email` in **Settings → Skills** and you can ask an agent to find,
-read, answer and send your email in a sentence, as in "what did the plumber
-say about Tuesday?" or "tell Bob that 12:30 is fine". Asked to send, it sends.
+Switch on `email` in **Settings → Skills**. You can ask “What did the
+plumber say about Tuesday?” or “Save the attachment in Downloads.”
+Asking the agent to send, reply or forward is its go-ahead to send.
+Ask for a **draft** if you want to read the message first. Your usual
+tool and login permissions still apply.
 
-The skill has the agent use [Himalaya](https://github.com/pimalaya/himalaya),
-a mail program for the command line. If you already use version 3 of it and
-your account there can do what you asked, the agent uses that. Otherwise it
-installs a copy of its own in `~/.local/share/swage-email`, sets up your address
-there, and leaves any Himalaya and settings of yours as they are. It asks you to
-enter the password in Swage, which [keeps it as a login](#logins-in-programs)
-that Himalaya fetches each time; the settings hold only the login's name. If
-your own Himalaya settings already fetch a password for that address, the agent
-has its copy fetch it the same way. To be asked before an agent uses a login
-kept in Swage, tick **Ask me before an agent uses it** on it in **Settings →
-Logins**.
+The skill uses [Himalaya](https://github.com/pimalaya/himalaya), a
+command-line mail program. The agent looks for an account in Himalaya 3
+that can do what you asked. Otherwise it can set up a separate copy in
+`~/.local/share/swage-email` without changing your own settings. Give it
+your email address and the name to put on outgoing messages.
 
-Gmail, iCloud, Fastmail and others want a password made for one program, an
-"app password", and not the one you sign in with; you make it in your account
-there. Outlook.com takes no password from a mail program, so for it, and for
-any other provider that refuses one, the agent uses the provider's website in
-its browser, where you sign in once.
+For a new account, enter any password the agent requests in the
+[login form](#when-an-agent-asks-for-a-login). Himalaya can fetch it by
+name through [`swage-login`](#logins-in-programs). If your own settings
+already fetch the password with a command, the agent can reuse that
+command. Some providers require an app password made in your account
+settings. Where a mail program can’t sign in this way, the agent can
+open webmail and [hand you the browser](#using-a-website-yourself) to
+sign in.
+
+The skill has been tried with test mail servers only. Check the account
+and recipients before asking it to send. If a send is interrupted, the
+message may have gone even if no copy appears in Sent.
 
 ## Image attachments
 
@@ -3545,6 +3548,7 @@ Each code names exactly one HTTP status:
 | `forbidden` | 403 | The caller may not perform this operation |
 | `not_found` | 404 | The addressed entity does not exist |
 | `conflict` | 409 | Collides with existing state |
+| `save_unconfirmed` | 409 | Swage could not confirm a save of the provider call wrappers. Check the saved list before retrying. |
 | `turn_in_progress` | 409 | A turn is already running in this conversation |
 | `already_connected` | 409 | The conversation already has a live connection |
 | `unsupported_media_type` | 415 | Missing `Content-Type: application/json` |
@@ -4200,11 +4204,11 @@ the action names in an `enum` of non-empty strings. A remembered approval
 then applies to the named action alone. A tool that omits
 `action_argument` is approved as a whole.
 
-An install enables the plugin in the same act, so a package installed to be
-used needs no second step, unless it holds a provider call wrapper: that one
-is enabled nowhere, whatever the request says, and takes effect once you
-[place it](#around-every-provider-call) and restart. `POST /api/plugins` takes
-`source_path` and `enable`, where the plugin is enabled once installed:
+The install request can enable a plugin at the same time. For a package
+with a provider call wrapper, enablement stays as it was whatever you
+request. [Place the wrapper](#place-a-wrapper) and restart the gateway
+to use it. For other packages, `POST /api/plugins` takes `source_path`
+and an optional `enable`.
 
 | `enable` | Enables the plugin for |
 |---|---|
@@ -4236,13 +4240,12 @@ label with the prior and new saved decisions. A null decision means the
 scope has no saved answer. Deleting a topic records a
 `plugin_enablement_cleared` event for each saved plugin decision it clears.
 
-When you choose a package directory, **Settings → Plugins** lists the
-browser controls the package offers to replace and the buttons it offers
-under a reply. It shows who would serve each under the settings for the
-installation and for the topic selected in Settings. Check the existing
-plugin too when upgrading. A control the new package drops can be missing
-from the preview. If the package wraps provider calls, installing it leaves
-its enablement as it was, whatever you chose for the preview.
+In **Settings → Plugins**, enter the **Package directory**. Check the
+version, the revision it replaces, the permissions it requests and where
+it will be enabled, including topic overrides. The preview lists the
+browser controls and reply buttons the plugin offers and any it will stop
+offering. It shows which reply buttons are shared and who would serve the
+controls for the installation and the selected topic.
 
 A button under a reply has nothing of Swage's behind it. A button that only
 one package provides is that package's own. Where several packages share
@@ -4264,18 +4267,13 @@ is null. A choice that names a plugin which is switched off there, not
 installed or no longer offers the control says so, and that Swage's built-in
 control serves a browser control until the plugin can.
 
-Keep the package folder unchanged until the install finishes, including
-when an agent installs it for you. **Settings → Plugins** sends the preview
-it showed as `shown`, and the topic it was made for as `shown_topic_id`,
-with `POST /api/plugins`. Swage checks the plugin name and the controls
-in that preview against the copy it takes for installation. If they differ,
-Swage refuses the install. Check the controls again before retrying.
-
-Two versions of a package can show the same controls and run different
-code. The check uses the settings Swage read before copying the package.
-If you changed those settings meanwhile, check which plugin serves each
-control after installing. When an agent asks to install a plugin, Swage
-reads the folder again after you agree.
+Keep the folder unchanged until installation finishes. The preview
+includes a fingerprint of the package files. **Settings → Plugins** sends
+the complete response as `shown` with the same `shown_topic_id`, `source_path`
+and `enable` to `POST /api/plugins`. Swage checks the copy it took and the
+changes it would make before running it. A mismatch returns HTTP 409.
+Check the fresh preview before trying again. A client that omits `shown`
+installs without this comparison.
 
 Enabling a plugin makes it eligible. An agent can have its own settings,
 and a conversation keeps a choice it has already made.
@@ -4319,7 +4317,7 @@ An agent installs, enables, removes and grants secrets to plugins through the
 | Action | Arguments | Does |
 |---|---|---|
 | `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, the browser controls it can replace and the buttons it puts under a reply with what serves each for the install and in the conversation's topic, the secrets it asks for with the `id` of the stored secret granted to each, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
-| `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
+| `install` | `source_path`; `scope`, `topic_id` | Installs the package on the gateway with the chosen enablement. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 | `remove` | `plugin` | Takes the plugin out of the whole install and clears its enablement, secret grants and settings. A plugin Swage ships cannot be removed, only disabled |
 | `grant_secret` | `plugin`, `revision`, `secret_name`, `secret_id` | Grants a stored secret to one the plugin asks for, so that its code can read the value. The secret must be active, kept by Swage or saved through it in your own password store, owned by `agent` (one an agent stored, until you give it a value yourself), and scoped `global` or to this plugin. On the Plugins page you can also grant an active secret in either scope that is not managed or not an agent's |
@@ -4330,7 +4328,8 @@ other is refused: a grant belongs to one revision, and a new revision starts
 with none.
 
 For an install, an enablement or a disablement, `scope` is `topic`, `install`,
-or for `install` only `none`, which installs without enabling. `topic_id`
+or for `install` only `none`, which leaves enablement unchanged. Installing a
+provider wrapper always leaves it unchanged. `topic_id`
 names a topic other than the conversation's, and on its own means `scope`
 `topic` for that topic; it cannot be given with `install` or `none`. With
 neither `scope` nor `topic_id`, the change applies where the conversation is:
@@ -4344,8 +4343,8 @@ checks and leave the same audit events: `plugin_installed`, `plugin_enabled`,
 Those events name the calling session. `list` is an observation. `install` and
 `enable` can bring in a script, which runs outside the sandbox, and
 `grant_secret` lets one read a credential, so in a session that reviews actions the person
-is asked before each one runs, even in a sandboxed turn; `disable`, `remove`
-and `revoke_secret` are reviewed like any other action. A turn nobody attends
+is asked unless a remembered answer covers the call, even in a sandboxed
+turn. `disable`, `remove` and `revoke_secret` are reviewed like any other action. A turn nobody attends
 leaves the question with you. **No limits** and skipping questions bypass
 this review. **Ask me before it changes anything** still applies if selected.
 The question for an install or
@@ -4355,7 +4354,11 @@ whether it is new or replaces a serving revision, how it runs, its grants,
 tools and hooks, the steps and hooks it places in the turn, the browser
 controls it can replace and the buttons it puts under a reply with what
 serves each afterwards, the secrets it asks for, and the scope it would be
-enabled for. A disable question names the scope, says so where topics that
+enabled for. An install question also shows controls the package would
+stop offering. Even a remembered approval covers only those arguments,
+that package and the changes shown. If they differ at installation, the
+install is refused. Ask the agent to submit the new package for approval.
+A disable question names the scope, says so where topics that
 enable the plugin themselves keep it, and lists the same controls with what
 serves each once the plugin is off there, as a removal's question does. A
 change to one topic is answered for that topic. Any other is answered under
@@ -4844,15 +4847,14 @@ that differs from the active list, the page offers **Restart Swage** (see
 file and the wrappers in force, with the paths each reads from the provider
 and how long it keeps the answers.
 
-If you edit the file by hand while Swage runs, avoid saving the list in
-Settings at the same time. Swage checks the file before writing, before
-cutting it to length and after saving. If it sees your edit before it
-writes, it leaves the file alone. Check the list before you save again.
+Avoid editing the file by hand while saving in Settings. Swage checks
+the file before and after writing. An edit made between the last check
+and the write can still be overwritten. If Swage cannot confirm the save,
+Settings tries to reload the list. It tells you if the file already holds
+your changes. If it offers a combined list, check the order and revisions
+before saving again. If the reload fails, check the file before restarting.
 
-An editor that writes in place can still lose some or all of your edit
-if Swage writes, cuts the file to length or restores the previous contents
-after a failed save at the same time. Check the file before restarting
-if a save failed. On a filesystem that supports file locks, hold the
+On a filesystem that supports file locks, hold the
 file's lock while you edit, for example with
 `flock ~/.swage/provider-calls.toml nano ~/.swage/provider-calls.toml`.
 Swage takes the same lock to save, and for as long as another program holds
@@ -5318,8 +5320,8 @@ The live path must use unique step IDs and include each required slot once.
 | `curator` | No | Built-in or plugin |
 
 An isolate plugin can register `swage.provide.slot("judge", handler)`.
-Its input (`JudgeRequest`) includes the task, tool name, arguments,
-justification and `reach`. A `location` has a path and access mode.
+Its input (`JudgeRequest`) includes the session, turn and agent IDs, tool
+name, arguments and `reach`, with the task and justification when available. A `location` has a path and access mode.
 A `network_host` has a host and port. The handler returns a `JudgeReply`
 such as `{"decision":"refuse","confident":true,"reason":"Unrelated site"}`.
 The two decisions are `allow` and `refuse`. Both require a non-empty reason
