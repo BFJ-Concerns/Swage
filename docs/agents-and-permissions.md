@@ -1266,10 +1266,11 @@ when it does:
 | No limits, but asks about the short list | It has everything, unless it is on the list below |
 | No limits | It has everything |
 
-What it takes, and what you allow once, ends with the turn. It names one thing
-at a time: there is no way to ask for everything. What you refused by name, in
-a deny list or by attaching a folder for reading only, stays refused however it
-runs.
+The agent names one thing at a time. What it takes for the turn expires
+when the turn ends. A tool on a deny list stays denied under every
+choice. A read-only attachment limits file tools and sandboxed commands.
+**Commands outside the sandbox can still write there**, including under
+**No limits**.
 
 | What it can name | How far it reaches |
 |---|---|
@@ -1640,10 +1641,16 @@ or cannot be allowed for whom you say, Swage says that your answer changed
 nothing. Asked to use a page yourself, you open it with **Open the page**, since
 saying yes does not do it. You can say "not now" from anywhere.
 
-One call is one question. Where a call has to wait for your yes and also needs
-something you would be asked about by itself, such as a folder to write in or a
-login, the question says what else a yes lets the agent do, and for how long.
-Your yes gives all of it, and with a no nothing runs.
+Swage can ask about a call and the access it needs together. The question
+says which folder or login the call needs and for how long. If you refuse,
+the call does not run.
+
+You can see a second question if Swage discovers that the change would
+also alter an agent's permissions. For example, deleting a topic's agent
+definition can bring a global definition with different tools back into
+use. If you ask before each change, the first question is about deleting
+the definition and the second is about changing which tools the agent
+may use. Refusing the second leaves the definition in place.
 
 A question about a schedule's or a helper's work goes to the conversation the
 work belongs to and, where that is nobody's conversation, to every linked
@@ -1680,10 +1687,14 @@ chat.
 
 A question offers the ones that make sense for it. "This topic", "this
 schedule" and "this task" are offered only for work that has one. In a
-schedule's run a yes is for the schedule unless you say otherwise, so a
-schedule asks once and not again. A yes that is for more than this once allows
-every later call of the tool there, whatever it does, and a question sent to a
-chat says so. A site is never allowed for one time alone.
+schedule's run a yes is for the schedule unless you say otherwise.
+
+A remembered tool approval covers later calls within the scope you chose.
+For a tool reviewed as a whole, that includes all its actions. For a tool
+reviewed by action, it includes only that action. For example, allowing
+`browser_act` to click does not allow it to type. **Ask me before it
+changes anything** still asks about each change. A site is never allowed
+for one time alone.
 Where the list applies, each change to how freely agents run or to the
 list is asked about by itself, and a yes to one says nothing about the next.
 Running without the sandbox is answered for the conversation. Running a

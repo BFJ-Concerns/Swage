@@ -855,14 +855,21 @@ changes apply to new turns.
 
 ### Permission presets
 
-`PermissionPreset` (`swage-protocol/src/client/permission.rs`) is one of
-`workspace` (default), `takes_what_it_needs`, `unrestricted_but_asks` or
-`unrestricted`. Beside it stands `ask_before_changes`, false by default; the
-two together are a `PermissionChoice`. `describe()` gives
-each its name for a person, in records as on the page; the page's names,
-sentences and order are one list, `frontend/src/lib/ways-of-running.ts`,
-which also says when a limit is not held here (`limitWarning`). The scope
-default is `permission_preset` and `ask_before_changes` at the top level of
+Use the following `permission_preset` values, ordered from least to most
+freedom. The first three request the sandbox when enabled.
+
+| Display name | Value | Access with ordinary questions enabled |
+|---|---|---|
+| Only what you gave it | `workspace` (default) | Asks for access beyond the run's grants. |
+| Gets what it needs | `takes_what_it_needs` | Takes additional resources by name for the turn unless they require approval. |
+| No limits, but asks about the short list | `unrestricted_but_asks` | Starts with broad access and asks for resources on the short list. |
+| No limits | `unrestricted` | Runs without the sandbox and bypasses the short list and ordinary tool reviews. |
+
+Explicit denials still apply. The separate `ask_before_changes` flag
+(default `false`) applies to every preset. Together they form a
+`PermissionChoice` (`swage-protocol/src/client/permission.rs`).
+
+The scope default is `permission_preset` and `ask_before_changes` at the top level of
 the configuration, a topic's over the install's; a scope that writes a preset
 and no `ask_before_changes` has it off
 (`swage_config::merge::ask_before_changes`). A session stores its own in
@@ -1047,8 +1054,10 @@ under less than its session's own choice is recorded as
 `session_asks_before_changes`, `preset` and `asks_before_changes`; a
 schedule's script so held is recorded against its `schedule_run`. A switch to a
 choice that allows less stops the session's running turn and the helpers that
-turn started, and each record says a permissions change did. Any other switch
-leaves a running turn under the choice it was admitted under.
+turn started, and each record says a permissions change did. An agent
+narrowing its own session leaves the calling turn running. Its next turn
+uses the new choice. A switch that relaxes limits also leaves work in
+progress under its starting choice.
 
 ### Skipping questions
 
@@ -1067,29 +1076,33 @@ No tool and no Settings control sets it. `security_settings` answers it as
 
 ### Resolution order
 
-The dispatcher unions the resolved turn's `deny` list with the install's
-current `deny` list. Changes saved in Settings apply to new turns.
-`check_permission` (`swage-tool/src/permission.rs`) evaluates in this order:
+For a registered tool in a gateway turn, follow these checks in order
+(`swage-tool/src/dispatch.rs`, `ToolDispatcher::dispatch`).
 
-1. **Deny wins.** A tool name, bundle containing the tool or matching glob returns
-   `PermissionDenied(ExplicitlyDenied)`.
-2. **Allow gate.** The tool must match the `allow` list — by direct name,
-   `"*"` wildcard, or bundle expansion. No match → `PermissionDenied(NotAllowed)`.
-3. **Approval check.** If the tool matches a `require_approval` entry
-   (direct or bundle-expanded), return `RequiresApproval` carrying the
-   entry's own `timeout` and `timeout_policy`, if it sets them (the
-   variant's fields are `timeout_secs` and `timeout_policy`). When the session
-   [reviews calls](#what-waits-for-a-yes) and a question is needed, an
-   attended turn pauses for the person's decision. An unattended turn
-   (`approval_prompts_enabled = false`) leaves the question with the person.
-   For a location that needs permission, a configured request judge decides
-   in an unattended turn. In an attended turn it defers to the person
-   unless confident.
-4. **Allow.** Return `Allowed`.
-
-A `require_approval` entry never grants access. A tool outside the starting
-`allow` list can still be obtained by calling it (`TurnAccess::have_tool`).
-The entry applies to that call when the session reviews calls.
+1. A match in `deny` by name, bundle or glob refuses the tool under every
+   preset. The dispatcher combines the turn's and installation's denials.
+2. A name, bundle or `*` in `allow` gives a starting grant. A miss returns
+   `PermissionDenied(NotAllowed)` from `check_permission`. Without a strategy
+   that can obtain the tool, dispatch ends there. With gateway turn access,
+   the call itself names the tool. The dispatcher checks what review the
+   call would need with the tool added and calls `TurnAccess::have_tool`.
+3. For a missing tool with no other restriction, `workspace` asks unless
+   questions are skipped. The other presets can obtain it without that
+   question. A refusal still blocks the call. Even a starting grant can
+   require permission after access changes or when another run handed on
+   the work (`have_granted_tool`).
+4. Check the call itself. `ask_before_changes` requires approval for every
+   non-`Observe` call. Otherwise, when the session [reviews
+   calls](#what-waits-for-a-yes), apply `require_approval` by tool or bundle
+   and the checks for the action and sandbox. A configured timeout and
+   policy travel in `RequiresApproval.timeout_secs` and `timeout_policy`.
+   Where a call review can ask for the tool too, one question covers both.
+   An attended turn pauses. An unattended turn leaves the question with the
+   person and proceeds without the call.
+5. An allowed call still has to meet the checks for what it uses, including
+   locations. A configured request judge decides location requests in an
+   unattended turn and defers to the person in an attended turn unless
+   confident.
 
 ### Defaults
 
