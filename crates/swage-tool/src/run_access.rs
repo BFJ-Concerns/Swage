@@ -850,9 +850,10 @@ pub fn about_refused(refusal: &ResourceRefusal, ran: bool) -> String {
                     .to_owned()
             }
             (Some(RefusedBecause::NotOffered), _) => {
-                "What is marked `not_offered` cannot be had by naming it in this call. Name the one \
-                 folder, tool, site or local service the work needs. Where it needs something \
-                 else, such as administrator rights, say so in your reply."
+                "What is marked `not_offered` cannot be had by naming it in this call. Name the \
+                 specific folder, tool, login, site or local service the work needs. For \
+                 `administrator`, use `administrator_command` on Linux or macOS if available. \
+                 If you cannot get what you need, say what you left undone and why."
                     .to_owned()
             }
             (None, Standing::CanTake) => format!(
@@ -881,8 +882,8 @@ pub fn about_refused(refusal: &ResourceRefusal, ran: bool) -> String {
 
 /// How a call names what it needs, written once for every tool that takes
 /// [`NEEDS`]. It names the kinds of thing the gateway's `TurnAccess::settle`
-/// opens, so a kind added there is added here. It says nothing of a setting or
-/// administrator rights, which have names that open nothing yet.
+/// opens, so a kind added there is added here. Settings and administrator
+/// commands have their own tools.
 const NEEDS_DESCRIPTION: &str = "What this call needs that you do not have yet, each thing by its \
     name. Name it before you are refused it, where you can tell.\n\
     - `folder:<path>`: write in a folder and everything inside it. `folder.read:<path>`: only read \
