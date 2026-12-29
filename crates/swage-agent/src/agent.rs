@@ -5961,6 +5961,7 @@ impl Agent {
                     .update_turn_state(execution.turn_id, TurnState::Processing)
                     .await?;
                 return Ok(ApprovalGateOutcome::Expired {
+                    gone: false,
                     feedback: "The person sent another message before answering this question, \
                                so it was not done."
                         .into(),
