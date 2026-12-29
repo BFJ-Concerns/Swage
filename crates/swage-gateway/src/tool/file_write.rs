@@ -54,7 +54,7 @@ impl Tool for FileWriteTool {
                 },
                 "path": {
                     "type": "string",
-                    "description": "The file to write: relative to the session's working directory, or absolute."
+                    "description": "The file to write: relative to the session's working directory, absolute, or in the home folder where the path starts with `~/`. A listing or search made in the working directory can show a file in a folder named `~` there as `~/…`: give that file as `./~/…`. A call that runs on another device refuses a path starting `~/`: give the absolute path instead."
                 },
                 "append": {
                     "type": "boolean",
