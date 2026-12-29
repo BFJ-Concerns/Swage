@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount, type ComponentProps } from "svelte";
+import { fromStore, get, writable } from "svelte/store";
 
 import ConversationChannel from "../components/ConversationChannel.svelte";
 import { listRememberedAnswers } from "../protocol/client";
@@ -740,6 +741,43 @@ describe("ConversationChannel session header controls", () => {
     flushSync(() => buttonWithText("Delete session…")!.click());
 
     expect(document.querySelector(".menu-question")!.textContent).toContain("The work running in it now will be stopped.");
+  });
+
+  it("keeps the delete question open while a reply running in the session adds to it", async () => {
+    const detail = writable(makeConversationDetail({ root_thread_id: "root-1" }));
+    const inView = fromStore(detail);
+    const store = {
+      ...makeConversationStore([], null),
+      get activeConversation() {
+        return inView.current;
+      },
+    };
+    const streaming = createStreamingStore();
+    streaming.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1" }, get(detail).id);
+    component = mountChannel(store, streaming);
+
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Delete session…")!.click());
+    await vi.waitFor(() => expect(buttonWithText("Delete session")!.disabled).toBe(false));
+
+    // The reply goes on: a step of it is recorded in the session being asked about.
+    flushSync(() => detail.update((session) => ({
+      ...session,
+      last_activity: "2026-04-07T12:00:02Z",
+      messages: [...session.messages, {
+        id: "step-1",
+        role: "assistant" as const,
+        content: "Reading the file.",
+        timestamp: "2026-04-07T12:00:02Z",
+      }],
+    })));
+
+    expect(document.querySelector(".menu-question")?.textContent).toContain("Delete this session and its messages?");
+    expect(buttonWithText("Delete session")!.disabled).toBe(false);
+
+    // Another session coming into view is not the one the question was about.
+    flushSync(() => detail.set(makeConversationDetail({ id: "another-session", root_thread_id: "root-2" })));
+    expect(document.querySelector(".menu-question")).toBeNull();
   });
 
   it("names in the delete question the schedules that run in the session, and asks for no yes before it knows them", async () => {

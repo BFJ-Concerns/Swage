@@ -1734,15 +1734,33 @@ describe("withConversationAutoCreate", () => {
     expect(connection.sendMessage).not.toHaveBeenCalled();
   });
 
-  it("only sends a newly created conversation's prompt while it is still selected", async () => {
-    const { store, base, connection, select, settleCreate } = createWrappedStore();
+  it.each(["created", "left"] as const)(
+    "sends a new conversation's prompt to that conversation when another has been selected meanwhile (%s)",
+    async (status) => {
+      const { store, base, connection, select, settleCreate } = createWrappedStore();
+      const sending = store.startTurn("first prompt");
+      if (status === "left") select("destination");
+      settleCreate({ status, id: "new-conversation" });
+      select("destination");
+
+      // No conversation came into view for it.
+      await expect(sending).resolves.toBeNull();
+      expect(connection.sendMessage).toHaveBeenCalledOnce();
+      expect(connection.sendMessage.mock.lastCall!.slice(0, 2)).toEqual(["new-conversation", "first prompt"]);
+      expect(base.turnError).toBeNull();
+    },
+  );
+
+  it("leaves unsent a message stopped while its conversation was being made, once the person has left it", async () => {
+    const { store, connection, select, settleCreate } = createWrappedStore();
     const sending = store.startTurn("first prompt");
-    settleCreate({ status: "created", id: "new-conversation" });
+    const stopping = store.cancelTurn();
     select("destination");
+    settleCreate({ status: "left", id: "new-conversation" });
 
     await expect(sending).resolves.toBeNull();
+    await stopping;
     expect(connection.sendMessage).not.toHaveBeenCalled();
-    expect(base.turnError).toBeNull();
   });
 });
 

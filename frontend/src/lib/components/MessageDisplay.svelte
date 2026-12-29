@@ -395,8 +395,11 @@
     return provider ? `/settings/providers?provider=${encodeURIComponent(provider)}` : "/settings/providers";
   }
 
-  function errorSummary(detail: string, model?: string | null, interrupted = false, failure?: MessageView["provider_failure"]): string {
+  function errorSummary(detail: string, model?: string | null, interrupted = false, failure?: MessageView["provider_failure"], refusedBecause?: string | null): string {
     if (interrupted) return detail;
+    // No request was made of any provider: the message was stopped on its
+    // way in, and the reason is the refuser's own.
+    if (refusedBecause) return `This message was refused before it reached the agent: ${refusedBecause}`;
     if (!failure && detail.startsWith("validation error: ")) return detail.slice("validation error: ".length);
     const { model: recordedModel, provider } = failure
       ? { model: failure.model, provider: failure.provider_id }
@@ -496,11 +499,23 @@
     return message.turn_state === "cancelled" ? message.failure_message ?? undefined : undefined;
   }
 
+  // The record puts a turn's calls on its request for as long as the turn
+  // has no reply to hold them. A read made while the turn ran has them there,
+  // the call in hand unsettled. The running reply draws them as they happen
+  // and the reply's record holds them after, so the request keeps only its
+  // own words unless its turn ended with no reply.
+  function turnGoesOnElsewhere(message: (typeof messages)[number]): boolean {
+    if (message.role !== "user" || !message.turn_id) return false;
+    return (message.turn_state != null && RUNNING_TURN_STATES.has(message.turn_state))
+      || messages.some((other) => other.role === "assistant" && other.turn_id === message.turn_id);
+  }
+
   // A recorded message as it is drawn: its passages and calls in the order
   // they happened. It holds at least one passage, and ends on one where how
   // its turn ended is said after everything else.
   function recordedDrawing(message: (typeof messages)[number]): DrawnPart[] {
-    const drawn = drawingOf(message.parts ?? [{ type: "text", text: message.content }]);
+    const parts = message.parts ?? [{ type: "text", text: message.content }];
+    const drawn = drawingOf(turnGoesOnElsewhere(message) ? parts.filter((part) => part.type === "text") : parts);
     const closes = turnEnding(message) !== undefined || !drawn.some((part) => part.type === "text");
     return closes ? endingOnPassage(drawn) : drawn;
   }
@@ -701,9 +716,27 @@
 
   function retryRequest(message: (typeof messages)[number]): Resubmission | null {
     if (threadAbandoned || message.turn_state !== "failed" || !isLastTurnMessage(message)) return null;
-    if (endedWithoutReply(message) && !message.turn_id) return message;
-    const input = turnRequest(message);
-    return input && message.turn_id ? { ...input, retryOf: message.turn_id } : input;
+    const input = endedWithoutReply(message) && !message.turn_id ? message : turnRequest(message);
+    if (!input || attemptedSince(message, input)) return null;
+    return message.turn_id ? { ...input, retryOf: message.turn_id } : input;
+  }
+
+  const ATTEMPT_SETTLED = new Set(["completed", "incomplete", "failed"]);
+
+  // Whether the request a failed turn was for has since been sent again on
+  // this thread and answered, or failed again. The offer to try again is
+  // then the later failure's, or nobody's: the request has had its answer.
+  // A later attempt that was stopped or cut off leaves the offer here.
+  function attemptedSince(message: (typeof messages)[number], request: Pick<MessageView, "content" | "attachments">): boolean {
+    const pictures = JSON.stringify(request.attachments ?? []);
+    const later = messages.slice(messages.indexOf(message) + 1);
+    const turns = new Set(later.flatMap((row) => row.turn_id && row.turn_id !== message.turn_id ? [row.turn_id] : []));
+    return [...turns].some((turnId) => {
+      const rows = later.filter((row) => row.turn_id === turnId);
+      if (!rows.some((row) => ATTEMPT_SETTLED.has(row.turn_state ?? ""))) return false;
+      const asked = turnRequest(rows[0]);
+      return asked !== null && asked.content === request.content && JSON.stringify(asked.attachments ?? []) === pictures;
+    });
   }
 
   // A retry names its failed attempt. Edits and Ask again already have a
@@ -915,7 +948,7 @@
           {/if}
         {/each}
         {#if message.failure_message && message.turn_state !== "cancelled" && isLastTurnMessage(message)}
-          {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted", message.provider_failure)}
+          {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted", message.provider_failure, message.refused_because)}
         {/if}
         {#if !message.failure_message && retryRequest(message) !== null && !isStreaming}
           <button class="text-btn" onclick={() => retry(retryRequest(message)!)}>Try again</button>
@@ -1156,16 +1189,16 @@
   {/each}
 {/snippet}
 
-{#snippet failureNotice(detail: string, model: string | null | undefined, request: Resubmission | null, interrupted = false, failure?: MessageView["provider_failure"])}
+{#snippet failureNotice(detail: string, model: string | null | undefined, request: Resubmission | null, interrupted = false, failure?: MessageView["provider_failure"], refusedBecause?: string | null)}
   <div class="turn-error" role="alert">
     <span class="error-icon" aria-hidden="true"><Icon name="alert" /></span>
     <div class="error-message">
-      <p>{errorSummary(detail, model, interrupted, failure)}</p>
+      <p>{errorSummary(detail, model, interrupted, failure, refusedBecause)}</p>
       <div class="error-actions">
         {#if request !== null}
           <button class="text-btn" disabled={isStreaming} onclick={() => retry(request)}>Try again</button>
         {/if}
-        {#if !interrupted}
+        {#if !interrupted && !refusedBecause}
           <a class="text-btn" href={providerSettingsLink(detail, failure)}>Provider settings</a>
         {/if}
       </div>

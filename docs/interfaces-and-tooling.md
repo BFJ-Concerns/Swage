@@ -767,7 +767,8 @@ agent has it:
   by itself.
 - A message that comes back returns to the message box with the reason
   beneath it. Where you have typed something else since, it is shown by
-  the box with **Add to draft**.
+  the box with **Add to draft**. A message a plugin refuses comes back this
+  way, and the conversation says why in the plugin's own words.
 - **not sent** beside a message means it was written to a connection that
   was lost (including during a gateway shutdown), or that its turn was
   stopped or failed before Swage had stored it, and Swage has no record of
@@ -786,11 +787,22 @@ agent has it:
   the queue got a reply.
 - Where this happens in a session or branch you have since left, a notice
   says that a message there did not go, and **Open session** or **Open
-  branch** takes you to it. Each given-back message has its own notice,
-  so dismissing one does not hide another.
+  branch** takes you to it. The notice names the session as the list of
+  sessions does, by the words that opened it. Where the session has no
+  messages yet, it gives the opening words of the message instead. Each
+  given-back message has its own notice, so dismissing one does not hide
+  another.
 - Where the session itself has been deleted, in another window or by an
   agent, a message that did not go there and anything you had written in its
   message box move to the message box of a new session, and a notice says so.
+
+The first message of a new session goes to that session, whatever you open
+next. If you choose **New session** or another session before the new one has
+been made, the message still starts it, and the session appears in the list
+of sessions; nothing of it is shown where you have gone. **Stop**, pressed
+before the session has been made, keeps the message in the message box. If
+the session could not be made, a notice says so, and the message is still in
+the message box of the new session that has not started.
 
 After a reload or a lost connection, **checking delivery** means Swage is
 looking for your message in the session. This includes a message that was
@@ -3285,6 +3297,9 @@ about at the end are:
   depends on. A failed turn keeps its explanation and any tool calls it
   made, visible in the conversation after a reload. **Try again** resends
   the original request on the same thread. Each attempt stays visible.
+  Once the request has been sent again and answered, the failure stops
+  offering **Try again**. If it failed again, only the latest failure
+  offers it.
   If the earlier attempt produced no reply or tool call, the model sees
   the request once. A partial reply or tool call keeps the request that
   prompted it in the model's history.
