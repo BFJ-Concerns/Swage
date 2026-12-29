@@ -184,14 +184,17 @@ pub(super) async fn session_tool_surface(
         tools_of_skills_not_in_use(state, config, agent_id, topic_id, &base_registry).await;
     unlisted.extend(shells_with_no_use(config, &permissions).map(str::to_owned));
     base_registry.leave_unlisted(unlisted);
-    let base_registry = Arc::new(base_registry);
     let runs_here = device
         .as_ref()
         .is_none_or(|device| device.kind == crate::device::DeviceKind::Local);
+    // An agent this one hands work to starts from the same tools.
+    if runs_here {
+        base_registry = base_registry.working_here();
+    }
+    let base_registry = Arc::new(base_registry);
     let mut registry = base_registry.for_agent(agent_id, person_conversation);
     // A gateway isolate cannot implement a tool forwarded to a paired device.
     if runs_here {
-        registry = registry.working_here();
         state
             .plugins
             .register_scoped_tools(
