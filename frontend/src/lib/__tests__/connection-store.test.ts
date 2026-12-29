@@ -604,4 +604,16 @@ describe("what the connection has done so far", () => {
     vi.mocked(mock.send).mockReturnValueOnce(false);
     expect(store.sendMessage("conv-abc", "Waits for its connection")).toBe(false);
   });
+
+  it("includes answering_approval_id when sending an answer to the shown question", () => {
+    const mock = createMockWsClient();
+    const store = createConnectionStore({ wsClientFactory: () => mock });
+    store.connectTo("conv-abc");
+    store.sendMessage("conv-abc", "allow", null, undefined, null, "c-1", "a-shown");
+    store.sendMessage("conv-abc", "hello", null, undefined, null, "c-2", null);
+    expect(mock.sentEvents().map((text) => JSON.parse(text))).toEqual([
+      { type: "send_message", content: "allow", client_id: "c-1", answering_approval_id: "a-shown" },
+      { type: "send_message", content: "hello", client_id: "c-2" },
+    ]);
+  });
 });

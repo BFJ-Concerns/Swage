@@ -211,6 +211,10 @@
       "ApprovalDecisionRequest": {
         "description": "The person's answer to a question: the verdict, and how far an allowing\nanswer reaches.",
         "properties": {
+          "allow_after_all": {
+            "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
+            "type": "boolean"
+          },
           "alternative": {
             "description": "Zero-based index into the question's alternatives. Omit to allow\nthe subject as asked. Only a remembered yes can choose another.",
             "format": "uint32",
@@ -380,6 +384,13 @@
           },
           "tool_arguments": {
             "description": "That call's parsed arguments, shown with the question."
+          },
+          "tool_call_id": {
+            "description": "The tool call (`call_id`) that raised this question, where a call did.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "tool_name": {
             "type": [
@@ -2210,6 +2221,14 @@
           {
             "description": "Send a message to the conversation, triggering a provider turn.",
             "properties": {
+              "answering_approval_id": {
+                "description": "The question on show in the view when the person sent this message.\nWhen set, words read as an answer apply only to that question and\nnever fall through to another question waiting behind it.",
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "attachments": {
                 "description": "Content parts submitted beside the text, in order; absent means\ntext only. The same contract as `SubmitTurnRequest.attachments`.",
                 "items": {
@@ -2263,6 +2282,10 @@
           {
             "description": "Human responds to a pending approval request.\n\nThe client sends this event when the user approves or rejects an action\nthat was held for review by the agent's approval gate. The server\nresolves the pending `ApprovalRequired` event and unblocks (or cancels)\nthe agent turn accordingly.",
             "properties": {
+              "allow_after_all": {
+                "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
+                "type": "boolean"
+              },
               "alternative": {
                 "description": "Zero-based index into the question's alternatives for a\nremembered yes. Omit to allow the subject as asked.",
                 "format": "uint32",
@@ -2908,6 +2931,13 @@
       "ConversationDeletionResponse": {
         "description": "What deleting a conversation did besides removing it and its messages.",
         "properties": {
+          "changes_kept": {
+            "description": "What an agent had changed of the models, the voice or a provider and\nnobody is left to answer for, where it could not be put back: a\nsentence each, saying what stays, why, and where to change it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "folders_kept": {
             "description": "Those of its folders left on the disk, because something else uses\nthem.",
             "items": {
@@ -2938,7 +2968,8 @@
           "stopped_work",
           "folders_removed",
           "folders_kept",
-          "schedules_deleted"
+          "schedules_deleted",
+          "changes_kept"
         ],
         "type": "object"
       },
@@ -16166,6 +16197,10 @@
       "SetupResponse": {
         "description": "Whether a new install still waits for the person to say how its agents\nrun, and what is offered them first.",
         "properties": {
+          "in_force": {
+            "$ref": "#/components/schemas/PermissionPreset",
+            "description": "How new sessions start now: what an answer already given chose, for a\nwindow whose own comes after it."
+          },
           "offered_first": {
             "$ref": "#/components/schemas/PermissionPreset",
             "description": "Offered first and already chosen, and what skipping the question\nwrites ([`PermissionPreset::NEW_INSTALL`])."
@@ -16177,7 +16212,8 @@
         },
         "required": [
           "waiting",
-          "offered_first"
+          "offered_first",
+          "in_force"
         ],
         "type": "object"
       },
@@ -17711,6 +17747,13 @@
       "TopicDeletionResponse": {
         "description": "What deleting a topic did besides removing it and its conversations.",
         "properties": {
+          "changes_kept": {
+            "description": "What an agent had changed of the models, the voice or a provider and\nnobody is left to answer for, where it could not be put back: a\nsentence each, saying what stays, why, and where to change it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "conversations_deleted": {
             "description": "How many conversations were deleted with the topic.",
             "format": "uint32",
@@ -17761,7 +17804,8 @@
           "workflow_runs_stopped",
           "folders_removed",
           "folders_kept",
-          "schedules_deleted"
+          "schedules_deleted",
+          "changes_kept"
         ],
         "type": "object"
       },

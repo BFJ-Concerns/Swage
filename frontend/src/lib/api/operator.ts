@@ -108,13 +108,14 @@ export async function approvePendingAction(
   approvalId: string,
   reason?: string,
   scope: AnswerScope = "once",
-  alternative?: number,
+  ...[choice, reopenedChoice]: [alternative?: number] | [allowAfterAll: true, alternative?: number]
 ): Promise<void> {
   await request(`/api/approvals/${approvalId}`, "POST", {
     decision: "approved",
     scope,
-    alternative: scope === "once" ? undefined : alternative,
+    alternative: scope === "once" ? undefined : choice === true ? reopenedChoice : choice,
     reason,
+    ...(choice === true ? { allow_after_all: true } : {}),
   } satisfies ApprovalDecisionRequest);
 }
 

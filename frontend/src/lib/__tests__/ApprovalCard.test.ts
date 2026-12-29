@@ -222,7 +222,7 @@ describe("offered answers", () => {
 });
 
 describe("administrator command approvals", () => {
-  function ask(owner: { turn_id: string } | { session_id: string }) {
+  function ask(owner: { turn_id: string } | { session_id: string }, refused = false) {
     const fetch = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal("fetch", fetch);
     const store = createStreamingStore();
@@ -234,7 +234,7 @@ describe("administrator command approvals", () => {
       offered: ["once", "session", "topic"], prompt: "Check the disk?", timeout_policy: "reject",
     }, "conv");
     const approval = store.streamFor!("conv").pendingApproval!;
-    component = mount(ApprovalCard, { target: document.body, props: { approval } });
+    component = mount(ApprovalCard, { target: document.body, props: { approval, refused } });
     flushSync();
     const [exact, any] = document.querySelectorAll<HTMLInputElement>('input[type="radio"]');
     const allow = document.querySelector<HTMLButtonElement>("button.primary")!;
@@ -274,6 +274,15 @@ describe("administrator command approvals", () => {
     reach("topic");
     expect(preview()).toMatch(/topic.*any administrator command.*sam@nas.*Storage/i);
     expect(answer()).toMatchObject({ decision: "approved", scope: "topic", alternative: 0 });
+  });
+
+  it("can reopen a refusal and remember a wider yes together", () => {
+    const { any, reach, answer } = ask({ session_id: "conv" }, true);
+    reach("session");
+    flushSync(() => any.click());
+    expect(answer()).toMatchObject({
+      decision: "approved", scope: "session", alternative: 0, allow_after_all: true,
+    });
   });
 
   it("clears broader permission when switching back to once", () => {

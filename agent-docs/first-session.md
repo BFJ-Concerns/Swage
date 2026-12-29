@@ -12,6 +12,10 @@ creation](agents-and-permissions.md#topic-targeted-session-creation).
 
 ## Starting a session
 
+Omit `permission_preset` and `ask_before_changes` to use the scope default.
+[Check the starting agent](#start-a-conversation-with-a-chosen-agent) and
+its `session_start` before overriding either field.
+
 Create a session in the general scope, then send to it. For a topic, create
 it with `POST /api/topics/{topic_id}/sessions` instead:
 
@@ -92,23 +96,30 @@ the topic's trusted default is used. Otherwise the session uses
 `scratch/topics/<slug>/sessions/<session_id>` under the data root.
 Renaming a topic preserves its slug and data directory.
 
-Deleting a session removes the folders that are its own
-(`removal/folders.rs`): that scratch directory, and the `delegation-<id>`
-directory a delegated session's tool output went to. Both deletes read them
-before the rows go and remove them after, and answer with `folders_removed`
-and `folders_kept`, each kept folder with its reason. A folder stays where one
-of these is inside it or holds it: a topic's attachment, a place a remaining
-session's worker placement names, or a location a remembered answer allows,
-unless that answer is scoped to a deleted session. It also stays where a link
-stands in its place, where something is mounted in it (read from
-`/proc/self/mountinfo`, so a folder bound from the same filesystem counts),
-and where Swage could not check, read or remove it. A link inside a removed
-folder is unlinked and never followed. A helper without a workspace or
-placement works in its own recorded output directory across calls. Deleting a
-topic lists remaining work folders (including schedule scripts) under
-`scratch/topics/<slug>/sessions` and the topic's own directory `topics/<slug>`
-in `folders_kept`. Its settings, agents and memory stay there. New topics skip
-slugs already on disk.
+- `DELETE /api/conversations/{id}` returns `stopped_work`, a boolean,
+  for the deleted session.
+- `DELETE /api/topics/{id}` deletes the topic and its conversations. It
+  returns `conversations_deleted` (count), `conversations_stopped` and
+  `workflow_runs_stopped` (arrays of IDs). General cannot be deleted.
+
+Both responses also include `schedules_deleted` (each with `id` and
+`message`), `folders_removed` (paths) and `folders_kept` (each with
+`path` and `because`). Check the last list for files left on disk.
+
+Swage removes a deleted session's scratch directory and a delegated
+session's `delegation-<id>` output directory where possible. A helper
+without a workspace or placement works in its recorded output directory
+across calls. Attached folders stay on disk. A session folder also stays
+if it contains or lies within a topic attachment, a remaining worker's
+placement or a location covered by a remembered answer outside the
+deleted sessions. Swage keeps a folder replaced by a link, containing
+a mount (including a bind mount), or impossible to check, read or remove.
+Links inside a removed folder are unlinked without following them.
+
+Topic deletion also reports remaining work folders (including schedule
+scripts) under `scratch/topics/<slug>/sessions` and the topic directory
+`topics/<slug>` in `folders_kept`. Its settings, agents and memory stay
+there. New topics skip slugs already on disk.
 
 Each deleted session is announced with `session_updated` once its row is
 gone, for a topic's deletion as for a session's own. A page open on one reads
@@ -186,16 +197,25 @@ is refused. File tools need fresh permission for paths no grant covers.
 ## Start a conversation with a chosen agent
 
 The composer of a new session offers the
-shipped default (`gateway`, **Assistant**) and authored definitions visible
+built-in **Assistant** (`gateway`) and authored definitions visible
 in the selected scope. General-scope definitions shadow global definitions
 with the same id in sessions without a topic. Choose the agent before sending
 the first message or attaching a text file or folder. Either action creates
 the conversation with the selected `agent_id` and opens it.
 
-The picker queries `GET /api/topics/{topicId}/agent-definitions`, or
-`GET /api/agent-definitions` for the general scope. The `agent_id` field of
-`CreateConversationRequest` carries the selection; omitting it uses the
-default. Every conversation read (`ConversationResponse`,
+Read `GET /api/topics/{topicId}/agent-definitions` for the selected topic
+or `GET /api/agent-definitions` for General. Find the entry in `definitions`
+with `is_default: true`. Its `id` is the agent Swage uses when you omit
+`agent_id` from `CreateConversationRequest`. The topic's own choice takes
+precedence, including for General. Only a topic without a choice inherits
+the installation's choice. If neither has one or the chosen agent is
+missing or unselectable, Swage uses `gateway`.
+
+To override the choice, send a selectable definition's `id` as `agent_id`.
+Check the chosen entry's `session_start` for `permission_preset`,
+`ask_before_changes` and `sandbox_enabled` when available.
+
+Every conversation read (`ConversationResponse`,
 `ConversationSummary`, `ConversationDetail`) carries the `agent_id` the
 session runs under. See
 [Agents and permissions — Effective agent registry](agents-and-permissions.md#effective-agent-registry)

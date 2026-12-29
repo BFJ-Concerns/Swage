@@ -2,11 +2,12 @@
 import type { AnswerScope } from "./AnswerScope";
 import type { ApprovalDecisionValue } from "./ApprovalDecisionValue";
 
+export type ApprovalDecisionRequest = {
 /**
- * The person's answer to a question: the verdict, and how far an allowing
- * answer reaches.
+ * Whether the person explicitly chose to allow a question that was
+ * already refused or expired.
  */
-export type ApprovalDecisionRequest = { decision: ApprovalDecisionValue, scope?: AnswerScope,
+allow_after_all?: boolean, decision: ApprovalDecisionValue, scope?: AnswerScope,
 /**
  * Zero-based index into the question's alternatives. Omit to allow
  * the subject as asked. Only a remembered yes can choose another.

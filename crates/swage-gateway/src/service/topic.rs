@@ -408,6 +408,7 @@ pub(crate) async fn delete_topic(
             &deletion.folders_removed,
             &deletion.folders_kept,
             &deletion.schedules_deleted,
+            &deletion.changes_kept,
         ),
         Some(topic_fields(&topic)),
         None,

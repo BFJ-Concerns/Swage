@@ -159,11 +159,11 @@ async fn a_chat_can_choose_other_commands_for_one_schedule_by_code() {
         .await
         .unwrap();
     let [schedule] = gateway.waiting().await.try_into().unwrap();
-    let text = as_text(&schedule);
+    let text = text_of(&gateway.state, &schedule).await;
     let words = "allow any administrator command for this schedule";
     assert!(text.contains(words), "{text}");
     let named = format!("{words} {}", reference(&text));
-    let elsewhere = answer(&gateway.state, &other, Uuid::new_v4(), &named)
+    let elsewhere = answer(&gateway.state, &other, Uuid::new_v4(), &named, Utc::now())
         .await
         .unwrap();
     assert!(matches!(elsewhere, Some(Reply::Notice(_))));
@@ -208,10 +208,13 @@ async fn a_chat_asks_which_question_and_accepts_only_the_chosen_one() {
     for words in ["allow", "yes", "don’t allow"] {
         let choices = reply(&gateway, words).await;
         assert_eq!(gateway.waiting().await.len(), 2, "{words}: {choices}");
-        assert!(choices.contains(reference(&as_text(&first))));
-        assert!(choices.contains(reference(&as_text(&second))));
+        assert!(choices.contains(reference(&text_of(&gateway.state, &first).await)));
+        assert!(choices.contains(reference(&text_of(&gateway.state, &second).await)));
     }
-    let words = format!("allow for this agent {}", reference(&as_text(&second)));
+    let words = format!(
+        "allow for this agent {}",
+        reference(&text_of(&gateway.state, &second).await)
+    );
     let confirmation = reply(&gateway, &words).await;
     assert!(confirmation.contains("for this agent"), "{confirmation}");
     let waiting: Vec<_> = gateway.waiting().await.iter().map(|q| q.id).collect();
@@ -231,7 +234,7 @@ async fn a_chat_does_not_favour_its_conversation_over_a_schedule() {
     let local = put(&gateway).await;
     let choices = reply(&gateway, "allow").await;
     assert_eq!(gateway.waiting().await.len(), 2, "{choices}");
-    let which = as_text(&schedule);
+    let which = text_of(&gateway.state, &schedule).await;
     assert!(choices.contains(reference(&which)));
     reply(&gateway, &format!("don’t allow {}", reference(&which))).await;
     let waiting: Vec<_> = gateway.waiting().await.iter().map(|q| q.id).collect();
@@ -266,7 +269,7 @@ async fn one_reply_from_a_chat_answers_one_question_however_often_the_inbox_is_r
     linked(&gateway, "own", Some(gateway.session_id)).await;
     let first = put(&gateway).await;
     let second = put(&gateway).await;
-    let chosen = as_text(&second);
+    let chosen = text_of(&gateway.state, &second).await;
     sent(
         &gateway,
         &format!("Allow just this once {}", reference(&chosen)),
@@ -300,10 +303,16 @@ async fn a_reply_whose_question_closed_meanwhile_answers_no_other() {
     let gateway = started().await;
     let own = linked(&gateway, "own", Some(gateway.session_id)).await;
     put(&gateway).await;
-    let given = answer(&gateway.state, &own, gateway.session_id, "allow")
-        .await
-        .unwrap()
-        .unwrap();
+    let given = answer(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     gateway.say("don't allow").await;
     let next = put(&gateway).await;
     assert!(decision(given).give(&gateway.state).await.unwrap().is_err());
@@ -324,23 +333,29 @@ async fn a_question_goes_to_the_conversations_own_chat_and_is_answered_there() {
     let sent = gateway.state.storage.list_delivery_records().await.unwrap();
     assert_eq!(sent.len(), 1);
 
-    let text = as_text(&question);
+    let text = text_of(&gateway.state, &question).await;
     assert!(text.contains("administrator rights"), "{text}");
     assert!(text.contains("“allow everywhere”"), "{text}");
 
     let elsewhere = Uuid::new_v4();
     assert!(
-        answer(&gateway.state, &other, elsewhere, "allow")
+        answer(&gateway.state, &other, elsewhere, "allow", Utc::now())
             .await
             .unwrap()
             .is_none(),
         "a chat the question did not go to answered it"
     );
     let answered = decision(
-        answer(&gateway.state, &own, gateway.session_id, "Allow everywhere")
-            .await
-            .unwrap()
-            .unwrap(),
+        answer(
+            &gateway.state,
+            &own,
+            gateway.session_id,
+            "Allow everywhere",
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
     )
     .give(&gateway.state)
     .await
@@ -360,7 +375,7 @@ async fn a_bare_yes_to_the_chats_own_agent_allows_no_schedule_anything() {
     let own = linked(&gateway, "own", Some(gateway.session_id)).await;
     let schedules = put_for(&gateway, run).await;
     let bare = async || {
-        answer(&gateway.state, &own, gateway.session_id, "yes")
+        answer(&gateway.state, &own, gateway.session_id, "yes", Utc::now())
             .await
             .unwrap()
             .map(|given| decision(given).question.id)
@@ -390,8 +405,11 @@ async fn a_bare_yes_to_the_chats_own_agent_allows_no_schedule_anything() {
     gateway.say("don't allow").await;
     put_for(&gateway, run).await;
     assert_eq!(bare().await, None, "a schedule asked after the agent did");
-    let words = format!("allow {}", reference(&as_text(&schedules)));
-    let named = answer(&gateway.state, &own, gateway.session_id, &words)
+    let words = format!(
+        "allow {}",
+        reference(&text_of(&gateway.state, &schedules).await)
+    );
+    let named = answer(&gateway.state, &own, gateway.session_id, &words, Utc::now())
         .await
         .unwrap()
         .unwrap();
@@ -413,17 +431,27 @@ async fn a_chat_is_told_how_much_a_longer_yes_allows() {
         action: None,
     };
     question.prompt = "Let the assistant run `date`?".into();
-    let text = as_text(&question);
+    let text = text_of(&gateway.state, &question).await;
     assert!(text.contains("every later"), "{text}");
 }
 
 /// A login is given to the command that asked, and a folder is open until the
-/// agent has finished, so a yes for once says which it is.
+/// agent has finished (or for this action for a plugin button), so a yes for
+/// once says which it is.
 #[test]
 fn a_yes_for_once_says_how_long_it_lasts() {
-    let words = |name: &str| {
+    let session = QuestionOwner::Session(Uuid::nil());
+    let action = QuestionOwner::ReplyAction(swage_protocol::client::question::ReplyActionRef {
+        invocation_id: Uuid::nil(),
+        message_id: Uuid::nil(),
+    });
+    let words = |name: &str, owner: QuestionOwner| {
         let resource = name.parse().unwrap();
-        lasts(AnswerScope::Once, &QuestionSubject::for_resource(&resource))
+        lasts(
+            AnswerScope::Once,
+            &QuestionSubject::for_resource(&resource),
+            owner,
+        )
     };
     let until_done = "until the agent has finished this turn";
     for (name, expected) in [
@@ -433,6 +461,267 @@ fn a_yes_for_once_says_how_long_it_lasts() {
         ("tool:mail", "for this one time"),
         ("administrator", "for this one time"),
     ] {
-        assert_eq!(words(name), expected, "{name}");
+        assert_eq!(words(name, session), expected, "{name}");
     }
+    assert_eq!(words("folder:/srv/notes", action), "for this action");
+    assert_eq!(words("service:/run/engine.sock", action), "for this action");
+    assert_eq!(words("site:example.org", action), "for this action");
+    assert_eq!(words("login:Bank", action), "for this command");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn short_speakable_numbers_and_bare_numbers_answer_the_chosen_question() {
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    let first = put(&gateway).await;
+    let second = put(&gateway).await;
+
+    let first_code = gateway
+        .state
+        .storage
+        .chat_code_of(first.id)
+        .await
+        .unwrap()
+        .expect("short numeric chat code");
+    let second_code = gateway
+        .state
+        .storage
+        .chat_code_of(second.id)
+        .await
+        .unwrap()
+        .expect("short numeric chat code");
+    assert!(second_code > first_code);
+
+    // Bare number (as spoken by voice) works without `#`.
+    let confirmation = reply(&gateway, &format!("allow {second_code}")).await;
+    assert!(confirmation.starts_with("Allowed"), "{confirmation}");
+    let waiting: Vec<_> = gateway.waiting().await.iter().map(|q| q.id).collect();
+    assert_eq!(waiting, [first.id]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_linked_later_or_message_sent_before_question_cannot_answer_it() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let before_question = Utc::now() - chrono::Duration::seconds(5);
+    let question = put(&gateway).await;
+    // A chat linked after the question was put never received it.
+    let linked_later = linked(&gateway, "later", Some(gateway.session_id)).await;
+
+    assert!(
+        answer(
+            &gateway.state,
+            &linked_later,
+            gateway.session_id,
+            "allow",
+            Utc::now()
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "a chat linked after the question must not answer it"
+    );
+    assert!(
+        answer(
+            &gateway.state,
+            &own,
+            gateway.session_id,
+            "yes",
+            before_question
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "a yes sent before the question was delivered must not answer it"
+    );
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .get_approval(question.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_one_of_two_open_questions_does_not_let_unqualified_allow_answer_the_other() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let first = put(&gateway).await;
+    let second = put(&gateway).await;
+
+    // First question is closed just before the person's unqualified "allow" arrives.
+    gateway
+        .state
+        .storage
+        .decide_session_question(
+            gateway.session_id,
+            first.id,
+            swage_storage::model::SessionQuestionDecision::Reject {
+                reason: Some("elsewhere".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .get_approval(first.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Rejected
+    );
+
+    let given = answer(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    match given {
+        Reply::Notice(notice) => {
+            assert!(notice.contains("Which question do you mean?"), "{notice}");
+        }
+        Reply::Answer(_) => {
+            panic!("unqualified allow must not silently answer the second question")
+        }
+    }
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .get_approval(second.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_words_with_an_open_code_say_which_words_it_takes() {
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    let question = put(&gateway).await;
+    let code = gateway
+        .state
+        .storage
+        .chat_code_of(question.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let response = reply(&gateway, &format!("keep it #{code}")).await;
+    assert!(
+        !response.contains("no longer open"),
+        "open question should not claim to be closed: {response}"
+    );
+    assert!(
+        response.contains("allow") && response.contains(&format!("#{code}")),
+        "should say which words it takes: {response}"
+    );
+    assert_eq!(gateway.waiting().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn allow_just_this_once_with_a_schedule_question_explains_what_it_offers() {
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    let first = put(&gateway).await;
+    let schedule_subject = QuestionSubject::ScheduleNeeds {
+        schedule_id: Uuid::new_v4(),
+        needs: vec![Resource::here(ResourceItem::Administrator)],
+    };
+    let schedule_place = crate::question::question_place(&gateway.state, gateway.session_id)
+        .await
+        .unwrap();
+    let schedule_q = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: vec![AnswerScope::Schedule],
+            subject: schedule_subject,
+            tool_name: None,
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow schedule to use administrator rights?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(schedule_place),
+        })
+        .await
+        .unwrap();
+    crate::question::waiting::put(&gateway.state, &schedule_q).await;
+
+    let response = reply(&gateway, "allow just this once").await;
+    assert!(
+        response.contains("Cannot be allowed just this once"),
+        "{response}"
+    );
+    assert!(response.contains("for this schedule"), "{response}");
+    assert_eq!(gateway.waiting().await.len(), 2);
+    let _ = first;
+}
+
+#[test]
+fn keep_change_refusal_says_when_later_choice_stayed() {
+    let question = ApprovalRequest {
+        alternatives: Vec::new(),
+        alternative: None,
+        id: Uuid::new_v4(),
+        owner: QuestionOwner::Session(Uuid::new_v4()),
+        session_id: Some(Uuid::new_v4()),
+        agent_id: "assistant".into(),
+        subject: QuestionSubject::KeepChange {
+            change: "the default model".into(),
+        },
+        offered: vec![AnswerScope::Once],
+        tool_name: None,
+        tool_arguments: None,
+        hook_name: None,
+        prompt: "Keep the new model?".into(),
+        context: None,
+        state: ApprovalState::Rejected,
+        allowed_for: None,
+        decision_reason: None,
+        timeout_at: None,
+        timeout_policy: Default::default(),
+        place: None,
+        created_at: Utc::now(),
+        decided_at: Some(Utc::now()),
+        used_at: None,
+    };
+    let stayed = taken(&Answered {
+        alternative: None,
+        question: question.clone(),
+        allowed: false,
+        scope: AnswerScope::Once,
+        keep_change_undone: Some(false),
+    });
+    assert!(stayed.contains("Nothing was changed back"), "{stayed}");
+
+    let undone = taken(&Answered {
+        alternative: None,
+        question,
+        allowed: false,
+        scope: AnswerScope::Once,
+        keep_change_undone: Some(true),
+    });
+    assert_eq!(undone, "It goes back to how it was.");
 }

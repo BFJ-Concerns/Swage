@@ -1,9 +1,5 @@
-- An agent that needs a login it lacks can ask you for it, and you enter it in
-  a box of its own in the conversation. The password or key goes to your
-  logins. No model sees it, and it is not part of the conversation. What you
-  have typed stays while you look at another conversation or at Settings, and
-  when the agent puts right which website or user name it needs. If you
-  already have one of that name which the agent may not use, the box offers to
-  let it. The agent then goes on, and replies in the chat app you asked it
-  from. You can add a login the same way without being asked, from the
-  session's menu.
+- An agent can ask for a login in the conversation. Enter it in the separate
+  box. **Store login** saves it outside the messages and includes the agent
+  that asked among those who may use it. If a program prints a value shorter
+  than four characters, the model can still see it. To add a login yourself,
+  choose **Session actions → Add a login**.

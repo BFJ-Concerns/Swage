@@ -33,9 +33,10 @@ use crate::model::{
     StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
     ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnCost,
     TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
-    VetoedMessage, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
-    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
-    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
+    UpdateWorkflowScript, VetoedMessage, WorkflowHoldSettlement, WorkflowJournalRecord,
+    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
+    WorkspaceAttachment,
 };
 use crate::model::{
     ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
@@ -713,6 +714,26 @@ pub trait TurnQueueStore: Send + Sync {
         batch_turn_id: Uuid,
     ) -> Result<Option<Vec<crate::turn_input_account::QueuedInputSource>>, StorageError> {
         use crate::turn_input_account::InputOutcome;
+        self.queued_sources_with(batch_turn_id, &[InputOutcome::Admitted])
+            .await
+    }
+    /// As [`Self::admitted_queued_sources`], for what has to be settled
+    /// before admission: with the inputs still waiting for it.
+    async fn unrefused_queued_sources(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Option<Vec<crate::turn_input_account::QueuedInputSource>>, StorageError> {
+        use crate::turn_input_account::InputOutcome;
+        let outcomes = [InputOutcome::Admitted, InputOutcome::AwaitingAdmission];
+        self.queued_sources_with(batch_turn_id, &outcomes).await
+    }
+    /// What the turn took from the queue that has one of `outcomes`; `None`
+    /// where it drained nothing.
+    async fn queued_sources_with(
+        &self,
+        batch_turn_id: Uuid,
+        outcomes: &[crate::turn_input_account::InputOutcome],
+    ) -> Result<Option<Vec<crate::turn_input_account::QueuedInputSource>>, StorageError> {
         let accounts = self.turn_input_accounts(batch_turn_id).await?;
         if accounts.is_empty() {
             return Ok(None);
@@ -720,7 +741,7 @@ pub trait TurnQueueStore: Send + Sync {
         Ok(Some(
             accounts
                 .into_iter()
-                .filter(|account| account.outcome == InputOutcome::Admitted)
+                .filter(|account| outcomes.contains(&account.outcome))
                 .map(|account| account.source)
                 .collect(),
         ))
@@ -2114,6 +2135,26 @@ pub trait ApprovalStore: Send + Sync {
         ))
     }
 
+    /// Every value an agent changed that nobody has settled. An allowing
+    /// answer ([`Self::decide_session_question`]) takes away the rows of its
+    /// question as it is stored.
+    async fn unsettled_changes(&self) -> Result<Vec<crate::model::UnsettledChange>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Make the rows of [`Self::unsettled_changes`] what `edit` says, with
+    /// its questions, in one write. `false` changes nothing: the rows are no
+    /// longer as they were `read`.
+    async fn replace_unsettled_changes(
+        &self,
+        _read: Vec<crate::model::UnsettledChange>,
+        _edit: crate::model::UnsettledChangesEdit,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::QueryFailed(
+            "keeping unsettled changes is unsupported".into(),
+        ))
+    }
+
     /// Close an open question of `session_id`'s that asks for nothing any
     /// more, for `reason`. Nothing follows from it. Returns whether it was
     /// open.
@@ -2161,10 +2202,42 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         sessions: Vec<Uuid>,
         turn_id: Option<Uuid>,
+        schedule_id: Option<Uuid>,
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<AlsoOpens>,
     ) -> Result<Option<ApprovalRequest>, StorageError>;
+
+    /// The short speakable chat code assigned to `id`, if one was recorded.
+    async fn chat_code_of(&self, _id: Uuid) -> Result<Option<u64>, StorageError> {
+        Ok(None)
+    }
+
+    /// Record that `approval_id` was sent to the linked chat identified by
+    /// `(integration, account, conversation)` at `sent_at`.
+    async fn record_chat_delivery(
+        &self,
+        _approval_id: Uuid,
+        _integration: &str,
+        _account: &str,
+        _conversation: &str,
+        _sent_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Every question that was actually sent to the linked chat identified by
+    /// `(integration, account, conversation)`, together with its short chat
+    /// code and the time it was sent there.
+    async fn chat_deliveries_for(
+        &self,
+        _integration: &str,
+        _account: &str,
+        _conversation: &str,
+    ) -> Result<Vec<(ApprovalRequest, Option<u64>, chrono::DateTime<chrono::Utc>)>, StorageError>
+    {
+        Ok(Vec::new())
+    }
 
     /// The questions left with a session whose yes the person has not ended:
     /// their work has still to take it up once ([`Self::use_answer`]), or has
@@ -2528,37 +2601,23 @@ pub trait WorkflowStore: Send + Sync {
         &self,
         script: NewWorkflowScript,
     ) -> Result<(WorkflowScriptRecord, WorkflowScriptVersion), StorageError>;
-    async fn append_workflow_script_version(
-        &self,
-        script_id: Uuid,
-        source: &str,
-    ) -> Result<WorkflowScriptVersion, StorageError>;
     async fn get_workflow_script(
         &self,
         id: Uuid,
     ) -> Result<Option<WorkflowScriptRecord>, StorageError>;
-    async fn get_workflow_script_head(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<WorkflowScriptVersion>, StorageError>;
     async fn get_workflow_script_version(
         &self,
         id: Uuid,
     ) -> Result<Option<WorkflowScriptVersion>, StorageError>;
-    /// Change a script row's mutable fields; every argument left `None`
-    /// leaves its column alone. Setting `authoring_session_id` marks the row
-    /// as a conversation's own work, which
+    /// Change a saved workflow: its row, its new version and what holds its
+    /// runs, all at once. Setting `authoring_session_id` marks the row as a
+    /// conversation's own work, which
     /// [`WorkflowScriptRecord::effective_delivery_grant`] reads as "this
-    /// script never delivers". `Some(None)` for `limits_handed_on` lifts the
-    /// limits its runs are held to.
+    /// script never delivers".
     async fn update_workflow_script(
         &self,
         id: Uuid,
-        description: Option<&str>,
-        delivery_grant: Option<serde_json::Value>,
-        captured_sources_grant: Option<bool>,
-        authoring_session_id: Option<Uuid>,
-        limits_handed_on: Option<Option<serde_json::Value>>,
+        update: UpdateWorkflowScript,
     ) -> Result<WorkflowScriptRecord, StorageError>;
     async fn list_workflow_scripts(
         &self,
@@ -2575,6 +2634,17 @@ pub trait WorkflowStore: Send + Sync {
         &self,
         run: NewWorkflowRun,
         turn_id: Option<Uuid>,
+    ) -> Result<WorkflowRunRecord, StorageError> {
+        self.record_workflow_run(run, turn_id, None).await
+    }
+    /// Record a run that starts, for the turn `turn_id` where one starts it,
+    /// and with it `beside`, an event about the run, whose id the event is
+    /// given.
+    async fn record_workflow_run(
+        &self,
+        run: NewWorkflowRun,
+        turn_id: Option<Uuid>,
+        beside: Option<NewAuditEvent>,
     ) -> Result<WorkflowRunRecord, StorageError>;
 
     /// Undelivered notices for a thread at a turn boundary, a single run
@@ -4933,6 +5003,7 @@ mod tests {
             &self,
             _: Vec<Uuid>,
             _: Option<Uuid>,
+            _: Option<Uuid>,
             _: swage_protocol::client::question::QuestionSubject,
             _: Option<(String, serde_json::Value)>,
             _: Vec<AlsoOpens>,
@@ -5221,23 +5292,10 @@ mod tests {
         ) -> Result<(WorkflowScriptRecord, WorkflowScriptVersion), StorageError> {
             unimplemented!()
         }
-        async fn append_workflow_script_version(
-            &self,
-            _: Uuid,
-            _: &str,
-        ) -> Result<WorkflowScriptVersion, StorageError> {
-            unimplemented!()
-        }
         async fn get_workflow_script(
             &self,
             _: Uuid,
         ) -> Result<Option<WorkflowScriptRecord>, StorageError> {
-            unimplemented!()
-        }
-        async fn get_workflow_script_head(
-            &self,
-            _: Uuid,
-        ) -> Result<Option<WorkflowScriptVersion>, StorageError> {
             unimplemented!()
         }
         async fn get_workflow_script_version(
@@ -5249,11 +5307,7 @@ mod tests {
         async fn update_workflow_script(
             &self,
             _: Uuid,
-            _: Option<&str>,
-            _: Option<serde_json::Value>,
-            _: Option<bool>,
-            _: Option<Uuid>,
-            _: Option<Option<serde_json::Value>>,
+            _: UpdateWorkflowScript,
         ) -> Result<WorkflowScriptRecord, StorageError> {
             unimplemented!()
         }
@@ -5263,10 +5317,11 @@ mod tests {
         ) -> Result<Vec<WorkflowScriptRecord>, StorageError> {
             unimplemented!()
         }
-        async fn create_workflow_run_for_turn(
+        async fn record_workflow_run(
             &self,
             _: NewWorkflowRun,
             _: Option<Uuid>,
+            _: Option<NewAuditEvent>,
         ) -> Result<WorkflowRunRecord, StorageError> {
             unimplemented!()
         }

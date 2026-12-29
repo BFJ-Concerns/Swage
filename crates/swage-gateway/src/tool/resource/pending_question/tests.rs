@@ -173,3 +173,62 @@ async fn an_agent_cannot_allow_another_conversations_switch_to_unrestricted() {
         Some(PermissionPreset::Unrestricted)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_allow_any_subject_kind() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let other = super::super::tests::persons_conversation(&state).await;
+    let tool = resource_tool("pending_question");
+    let context = context(&state, session_id);
+
+    for subject in [
+        QuestionSubject::SignIn {
+            site: "https://example.org".into(),
+            session_id: other,
+        },
+        QuestionSubject::Unrestricted,
+        QuestionSubject::KeepChange {
+            change: "the model".into(),
+        },
+        QuestionSubject::ToolCall {
+            tool: "shell".into(),
+            action: None,
+        },
+    ] {
+        let approval = state
+            .storage
+            .create_approval(NewApprovalRequest {
+                alternatives: Vec::new(),
+                owner: QuestionOwner::Session(other),
+                agent_id: "gateway".into(),
+                offered: vec![AnswerScope::Once],
+                subject,
+                tool_name: None,
+                tool_arguments: None,
+                hook_name: None,
+                prompt: "Confirm?".into(),
+                context: None,
+                timeout_at: None,
+                timeout_policy: ApprovalTimeoutPolicy::Reject,
+                place: None,
+            })
+            .await
+            .unwrap();
+        let error = tool
+            .execute(
+                json!({"operation": "answer_pending_question", "path": {"id": approval.id},
+                       "body": {"decision": "approved", "scope": "once"}}),
+                &context,
+            )
+            .await
+            .expect_err("only the person allows anything");
+        assert!(!error.to_string().is_empty());
+        let stored = state
+            .storage
+            .get_approval(approval.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, swage_storage::ApprovalState::Pending);
+    }
+}

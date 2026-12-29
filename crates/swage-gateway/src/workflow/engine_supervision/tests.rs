@@ -1130,6 +1130,7 @@ async fn a_settled_outcome_survives_a_failed_ending_write_without_a_replay() {
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
                 limits_handed_on: None,
+                held_by: None,
             })
             .await
             .expect("child script");

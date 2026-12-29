@@ -258,6 +258,12 @@ pub enum ClientEvent {
         thread_id: Option<Uuid>,
         #[serde(skip_serializing_if = "Option::is_none")]
         selected_model_id: Option<String>,
+        /// The question on show in the view when the person sent this message.
+        /// When set, words read as an answer apply only to that question and
+        /// never fall through to another question waiting behind it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, as = "Option<_>")]
+        answering_approval_id: Option<Uuid>,
     },
     /// Human responds to a pending approval request.
     ///
@@ -281,6 +287,11 @@ pub enum ClientEvent {
         /// Optional explanation from the human reviewer.
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// Whether the person explicitly chose to allow a question that was
+        /// already refused or expired.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(optional, as = "Option<_>")]
+        allow_after_all: bool,
     },
     /// Subscribe to one or more observability channels by name.
     ///

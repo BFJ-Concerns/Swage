@@ -5,5 +5,6 @@
   anything on or off the list by asking an agent, or under Settings → Security →
   What waits for your yes. A change to how freely agents run, or to the list,
   also waits. **No limits** skips the whole list. Swage then tells you
-  about changes to these settings afterwards. Commands with open network
+  afterwards when an agent changes these settings with Swage's own tools, but
+  not when it edits a file such as `config.toml`. Commands with open network
   access can reach listed sites without asking.

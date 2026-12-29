@@ -55,6 +55,8 @@ export interface PendingApproval extends Pick<ApprovalSummary, "subject" | "alte
    *  acting on a finished reply asked, or the question belongs to the
    *  conversation and starts the work again once it is allowed. */
   turn_id: string | null;
+  /** True when a reply control (plugin button) asked rather than a turn. */
+  for_action?: boolean;
   agent_id: string;
   tool_name: string | null;
   /** The arguments of the call the question asks about, shown with it. */
@@ -349,6 +351,7 @@ export interface StreamingStoreOptions {
       attachments?: MessageAttachment[],
       threadId?: string | null,
       clientId?: string,
+      answeringApprovalId?: string | null,
     ): boolean | void;
     takeBackMessages?(conversationId: string, reason: string): void;
     setStreamActive?(conversationId: string, active: boolean): void;
@@ -637,6 +640,9 @@ export function createStreamingStore(
     const clientId = randomUuid();
     const content = typeof prompt === "string" ? prompt : prompt.content;
     const retryOf = typeof prompt === "string" ? undefined : prompt.retry_of;
+    const answeringApprovalId = retryOf
+      ? undefined
+      : nextToAnswer(get(stream.pendingApprovalsStore))?.approval_id;
     const timestamp = new Date().toISOString();
     const inView = conversationId === currentConversationId();
     const target = inView ? options?.conversationStore?.activeConversation : undefined;
@@ -685,9 +691,24 @@ export function createStreamingStore(
         }
       }
       if (!conversationId) return;
-      const written = options?.connectionStore?.sendMessage(
-        conversationId, prompt, selectedModelId, attachments, threadId, clientId,
-      );
+      const written = answeringApprovalId
+        ? options?.connectionStore?.sendMessage(
+          conversationId,
+          prompt,
+          selectedModelId,
+          attachments,
+          threadId,
+          clientId,
+          answeringApprovalId,
+        )
+        : options?.connectionStore?.sendMessage(
+          conversationId,
+          prompt,
+          selectedModelId,
+          attachments,
+          threadId,
+          clientId,
+        );
       if (written === false) ledger.markWaiting(conversationId, clientId);
     };
     if (typeof saved === "boolean") {
@@ -1429,6 +1450,7 @@ export function createStreamingStore(
             const question: PendingApproval = {
               approval_id: event.approval_id,
               turn_id: "turn_id" in event ? event.turn_id : null,
+              for_action: "reply_action" in event,
               agent_id: event.agent_id,
               subject: event.subject,
               alternatives: event.alternatives,

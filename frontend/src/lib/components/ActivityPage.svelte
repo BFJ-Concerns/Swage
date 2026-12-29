@@ -544,6 +544,7 @@
                   subject={approval.subject}
                   alternatives={approval.alternatives}
                   offered={approval.offered}
+                  forAction={"reply_action" in approval}
                   busy={actionBusy(`approve-${approval.id}`) ? "allow" : actionBusy(`reject-${approval.id}`) ? "deny" : null}
                   disabled={activeActionKey !== null}
                   onAllow={(...choice) => runAction(`approve-${approval.id}`, () => allow(approval, ...choice))}

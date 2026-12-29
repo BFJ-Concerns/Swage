@@ -12,7 +12,7 @@ use super::question::{AnswerScope, QuestionSubject};
 /// answer reaches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
-pub struct ApprovalDecisionRequest {
+pub struct ApprovalDecision {
     pub decision: ApprovalDecisionValue,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
@@ -24,8 +24,6 @@ pub struct ApprovalDecisionRequest {
     /// Optional human-readable rationale from the reviewer.
     pub reason: Option<String>,
 }
-
-pub use ApprovalDecisionRequest as ApprovalDecision;
 
 impl ApprovalDecision {
     /// Resolve against the alternatives kept when this question was asked.

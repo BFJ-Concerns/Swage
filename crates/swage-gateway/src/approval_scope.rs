@@ -80,7 +80,7 @@ fn timed_out(approval: &ApprovalRequest) -> bool {
 }
 
 /// Put a claimed waiter back in its slot, so a later decision can claim it.
-fn restore_approval_waiter(
+pub(crate) fn restore_approval_waiter(
     state: &AppState,
     approval: &ApprovalRequest,
     sender: tokio::sync::oneshot::Sender<swage_agent::ApprovalDecision>,
@@ -162,7 +162,8 @@ pub(crate) async fn end_sign_in(
         reason: (ending == Ending::NotReturned)
             .then(|| "The person finished, but the page stopped answering and closed.".into()),
     };
-    settle(state, question, decision).await
+    settle(state, question, decision, false).await?;
+    Ok(())
 }
 
 /// End a sign-in question without attributing an answer to the person.
@@ -201,15 +202,40 @@ pub(crate) async fn leave_unanswered(
 /// Answer a question as the person decides, or as an agent refuses it.
 /// No yes answers one that asks the person to use an agent's page: that they
 /// have done so is told by their handing it back ([`end_sign_in`]).
+#[cfg(test)]
 pub(crate) async fn decide_approval(
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
 ) -> Result<(), ApiError> {
+    decide_approval_with_reopen(state, approval, decision, false).await
+}
+
+/// Answer a question, reopening a refused or expired one only when the caller
+/// explicitly asks to allow it after all (`allow_after_all`).
+pub(crate) async fn decide_approval_with_reopen(
+    state: &AppState,
+    approval: &ApprovalRequest,
+    decision: swage_agent::ApprovalDecision,
+    allow_after_all: bool,
+) -> Result<(), ApiError> {
+    decide_approval_outcome(state, approval, decision, allow_after_all).await?;
+    Ok(())
+}
+
+/// Like [`decide_approval_with_reopen`], returning for a refused `KeepChange`
+/// whether anything actually went back (`Some(true)`) or whether the person's
+/// later choice stayed (`Some(false)`).
+pub(crate) async fn decide_approval_outcome(
+    state: &AppState,
+    approval: &ApprovalRequest,
+    decision: swage_agent::ApprovalDecision,
+    allow_after_all: bool,
+) -> Result<Option<bool>, ApiError> {
     if decision.is_approved() && matches!(approval.subject, QuestionSubject::SignIn { .. }) {
         return Err(ApiError::validation(HAND_THE_PAGE_BACK.into()));
     }
-    settle(state, approval, decision).await
+    settle(state, approval, decision, allow_after_all).await
 }
 
 /// Storage settlement owns the decision. Delivery and retained scope follow
@@ -221,15 +247,16 @@ async fn settle(
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
-) -> Result<(), ApiError> {
+    allow_after_all: bool,
+) -> Result<Option<bool>, ApiError> {
     use swage_storage::ApprovalState;
 
-    // Allowing after all is a choice made on a question seen refused. One seen
-    // open and closed meanwhile has had its answer.
-    let seen_settled = approval.state != ApprovalState::Pending;
+    // Allowing after all requires an explicit change-of-mind signal from the
+    // caller. A delayed click on an open card that settled meanwhile never
+    // counts as allowing after all.
     let approval = &as_it_stands(state, approval).await?;
     if approval.state != ApprovalState::Pending
-        && !(seen_settled
+        && !(allow_after_all
             && decision.is_approved()
             && crate::question::waiting::allowable_after_all(approval))
     {
@@ -239,7 +266,7 @@ async fn settle(
         )));
     }
     if approval.state != ApprovalState::Pending {
-        return crate::question::waiting::decide(state, approval, decision).await;
+        return crate::question::waiting::decide(state, approval, decision, allow_after_all).await;
     }
     let waiting_turn = match approval.owner {
         QuestionOwner::Turn(id) => Some(id),
@@ -250,10 +277,12 @@ async fn settle(
             if approval.subject
                 != swage_protocol::client::question::QuestionSubject::Unrestricted =>
         {
-            return crate::question::waiting::decide(state, approval, decision).await;
+            return crate::question::waiting::decide(state, approval, decision, allow_after_all)
+                .await;
         }
         QuestionOwner::Session(_) => {
-            return crate::permission_preset::decide(state, approval, decision).await;
+            crate::permission_preset::decide(state, approval, decision).await?;
+            return Ok(None);
         }
     };
     // The waiter is claimed first, so that an answer to a question whose
@@ -342,7 +371,8 @@ async fn settle(
             .ok_or_else(|| ApiError::not_found("approval", approval.id))?;
         // The gateway is stopping, and has left the question open for later.
         if current.state == ApprovalState::Pending && current.owner != approval.owner {
-            return crate::question::waiting::decide(state, &current, decision).await;
+            return crate::question::waiting::decide(state, &current, decision, allow_after_all)
+                .await;
         }
         return Err(ApiError::conflict(format!(
             "approval request is {}; retry the operation",
@@ -382,7 +412,7 @@ async fn settle(
             "The login changed. The answer was not kept.".into(),
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Unactionable gates may expire only a pending row.

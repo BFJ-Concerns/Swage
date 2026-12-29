@@ -145,6 +145,7 @@ async fn workflow_launches_carry_task_bounds_and_fail_closed_when_the_task_disap
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("store workflow");
@@ -272,6 +273,7 @@ async fn workflow_launches_preserve_call_scoped_tools_through_nested_runs() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("store inner workflow");
@@ -285,6 +287,7 @@ async fn workflow_launches_preserve_call_scoped_tools_through_nested_runs() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("store outer workflow");

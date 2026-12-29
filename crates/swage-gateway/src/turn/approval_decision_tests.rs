@@ -234,10 +234,13 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
                     crate::config_change::RouteCaller::default(),
                     Path(approval_id),
                     Json(crate::handlers::approvals::ApprovalDecisionRequest {
-                        alternative: None,
-                        decision: ApprovalDecisionValue::Approved,
-                        scope: AnswerScope::Once,
-                        reason: None,
+                        answer: swage_agent::ApprovalDecision {
+                            alternative: None,
+                            decision: ApprovalDecisionValue::Approved,
+                            scope: AnswerScope::Once,
+                            reason: None,
+                        },
+                        allow_after_all: false,
                     }),
                 )
                 .await
@@ -410,10 +413,13 @@ async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::appro
                 crate::config_change::RouteCaller::default(),
                 Path(approval.id),
                 Json(crate::handlers::approvals::ApprovalDecisionRequest {
-                    alternative: None,
-                    decision: ApprovalDecisionValue::Approved,
-                    scope,
-                    reason: None,
+                    answer: swage_agent::ApprovalDecision {
+                        alternative: None,
+                        decision: ApprovalDecisionValue::Approved,
+                        scope,
+                        reason: None,
+                    },
+                    allow_after_all: false,
                 }),
             )
             .await
@@ -522,10 +528,13 @@ async fn an_answer_the_question_does_not_offer_is_refused_and_the_question_stays
         crate::config_change::RouteCaller::default(),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
-            alternative: None,
-            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-            scope: AnswerScope::Topic,
-            reason: None,
+            answer: swage_agent::ApprovalDecision {
+                alternative: None,
+                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                scope: AnswerScope::Topic,
+                reason: None,
+            },
+            allow_after_all: false,
         }),
     )
     .await
@@ -553,10 +562,13 @@ async fn an_answer_the_question_does_not_offer_is_refused_and_the_question_stays
         crate::config_change::RouteCaller::default(),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
-            alternative: None,
-            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-            scope: AnswerScope::Session,
-            reason: None,
+            answer: swage_agent::ApprovalDecision {
+                alternative: None,
+                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                scope: AnswerScope::Session,
+                reason: None,
+            },
+            allow_after_all: false,
         }),
     )
     .await
@@ -580,10 +592,13 @@ async fn a_location_allowed_for_reading_is_remembered_with_that_access_alone() {
         crate::config_change::RouteCaller::default(),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
-            alternative: None,
-            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-            scope: AnswerScope::Session,
-            reason: None,
+            answer: swage_agent::ApprovalDecision {
+                alternative: None,
+                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                scope: AnswerScope::Session,
+                reason: None,
+            },
+            allow_after_all: false,
         }),
     )
     .await
@@ -738,10 +753,13 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
             crate::config_change::RouteCaller::default(),
             Path(approval_id),
             Json(crate::handlers::approvals::ApprovalDecisionRequest {
-                alternative: None,
-                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-                scope: swage_agent::approval::AnswerScope::Topic,
-                reason: None,
+                answer: swage_agent::ApprovalDecision {
+                    alternative: None,
+                    decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                    scope: swage_agent::approval::AnswerScope::Topic,
+                    reason: None,
+                },
+                allow_after_all: false,
             }),
         )
         .await
@@ -801,10 +819,13 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
                 crate::config_change::RouteCaller::default(),
                 Path(approval_id),
                 Json(crate::handlers::approvals::ApprovalDecisionRequest {
-                    alternative: None,
-                    decision: ApprovalDecisionValue::Approved,
-                    scope: AnswerScope::Once,
-                    reason: None,
+                    answer: swage_agent::ApprovalDecision {
+                        alternative: None,
+                        decision: ApprovalDecisionValue::Approved,
+                        scope: AnswerScope::Once,
+                        reason: None,
+                    },
+                    allow_after_all: false,
                 }),
             )
             .await
@@ -1148,10 +1169,13 @@ async fn answer_browser_review(scope: AnswerScope, mark_during_write: bool) {
             crate::config_change::RouteCaller::default(),
             crate::error::Path(approval_id),
             crate::error::Json(crate::handlers::approvals::ApprovalDecisionRequest {
-                alternative: None,
-                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-                scope,
-                reason: None,
+                answer: swage_agent::ApprovalDecision {
+                    alternative: None,
+                    decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                    scope,
+                    reason: None,
+                },
+                allow_after_all: false,
             }),
         );
         let mark = async {

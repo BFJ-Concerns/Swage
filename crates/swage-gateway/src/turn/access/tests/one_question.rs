@@ -21,7 +21,10 @@ struct Working {
 impl Turn {
     /// Its agent at work, whose questions the person answers with `answers`,
     /// in order. Nobody attends it where the turn has no person.
-    async fn at_work(mut self, answers: Vec<(ApprovalDecisionValue, AnswerScope)>) -> Working {
+    async fn at_work<A>(mut self, answers: A) -> Working
+    where
+        A: IntoIterator<Item = (ApprovalDecisionValue, AnswerScope), IntoIter: Send + 'static>,
+    {
         let state = self.state.clone();
         let session_id = self.ctx.session_id().parse().unwrap();
         let threads = state.storage.list_by_session(session_id).await.unwrap();
@@ -686,4 +689,370 @@ async fn a_question_left_about_another_tool_only_names_the_command_when_it_too_w
         );
         working.end().await;
     }
+}
+
+fn a_task(instructions: &str, tools: &[&str]) -> Value {
+    json!({
+        "action": "upsert", "id": "review", "instructions": instructions,
+        "tool_permissions": {
+            "allow": tools, "deny": [], "bundles": {}, "require_approval": [],
+        },
+    })
+}
+
+/// A call that is asked about as a change, and that also changes what a task
+/// or an agent may do, is asked about once, and the question says what the
+/// tools would be.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_a_tasks_or_an_agents_tools_asks_once() {
+    let asks_about_definitions = |config: &mut swage_config::ResolvedConfig| {
+        config.runtime.tools.permissions.require_approval = ["task_definition", "agent_definition"]
+            .map(|tool| serde_json::from_value(json!(tool)).unwrap())
+            .to_vec();
+    };
+    type Adjust = fn(&mut swage_config::ResolvedConfig);
+    let ways: [(PermissionChoice, Adjust); 2] = [
+        (ASKS_BEFORE_CHANGES, |_| {}),
+        (PermissionPreset::Workspace.into(), asks_about_definitions),
+    ];
+    for (choice, adjust) in ways {
+        let heron = json!({
+            "action": "create", "id": "heron", "display_name": "Heron",
+            "description": "Watches the pond.", "instructions": "Watch the pond.",
+            "tool_permissions": {"allow": ["file_read"], "deny": [], "bundles": {}},
+        });
+        let calls = [
+            (
+                "task_definition",
+                a_task("Review it.", &["file_read"]),
+                None,
+            ),
+            (
+                "task_definition",
+                a_task("Review it.", &["mail"]),
+                Some("mail"),
+            ),
+            ("task_definition", a_task("Review it all.", &["mail"]), None),
+            ("agent_definition", heron, None),
+            (
+                "agent_definition",
+                json!({
+                    "action": "update", "id": "heron",
+                    "tool_permissions": {"allow": ["mail"], "deny": [], "bundles": {}},
+                }),
+                Some("mail"),
+            ),
+            (
+                "agent_definition",
+                json!({"action": "delete", "id": "heron"}),
+                Some("every tool"),
+            ),
+        ];
+        let Some(turn) = turn_with(choice, ATTENDED, None, adjust).await else {
+            return;
+        };
+        let answers = vec![(Approved, AnswerScope::Once); calls.len()];
+        let working = turn.at_work(answers).await;
+        for (at, (tool, call, tools)) in calls.into_iter().enumerate() {
+            let result = working.call(tool, call).await;
+            assert!(!result.is_error, "{at}: {}", result.content);
+            let asked = working.asked();
+            assert_eq!(asked.len(), at + 1, "{asked:?}");
+            if let Some(tools) = tools {
+                assert!(asked[at].contains(tools), "{}", asked[at]);
+            }
+        }
+        working.end().await;
+    }
+}
+
+/// The no to that one question leaves the tools as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_to_the_one_question_changes_no_tools() {
+    let Some(turn) = turn_with(ASKS_BEFORE_CHANGES, ATTENDED, None, |_| {}).await else {
+        return;
+    };
+    let working = turn
+        .at_work(vec![
+            (Approved, AnswerScope::Once),
+            (Rejected, AnswerScope::Once),
+        ])
+        .await;
+    let made = a_task("Review it.", &["file_read"]);
+    working.call("task_definition", made.clone()).await;
+    let result = working
+        .call("task_definition", a_task("Review it.", &["mail"]))
+        .await;
+    assert!(result.is_error, "{}", result.content);
+    let storage = working.turn.state.storage.clone();
+    let kept = storage.get_task_definition("review").await.unwrap();
+    assert_eq!(
+        kept.unwrap().tool_permissions.unwrap(),
+        made["tool_permissions"]
+    );
+    assert_eq!(working.asked().len(), 2);
+    working.end().await;
+}
+
+/// A yes is for the tools the question named. Where somebody else's change
+/// has the call come to other tools by the time it runs, the person is asked
+/// about those.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_is_for_the_tools_its_question_named() {
+    let heron = |topic_id, tools: &str| swage_storage::NewAgentDefinition {
+        id: "heron".into(),
+        topic_id,
+        display_name: "Heron".into(),
+        description: "Watches the pond".into(),
+        instructions: "Watch the pond.".into(),
+        model_id: None,
+        tool_permissions: Some(json!({ "allow": [tools] })),
+        skills: Vec::new(),
+        output_schema: None,
+        output_max_retries: None,
+        light_work: false,
+    };
+    let Some(turn) = turn_with(ASKS_BEFORE_CHANGES, ATTENDED, None, |_| {}).await else {
+        return;
+    };
+    let state = turn.state.clone();
+    let topic = state.topic_store.general_scope().await.unwrap().id;
+    for definition in [heron(None, "mail"), heron(Some(topic), "file_read")] {
+        state
+            .storage
+            .upsert_agent_definition(definition)
+            .await
+            .unwrap();
+    }
+    let changed = state.clone();
+    let answers = [Some("shell"), None].into_iter().map(move |tools| {
+        // While the first question waits, the agent's other definition
+        // changes.
+        if let Some(tools) = tools {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(changed.storage.upsert_agent_definition(heron(None, tools)))
+            })
+            .unwrap();
+        }
+        (Approved, AnswerScope::Once)
+    });
+    let working = turn.at_work(answers).await;
+    let delete = json!({"action": "delete", "id": "heron", "scope": "topic"});
+    let result = working.call("agent_definition", delete).await;
+    assert!(!result.is_error, "{}", result.content);
+    let asked = working.asked();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains("mail"), "{}", asked[0]);
+    assert!(asked[1].contains("shell"), "{}", asked[1]);
+    working.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn impossible_needs_alongside_a_reviewed_tool_are_refused_without_asking() {
+    let Some(turn) = turn_with(PermissionPreset::Workspace, ATTENDED, None, |config| {
+        asks_about_commands(config);
+        config.runtime.tools.permissions.deny = vec!["file_write".into()];
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work(vec![(Approved, AnswerScope::Once)]).await;
+    // Naming a denied tool or an unreadable resource alongside a reviewed tool
+    // must be refused before asking the person to approve a call that cannot run.
+    let denied = working
+        .call(
+            "shell",
+            json!({ "command": "echo hi", NEEDS: ["tool:file_write"] }),
+        )
+        .await;
+    assert!(denied.is_error, "{}", denied.content);
+    assert!(
+        working.asked().is_empty(),
+        "must not ask when a named need cannot be had: {:?}",
+        working.asked()
+    );
+
+    let invalid = working
+        .call(
+            "shell",
+            json!({ "command": "echo hi", NEEDS: ["not-a-valid-resource"] }),
+        )
+        .await;
+    assert!(invalid.is_error, "{}", invalid.content);
+    assert!(
+        working.asked().is_empty(),
+        "must not ask when needs cannot be parsed: {:?}",
+        working.asked()
+    );
+    working.end().await;
+}
+
+/// When approval is triggered by `have_tool` (`reviewed == false`, e.g. an
+/// ungranted tool under Workspace without command review) or
+/// `have_granted_tool` (`reviewed == false`, a granted tool added to the ask
+/// list mid-turn), impossible or malformed `needs` must still be refused
+/// without asking the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn impossible_needs_alongside_an_unreviewed_tool_asking_for_itself_are_refused_without_asking()
+ {
+    // 1. `have_tool` with `reviewed == false`: ungranted `shell` under Workspace
+    //    with command review off asks for itself; denied/malformed `needs` must
+    //    be refused before asking.
+    let Some(turn) = turn_with(PermissionPreset::Workspace, ATTENDED, None, |config| {
+        config.runtime.tools.permissions.allow.clear();
+        config.runtime.tools.permissions.require_approval.clear();
+        config.runtime.tools.permissions.deny = vec!["file_write".into()];
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work(vec![(Approved, AnswerScope::Once)]).await;
+    for needs in [json!(["tool:file_write"]), json!(["not-a-valid-resource"])] {
+        let result = working
+            .call("shell", json!({ "command": "echo hi", NEEDS: needs }))
+            .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            working.asked().is_empty(),
+            "have_tool(!reviewed) must not ask when needs cannot be had: {:?}",
+            working.asked()
+        );
+    }
+    // Without bad `needs`, the same unreviewed ungranted tool does ask.
+    let valid = working.call("shell", json!({ "command": "echo hi" })).await;
+    assert!(!valid.is_error, "{}", valid.content);
+    assert_eq!(working.asked().len(), 1);
+    working.end().await;
+
+    // 2. `have_granted_tool` with `reviewed == false`: `shell` was granted at
+    //    turn start with command review off, then added to `require_approval`
+    //    mid-turn so `granted_tool_waits` asks for it.
+    let Some(turn) = turn_with(PermissionPreset::Workspace, ATTENDED, None, |config| {
+        config.runtime.tools.permissions.allow = vec!["shell".into()];
+        config.runtime.tools.permissions.require_approval.clear();
+        config.runtime.tools.permissions.deny = vec!["file_write".into()];
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work(vec![(Approved, AnswerScope::Once)]).await;
+    let change: swage_protocol::client::security_settings::SaveSecuritySettingsRequest =
+        serde_json::from_value(json!({ "require_approval": ["shell"] })).unwrap();
+    crate::security_settings::save_security_settings(
+        &working.turn.state,
+        swage_protocol::client::security_settings::SettingsScope::Install,
+        change,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+    )
+    .await
+    .unwrap();
+    for needs in [json!(["tool:file_write"]), json!(["not-a-valid-resource"])] {
+        let result = working
+            .call("shell", json!({ "command": "echo hi", NEEDS: needs }))
+            .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            working.asked().is_empty(),
+            "have_granted_tool(!reviewed) must not ask when needs cannot be had: {:?}",
+            working.asked()
+        );
+    }
+    // Without bad `needs`, the same unreviewed granted tool does ask.
+    let valid = working.call("shell", json!({ "command": "echo hi" })).await;
+    assert!(!valid.is_error, "{}", valid.content);
+    assert_eq!(working.asked().len(), 1);
+    working.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn installed_program_folder_question_warns_about_private_places_inside_it() {
+    let Some(turn) = turn_with(PermissionPreset::Workspace, ATTENDED, None, |_| {}).await else {
+        return;
+    };
+    let data_root_parent = turn
+        .state
+        .config_root
+        .parent()
+        .expect("config_root has a parent")
+        .to_path_buf();
+    let working = turn.at_work(Vec::new()).await;
+    let reach = working
+        .turn
+        .reach
+        .as_ref()
+        .expect("sandboxed turn has granted reach");
+    let action = crate::turn::access::program::ProgramAction::new(
+        &working.hosted,
+        reach.as_ref(),
+        "shell",
+        "call-1",
+        json!({"command": "ls"}),
+        &tokio_util::sync::CancellationToken::new(),
+        &swage_tool::admission::Admission::default(),
+    )
+    .expect("shell is registered");
+    let folder = Resource::folder(data_root_parent.to_string_lossy(), LocationAccess::Read);
+    action.tell(&[folder]).await.unwrap().unwrap();
+    let waiting = reach
+        .access()
+        .waiting_among(
+            &[Resource::folder(
+                data_root_parent.to_string_lossy(),
+                LocationAccess::Read,
+            )],
+            NamingCall {
+                tool: working
+                    .hosted
+                    .dispatcher()
+                    .unwrap()
+                    .registry()
+                    .get("shell")
+                    .unwrap()
+                    .as_ref(),
+                arguments: &json!({"command": "ls"}),
+                ctx: &working.hosted.action_context("call-1"),
+                here: true,
+            },
+        )
+        .await
+        .expect("folder waits for yes");
+    assert_eq!(waiting.len(), 1);
+    let note = waiting[0].note.as_deref().unwrap_or("");
+    assert!(
+        note.contains("Swage's own data root"),
+        "expected private place warning for installed program action, got: {note:?}"
+    );
+    working.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listed_tool_question_says_allow_once_is_for_one_call_only() {
+    let Some(turn) = turn_with(PermissionPreset::Workspace, ATTENDED, None, |config| {
+        config.runtime.tools.permissions.allow = vec!["shell".into()];
+        config.runtime.tools.permissions.require_approval =
+            vec![serde_json::from_value(json!("file_write")).unwrap()];
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work(vec![(Rejected, AnswerScope::Once)]).await;
+    let _ = working
+        .call(
+            "shell",
+            json!({ "command": "echo hi", NEEDS: ["tool:file_write"] }),
+        )
+        .await;
+    let questions = working.asked();
+    assert_eq!(questions.len(), 1, "{questions:?}");
+    assert!(
+        questions[0].contains("one call only"),
+        "expected listed tool prompt to say one call only, got: {}",
+        questions[0]
+    );
+    working.end().await;
 }

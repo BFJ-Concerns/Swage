@@ -1155,6 +1155,124 @@ mod approval_tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_time_approval_is_refunded_only_when_stopped_before_execution_starts() {
+        use std::sync::Mutex;
+        use swage_tool::dispatch::ToolExecutionStrategy;
+        use swage_tool::question::TakenYes;
+
+        struct Strategy {
+            answer_id: Uuid,
+            refunded: Arc<Mutex<Vec<Uuid>>>,
+            mark_started: bool,
+            entered: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolExecutionStrategy for Strategy {
+            async fn use_answer(
+                &self,
+                _subject: &QuestionSubject,
+                _call: Option<(String, serde_json::Value)>,
+                _also_opens: &[swage_protocol::client::question::AlsoOpens],
+                _ctx: &dyn swage_tool::context::ToolContext,
+            ) -> Option<TakenYes> {
+                Some(TakenYes {
+                    id: self.answer_id,
+                    login_marks: None,
+                })
+            }
+
+            async fn give_back_answers(
+                &self,
+                answers: Vec<Uuid>,
+                _ctx: &dyn swage_tool::context::ToolContext,
+            ) {
+                self.refunded.lock().unwrap().extend(answers);
+            }
+
+            async fn execute(
+                &self,
+                _tool: &dyn swage_tool::tool::Tool,
+                _tool_name: &str,
+                _params: &serde_json::Value,
+                ctx: &dyn swage_tool::context::ToolContext,
+            ) -> Result<serde_json::Value, swage_core::ToolError> {
+                if self.mark_started {
+                    ctx.mark_execution_started();
+                }
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        for mark_started in [false, true] {
+            let answer_id = Uuid::new_v4();
+            let refunded = Arc::new(Mutex::new(Vec::new()));
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let dispatcher =
+                approval_required_echo_dispatcher().with_execution_strategy(Arc::new(Strategy {
+                    answer_id,
+                    refunded: Arc::clone(&refunded),
+                    mark_started,
+                    entered: Arc::clone(&entered),
+                }));
+            let (mut agent, execution) = approval_fixture(Arc::new(|_, _| {
+                crate::approval::ApprovalChannelRegistration::default()
+            }))
+            .await;
+            agent.tool_dispatcher = Some(dispatcher);
+
+            let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let cancel_soon = cancel.clone();
+            let entered_wait = Arc::clone(&entered);
+            tokio::spawn(async move {
+                entered_wait.notified().await;
+                cancel_soon.cancel();
+            });
+
+            let call = swage_core::ToolCall {
+                call_id: "call-1".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({"text": "hi"}),
+            };
+            let mut scope = TurnApprovalScope::default();
+            let mut ending_calls = Vec::new();
+            let admission = swage_tool::admission::Admission::default();
+            let result = agent
+                .dispatch_tool_call_in_turn(
+                    &call,
+                    &execution,
+                    &[],
+                    &event_tx,
+                    &cancel,
+                    &mut scope,
+                    None,
+                    &admission,
+                    &mut ending_calls,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(AgentError::Cancelled)),
+                "expected Cancelled"
+            );
+            let got = refunded.lock().unwrap().clone();
+            if mark_started {
+                assert!(
+                    got.is_empty(),
+                    "must not refund one-time approval after execution started: {got:?}"
+                );
+            } else {
+                assert_eq!(
+                    got,
+                    vec![answer_id],
+                    "must refund one-time approval when stopped before execution started"
+                );
+            }
+        }
+    }
+
     struct DelegateThenWait(std::sync::atomic::AtomicBool);
 
     #[async_trait::async_trait]
@@ -1822,6 +1940,8 @@ struct TakenAnswers {
     /// The call they were taken for, by tool and arguments.
     call: Option<(String, Value)>,
     answers: Vec<(Uuid, QuestionSubject)>,
+    /// Execution state recorded when a stop cut the call off mid-dispatch.
+    cut_off: Option<swage_protocol::client::conversation::ToolExecution>,
 }
 
 impl TakenAnswers {
@@ -1834,6 +1954,7 @@ impl TakenAnswers {
             *self = Self {
                 call: call.cloned(),
                 answers: Vec::new(),
+                cut_off: None,
             };
         }
     }
@@ -3783,27 +3904,39 @@ fn tool_dispatch_result(
 }
 
 /// The status of a call that failed with `error`. One refused for what it
-/// lacked reads as a call refused by its own question does.
+/// lacked, or waiting for the person's yes, reads as a call decided by its own
+/// question does.
 fn failed_status(error: &swage_core::ToolError) -> &'static str {
+    use swage_core::ToolError;
     use swage_protocol::client::resource::RefusedBecause;
 
-    let swage_core::ToolError::ResourceRefused { refusal, .. } = error else {
-        return "error";
-    };
-    let because = |reason| {
-        refusal
-            .lacks
-            .iter()
-            .any(|lacked| lacked.because == Some(reason))
-    };
-    if because(RefusedBecause::Declined) {
-        "rejected"
-    } else if because(RefusedBecause::Unanswered) {
-        "expired"
-    } else if because(RefusedBecause::Waiting) {
-        "waiting"
-    } else {
-        "refused"
+    let mut inner = error;
+    while let ToolError::BeforeExecution { source }
+    | ToolError::AfterExecution { source }
+    | ToolError::ExecutionUncertain { source, .. } = inner
+    {
+        inner = source;
+    }
+    match inner {
+        ToolError::WaitsForYes { .. } => "waiting",
+        ToolError::ResourceRefused { refusal, .. } => {
+            let because = |reason| {
+                refusal
+                    .lacks
+                    .iter()
+                    .any(|lacked| lacked.because == Some(reason))
+            };
+            if because(RefusedBecause::Declined) {
+                "rejected"
+            } else if because(RefusedBecause::Unanswered) {
+                "expired"
+            } else if because(RefusedBecause::Waiting) {
+                "waiting"
+            } else {
+                "refused"
+            }
+        }
+        _ => "error",
     }
 }
 /// Render a tool failure exactly as it will appear in the model's next message.
@@ -4054,6 +4187,7 @@ impl Agent {
             Some(crate::stopped_call::StoppedCall::CutOff(execution)) => Some(execution),
             None => None,
         };
+        approval_scope.taken.cut_off = execution_outcome;
         // Calls it ran on the session's behalf settle their own records,
         // each with what it had done, possibly on another task: they are
         // given a moment to, so the turn is not told ended before them.
@@ -4280,6 +4414,7 @@ impl Agent {
 
         self.record_decision(execution, tool, call_id, &subject, &Decision::Asked)
             .await?;
+        let context = swage_storage::model::with_tool_call_id(context, call_id);
         let outcome = self
             .handle_approval_gate(
                 execution,
@@ -4344,6 +4479,8 @@ impl Agent {
         // on the location: a call cut short now ran nothing, so its record
         // holds no handover until it is handed over again.
         ctx.admission.withdraw().await;
+        ctx.execution_started
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let timer = self.question_timer(
             swage_protocol::client::question::QuestionKind::Location,
             timeout_secs.map(std::time::Duration::from_secs),
@@ -4876,6 +5013,66 @@ impl Agent {
         admission: &swage_tool::admission::Admission,
         ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
     ) -> Result<ToolDispatchResult, AgentError> {
+        approval_scope.taken.cut_off = None;
+        let ctx = self.tool_context(call, execution, record_id, admission);
+        let outcome = Box::pin(self.dispatch_tool_call_in_turn_inner(
+            call,
+            &ctx,
+            execution,
+            current_context,
+            event_tx,
+            cancel_token,
+            approval_scope,
+            admission,
+            ending_calls,
+        ))
+        .await;
+        // Refund one-time answers only when this call is proven not to have
+        // run. A call cut off or failing after execution started may already
+        // have performed side effects, so its one-time approval stays spent.
+        let taken = std::mem::take(&mut approval_scope.taken);
+        let did_not_run = match &outcome {
+            Ok(result) => {
+                result.execution.completion
+                    == swage_protocol::client::conversation::ToolCompletion::NotRun
+            }
+            Err(_) => match taken.cut_off {
+                Some(execution) => {
+                    execution.completion
+                        == swage_protocol::client::conversation::ToolCompletion::NotRun
+                }
+                None => {
+                    !ctx.execution_started
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        && admission.admitted().is_none()
+                }
+            },
+        };
+        if did_not_run
+            && !taken.answers.is_empty()
+            && let Some(dispatcher) = &self.tool_dispatcher
+        {
+            let ids = taken.answers.into_iter().map(|(id, _)| id).collect();
+            dispatcher
+                .give_back_answers(ids, &self.question_context(execution))
+                .await;
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_tool_call_in_turn_inner(
+        &self,
+        call: &ToolCall,
+        ctx: &AgentToolContext,
+        execution: &TurnExecutionContext,
+        current_context: &[ChatMessage],
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+        approval_scope: &mut TurnApprovalScope,
+        admission: &swage_tool::admission::Admission,
+        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
+    ) -> Result<ToolDispatchResult, AgentError> {
         // Emit ToolStart — client can render a "running…" indicator.
         let _ = event_tx.send(AgentEvent::ToolStart {
             call_id: call.call_id.clone(),
@@ -4893,7 +5090,6 @@ impl Agent {
                 .into());
         };
 
-        let ctx = self.tool_context(call, execution, record_id, admission);
         let dispatch_started_at = std::time::Instant::now();
         match self
             .race_tool_dispatch(
@@ -4904,7 +5100,7 @@ impl Agent {
                 event_tx,
                 cancel_token,
                 approval_scope,
-                &ctx,
+                ctx,
                 false,
                 dispatch_started_at,
                 ending_calls,
@@ -4949,7 +5145,7 @@ impl Agent {
                             event_tx,
                             cancel_token,
                             approval_scope,
-                            &ctx,
+                            ctx,
                             true,
                             dispatch_started_at,
                             ending_calls,
@@ -4976,7 +5172,7 @@ impl Agent {
                                     event_tx,
                                     cancel_token,
                                     approval_scope,
-                                    &ctx,
+                                    ctx,
                                     path,
                                     access,
                                     holds,
@@ -5007,10 +5203,10 @@ impl Agent {
                 }
 
                 let prompt = dispatcher
-                    .approval_prompt(&gated_name, None, &gated_arguments, &ctx)
+                    .approval_prompt(&gated_name, None, &gated_arguments, ctx)
                     .await;
                 let context = dispatcher
-                    .question_context(&gated_name, &gated_arguments, None, &ctx)
+                    .question_context(&gated_name, &gated_arguments, None, ctx)
                     .await;
                 match self
                     .ask_about_call(
@@ -5040,7 +5236,7 @@ impl Agent {
                                 event_tx,
                                 cancel_token,
                                 approval_scope,
-                                &ctx,
+                                ctx,
                                 true,
                                 dispatch_started_at,
                                 ending_calls,
@@ -5066,7 +5262,7 @@ impl Agent {
                                     event_tx,
                                     cancel_token,
                                     approval_scope,
-                                    &ctx,
+                                    ctx,
                                     path,
                                     access,
                                     holds,
@@ -5139,7 +5335,7 @@ impl Agent {
                     event_tx,
                     cancel_token,
                     approval_scope,
-                    &ctx,
+                    ctx,
                     path,
                     access,
                     holds,
@@ -5754,19 +5950,32 @@ impl Agent {
 
         // A question left to the session is no longer the turn's, answered
         // since or not: whatever is said to it is given to the session, and
-        // the turn goes on without the answer.
-        if matches!(gate_result, GateResult::Timeout | GateResult::LetGo) {
-            let left_to_the_session = self
-                .storage
-                .get_approval(approval.id)
-                .await?
-                .is_some_and(|record| record.owner.turn_id().is_none());
-            if left_to_the_session {
+        // the turn goes on without the answer. A turn-only question closed
+        // because the person sent another message also lets the turn go on
+        // without the answer.
+        if matches!(gate_result, GateResult::Timeout | GateResult::LetGo)
+            && let Some(record) = self.storage.get_approval(approval.id).await?
+        {
+            if record.owner.turn_id().is_none() {
                 self.storage
                     .update_turn_state(execution.turn_id, TurnState::Processing)
                     .await?;
                 return Ok(ApprovalGateOutcome::Waiting {
                     feedback: crate::approval::still_waiting_feedback(),
+                });
+            }
+            if matches!(gate_result, GateResult::LetGo)
+                && record.state == ApprovalState::Expired
+                && record.decision_reason.as_deref() == Some(crate::approval::SUPERSEDED_BY_MESSAGE)
+            {
+                self.storage
+                    .update_turn_state(execution.turn_id, TurnState::Processing)
+                    .await?;
+                return Ok(ApprovalGateOutcome::Expired {
+                    gone: false,
+                    feedback: "The person sent another message before answering this question, \
+                               so it was not done."
+                        .into(),
                 });
             }
         }
@@ -5776,7 +5985,8 @@ impl Agent {
         // has nothing more to deliver, and its receiver cannot be read twice.
         let delivers = !matches!(gate_result, GateResult::LetGo);
         let unanswered = match gate_result {
-            GateResult::Timeout | GateResult::LetGo => Some("approval timed out"),
+            GateResult::LetGo => Some("approval wait ended before a decision"),
+            GateResult::Timeout => Some("approval timed out"),
             GateResult::Gone(why) => Some(why),
             GateResult::Decision(_) | GateResult::Cancelled => None,
         };
@@ -5824,7 +6034,10 @@ impl Agent {
                         feedback: crate::approval::still_waiting_feedback(),
                     });
                 }
-                _ => gate_result,
+                // The gateway can record a timeout before dropping the
+                // sender. A withdrawn target still has its own reason.
+                _ if matches!(gate_result, GateResult::Gone(_)) => gate_result,
+                _ => GateResult::Timeout,
             }
         } else {
             gate_result
@@ -5933,6 +6146,16 @@ impl Agent {
                     approval_id: approval.id,
                     timeout_policy: timeout_policy.clone(),
                 });
+                let reason = match gate_result {
+                    GateResult::LetGo => "approval wait ended before a decision",
+                    _ => "approval timed out",
+                };
+                let feedback = match gate_result {
+                    GateResult::LetGo => {
+                        "Tool call did not run: approval wait ended before a decision"
+                    }
+                    _ => "Tool call rejected: approval timed out",
+                };
 
                 match timeout_policy {
                     swage_core::ApprovalTimeoutPolicy::Reject => {
@@ -5942,20 +6165,20 @@ impl Agent {
                                 approval.id,
                                 execution.turn_id,
                                 ApprovalState::Expired,
-                                Some("approval timed out"),
+                                Some(reason),
                             )
                             .await?
                         {
                             return Ok(ApprovalGateOutcome::Interrupted);
                         }
                         Ok(ApprovalGateOutcome::Expired {
-                            feedback: "Tool call rejected: approval timed out".into(),
+                            feedback: feedback.into(),
                             gone: false,
                         })
                     }
                     swage_core::ApprovalTimeoutPolicy::Interrupt => {
                         // Turn is interrupted — no further processing.
-                        self.interrupt_approval_gate(approval.id, "approval timed out", false)
+                        self.interrupt_approval_gate(approval.id, reason, false)
                             .await
                     }
                 }

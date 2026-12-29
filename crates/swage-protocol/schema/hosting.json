@@ -182,6 +182,10 @@
     "ApprovalDecisionRequest": {
       "description": "The person's answer to a question: the verdict, and how far an allowing\nanswer reaches.",
       "properties": {
+        "allow_after_all": {
+          "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
+          "type": "boolean"
+        },
         "alternative": {
           "description": "Zero-based index into the question's alternatives. Omit to allow\nthe subject as asked. Only a remembered yes can choose another.",
           "format": "uint32",
@@ -351,6 +355,13 @@
         },
         "tool_arguments": {
           "description": "That call's parsed arguments, shown with the question."
+        },
+        "tool_call_id": {
+          "description": "The tool call (`call_id`) that raised this question, where a call did.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "tool_name": {
           "type": [

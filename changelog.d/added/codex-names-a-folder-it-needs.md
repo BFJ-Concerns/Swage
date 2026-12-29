@@ -1,4 +1,3 @@
-- When a conversation runs in Codex, its agent can name a folder it lacks and
-  go on working. It has that one folder, or you are asked, just as for Swage's
-  own `shell`. It is also told what stopped a command, where before it only
-  saw the command fail.
+- Codex can name a folder it needs for a command. Swage checks the request
+  against the session’s permissions and asks you if necessary. When Swage
+  recognises a sandbox refusal, it tells Codex what the command lacked.

@@ -16,10 +16,15 @@
 
   let open = $state(false);
   let allowed = $state(false);
+  const forSchedule = $derived(
+    question != null && (question.schedule_id != null || question.subject.kind === "schedule_needs"),
+  );
 </script>
 
 {#if allowed}
-  <p class="allowed" role="status">Allowed. The agent has been told and can go on.</p>
+  <p class="allowed" role="status">
+    {forSchedule ? "Allowed for later runs of this schedule." : "Allowed. The agent has been told and can go on."}
+  </p>
 {:else if question && open}
   <div class="again">
     <ApprovalCard

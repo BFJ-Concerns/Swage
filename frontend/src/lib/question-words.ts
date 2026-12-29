@@ -18,15 +18,15 @@ const REACH: Record<AnswerScope, string> = {
 };
 
 /** How long a yes for `scope` to `subject` lasts, or whom it is for. */
-export function reachWords(scope: AnswerScope, subject: QuestionSubject): string {
-  return (scope === "once" ? onceWords(subject) : null) ?? REACH[scope];
+export function reachWords(scope: AnswerScope, subject: QuestionSubject, forAction = false): string {
+  return (scope === "once" ? onceWords(subject, forAction) : null) ?? REACH[scope];
 }
 
 /** What a yes for this once comes to where it is more than one act: a login is
  *  given to the whole command, and a place is open for as long as the agent
- *  works in it. */
-function onceWords(subject: QuestionSubject): string | null {
-  const untilDone = "until the agent has finished this turn";
+ *  works in it (or for the duration of a reply control's action). */
+function onceWords(subject: QuestionSubject, forAction: boolean): string | null {
+  const untilDone = forAction ? "for this action" : "until the agent has finished this turn";
   if (subject.kind === "location") return untilDone;
   if (subject.kind !== "resource") return null;
   switch (subject.resource.item.kind) {
@@ -92,7 +92,7 @@ export function resourceWords({ machine, item }: Resource): string {
     case "setting":
       return `change ${item.name}${where}`;
     case "site":
-      return `use the browser on ${item.host}${where}`;
+      return `contact ${item.host}${where}`;
     case "local_service":
       return `connect to ${item.path}${where}`;
     case "administrator":
@@ -128,7 +128,7 @@ export function allowedWords(subject: QuestionSubject): string {
     case "location":
       return `${subject.access === "write" ? "Read and write" : "Read"} ${subject.path}`;
     case "site":
-      return `Use the browser on ${subject.host}`;
+      return `Contact ${subject.host}`;
     case "secret":
       return `Enter the secret ${subject.name} on ${subject.site}`;
     case "resource":
@@ -148,10 +148,10 @@ export function allowedWords(subject: QuestionSubject): string {
 
 /** What a yes for `scope` lets the agent do again, unasked: more than the call
  *  the question shows, and nothing where the yes is for this once. */
-export function standingYesWords(subject: QuestionSubject, scope: AnswerScope): string | null {
+export function standingYesWords(subject: QuestionSubject, scope: AnswerScope, forAction = false): string | null {
   if (scope === "once") return null;
   const allows = subject.kind === "tool_call" ? `Run ${toolCallWords(subject)}, whatever it is given` : allowedWords(subject);
-  return `Allows, ${reachWords(scope, subject)}: ${allows}`;
+  return `Allows, ${reachWords(scope, subject, forAction)}: ${allows}`;
 }
 
 /** Where a remembered answer applies, in a line of the list. `topicName`,
