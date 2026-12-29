@@ -241,8 +241,9 @@ pub(super) async fn run_process(
     let end = {
         let stopped = super::program_stop(&mut attended);
         tokio::pin!(stopped);
-        let reads = async { tokio::try_join!(stdout.read(ctx, out), stderr.read(ctx, err),) };
-        tokio::pin!(reads);
+        // Keep both read buffers off the calling tool's future.
+        let mut reads =
+            Box::pin(async { tokio::try_join!(stdout.read(ctx, out), stderr.read(ctx, err),) });
         // Keep the group leader unreaped while the pipes are open. EOF
         // alone does not imply exit, so both waits share one deadline.
         // Where the command's exit and a Stop or the time limit are

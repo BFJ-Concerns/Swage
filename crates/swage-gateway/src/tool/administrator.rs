@@ -84,11 +84,11 @@ impl Request {
             return Err(invalid("Invalid SSH destination."));
         }
         if params.get("login").is_some()
-            && !request
+            && request
                 .login
                 .as_deref()
                 .and_then(|login| login.strip_prefix("login:"))
-                .is_some_and(|name| !name.trim().is_empty())
+                .is_none_or(|name| name.trim().is_empty())
         {
             return Err(invalid("Invalid password login name."));
         }
