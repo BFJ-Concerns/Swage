@@ -138,13 +138,16 @@ pub(super) async fn script_digest(
     Ok(Some(hash.to_owned()))
 }
 
+pub(super) const INCOMPLETE: &str =
+    "Swage stopped collecting output because a separate process kept the stream open.\n";
+
 pub(super) fn command(request: &Request, digest: Option<&str>) -> Result<Command, ToolError> {
     let mode = if request.login.is_some() {
         "password"
     } else {
         "noninteractive"
     };
-    let mut args = vec![mode];
+    let mut args = vec![mode, INCOMPLETE];
     match (&request.command, &request.script, digest) {
         (Some(command), None, version) => {
             args.extend([

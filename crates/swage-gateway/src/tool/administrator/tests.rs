@@ -612,3 +612,40 @@ async fn a_lost_ssh_connection_does_not_confirm_exit() {
         ToolCompletion::Unknown
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the two password-protected sudo containers with setsid"]
+async fn a_service_holding_output_open_does_not_hide_the_command_exit() {
+    assert!(std::path::Path::new("/.dockerenv").exists());
+    let _key = crate::secret::tests::with_secret_env().await;
+    let gateway = started().await;
+    let run = executor(&gateway);
+    for (account, host) in [("local", None), ("remote", Some("remote"))] {
+        let value = std::fs::read_to_string(format!("/run/swage-test/{account}")).unwrap();
+        login(&gateway, account, value.trim()).await;
+        let script = r#"
+            setsid sleep 12 &
+            echo started
+            sleep 0.3
+            exit 42
+        "#;
+        let mut args =
+            json!({"command":["/bin/sh", "-c", script], "login":format!("login:{account}")});
+        if let Some(host) = host {
+            args["machine"] = host.into();
+        }
+        let person = Arc::new(Person {
+            allow_first: true,
+            ..Default::default()
+        });
+        let result =
+            tokio::time::timeout(Duration::from_secs(6), call(&gateway, &run, &person, &args))
+                .await
+                .expect("the call should return before the service exits")
+                .unwrap();
+        assert_eq!(result["exit_code"], 42, "{result}");
+        assert_eq!(result["partial"], true, "{result}");
+        assert!(result["output"].as_str().unwrap().contains("started"));
+        assert!(result["output_incomplete"].is_string());
+    }
+}

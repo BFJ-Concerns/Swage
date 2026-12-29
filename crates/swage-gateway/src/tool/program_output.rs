@@ -90,6 +90,16 @@ impl Capture {
         self.total_bytes == 0
     }
 
+    /// A short trailer can straddle the in-memory head and tail.
+    pub(super) fn ends_with(&self, trailer: &[u8]) -> bool {
+        self.head
+            .iter()
+            .chain(&self.tail)
+            .rev()
+            .take(trailer.len())
+            .eq(trailer.iter().rev())
+    }
+
     pub(super) async fn read(
         &mut self,
         ctx: &dyn ToolContext,

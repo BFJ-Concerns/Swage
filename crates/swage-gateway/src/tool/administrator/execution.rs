@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use super::super::program_output::{Capture, report_streams};
 use super::super::{attend_program, program_stop};
-use super::{NAME, Request, failed};
+use super::{NAME, Request, failed, target};
 
 pub(super) async fn run(
     mut process: Command,
@@ -41,14 +41,39 @@ pub(super) async fn run(
             None => std::future::pending().await,
         }
     };
-    let end = tokio::select! {
-        biased;
-        status = Box::pin(async {
-            tokio::try_join!(stdout.read(ctx, &mut out), stderr.read(ctx, &mut err))?;
-            child.wait().await
-        }) => status.map_or_else(End::Lost, End::Exit),
-        by = program_stop(&mut attended) => End::Stop(by),
-        () = limit => End::Limit,
+    tokio::pin!(limit);
+    // A detached process can keep a descriptor even after the helper
+    // exits. Observe the status immediately and bound only the drain.
+    let mut incomplete = false;
+    let end = {
+        let mut reads = Box::pin(async {
+            tokio::try_join!(stdout.read(ctx, &mut out), stderr.read(ctx, &mut err))
+        });
+        let mut stopped = Box::pin(program_stop(&mut attended));
+        tokio::select! {
+            biased;
+            status = child.wait() => {
+                incomplete = tokio::select! {
+                    biased;
+                    drained = tokio::time::timeout(Duration::from_secs(1), reads) => {
+                        !matches!(drained, Ok(Ok(_)))
+                    }
+                    _ = stopped => true,
+                };
+                status.map_or_else(End::Lost, End::Exit)
+            }
+            drained = &mut reads => match drained {
+                Err(error) => End::Lost(error),
+                Ok(_) => tokio::select! {
+                    biased;
+                    status = child.wait() => status.map_or_else(End::Lost, End::Exit),
+                    by = stopped => End::Stop(by),
+                    () = limit => End::Limit,
+                },
+            },
+            by = &mut stopped => End::Stop(by),
+            () = &mut limit => End::Limit,
+        }
     };
     let remote = request.machine.is_some();
     let mut result = match end {
@@ -88,6 +113,12 @@ pub(super) async fn run(
             "unconfirmed",
         ),
     };
+    // Only the process status determines success. A target-side drain
+    // warning can also mark the output partial, even when SSH got EOF.
+    if incomplete || stderr.ends_with(target::INCOMPLETE.as_bytes()) {
+        result["partial"] = json!(true);
+        result["output_incomplete"] = json!("Output collection ended before both streams closed.");
+    }
     report_streams(ctx, stdout, stderr, cap, &mut result).await;
     if let Some(stop) = attended {
         stop.answered();

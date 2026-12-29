@@ -54,7 +54,8 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
 mode=$1
-shift
+incomplete=$2
+shift 2
 if [ "$1" = script ]; then
     test -f "$2" && cat "$2" > "$work/script" || exit 1
     current=$(digest "$work/script")
@@ -112,15 +113,27 @@ fi
 # a package script writing its progress must not die of SIGPIPE.
 /usr/bin/sudo -k "$mode" -- /bin/bash --noprofile --norc -p -c '
     set -m
+    incomplete=$1
+    shift
+    # SSH waits for EOF on both streams before returning a status.
+    # Use named jobs for the relays so they can be stopped separately
+    # if a service in another session inherits an output descriptor.
     relay() {
-        cat 2>/dev/null || cat >/dev/null
+        set +m
+        cat 2>/dev/null || exec cat >/dev/null
     }
-    exec 3> >(relay) 4> >(relay >&2)
+    pipes=$(mktemp -d /tmp/swage-output.XXXXXXXX) || exit 1
+    mkfifo "$pipes/out" "$pipes/err" || { rm -rf "$pipes"; exit 1; }
+    relay < "$pipes/out" &
+    out=$!
+    relay < "$pipes/err" >&2 &
+    err=$!
+    exec 3>"$pipes/out" 4>"$pipes/err"
+    rm -rf "$pipes"
 
     if read -r -t 0; then exit 1; fi
     "$@" </dev/null >&3 2>&4 3>&- 4>&- &
     job=$!
-    exec 3>&- 4>&-
     # A caught signal interrupts wait without ending the supervisor.
     # Use it only at the deadline so a quick exit is reported at once.
     trap : USR1
@@ -161,5 +174,16 @@ fi
             sleep 0.1
         done
     fi
+    # Keep both relays alive until the command group has finished.
+    # Allow a second for buffered output, then close just the relays.
+    exec 3>&- 4>&-
+    for ((i=0; i<20; i++)); do
+        kill -0 "$out" 2>/dev/null || kill -0 "$err" 2>/dev/null || break
+        sleep 0.05
+    done
+    if kill -TERM -- "-$out" "-$err" 2>/dev/null; then
+        printf "%s" "$incomplete" >&2
+    fi
+    wait "$out" "$err" 2>/dev/null
     exit "$status"
-' swage "$@"
+' swage "$incomplete" "$@"
