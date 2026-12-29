@@ -142,11 +142,15 @@ topic's) deletes one and answers with `schedules_without_agent`. A complete
   "instructions": "You help the user find and read information. Do not modify files.",
   "tool_permissions": {
     "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "file_list", "file_search", "url_fetch", "web_search"],
-    "deny": [],
+    "deny": ["file_write", "file_edit", "shell", "python_execute", "configuration", "memory-authoring", "surfaces-write", "knowledge-write", "scheduling", "browser_actions"],
     "bundles": {}
   }
 }
 ```
+
+`allow` narrows only the tools the agent starts with; under every preset except
+`workspace`, an agent can name and take any non-denied tool unasked, so a
+read-only definition withholds writing and execution tools in `deny`.
 
 `description` is required. `topic_id` scopes the definition to one topic;
 omit it for a global definition. `tool_permissions` is a JSON object with
