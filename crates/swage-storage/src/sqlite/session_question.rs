@@ -48,6 +48,7 @@ pub(super) fn while_pending<T>(
              WHERE id = ?1",
             params![id, now.to_rfc3339()],
         )?;
+        super::approval::sync_tool_call_status(&tx, question_id, "expired")?;
         SessionQuestionResult::ExpiredNow
     } else {
         SessionQuestionResult::InTime(apply(&tx)?)

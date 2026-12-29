@@ -14,12 +14,14 @@ export const scheduleName = namedByMessage;
 export interface DeletionAnswer {
   folders_kept: KeptFolder[];
   schedules_deleted: DeletedSchedule[];
+  changes_kept: string[];
 }
 
 /**
  * What deleting a session or a topic did that the person could not see
- * happen: each folder left on the disk, with the gateway's reason, and the
- * schedules deleted with it. Empty where there is nothing to tell.
+ * happen: each folder left on the disk, with the gateway's reason, the
+ * schedules deleted with it, and each change of an agent's that stays because
+ * it could not be put back. Empty where there is nothing to tell.
  */
 export function deletionOutcome(deleted: "session" | "topic", answer: DeletionAnswer): string[] {
   const lines = answer.folders_kept.map(({ path, because }) => {
@@ -32,5 +34,5 @@ export function deletionOutcome(deleted: "session" | "topic", answer: DeletionAn
   } else if (schedules.length > 1) {
     lines.push(`The schedules ${listed(schedules)} were deleted with the ${deleted}.`);
   }
-  return lines;
+  return [...lines, ...answer.changes_kept];
 }

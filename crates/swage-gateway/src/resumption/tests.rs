@@ -554,13 +554,21 @@ async fn retrying_an_answer_after_consumption_does_not_queue_it_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_admission_refused_has_no_part_in_the_login_answer() {
     for refused in [MessageOrigin::Schedule, MessageOrigin::User] {
-        check_mixed_batch(refused).await;
+        check_mixed_batch(Some(refused)).await;
     }
 }
 
+/// What the person allowed a schedule is for its own work. A turn that took
+/// up a message of the person's beside the schedule's has none of it, and
+/// neither has what goes on from that turn once they answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_shared_with_a_schedule_goes_on_without_what_the_schedule_was_allowed() {
+    check_mixed_batch(None).await;
+}
+
 /// A schedule's brief and a person's message share a turn that asks for a
-/// login, and `refused` is the one admission keeps out of it.
-async fn check_mixed_batch(refused: MessageOrigin) {
+/// login, and `refused` is the one admission keeps out of it, where it does.
+async fn check_mixed_batch(refused: Option<MessageOrigin>) {
     let (state, beside) = crate::test_support::sqlite_state_with_session().await;
     let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
     let thread = state.storage.list_by_session(conversation).await.unwrap()[0].id;
@@ -607,25 +615,31 @@ async fn check_mixed_batch(refused: MessageOrigin) {
         .unwrap()
         .unwrap();
     assert!(batch.turn.attribution.attended);
-    let (kept_out, admitted) = if refused == MessageOrigin::Schedule {
-        (&batch.messages[0], &batch.messages[1])
-    } else {
-        (&batch.messages[1], &batch.messages[0])
+    let (kept_out, admitted) = match refused {
+        Some(MessageOrigin::Schedule) => (Some(&batch.messages[0]), &batch.messages[1..]),
+        Some(_) => (Some(&batch.messages[1]), &batch.messages[..1]),
+        None => (None, &batch.messages[..]),
     };
-    state
-        .storage
-        .refuse_queued_message(
-            kept_out.id,
-            swage_storage::QueuedMessageRefusal::Kept,
-            "blocked",
-        )
-        .await
-        .unwrap();
+    if let Some(kept_out) = kept_out {
+        state
+            .storage
+            .refuse_queued_message(
+                kept_out.id,
+                swage_storage::QueuedMessageRefusal::Kept,
+                "blocked",
+            )
+            .await
+            .unwrap();
+    }
+    let admitted = admitted
+        .iter()
+        .map(|message| (message.id, "mail".into()))
+        .collect();
     state
         .storage
         .settle_queued_input(
             batch.turn.id,
-            swage_storage::QueuedInputAdmission::Admitted(vec![(admitted.id, "mail".into())]),
+            swage_storage::QueuedInputAdmission::Admitted(admitted),
         )
         .await
         .unwrap();
@@ -642,8 +656,11 @@ async fn check_mixed_batch(refused: MessageOrigin) {
         .login_request_schedules(request)
         .await
         .unwrap();
-    let of_the_schedule = refused == MessageOrigin::User;
-    assert_eq!(schedules.len(), usize::from(of_the_schedule));
+    let of_the_schedule = refused == Some(MessageOrigin::User);
+    assert_eq!(
+        schedules.len(),
+        usize::from(refused != Some(MessageOrigin::Schedule))
+    );
     crate::login::request::decline(&state, request)
         .await
         .unwrap();
@@ -651,7 +668,22 @@ async fn check_mixed_batch(refused: MessageOrigin) {
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].attended, !of_the_schedule);
     let targets = sent_to(&state, queued[0].session_id, &queued[0]).await;
-    assert_eq!(targets.len(), usize::from(of_the_schedule), "{targets:?}");
+    assert_eq!(targets.len(), schedules.len(), "{targets:?}");
+
+    state
+        .storage
+        .update_turn_state(batch.turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+    let going_on = taken(&state, conversation).await;
+    let has_what_was_allowed = crate::work_behind::schedule_of_turn(&state, going_on.turn.id, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        has_what_was_allowed,
+        of_the_schedule.then_some(schedule.id),
+        "refused {refused:?}"
+    );
 }
 
 /// A Stop that was accepted counts even where the turn's last write put it

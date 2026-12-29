@@ -324,7 +324,7 @@ async fn work_that_waited_as_the_gateway_stopped_goes_on_from_the_answer() {
             finish_reason: Some(swage_core::FinishReason::Stop),
         },
     ]]);
-    crate::question::in_words::answer(&restarted, session_id, None, "yes")
+    crate::question::in_words::answer(&restarted, session_id, None, "yes", None)
         .await
         .unwrap()
         .expect("the question takes the answer");

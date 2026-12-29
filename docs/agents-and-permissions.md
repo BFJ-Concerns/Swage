@@ -122,7 +122,10 @@ limit it to the conversation's topic; the tool cannot target another topic. In
 a conversation without a topic, this option limits it to the general scope. A
 topic-specific definition hides a global definition with the same id there.
 Say which scope you mean when editing or deleting one. Deleting is permanent,
-though the definition can be recreated. The
+though the definition can be recreated. The conversations a deleted agent
+leaves behind take up an agent made again with its id, so where making it
+changes the tools they have, Swage asks you first, or tells you under **No
+limits**. The
 [schedules](interfaces-and-tooling.md#schedules) that run as a deleted agent
 stop running until it is restored where it was; the agent that deletes it
 tells you which.
@@ -169,11 +172,16 @@ a topic's own, deletes one. A complete request to `POST`:
   "instructions": "Cite the file path or web address for each finding.",
   "tool_permissions": {
     "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "file_list", "file_search", "url_fetch", "web_search"],
-    "deny": [],
+    "deny": ["file_write", "file_edit", "shell", "python_execute", "configuration", "memory-authoring", "surfaces-write", "knowledge-write", "scheduling", "browser_actions"],
     "bundles": {}
   }
 }
 ```
+
+`allow` sets only the tools the agent starts with: under every way of running
+except **Only what you gave it**, an agent can name and take any other tool
+that is not denied. Put writing and execution tools (or their bundles) in
+`deny` to keep an agent read-only under every preset.
 
 `description` is required. `topic_id` scopes the definition to one topic; omit
 it for a global definition. The `tool_permissions` object carries `allow`,
@@ -211,7 +219,7 @@ anything** still applies with either choice.
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images, whether it takes tools, whether it can make several tool calls in one reply, and which reasoning control it has. For each value in force it says where it comes from: the model's own setting, the provider's settings, the provider's model listing, what Swage found by asking the model, or the protocol's default. It says so where asking the model settled nothing. It refuses replay changes for Codex, Antigravity, Claude subscription and plugin providers, and a new or changed default effort that no request to the model would carry. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
 | `security_settings` | The installation or topic security settings, including the preset for new sessions, the sandbox and the list of what waits for your yes. It can change those settings and clear overrides so they inherit again, and a session that asks about limits asks about each change. It reads the permission preset of the session it runs in; `conversation` changes that. The gateway token check is installation-wide. |
-| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait, to the model that judges requests or to whether Claude Code may run turns on whatever it is set up with follows the same rules as a change to security settings. A change to the default model or the voice is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait, to the model that judges requests or to whether Claude Code may run turns on whatever it is set up with follows the same rules as a change to security settings. A change to the default model, to the voice, or to what the model that answers you depends on is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
 | `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used and where each leads, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. In a session that reviews actions you are asked before it issues one, because a code lets a messaging account talk to an agent as you do. |
 | `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service; either is refused where the graph has changed since the agent read it. In a session that reviews actions you are asked before either, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
@@ -729,8 +737,12 @@ takes in a configuration file.
   can do anything you can do on the machine, and asks you only about the short
   list of [what waits for your yes](#what-waits-for-your-yes).
 - **No limits** (`unrestricted`). It runs as you: it can change anything you
-  can, Swage's own files included. It asks nothing. Swage tells you when
-  it changes how freely agents run or what waits for your yes. **Ask me
+  can, Swage's own files included. It asks nothing. When it uses Swage's own
+  tools to change how freely agents run, what waits for your yes, or the tools
+  an agent or a task has, Swage tells you afterwards what changed. An edit it
+  makes to a file such as `config.toml`, with a file tool or a command, changes
+  the same settings and is not told to you. **Activity** shows a change to the
+  security settings made that way once Swage has read the file. **Ask me
   before it changes anything** still applies if you tick it.
 
 The short list starts as administrator rights, running anything outside
@@ -754,8 +766,9 @@ You choose how agents run in these places:
 
 - **As Swage is set up.** The first time you open a new install, it asks how
   your agents should run and saves your answer as the install's own setting.
-  Skipping the question saves the way offered first. An install that was
-  already in use, or whose `config.toml` names a `permission_preset`, is not
+  Skipping the question saves the way offered first. If the question is open
+  in two windows, the first answer stands. The other window says so, and shows
+  how your agents run. An install that was already in use, or whose `config.toml` names a `permission_preset`, is not
   asked.
 - **For the install or a topic**, under **Settings → Security** and in a
   topic's security settings: *How agents run in new sessions*. A topic's
@@ -871,7 +884,8 @@ services they may use.
   agent had when it made it, and so does the script a run starts with. If
   another agent changes, resumes or runs it, the narrower of the two holds,
   though the schedule keeps [what you allowed it](#what-a-schedule-is-allowed).
-  A check before a run looks at no file that the agent could not have read.
+  A check before a run looks at no file that the agent could not have read,
+  unless you allowed the schedule to.
   Change what the schedule does yourself and it is yours: its runs have no
   limits but those of the conversation they run in.
 - **Workflows.** A workflow an agent saves or starts holds every agent it
@@ -888,7 +902,8 @@ Tighten the way a conversation runs and whatever its agent handed on is held
 to that too, from the next turn, helper or scheduled run to start. A change
 that stops the conversation's turn stops the helpers that turn started too. **Forget**
 also takes an answer away from future runs. Any other run already under way, even
-one waiting to resume, finishes as it began. To end it sooner, stop it. Loosening
+one waiting to resume, keeps the limits it began with, but it can ask you again
+for something it had only by the answer you took back. To end it sooner, stop it. Loosening
 the way a conversation runs, and a folder you attach later, does not reach work
 already handed on. A yes you give later does, where it is for that work, its
 agent, its topic or every agent.
@@ -1635,7 +1650,7 @@ a chat linked to it: "allow", "allow for this topic", "don't allow". A plain
 in the branch you are writing in and you have not answered it: then it goes to
 the agent. In a linked chat, if your reply could answer more than one
 question, Swage leaves them all open and asks which one you mean. Add the
-code shown beside that question to your answer, as in “allow #ab123456”.
+number shown beside that question to your answer, as in “allow #3” or “allow 3”.
 A message with other words, or one that starts with a slash, goes to the agent. If a question runs out just as you answer it,
 or cannot be allowed for whom you say, Swage says that your answer changed
 nothing. Asked to use a page yourself, you open it with **Open the page**, since
@@ -1765,9 +1780,13 @@ extend to a message you send later in the same conversation. **Forget**
 takes that permission away from later runs.
 
 If the instructions, script, what it needs, what follows it or the check
-changes, the schedule keeps your permission. Swage tells you what changed
-in a conversation and its linked chats. The **Schedules** page shows what
-the schedule may do. If you reconsider a refusal after the work changes,
+changes, the schedule keeps your permission. When an agent made the change,
+Swage tells you what changed in the conversation it was made from, or in one
+of the schedule's, and in its linked chats. If the schedule has no
+conversation, Swage opens one and uses it for every later notice about that
+schedule. A change you make yourself on the **Schedules** page is not told to
+you again: the page shows what the schedule does, the whole of its check
+included, and what it may do. If you reconsider a refusal after the work changes,
 Swage shows you the current work before accepting your permission. A run
 that needs something nobody named asks then, and that answer belongs to
 the schedule too.
@@ -1781,11 +1800,31 @@ you have not given fails its run, which says what to ask an agent for.
 A model that does not answer, or a voice that says nothing, could leave you
 with no way to put it right. So when an agent changes the default model, the
 model of your conversation, or the voice settings, the change takes effect and
-Swage asks whether to keep it. Say "keep it" and it stays. Say "put it back",
-or nothing for ten minutes, and it goes back to what it was, also if the
-gateway restarted meanwhile. Each setting goes back by itself, and one you have
-changed since stays as you left it. A change you make yourself in Settings
-stays.
+Swage asks whether to keep it. The same goes for what the model that answers you
+depends on: the address and key of its provider, the provider's model behind its
+name, and whether it is offered at all.
+
+Say "keep it" and the change stays. Say "put it back", or nothing for ten
+minutes, and it goes back to what it was, also if the gateway restarted
+meanwhile. Each setting goes back by itself. Once you have set one yourself, or
+said to keep it, it stays as you left it, even where you picked what the agent
+had picked. If an agent changes something else in the meantime, Swage asks about
+that separately, and the time you have for the first question stays the same.
+
+A key an agent gives a provider that answers you is stored beside the earlier
+one, so that the earlier one can go back. Both are listed under Logins, and you
+can delete the one you no longer need.
+
+A setting sometimes cannot go back, for example because the model that answered
+before has been removed. Swage then tells you, in the conversation and in any
+linked chat, what stays, why, and where you can change it. The rest still goes
+back.
+
+If you delete the conversation or topic the question was asked in, the change
+goes back, unless you have said to keep it. You can always delete them: if
+something cannot go back, Swage tells you what stays. Deleting a schedule leaves
+the question about a change one of its runs made, and you can answer it in that
+run's conversation.
 
 The question is put in the conversation the agent is working in or, where it
 changed the model of a linked chat, in that chat. Nobody is asked about a change

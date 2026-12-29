@@ -296,6 +296,10 @@ When a [tool needs approval](docs/agents-and-permissions.md#default-grants)
 and nobody is there to answer, the agent continues without the call and
 leaves the question with you.
 
+If an agent uses Swage's own tools to change how freely agents run or
+what waits for your yes, Swage tells you afterwards. Changes made by
+editing a file such as `config.toml` don't trigger that notice.
+
 ### Optional capabilities
 
 These register or work only when their prerequisite is present:

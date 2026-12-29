@@ -248,7 +248,7 @@ async fn judge(
             outcome: Ok("it is a file the program keeps for itself".to_owned()),
         }
     } else {
-        judge_as_the_session_s(turn, reach, &id, &parts, gone).await?
+        Box::pin(judge_as_the_session_s(turn, reach, &id, &parts, gone)).await?
     };
     let reason = match &outcome {
         Ok(reason) => reason,

@@ -257,6 +257,7 @@ async fn stop_during_admission_announces_the_recorded_cancellation() {
             attachments: vec![],
             thread_id: None,
             selected_model_id: None,
+            answering_approval_id: None,
         })
         .await
         .unwrap();

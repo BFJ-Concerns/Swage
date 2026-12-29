@@ -169,7 +169,9 @@ pub fn error_code(error: &GatewayError) -> ErrorCode {
         GatewayError::ProviderRuntimeUnavailable(_) => ErrorCode::ProviderRuntimeUnavailable,
         GatewayError::Storage(storage) => match storage {
             StorageError::NotFound { .. } => ErrorCode::NotFound,
-            StorageError::ConstraintViolation(_) => ErrorCode::Conflict,
+            StorageError::ConstraintViolation(_) | StorageError::Superseded { .. } => {
+                ErrorCode::Conflict
+            }
             StorageError::Io(_)
             | StorageError::Serialisation { .. }
             | StorageError::Corruption { .. }

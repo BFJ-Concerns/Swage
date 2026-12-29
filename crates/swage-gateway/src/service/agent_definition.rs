@@ -419,6 +419,12 @@ pub async fn delete_agent_definition(
     })
 }
 
+/// Whether `id` is one of the shipped agents', which no stored definition
+/// may take.
+pub(crate) fn is_built_in(id: &str) -> bool {
+    id == BUILTIN_ASSISTANT_ID || id == crate::memory::MEMORY_CURATOR_AGENT_ID
+}
+
 /// Validate a definition before anything is written.
 pub fn validate_definition(definition: &NewAgentDefinition) -> Result<(), GatewayError> {
     if definition.id.trim().is_empty() {

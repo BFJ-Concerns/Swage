@@ -267,23 +267,12 @@ pub(crate) struct PrivatePlace {
     is_listed: bool,
 }
 
-/// The private places of the turn and the gateway a tool runs in. A context with no
-/// gateway behind it — a device's receiver, a nested tool's — has none:
-/// its own host enforces its roots.
-pub(crate) fn private_places(ctx: &dyn ToolContext) -> Vec<PrivatePlace> {
-    let Some(gateway) = ctx
-        .as_any()
-        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
-    else {
-        return Vec::new();
-    };
-    let Some(state) = gateway.app_state() else {
-        return Vec::new();
-    };
-    let listed = gateway
-        .access()
-        .map(|access| access.listed_folders())
-        .unwrap_or_default();
+/// The private places of the gateway's own host, plus any folders `listed`
+/// that wait for the person's yes by name.
+pub(crate) fn private_places_of(
+    state: &crate::state::AppState,
+    listed: Vec<PathBuf>,
+) -> Vec<PrivatePlace> {
     // As the sandbox places it (`PolicyRoots::from_environment`).
     let data_root = state
         .config_root
@@ -307,6 +296,26 @@ pub(crate) fn private_places(ctx: &dyn ToolContext) -> Vec<PrivatePlace> {
             path,
         }))
         .collect()
+}
+
+/// The private places of the turn and the gateway a tool runs in. A context with no
+/// gateway behind it — a device's receiver, a nested tool's — has none:
+/// its own host enforces its roots.
+pub(crate) fn private_places(ctx: &dyn ToolContext) -> Vec<PrivatePlace> {
+    let Some(gateway) = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+    else {
+        return Vec::new();
+    };
+    let Some(state) = gateway.app_state() else {
+        return Vec::new();
+    };
+    let listed = gateway
+        .access()
+        .map(|access| access.listed_folders())
+        .unwrap_or_default();
+    private_places_of(state, listed)
 }
 
 /// Whether `path`, reached through `root`, is in a private place that root
@@ -396,20 +405,22 @@ fn private_place_note(path: &Path, private: &[PrivatePlace]) -> Option<String> {
 }
 
 /// What a person is told that `path` holds before they open it
-/// ([`private_place_note`]).
-pub(crate) fn what_it_holds(ctx: &dyn ToolContext, path: &Path) -> Option<String> {
-    private_place_note(path, &private_places(ctx))
+/// ([`private_place_note`]), read from the gateway state directly so callers
+/// whose tool context does not carry `GatewayToolContext` (such as an installed
+/// program's action) still warn about private places inside `path`.
+pub(crate) fn what_it_holds_in(state: &crate::state::AppState, path: &Path) -> Option<String> {
+    private_place_note(path, &private_places_of(state, Vec::new()))
 }
 
 /// The question whether a turn may use a location, as the person reads it:
 /// what it holds that they should know is said beneath.
-pub(crate) fn location_question(
-    ctx: &dyn ToolContext,
+pub(crate) fn location_question_in(
+    state: &crate::state::AppState,
     path: &Path,
     access: LocationAccess,
 ) -> String {
     let question = format!("Approval required to {access} location: {}", path.display());
-    match what_it_holds(ctx, path) {
+    match what_it_holds_in(state, path) {
         Some(holds) => format!("{question}\n\n{holds}"),
         None => question,
     }

@@ -30,4 +30,8 @@ asked_in_turn?: string | null,
 /**
  * The schedule whose work asks.
  */
-schedule_id?: string | null, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef } | { "session_id": string });
+schedule_id?: string | null,
+/**
+ * The tool call (`call_id`) that raised this question, where a call did.
+ */
+tool_call_id?: string | null, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef } | { "session_id": string });

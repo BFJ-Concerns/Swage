@@ -534,6 +534,7 @@ async fn a_run_the_gateway_could_not_resume_tells_its_conversation_once() {
                 captured_sources_grant: false,
                 authoring_session_id: None,
                 limits_handed_on: None,
+                held_by: None,
             })
             .await
             .expect("script");

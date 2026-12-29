@@ -480,7 +480,9 @@ async fn allowing_a_refused_schedule_after_an_edit_needs_a_fresh_yes() {
     .await;
     let decision =
         serde_json::from_value(json!({"decision": "approved", "scope": "schedule"})).unwrap();
-    let result = crate::approval_scope::decide_approval(&gateway.state, &old, decision).await;
+    let result =
+        crate::approval_scope::decide_approval_with_reopen(&gateway.state, &old, decision, true)
+            .await;
     assert!(result.is_err());
     assert!(allowed(&gateway.state, id).await.unwrap().is_empty());
     let [current] = gateway.waiting().await.try_into().unwrap();
@@ -491,4 +493,467 @@ async fn allowing_a_refused_schedule_after_an_edit_needs_a_fresh_yes() {
     );
     gateway.say("yes").await;
     assert_eq!(allowed(&gateway.state, id).await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_change_from_a_schedule_run_can_be_kept_without_schedule_work_validation() {
+    use swage_storage::model::{NewScheduleRun, NewTurn, ScheduleRunUpdate};
+    use swage_storage::{
+        ScheduleRunState, ScheduleRunTrigger, ScheduleStore, SessionOrigin, SessionStore,
+        ThreadStore, TopicStore, TurnState, TurnStore,
+    };
+
+    let gateway = started().await;
+    let schedule_id = id_of(&made(&gateway, &[]).await);
+    let topic = gateway.storage.general_scope().await.unwrap();
+    let run_session = gateway
+        .storage
+        .create_session(swage_storage::NewSession {
+            origin: SessionOrigin::ScheduleRun { schedule_id },
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        gateway.storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id: run_session.id,
+            agent_id: run_session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = gateway
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: run_session.agent_id.clone(),
+            state: TurnState::Completed,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let run = gateway
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(
+            schedule_id,
+            ScheduleRunTrigger::Tick,
+            None,
+        ))
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .update_schedule_run(
+            run.id,
+            ScheduleRunUpdate {
+                turn_id: Some(turn.id),
+                state: Some(ScheduleRunState::Completed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let caller = crate::config_change::AgentCaller {
+        tool: "settings",
+        session_id: run_session.id,
+        agent_id: run_session.agent_id.clone().into(),
+        turn_id: Some(turn.id),
+        access: None,
+        reply_control: None,
+    };
+    let _ = crate::handlers::settings::change_settings(
+        axum::extract::State(gateway.state.clone()),
+        caller.into(),
+        crate::error::Json(
+            serde_json::from_value(json!({"change":{"default_model":"local:second"}})).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let [question] = gateway
+        .state
+        .storage
+        .list_pending_by_session(run_session.id)
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        question.place.as_ref().and_then(|place| place.schedule_id),
+        Some(schedule_id)
+    );
+    let decision =
+        serde_json::from_value(json!({"decision": "approved", "scope": "once"})).unwrap();
+    crate::approval_scope::decide_approval(&gateway.state, &question, decision)
+        .await
+        .unwrap();
+    let stored = gateway
+        .state
+        .storage
+        .get_approval(question.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, swage_storage::ApprovalState::Approved);
+}
+
+/// A run is held to the rules of the conversation that made its schedule, so
+/// what those have wait is asked about as the schedule is made, though the
+/// place it runs in would ask for none of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_asks_for_what_its_makers_own_rules_hold_back() {
+    use crate::config_change::AgentCaller;
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_protocol::client::resource::WaitsForYes;
+
+    let _key = crate::secret::tests::with_secret_env().await;
+    let gateway = started().await;
+    let state = &gateway.state;
+    let mut free = state.active_config();
+    free.permission_preset = PermissionPreset::TakesWhatItNeeds;
+    let mut strict = free.clone();
+    let photos: Resource = "site:photos.example".parse().unwrap();
+    strict
+        .waits_for_yes
+        .0
+        .push(WaitsForYes::Resource(photos.clone()));
+    *state.runtime_config.write().unwrap() = strict;
+    let access = crate::turn::TurnAccess::for_tests(
+        state,
+        gateway.session_id,
+        PermissionPreset::TakesWhatItNeeds,
+    );
+    *state.runtime_config.write().unwrap() = free;
+
+    let made = made(&gateway, &[]).await;
+    let id = id_of(&made);
+    let maker = AgentCaller {
+        tool: "schedule",
+        session_id: gateway.session_id,
+        agent_id: gateway.agent_id.as_str().into(),
+        turn_id: None,
+        access: Some(std::sync::Arc::new(access)),
+        reply_control: None,
+    };
+    let limits = maker.limits().await;
+    crate::schedule::update_schedule_change(
+        state,
+        id,
+        swage_protocol::client::schedule::UpdateScheduleRequest {
+            message: Some("Back up every photo".into()),
+            ..Default::default()
+        },
+        "schedule",
+        Some(crate::work_behind::AskedIn {
+            session_id: gateway.session_id,
+            asker: None,
+        }),
+        limits,
+    )
+    .await
+    .unwrap();
+    let stored = state.storage.get_schedule(id).await.unwrap().unwrap();
+    let asked = Box::pin(ask(
+        state,
+        gateway.session_id,
+        &gateway.agent_id,
+        None,
+        &stored,
+        std::slice::from_ref(&photos),
+        ("schedule".into(), json!({})),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(asked, vec![photos]);
+}
+
+/// A folder that waits for a yes of its own is asked for by name where the
+/// folder around it is allowed, and a site is asked for in the one spelling
+/// its yes is looked for under.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_asks_for_a_private_folder_inside_an_allowed_one() {
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_protocol::client::question::{LocationAccess, RememberedAnswer};
+    use swage_protocol::client::resource::WaitsForYes;
+
+    let gateway = started().await;
+    let around = tempfile::tempdir().unwrap();
+    let around = around.path().canonicalize().unwrap();
+    let inside = around.join("Documents");
+    std::fs::create_dir(&inside).unwrap();
+    let folder =
+        |path: &std::path::Path| Resource::folder(path.to_str().unwrap(), LocationAccess::Write);
+    let mut config = gateway.state.active_config();
+    config.permission_preset = PermissionPreset::Workspace;
+    config
+        .waits_for_yes
+        .0
+        .push(WaitsForYes::Resource(folder(&inside)));
+    *gateway.state.runtime_config.write().unwrap() = config;
+    gateway
+        .state
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::for_resource(&folder(&around)),
+                remembered_for: RememberedFor::Everywhere,
+                leaves_out: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let around = folder(&around).to_string();
+    let inside = folder(&inside).to_string();
+    let made = made(
+        &gateway,
+        &[
+            &around,
+            &inside,
+            "site:b\u{fc}cher.example",
+            "site:[2001:0db8:0000:0000:0000:0000:0000:0001]",
+        ],
+    )
+    .await;
+    assert_eq!(
+        made["asked_for"],
+        json!([inside, "site:xn--bcher-kva.example", "site:[2001:db8::1]"])
+    );
+}
+
+/// A schedule whose runs a check decides, allowed what it asked for.
+async fn a_checked_schedule(gateway: &Fixture) -> Uuid {
+    let id = id_of(&made(gateway, &["administrator"]).await);
+    gateway.say("yes").await;
+    set_check(
+        gateway,
+        id,
+        json!({"gate_model": "local:first", "gate_criteria": "There are new photos."}),
+    )
+    .await;
+    id
+}
+
+async fn set_check(gateway: &Fixture, schedule_id: Uuid, mut check: Value) {
+    check["action"] = json!("update");
+    check["schedule_id"] = json!(schedule_id);
+    check["gate_action"] = json!("set");
+    call(gateway, check).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_a_schedules_check_says_what_of_it_changed() {
+    let gateway = started().await;
+    let photos = "There are new photos.";
+    let id = a_checked_schedule(&gateway).await;
+    let told = gateway.told().await;
+    for part in ["local:first", photos] {
+        assert!(told.last().unwrap().contains(part), "{told:?}");
+    }
+    let changes = [
+        (
+            json!({"gate_model": "local:second", "gate_criteria": photos}),
+            vec!["local:second", "local:first"],
+            vec![photos],
+        ),
+        (
+            json!({"gate_model": "local:second", "gate_criteria": "There are new letters."}),
+            vec!["There are new letters."],
+            vec!["local:second", photos],
+        ),
+        (
+            json!({"gate_model": "local:second"}),
+            vec!["instructions", "last run"],
+            vec!["local:second", "letters"],
+        ),
+    ];
+    for (check, says, leaves_out) in changes {
+        let already = gateway.told().await.len();
+        set_check(&gateway, id, check).await;
+        let told = gateway.told().await;
+        assert_eq!(told.len(), already + 1);
+        let notice = told.last().unwrap();
+        for part in says {
+            assert!(notice.contains(part), "{part} is missing from: {notice}");
+        }
+        for part in leaves_out {
+            assert!(!notice.contains(part), "{part} did not change: {notice}");
+        }
+        assert!(notice.contains("administrator"), "{notice}");
+    }
+}
+
+/// The tool takes a file only where the schedule has a folder to find it in,
+/// so the change is made as it stands once saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_the_files_a_check_looks_at_names_them() {
+    use swage_protocol::client::schedule::GateObservation;
+    let gateway = started().await;
+    let id = a_checked_schedule(&gateway).await;
+    let looking_at = async |path: &str| {
+        let mut schedule = gateway
+            .state
+            .storage
+            .get_schedule(id)
+            .await
+            .unwrap()
+            .unwrap();
+        schedule.gate.as_mut().unwrap().observations =
+            vec![GateObservation::File { path: path.into() }];
+        schedule
+    };
+    let (before, after) = (
+        looking_at("inbox/today.txt").await,
+        looking_at("inbox/late.txt").await,
+    );
+    say_kept(&gateway.state, Some(gateway.session_id), &before, &after)
+        .await
+        .unwrap();
+    let told = gateway.told().await;
+    assert!(told.last().unwrap().contains("inbox/late.txt"), "{told:?}");
+}
+
+/// The conversations the person can find, by id.
+async fn conversations(gateway: &Fixture) -> Vec<Uuid> {
+    gateway
+        .state
+        .storage
+        .list_recent_sessions(swage_storage::SessionListing::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|listed| listed.session.id)
+        .collect()
+}
+
+/// What Swage has said in `conversation`.
+async fn said_in(gateway: &Fixture, conversation: Uuid) -> Vec<String> {
+    let storage = &gateway.state.storage;
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(storage.as_ref(), conversation, None)
+            .await
+            .unwrap();
+    let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
+    messages
+        .into_iter()
+        .map(|message| message.content)
+        .collect()
+}
+
+async fn person_rewords(gateway: &Fixture, schedule_id: Uuid, message: &str) {
+    crate::schedule::update_schedule(
+        &gateway.state,
+        schedule_id,
+        swage_protocol::client::schedule::UpdateScheduleRequest {
+            message: Some(message.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// The person reads their own change on the Schedules page, where they made
+/// it, and it reaches no conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_own_change_to_a_schedule_is_told_in_no_conversation() {
+    let gateway = started().await;
+    let id = id_of(&made(&gateway, &["administrator"]).await);
+    gateway.say("yes").await;
+    let (there, told) = (conversations(&gateway).await, gateway.told().await);
+    person_rewords(&gateway, id, "Back up the letters").await;
+    assert_eq!(gateway.told().await, told);
+    // Nor is one opened for it, where none belongs to the schedule.
+    gateway
+        .state
+        .storage
+        .delete_session(gateway.session_id)
+        .await
+        .unwrap();
+    person_rewords(&gateway, id, "Back up the diaries").await;
+    let now = conversations(&gateway).await;
+    assert!(now.iter().all(|id| there.contains(id)), "{now:?}");
+    assert_eq!(allowed(&gateway.state, id).await.unwrap().len(), 1);
+}
+
+/// A schedule nobody's conversation belongs to has one opened for what its
+/// runs change, once, and every later notice is there too, from whichever
+/// run, until the person deletes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_with_no_conversation_is_told_about_in_one() {
+    use swage_storage::{SessionOrigin, SessionStore, TopicStore};
+    let gateway = started().await;
+    let schedule_id = id_of(&made(&gateway, &["administrator"]).await);
+    gateway.say("yes").await;
+    gateway
+        .state
+        .storage
+        .delete_session(gateway.session_id)
+        .await
+        .unwrap();
+    let topic = gateway.storage.general_scope().await.unwrap();
+    let run_changes_it = async |message: &str| {
+        let run = gateway
+            .storage
+            .create_session(swage_storage::NewSession {
+                origin: SessionOrigin::ScheduleRun { schedule_id },
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
+        crate::schedule::update_schedule_change(
+            &gateway.state,
+            schedule_id,
+            swage_protocol::client::schedule::UpdateScheduleRequest {
+                message: Some(message.into()),
+                ..Default::default()
+            },
+            "schedule",
+            Some(crate::work_behind::AskedIn::session(run.id)),
+            Limits::NONE,
+        )
+        .await
+        .unwrap();
+        run.id
+    };
+    let told_in = async || {
+        let mut found = Vec::new();
+        for id in conversations(&gateway).await {
+            let session = gateway
+                .state
+                .storage
+                .get_session(id)
+                .await
+                .unwrap()
+                .unwrap();
+            if session.origin == SessionOrigin::Direct {
+                found.push(id);
+            }
+        }
+        found
+    };
+
+    run_changes_it("Check the letters").await;
+    let [opened] = told_in().await.try_into().unwrap();
+    let run = run_changes_it("Check the diaries").await;
+    assert_eq!(told_in().await, [opened]);
+    let said = said_in(&gateway, opened).await;
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[1].contains("diaries"), "{said:?}");
+    // What else a run of it has to say goes there too.
+    let place = crate::question::notice::conversation(&gateway.state, Some(run), None)
+        .await
+        .unwrap();
+    assert_eq!(place, opened);
+
+    gateway.state.storage.delete_session(opened).await.unwrap();
+    run_changes_it("Check the photos").await;
+    let [again] = told_in().await.try_into().unwrap();
+    assert_ne!(again, opened);
+    assert_eq!(said_in(&gateway, again).await.len(), 1);
 }
