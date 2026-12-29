@@ -117,7 +117,12 @@ pub(crate) fn walk(
     let roots = paths
         .iter()
         .filter(|path| *path != Path::new("-"))
-        .map(|path| absolute_clean(&cwd, path))
+        .map(|path| {
+            let lexical = absolute_clean(&cwd, path);
+            let canonical =
+                lexical.canonicalize().unwrap_or_else(|_| lexical.clone());
+            SearchRoot { lexical, canonical }
+        })
         .collect();
     let ignores = ReadableIgnores::new(held, cwd, options, roots);
     builder.filter_entry(move |entry| {
@@ -141,9 +146,12 @@ pub(crate) fn walk(
     Ok(())
 }
 
-struct DirIgnores {
-    parent: Option<Arc<DirIgnores>>,
-    under_root: bool,
+struct SearchRoot {
+    lexical: PathBuf,
+    canonical: PathBuf,
+}
+
+struct DirRules {
     has_git: bool,
     rgignore: Option<Gitignore>,
     ignore: Option<Gitignore>,
@@ -154,10 +162,10 @@ struct DirIgnores {
 struct ReadableIgnores {
     cwd: PathBuf,
     options: WalkOptions,
-    roots: Vec<PathBuf>,
+    roots: Vec<SearchRoot>,
     git_global: Option<Gitignore>,
     explicit_ignores: Vec<Gitignore>,
-    cache: Mutex<HashMap<PathBuf, Arc<DirIgnores>>>,
+    cache: Mutex<HashMap<(PathBuf, bool), Arc<DirRules>>>,
 }
 
 impl ReadableIgnores {
@@ -165,7 +173,7 @@ impl ReadableIgnores {
         held: &Held,
         cwd: PathBuf,
         options: WalkOptions,
-        roots: Vec<PathBuf>,
+        roots: Vec<SearchRoot>,
     ) -> Self {
         let git_global = if options.global {
             readable_gitconfig_excludes_path(held, &cwd).and_then(|path| {
@@ -256,10 +264,47 @@ impl ReadableIgnores {
         let Some(parent) = abs.parent() else {
             return Match::None;
         };
-        let rules = self.for_dir(held, parent);
+
+        let root = self
+            .roots
+            .iter()
+            .filter(|root| abs.starts_with(&root.lexical))
+            .max_by_key(|root| root.lexical.as_os_str().len());
+
+        let mut under_root_dirs = Vec::new();
+        let mut ancestor_dirs = Vec::new();
+        let canonical_abs = if let Some(root) = root {
+            let mut cur = Some(parent);
+            while let Some(dir) = cur {
+                if !dir.starts_with(&root.lexical) {
+                    break;
+                }
+                under_root_dirs.push(self.for_dir(held, dir, true));
+                cur = dir.parent();
+            }
+            let mut anc = root.canonical.parent();
+            while let Some(dir) = anc {
+                ancestor_dirs.push(self.for_dir(
+                    held,
+                    dir,
+                    self.options.parents,
+                ));
+                anc = dir.parent();
+            }
+            let rel = abs.strip_prefix(&root.lexical).unwrap_or(&abs);
+            root.canonical.join(rel)
+        } else {
+            let mut cur = Some(parent);
+            while let Some(dir) = cur {
+                under_root_dirs.push(self.for_dir(held, dir, true));
+                cur = dir.parent();
+            }
+            abs.clone()
+        };
 
         let any_git = !self.options.require_git
-            || iter_chain(rules.as_ref()).any(|dir| dir.has_git);
+            || under_root_dirs.iter().any(|dir| dir.has_git)
+            || ancestor_dirs.iter().any(|dir| dir.has_git);
         let mut saw_git = false;
         let (
             mut m_custom_ignore,
@@ -269,36 +314,39 @@ impl ReadableIgnores {
             mut m_explicit,
         ) = (Match::None, Match::None, Match::None, Match::None, Match::None);
 
-        for dir in iter_chain(rules.as_ref()) {
-            let apply_rules = dir.under_root || self.options.parents;
-            if apply_rules {
-                if m_custom_ignore.is_none()
-                    && let Some(matcher) = dir.rgignore.as_ref()
-                {
-                    m_custom_ignore =
-                        matcher.matched(&abs, is_dir).map(|_| ());
-                }
-                if m_ignore.is_none()
-                    && let Some(matcher) = dir.ignore.as_ref()
-                {
-                    m_ignore = matcher.matched(&abs, is_dir).map(|_| ());
-                }
-                if any_git
-                    && !saw_git
-                    && m_gi.is_none()
-                    && let Some(matcher) = dir.gitignore.as_ref()
-                {
-                    m_gi = matcher.matched(&abs, is_dir).map(|_| ());
-                }
-                if any_git
-                    && !saw_git
-                    && m_gi_exclude.is_none()
-                    && let Some(matcher) = dir.git_exclude.as_ref()
-                {
-                    m_gi_exclude = matcher.matched(&abs, is_dir).map(|_| ());
-                }
+        let mut check_dir = |dir: &DirRules, target: &Path| {
+            if m_custom_ignore.is_none()
+                && let Some(matcher) = dir.rgignore.as_ref()
+            {
+                m_custom_ignore = matcher.matched(target, is_dir).map(|_| ());
+            }
+            if m_ignore.is_none()
+                && let Some(matcher) = dir.ignore.as_ref()
+            {
+                m_ignore = matcher.matched(target, is_dir).map(|_| ());
+            }
+            if any_git
+                && !saw_git
+                && m_gi.is_none()
+                && let Some(matcher) = dir.gitignore.as_ref()
+            {
+                m_gi = matcher.matched(target, is_dir).map(|_| ());
+            }
+            if any_git
+                && !saw_git
+                && m_gi_exclude.is_none()
+                && let Some(matcher) = dir.git_exclude.as_ref()
+            {
+                m_gi_exclude = matcher.matched(target, is_dir).map(|_| ());
             }
             saw_git = saw_git || dir.has_git;
+        };
+
+        for dir in &under_root_dirs {
+            check_dir(dir, &abs);
+        }
+        for dir in &ancestor_dirs {
+            check_dir(dir, &canonical_abs);
         }
         for gi in self.explicit_ignores.iter().rev() {
             if !m_explicit.is_none() {
@@ -322,20 +370,22 @@ impl ReadableIgnores {
             .or(m_explicit)
     }
 
-    fn for_dir(&self, held: &Held, dir: &Path) -> Arc<DirIgnores> {
-        if let Some(cached) = self.cache.lock().unwrap().get(dir) {
+    fn for_dir(
+        &self,
+        held: &Held,
+        dir: &Path,
+        load_rules: bool,
+    ) -> Arc<DirRules> {
+        let key = (dir.to_path_buf(), load_rules);
+        if let Some(cached) = self.cache.lock().unwrap().get(&key) {
             return Arc::clone(cached);
         }
-        let under_root = self.roots.iter().any(|root| dir.starts_with(root));
-        let parent = dir.parent().map(|parent| self.for_dir(held, parent));
 
         let check_vcs_dir = self.options.require_git
             && (self.options.vcs || self.options.exclude);
         let has_git = check_vcs_dir
-            && (held.lists)(dir)
             && (dir.join(".git").exists() || dir.join(".jj").exists());
 
-        let load_rules = under_root || self.options.parents;
         let ci = self.options.case_insensitive;
         let rgignore = if load_rules && self.options.dot {
             load_ignore(held, dir, &dir.join(".rgignore"), ci)
@@ -359,9 +409,7 @@ impl ReadableIgnores {
             None
         };
 
-        let built = Arc::new(DirIgnores {
-            parent,
-            under_root,
+        let built = Arc::new(DirRules {
             has_git,
             rgignore,
             ignore,
@@ -369,12 +417,8 @@ impl ReadableIgnores {
             git_exclude,
         });
         let mut cache = self.cache.lock().unwrap();
-        Arc::clone(cache.entry(dir.to_path_buf()).or_insert_with(|| built))
+        Arc::clone(cache.entry(key).or_insert_with(|| built))
     }
-}
-
-fn iter_chain(start: &DirIgnores) -> impl Iterator<Item = &DirIgnores> {
-    std::iter::successors(Some(start), |dir| dir.parent.as_deref())
 }
 
 fn is_hidden_entry(entry: &ignore::DirEntry) -> bool {
@@ -510,10 +554,11 @@ fn expand_tilde(path: &str) -> String {
 }
 
 fn readable_git_exclude(held: &Held, dir: &Path) -> Option<PathBuf> {
-    let dot_git = dir.join(".git");
     if !(held.lists)(dir) {
         return None;
     }
+    let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let dot_git = real_dir.join(".git");
     let metadata = std::fs::metadata(&dot_git).ok()?;
     let git_dir = if metadata.is_dir() {
         dot_git
@@ -525,7 +570,7 @@ fn readable_git_exclude(held: &Held, dir: &Path) -> Option<PathBuf> {
         if target_path.is_absolute() {
             target_path.to_path_buf()
         } else {
-            dir.join(target_path)
+            real_dir.join(target_path)
         }
     } else {
         return None;

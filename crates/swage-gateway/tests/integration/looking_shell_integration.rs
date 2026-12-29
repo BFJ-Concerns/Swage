@@ -1183,6 +1183,93 @@ fn held_ripgrep_matches_ordinary_ripgrep_on_readable_ignore_rules() {
             &["drop.exp"],
         );
     }
+
+    // 8. Symlinked search root inherits readable ignore rules above the link's
+    //    target (`.ignore`, `.rgignore`, `.gitignore`), for `link`, `link/`,
+    //    `./link` and subdirectories inside the symlink, while still matching
+    //    ordinary `rg` when `--no-ignore-parent` is passed.
+    for ignore_name in [".ignore", ".rgignore", ".gitignore"] {
+        let sym = root.join(format!(
+            "symlink-root-{}",
+            ignore_name.trim_start_matches('.')
+        ));
+        std::fs::create_dir_all(sym.join(".git")).unwrap();
+        std::fs::create_dir_all(sym.join("extra/real/sub")).unwrap();
+        std::fs::write(
+            sym.join("extra").join(ignore_name),
+            "*.txt\n/real/anchored.md\n",
+        )
+        .unwrap();
+        std::fs::write(sym.join("extra/real/file.txt"), "needle\n").unwrap();
+        std::fs::write(sym.join("extra/real/anchored.md"), "needle\n").unwrap();
+        std::fs::write(sym.join("extra/real/keep.rs"), "needle\n").unwrap();
+        std::fs::write(sym.join("extra/real/sub/deep.txt"), "needle\n").unwrap();
+        std::fs::write(sym.join("extra/real/sub/keep.rs"), "needle\n").unwrap();
+        std::os::unix::fs::symlink(sym.join("extra/real"), sym.join("link")).unwrap();
+        for target in ["link", "link/", "./link", "link/sub"] {
+            for args in [&["--files", target][..], &["-H", "needle", target][..]] {
+                assert_same(
+                    &format!("symlink-root-{ignore_name}-{target}"),
+                    &sym,
+                    args,
+                    &[],
+                    &["keep.rs"],
+                    &["file.txt", "anchored.md", "deep.txt"],
+                );
+            }
+        }
+        // `--no-ignore-parent` disables rules above the symlink target too.
+        assert_same(
+            &format!("symlink-root-{ignore_name}-no-parent"),
+            &sym,
+            &["--no-ignore-parent", "--files", "link"],
+            &[],
+            &["file.txt", "keep.rs"],
+            &[],
+        );
+    }
+
+    // 9. Granted workspace inside a subdirectory of a Git or Jujutsu repository:
+    //    the workspace's own readable `.gitignore` applies even though the
+    //    repository marker lies above the grant, while an unreadable parent
+    //    `.gitignore` above the grant is still skipped with no diagnostics.
+    for vcs_marker in [".git", ".jj"] {
+        let repo = root.join(format!("sub-grant-{}", vcs_marker.trim_start_matches('.')));
+        let sub = repo.join("src");
+        std::fs::create_dir_all(repo.join(vcs_marker)).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(repo.join(".gitignore"), "*.rs\n[unreadable_bad\n").unwrap();
+        std::fs::write(sub.join(".gitignore"), "*.txt\n").unwrap();
+        std::fs::write(sub.join("yes.txt"), "needle\n").unwrap();
+        std::fs::write(sub.join("keep.rs"), "needle\n").unwrap();
+
+        for args in [&["--files"][..], &["-H", "needle", "."][..]] {
+            let (held, held_err) = run_rg(&sub, args, &base_envs, Some(&[&sub]));
+            assert!(
+                !held.iter().any(|line| line.contains("yes.txt")),
+                "{vcs_marker} ({args:?}): readable workspace .gitignore should ignore yes.txt: {held:?}"
+            );
+            assert!(
+                held.iter().any(|line| line.contains("keep.rs")),
+                "{vcs_marker} ({args:?}): unreadable parent .gitignore leaked: {held:?}"
+            );
+            assert!(
+                held_err.is_empty(),
+                "{vcs_marker} ({args:?}): unreadable parent .gitignore emitted diagnostic: {held_err:?}"
+            );
+        }
+        // When the parent `.gitignore` is absent, held `rg` granted only `sub`
+        // matches ordinary `rg` byte-for-byte.
+        std::fs::remove_file(repo.join(".gitignore")).unwrap();
+        for args in [&["--files"][..], &["-H", "needle", "."][..]] {
+            let (ordinary, ord_err) = run_rg(&sub, args, &base_envs, None);
+            let (held, held_err) = run_rg(&sub, args, &base_envs, Some(&[&sub]));
+            assert_eq!(
+                held, ordinary,
+                "{vcs_marker} sub-only grant ({args:?}): held={held:?} ({held_err:?}) vs ordinary={ordinary:?} ({ord_err:?})"
+            );
+        }
+    }
 }
 
 /// A search or listing in a workspace with a literal `~` directory reports
