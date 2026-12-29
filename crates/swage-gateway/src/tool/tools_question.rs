@@ -1494,5 +1494,287 @@ mod tests {
             .await
             .expect_err("workflow_run must refuse when named script changed after review");
         assert!(err.to_string().contains("changed while waiting"), "{err}");
+
+        // 4. Inline workflow_run binds a ToolVersion with the full script so
+        //    both UI cards and linked chats show the script, and rejects a
+        //    mismatched script on execution.
+        let inline_script = "export default async function() { return 'INLINE_WORKFLOW_BODY'; }\n";
+        let inline_params = json!({"source": inline_script});
+        let inline_ctx = ctx.clone().with_call_admission(Admission::default());
+        let paused = dispatcher
+            .dispatch(
+                "workflow_run",
+                inline_params.clone(),
+                &inline_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let swage_core::ToolError::RequiresApproval { call } = paused else {
+            panic!("inline workflow_run: expected RequiresApproval");
+        };
+        assert!(
+            matches!(call.subject, QuestionSubject::ToolVersion { .. }),
+            "inline workflow_run must bind a ToolVersion subject"
+        );
+        let inline_asked = dispatcher
+            .approval_prompt("workflow_run", None, &inline_params, &inline_ctx)
+            .await;
+        let inline_worded = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            &gateway.agent_id,
+            None,
+            &call.subject,
+            Some(&("workflow_run".into(), inline_params.clone())),
+            inline_asked,
+        )
+        .await;
+        assert!(
+            inline_worded.contains("run an inline workflow")
+                && inline_worded.contains("INLINE_WORKFLOW_BODY"),
+            "inline workflow_run prompt must name the act and include the script: {inline_worded}"
+        );
+        let err = run_tool
+            .execute(
+                json!({"source": "export default async function() { return 'OTHER'; }\n"}),
+                &inline_ctx,
+            )
+            .await
+            .expect_err("inline workflow_run must refuse a different script than reviewed");
+        assert!(err.to_string().contains("changed while waiting"), "{err}");
+    }
+
+    /// Changing a schedule's delivery routing while a `run_now` (or `resume`,
+    /// `pause`, `remove`) question waits invalidates the reviewed version, and
+    /// review notes for `create`, `update` (including routing-only edits), and
+    /// existing-schedule actions show the output destinations while keeping
+    /// webhook URL paths/queries redacted to the origin.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn schedule_routing_changes_invalidate_run_now_and_show_in_review_notes() {
+        use std::sync::Arc;
+
+        use crate::channel_gateway::{
+            DeliveryRoutingRequest, DeliveryTarget, ExternalChannelIntegration,
+        };
+        use crate::tool::schedule::ScheduleTool;
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_protocol::client::schedule::{
+            CreateScheduleRequest, ScheduleSpec, SessionPolicy, UpdateScheduleRequest,
+        };
+        use swage_storage::{ChannelLinkStore, ScheduleCreator, TopicStore};
+        use swage_tool::admission::Admission;
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        let created = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: "Check metrics".into(),
+                spec: ScheduleSpec::Interval {
+                    every: "every 1 hours".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: gateway.agent_id.clone(),
+                },
+                routing: Some(DeliveryRoutingRequest::local_only()),
+                gate: None,
+                script: None,
+            },
+            ScheduleCreator::Agent {
+                agent_id: gateway.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let schedule_tool = ScheduleTool;
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        reg.register_builtin(Arc::new(ScheduleTool)).unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![swage_tool::permission::RequireApprovalEntry {
+                    tool_name: "schedule".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+
+        // 1. Inspect run_now on the local-only schedule; note names local-only.
+        let run_now_params = json!({"action": "run_now", "schedule_id": created.id.to_string()});
+        let run_ctx = ctx.clone().with_call_admission(Admission::default());
+        let paused = dispatcher
+            .dispatch(
+                "schedule",
+                run_now_params.clone(),
+                &run_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let swage_core::ToolError::RequiresApproval { call } = paused else {
+            panic!("run_now: expected RequiresApproval");
+        };
+        assert!(matches!(call.subject, QuestionSubject::ToolVersion { .. }));
+        let run_prompt = dispatcher
+            .approval_prompt("schedule", None, &run_now_params, &run_ctx)
+            .await;
+        assert!(
+            run_prompt.contains("Swage only (no external destinations)"),
+            "local-only run_now review note must name destinations: {run_prompt}"
+        );
+
+        // Link a Telegram chat and switch the schedule's routing to it while
+        // the run_now question waits.
+        let linked_chat = DeliveryTarget::Channel {
+            integration: ExternalChannelIntegration::Telegram,
+            account: "bot-acct".into(),
+            conversation: "chat-42".into(),
+        };
+        gateway
+            .storage
+            .upsert_channel_link(swage_storage::NewChannelLink {
+                integration: "telegram".into(),
+                account: "bot-acct".into(),
+                conversation: "chat-42".into(),
+                topic_id: gateway.storage.general_scope().await.unwrap().id,
+                agent_id: gateway.agent_id.clone(),
+                session_id: None,
+                home_target: None,
+            })
+            .await
+            .unwrap();
+        crate::schedule::update_schedule(
+            &gateway.state,
+            created.id,
+            UpdateScheduleRequest {
+                routing: Some(DeliveryRoutingRequest {
+                    deliver_to_origin: false,
+                    home_target: None,
+                    explicit_targets: vec![linked_chat.clone()],
+                    store_local_output: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Approving the original run_now must refuse rather than deliver to
+        // the newly added chat.
+        let err = schedule_tool
+            .execute(run_now_params.clone(), &run_ctx)
+            .await
+            .expect_err("run_now must refuse after schedule routing changed");
+        assert!(err.to_string().contains("changed while waiting"), "{err}");
+        let runs = crate::schedule::list_schedule_runs(&gateway.state, created.id)
+            .await
+            .unwrap();
+        assert!(runs.runs.is_empty(), "refused run_now must not start a run");
+
+        // 2. Now that the schedule routes to the chat, run_now/resume/pause/remove
+        //    review notes all display that destination.
+        for action in ["run_now", "resume", "pause", "remove"] {
+            let params = json!({"action": action, "schedule_id": created.id.to_string()});
+            let action_ctx = ctx.clone().with_call_admission(Admission::default());
+            let _ = dispatcher
+                .dispatch("schedule", params.clone(), &action_ctx, &gateway.agent_id)
+                .await
+                .unwrap_err();
+            let prompt = dispatcher
+                .approval_prompt("schedule", None, &params, &action_ctx)
+                .await;
+            assert!(
+                prompt.contains("telegram chat chat-42 via bot-acct"),
+                "{action} review note must name the external destination: {prompt}"
+            );
+        }
+
+        // 3. A routing-only update shows the proposed destinations in its review
+        //    note, and redacts webhook URL paths/queries to the origin only.
+        let routing_update_params = json!({
+            "action": "update",
+            "schedule_id": created.id.to_string(),
+            "routing": {
+                "deliver_to_origin": false,
+                "store_local_output": true,
+                "explicit_targets": {
+                    "alerts": {
+                        "kind": "webhook",
+                        "url": "https://hooks.example.com/secret-path?token=DO_NOT_LEAK"
+                    }
+                }
+            }
+        });
+        let update_ctx = ctx.clone().with_call_admission(Admission::default());
+        let _ = dispatcher
+            .dispatch(
+                "schedule",
+                routing_update_params.clone(),
+                &update_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let update_prompt = dispatcher
+            .approval_prompt("schedule", None, &routing_update_params, &update_ctx)
+            .await;
+        assert!(
+            update_prompt.contains("New destinations")
+                && update_prompt.contains("Webhook (https://hooks.example.com)"),
+            "routing-only update note must show proposed destination: {update_prompt}"
+        );
+        assert!(
+            !update_prompt.contains("secret-path") && !update_prompt.contains("DO_NOT_LEAK"),
+            "webhook path/query must not leak into review note: {update_prompt}"
+        );
+
+        // 4. Create with an external destination shows it in its review note.
+        let create_params = json!({
+            "action": "create",
+            "message": "Send digest",
+            "timing": "every",
+            "every": "every 1 hours",
+            "session": "fresh",
+            "agent_id": gateway.agent_id,
+            "routing": {
+                "deliver_to_origin": false,
+                "store_local_output": true,
+                "explicit_targets": {
+                    "tg": {
+                        "kind": "channel",
+                        "integration": "telegram",
+                        "account": "bot-acct",
+                        "conversation": "chat-42"
+                    }
+                }
+            }
+        });
+        let create_ctx = ctx.clone().with_call_admission(Admission::default());
+        let _ = dispatcher
+            .dispatch(
+                "schedule",
+                create_params.clone(),
+                &create_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let create_prompt = dispatcher
+            .approval_prompt("schedule", None, &create_params, &create_ctx)
+            .await;
+        assert!(
+            create_prompt.contains("Sends output to")
+                && create_prompt.contains("telegram chat chat-42 via bot-acct"),
+            "create review note must show external destination: {create_prompt}"
+        );
     }
 }

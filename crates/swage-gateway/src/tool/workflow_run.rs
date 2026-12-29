@@ -39,6 +39,11 @@ impl VersionReview for WorkflowRunTool {
                 message: "provide either `name` or `source`, not both".into(),
             });
         }
+        if let Some(source) = source {
+            let identity = json!({ "source": source });
+            let note = format!("Inline workflow script:\n\n{source}");
+            return Ok(Some(ReviewedVersion::new(&identity, note)));
+        }
         let Some(name) = name else {
             return Ok(None);
         };
@@ -291,6 +296,17 @@ impl Tool for WorkflowRunTool {
                     .await
             }
             (None, Some(source)) => {
+                if let Some(expected) = reviewed.as_deref()
+                    && swage_core::canonical_json_hash(&json!({ "source": source })) != expected
+                {
+                    return Err(ToolError::ExecutionFailed {
+                        name: self.name().into(),
+                        message: "the inline workflow script changed while waiting for your \
+                                  answer, so nothing was started. Review it again before \
+                                  retrying."
+                            .into(),
+                    });
+                }
                 launcher
                     .start_inline(session_id, source, args, budget, wait)
                     .await

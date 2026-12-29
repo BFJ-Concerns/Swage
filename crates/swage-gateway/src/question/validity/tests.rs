@@ -1608,6 +1608,21 @@ async fn reopened_questions_name_the_same_act_as_first_asking_across_kinds() {
             Some(workflow_note),
         ),
         (
+            "workflow_run inline",
+            QuestionSubject::ToolVersion {
+                tool: "workflow_run".into(),
+                arguments_hash: "h-wf-inline".into(),
+                digest: "d-wf-inline".into(),
+            },
+            Some((
+                "workflow_run".into(),
+                json!({"source": "export default async function() { return 'INLINE_REOPEN_BODY'; }"}),
+            )),
+            Some(
+                "Inline workflow script:\n\nexport default async function() { return 'INLINE_REOPEN_BODY'; }",
+            ),
+        ),
+        (
             "shell command",
             QuestionSubject::ToolCall {
                 tool: "shell".into(),
@@ -1772,6 +1787,10 @@ async fn reopened_questions_name_the_same_act_as_first_asking_across_kinds() {
     assert!(reopened_prompts["schedule resume"].contains("resume the schedule"));
     assert!(reopened_prompts["shell command"].contains("echo deploy-42"));
     assert!(reopened_prompts["file_write destination"].contains("/tmp/report-out.txt"));
+    assert!(
+        reopened_prompts["workflow_run inline"].contains("run an inline workflow")
+            && reopened_prompts["workflow_run inline"].contains("INLINE_REOPEN_BODY")
+    );
 
     // Where the stored call no longer says enough to name the act, refuse
     // instead of reopening a blind question.
@@ -1816,6 +1835,16 @@ async fn reopened_questions_name_the_same_act_as_first_asking_across_kinds() {
                 json!({"action": "remove", "schedule_id": deleted_target_id}),
             )),
             Some(target_note),
+        ),
+        (
+            "workflow_run missing name and source",
+            QuestionSubject::ToolVersion {
+                tool: "workflow_run".into(),
+                arguments_hash: "h-wf-empty".into(),
+                digest: "d-wf-empty".into(),
+            },
+            Some(("workflow_run".into(), json!({}))),
+            Some("Inline workflow script:\n\nreturn 1;"),
         ),
     ];
     for (label, subject, call, reviewed_note) in incomplete_cases {

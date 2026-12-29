@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use swage_core::{GatewayError, ToolError};
-use swage_protocol::client::delivery::DeliveryRoutingRequest;
+use swage_protocol::client::delivery::{DeliveryRoutingRequest, DeliveryTarget};
 use swage_protocol::client::resource::{Resource, UnreadableName};
 use swage_protocol::client::schedule as wire;
 use swage_storage::{ScheduleCreator, Storage, TopicStore};
@@ -263,6 +263,129 @@ pub(crate) fn append_resolved_work(
     }
 }
 
+fn same_routing(a: &DeliveryRoutingRequest, b: &DeliveryRoutingRequest) -> bool {
+    a.deliver_to_origin == b.deliver_to_origin
+        && a.home_target == b.home_target
+        && a.explicit_targets == b.explicit_targets
+        && a.store_local_output == b.store_local_output
+}
+
+fn delivery_targets_for_display(routing: &DeliveryRoutingRequest) -> Vec<DeliveryTarget> {
+    let mut targets = Vec::new();
+    if let Some(home) = &routing.home_target {
+        crate::channel_gateway::push_unique_target(&mut targets, home.clone());
+    }
+    for target in &routing.explicit_targets {
+        crate::channel_gateway::push_unique_target(&mut targets, target.clone());
+    }
+    if routing.store_local_output {
+        crate::channel_gateway::push_unique_target(&mut targets, DeliveryTarget::LocalStorage);
+    }
+    targets
+}
+
+fn describe_delivery_target(target: &DeliveryTarget) -> String {
+    match target {
+        DeliveryTarget::LocalStorage => "Swage (local log)".to_owned(),
+        DeliveryTarget::Channel {
+            integration,
+            conversation,
+            account,
+        } => format!(
+            "{} chat {conversation} via {account}",
+            integration.as_metadata_value()
+        ),
+        DeliveryTarget::Surface { surface_id } => format!("Surface {surface_id}"),
+        DeliveryTarget::Webhook { url } => {
+            // A webhook's path and query often hold a key, so show only the origin.
+            let origin = reqwest::Url::parse(url)
+                .map(|parsed| parsed.origin().ascii_serialization())
+                .unwrap_or_else(|_| "unreadable address".to_owned());
+            format!("Webhook ({origin})")
+        }
+    }
+}
+
+/// Human-readable description of a schedule's output destinations.
+pub(crate) fn append_delivery_routing(
+    text: &mut String,
+    heading: &str,
+    routing: &DeliveryRoutingRequest,
+) {
+    let targets = delivery_targets_for_display(routing);
+    let has_external = targets
+        .iter()
+        .any(|target| !matches!(target, DeliveryTarget::LocalStorage));
+    if !has_external {
+        text.push_str(&format!(
+            "\n\n{heading}: Swage only (no external destinations)."
+        ));
+    } else {
+        let lines: Vec<String> = targets
+            .iter()
+            .map(|target| format!("- {}", describe_delivery_target(target)))
+            .collect();
+        text.push_str(&format!("\n\n{heading}:\n\n{}", lines.join("\n")));
+    }
+}
+
+/// Human-readable description of a stored schedule's output destinations.
+pub(crate) fn append_stored_delivery_routing(text: &mut String, heading: &str, raw: &Value) {
+    match serde_json::from_value::<DeliveryRoutingRequest>(raw.clone()) {
+        Ok(routing) => append_delivery_routing(text, heading, &routing),
+        Err(_) => text.push_str(&format!("\n\n{heading}: unreadable stored destinations.")),
+    }
+}
+
+/// Append output destinations only when the stored schedule sends outside Swage.
+pub(crate) fn append_external_delivery_routing(text: &mut String, heading: &str, raw: &Value) {
+    let Ok(routing) = serde_json::from_value::<DeliveryRoutingRequest>(raw.clone()) else {
+        return;
+    };
+    let targets = delivery_targets_for_display(&routing);
+    if targets
+        .iter()
+        .any(|target| !matches!(target, DeliveryTarget::LocalStorage))
+    {
+        append_delivery_routing(text, heading, &routing);
+    }
+}
+
+/// Append the resulting destinations for a `schedule` create or update call,
+/// shared between `VersionReview` and `wording::schedule_words`.
+pub(crate) fn append_call_delivery_routing(
+    text: &mut String,
+    arguments: &Value,
+    existing: Option<&swage_storage::Schedule>,
+) {
+    match build_routing(arguments) {
+        Ok(Some(new_routing)) => {
+            let changed = existing.is_some_and(|schedule| {
+                serde_json::from_value::<DeliveryRoutingRequest>(schedule.delivery_routing.clone())
+                    .ok()
+                    .is_none_or(|old| !same_routing(&old, &new_routing))
+            });
+            let heading = if changed {
+                "New destinations"
+            } else {
+                "Sends output to"
+            };
+            append_delivery_routing(text, heading, &new_routing);
+        }
+        Ok(None) => match existing {
+            Some(schedule) => {
+                append_stored_delivery_routing(text, "Sends output to", &schedule.delivery_routing);
+            }
+            None => append_delivery_routing(
+                text,
+                "Sends output to",
+                &DeliveryRoutingRequest::local_only(),
+            ),
+        },
+        Err(_) => {}
+    }
+}
+
 struct CreateSchedulePlan {
     request: wire::CreateScheduleRequest,
     needs: Vec<Resource>,
@@ -311,6 +434,7 @@ async fn resolve_existing_action_plan(
         existing.gate.as_ref(),
         false,
     );
+    append_stored_delivery_routing(&mut note, "Sends output to", &existing.delivery_routing);
     Ok(ExistingScheduleActionPlan {
         work_digest,
         identity,
@@ -357,6 +481,10 @@ async fn resolve_create_plan(
     });
     let mut note = format!("Instructions:\n\n{message}");
     append_resolved_work(&mut note, script.as_ref(), false, gate.as_ref(), false);
+    let effective_routing = routing
+        .clone()
+        .unwrap_or_else(DeliveryRoutingRequest::local_only);
+    append_delivery_routing(&mut note, "Sends output to", &effective_routing);
     if !needs.is_empty() {
         note.push_str(&format!(
             "\n\nRuns need: {}.",
@@ -460,6 +588,29 @@ async fn resolve_update_plan(
         resulting_gate.as_ref(),
         cleared_gate,
     );
+    match &routing {
+        Some(new_routing) => {
+            let existing_routing =
+                serde_json::from_value::<DeliveryRoutingRequest>(existing.delivery_routing.clone())
+                    .ok();
+            let heading = if existing_routing
+                .as_ref()
+                .is_none_or(|old| !same_routing(old, new_routing))
+            {
+                "New destinations"
+            } else {
+                "Sends output to"
+            };
+            append_delivery_routing(&mut note, heading, new_routing);
+        }
+        None => {
+            append_stored_delivery_routing(
+                &mut note,
+                "Sends output to",
+                &existing.delivery_routing,
+            );
+        }
+    }
     if !needs.is_empty() {
         note.push_str(&format!(
             "\n\nRuns need: {}.",

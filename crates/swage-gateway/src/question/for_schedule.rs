@@ -423,6 +423,7 @@ pub(crate) async fn say_kept(
     if schedule.message == before.message
         && schedule.script == before.script
         && schedule.gate == before.gate
+        && schedule.delivery_routing == before.delivery_routing
     {
         return Ok(());
     }

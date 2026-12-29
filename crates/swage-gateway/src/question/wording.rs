@@ -122,6 +122,21 @@ pub(crate) async fn in_words_for_schedule(
                 },
                 _ => call_words(state, session_id, name, arguments).await,
             },
+            Some((name, arguments)) if name == "workflow_run" => {
+                match arguments["name"]
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                {
+                    Some(workflow) => format!("run the workflow {}", quoted(workflow)),
+                    None if arguments["source"]
+                        .as_str()
+                        .is_some_and(|source| !source.trim().is_empty()) =>
+                    {
+                        "run an inline workflow".to_owned()
+                    }
+                    None => call_words(state, session_id, name, arguments).await,
+                }
+            }
             Some((name, arguments)) if name == "workflow_save" => {
                 match arguments["action"].as_str() {
                     Some("update") => "update a saved workflow".to_owned(),
@@ -304,6 +319,11 @@ fn describe_run_parts(text: &mut String, schedule: &swage_storage::Schedule, inc
         false,
         include_check.then_some(schedule.gate.as_ref()).flatten(),
         false,
+    );
+    crate::tool::schedule::append_external_delivery_routing(
+        text,
+        "Sends output to",
+        &schedule.delivery_routing,
     );
 }
 
@@ -828,6 +848,14 @@ pub(crate) async fn call_words(
         "schedule" => {
             if let Some(words) = schedule_words(state, arguments).await {
                 return words;
+            }
+        }
+        "workflow_run" => {
+            if let Some(name) = text("name") {
+                return format!("run the workflow {}", quoted(name));
+            }
+            if let Some(source) = text("source") {
+                return format!("run an inline workflow\n\nInline workflow script:\n\n{source}");
             }
         }
         _ => {}
@@ -1523,6 +1551,7 @@ fn describe_schedule_call(
         resulting_gate.as_ref(),
         cleared_gate,
     );
+    crate::tool::schedule::append_call_delivery_routing(text, arguments, existing);
 }
 
 /// `act`, then the things the call's ids and names point at.
