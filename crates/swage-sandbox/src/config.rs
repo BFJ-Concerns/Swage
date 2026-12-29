@@ -1,7 +1,7 @@
 //! Sandbox policy projected from the shared wire contract.
 
 pub use swage_protocol::hosting::sandbox::{
-    SandboxPolicyError as SandboxConfigError, SubstitutedFile,
+    LookOnly, SandboxPolicyError as SandboxConfigError, SubstitutedFile,
 };
 pub use swage_protocol::sandbox::SandboxPolicy as SandboxConfig;
 
@@ -12,7 +12,6 @@ use swage_core::ToolError;
 /// Bound an agent's override independently of the operator's default.
 pub const MAX_TOOL_TIMEOUT_SECS: u64 = 3600;
 pub const MAX_SHELL_TIMEOUT_SECS: u64 = MAX_TOOL_TIMEOUT_SECS;
-pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The command and the sandbox waiting for its reply must agree on the deadline.
 pub fn shell_timeout(params: &Value, default: Duration) -> Result<Duration, ToolError> {
@@ -40,7 +39,6 @@ pub fn tool_timeout(params: &Value, name: &str, default: Duration) -> Result<Dur
 /// budget. Startup and unrelated calls keep their own deadlines.
 pub(crate) fn reply_timeout(config: &SandboxConfig, name: &str, params: &Value) -> Duration {
     let default = match name {
-        "file_search" | "file_list" => DISCOVERY_TIMEOUT,
         "shell" => Duration::from_secs(config.tool_runtime.as_ref().map_or_else(
             || swage_protocol::client::settings::ToolConfig::default().shell_timeout_secs,
             |settings| settings.shell_timeout_secs,
@@ -116,16 +114,10 @@ mod tests {
             reply_timeout(&config, "shell", &omitted),
             Duration::from_secs(305)
         );
-        for name in ["file_list", "file_search"] {
-            assert_eq!(
-                reply_timeout(&config, name, &omitted),
-                Duration::from_secs(305)
-            );
-            assert_eq!(
-                reply_timeout(&config, name, &params),
-                Duration::from_secs(605)
-            );
-        }
+        assert_eq!(
+            reply_timeout(&config, "shell", &params),
+            Duration::from_secs(605)
+        );
         config.tool_runtime = Some(swage_protocol::client::settings::ToolConfig {
             shell_timeout_secs: 75,
             ..Default::default()

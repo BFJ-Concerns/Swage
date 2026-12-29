@@ -125,6 +125,21 @@ describe("TurnGraphPanel", () => {
     expect(section.textContent).toContain("can be chosen once it is enabled under Plugins");
   });
 
+  it("can give requests to a judge plugin and return them to the person's rules", async () => {
+    const held = gateway();
+    held.serve({ ...shipped, steps: [shipped.steps[0], { id: "judge", slot: "judge", filler: { kind: "builtin" } }] });
+    const { selects, choose } = await stepChoices();
+    for (const value of ["plugin:mine", "builtin"]) {
+      flushSync(() => choose(1, value));
+      await vi.waitFor(() => {
+        expect(selects()[1].disabled).toBe(false);
+        expect(held.revisions[held.active()].graph.steps[1].filler).toEqual(
+          value === "builtin" ? { kind: "builtin" } : { kind: "plugin", name: "mine" },
+        );
+      });
+    }
+  });
+
   it("hands a step to an installed plugin as a new revision of what serves now", async () => {
     const start: TurnGraphResponse = {
       active: 0, placements: [], composed: shipped,
@@ -193,7 +208,7 @@ describe("TurnGraphPanel", () => {
       const url = String(input);
       if (url.includes("/api/plugins")) {
         return jsonResponse({ plugins: ["mine", "theirs"].map((name) => (
-          { ...switchedOn, name, provides: { tools: [], slots: ["context_program", "succession"] } })) });
+          { ...switchedOn, name, provides: { tools: [], slots: ["context_program", "succession", "judge"] } })) });
       }
       if (init?.method === "POST") {
         const body = JSON.parse(String(init.body)) as { graph?: TurnGraph; replaces?: number };

@@ -38,6 +38,7 @@
 //! opens it reads `now()` as the sandbox policy does. A login is such a kind:
 //! `logins` holds what a program of the turn is answered when it asks for one.
 
+mod judge;
 pub(crate) mod listed;
 mod logins;
 
@@ -47,6 +48,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use swage_agent::RequestJudge;
 use swage_core::ToolError;
 use swage_protocol::client::question::{
     AlsoOpens, AnswerScope, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject,
@@ -62,6 +64,7 @@ use swage_tool::run_access::{
 };
 use swage_tool::tool::Tool;
 
+pub(super) use judge::JudgeSlot;
 use logins::{LoginsOfOneCall, StoredLogins, TurnLogins};
 
 use super::dispatcher::{
@@ -99,6 +102,7 @@ pub(crate) struct TurnAccess {
 /// What has come of a turn's calls since it began.
 pub(super) struct SinceItBegan {
     began: Instant,
+    judge: Option<JudgeSlot>,
     /// What the turn took or was allowed.
     resources: Mutex<Vec<Taken>>,
     /// What the record already says the turn has only by how it runs.
@@ -106,12 +110,16 @@ pub(super) struct SinceItBegan {
     /// The tools the person reviews whose calls went without a question as
     /// the turn began, by an answer they can take back.
     unreviewed: Vec<String>,
+    /// The tools a call named that the turn already had, which its model may
+    /// not have been told of.
+    named_tools: Mutex<Vec<String>>,
 }
 
 impl SinceItBegan {
     /// A turn that begins with `unreviewed` let through by an answer.
-    pub(super) fn with_unreviewed(unreviewed: Vec<String>) -> Self {
+    pub(super) fn new(judge: Option<JudgeSlot>, unreviewed: Vec<String>) -> Self {
         Self {
+            judge,
             unreviewed,
             ..Self::default()
         }
@@ -122,9 +130,11 @@ impl Default for SinceItBegan {
     fn default() -> Self {
         Self {
             began: Instant::now(),
+            judge: None,
             resources: Mutex::default(),
             noted: tokio::sync::Mutex::default(),
             unreviewed: Vec::new(),
+            named_tools: Mutex::default(),
         }
     }
 }
@@ -269,7 +279,10 @@ impl TurnAccess {
             place: None,
             handed_on: None,
             delegated_session: Default::default(),
-            taken: Default::default(),
+            taken: SinceItBegan::new(
+                JudgeSlot::selected(state, None, &state.turn_graph.active()),
+                vec![],
+            ),
             logins: Default::default(),
         }
     }
@@ -809,6 +822,9 @@ impl TurnAccess {
             match standing {
                 Standing::Has => {
                     self.note_had(&access, &resource, &call.recorded()).await?;
+                    if let ResourceItem::Tool { name } = &resource.item {
+                        self.named_tools().push(name.clone());
+                    }
                 }
                 Standing::CanTake | Standing::MustAsk => {
                     let once = (resource, standing);
@@ -964,8 +980,8 @@ impl TurnAccess {
             // What the person said waits for their own yes is no judge's, and
             // neither is what they have said yes to.
             Standing::MustAsk
-                if self.has_a_judge()
-                    && !access.lists(&resource)
+                if self.is_configured()
+                    && judge::may_decide_folder(&access, &resource)
                     && !self.allowed_with_the_call(&resource, call).await =>
             {
                 return Ok(None);
@@ -1052,14 +1068,23 @@ impl TurnAccess {
             && !(self.taken().iter()).any(|taken| taken.resource == tool && !taken.by_an_answer)
     }
 
-    /// The tools the turn took since it began.
+    fn named_tools(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.taken
+            .named_tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The tools the turn took since it began, or had and named.
     pub(crate) fn taken_tools(&self) -> Vec<String> {
+        let named = self.named_tools().clone();
         self.taken()
             .iter()
             .filter_map(|taken| match &taken.resource.item {
                 ResourceItem::Tool { name } => Some(name.clone()),
                 _ => None,
             })
+            .chain(named)
             .collect()
     }
 
@@ -1100,13 +1125,6 @@ impl TurnAccess {
         (self.config.runtime.tools.browser.allow_hosts.iter())
             .chain(&self.config.sandbox.egress_hosts)
             .any(|listed| swage_protocol::client::resource::site_host(listed) == host)
-    }
-
-    /// Whether requests go to a model that judges them in the person's
-    /// place.
-    fn has_a_judge(&self) -> bool {
-        use swage_agent::RequestJudge;
-        crate::request_judge::GatewayRequestJudge::new(self.state.clone()).is_configured()
     }
 
     /// Say in `result` what limit of Swage's stopped the command that
@@ -1600,7 +1618,18 @@ impl TurnAccess {
         account
     }
 
+    /// What the turn's calls of tools are checked against, before a remembered
+    /// answer or how freely the agent runs is counted.
+    fn tool_rules(&self) -> swage_tool::permission::PermissionConfig {
+        super::expanded_permissions(
+            &self.config.runtime.tools.permissions,
+            &self.state.active_config().runtime.tools.permissions,
+            &self.state.tool_names(),
+        )
+    }
+
     fn before_answers(&self, policy: &TrustedWorkspacePolicy) -> RunAccess {
+        use swage_tool::permission::{denies_name, grants, withholds};
         let folder = |path: &Path, access| {
             path_text(&sandbox_path(path)).map(|path| Resource::folder(path, access))
         };
@@ -1644,20 +1673,13 @@ impl TurnAccess {
             )
             .collect();
         let asks = self.asks();
-        let permissions = &self.config.runtime.tools.permissions;
+        let rules = self.tool_rules();
         // One the person asked to be asked about waits, granted or not.
         let (reviewed, granted_tools): (Vec<_>, Vec<_>) = self
             .state
             .tool_names()
             .into_iter()
-            .filter(|name| {
-                swage_tool::permission::allows_name(&permissions.allow, name, |entry| {
-                    permissions
-                        .bundles
-                        .get(entry)
-                        .is_some_and(|tools| tools.contains(name))
-                })
-            })
+            .filter(|name| grants(&rules.allow, &rules.deny, name, |_, _| false))
             .map(|name| tool_named(&name))
             .partition(|tool| asks.contains(tool));
         let listed_sites = self
@@ -1734,6 +1756,17 @@ impl TurnAccess {
         refused.extend(refused_by(
             &self.state.active_config().runtime.tools.permissions,
         ));
+        // One that no denial names is withheld with a tool whose work it does.
+        refused.extend(
+            self.state
+                .tool_names()
+                .iter()
+                .filter(|name| {
+                    withholds(&rules.allow, &rules.deny, name, |_, _| false)
+                        && !denies_name(&rules.deny, name, |_, _| false)
+                })
+                .map(|name| tool_named(name)),
+        );
         let confined = super::session_policy(&self.config).requests_sandbox();
         RunAccess {
             agents: vec![self.agent_config.agent_id.clone()],

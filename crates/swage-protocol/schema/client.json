@@ -1764,14 +1764,14 @@
       ]
     },
     "ChangeSecretRequest": {
-      "description": "Change what a secret is listed as and what is kept with it. Its value\nstays as it is.",
+      "description": "Change what a secret is listed as and what is kept with it. Its value stays\nas it is. With the `updated_at` it was read with in the header\n`x-swage-secret-version`, the change of a secret that has changed since is\nrefused.",
       "properties": {
         "details": {
           "$ref": "#/$defs/LoginDetails",
-          "description": "All that is kept with it from now on: a detail left out is cleared."
+          "description": "All that is kept with it from now on: a detail left out is cleared. An\nagent changes `purpose` and `username` alone, and sends the others as\nthey stand, because they are the person's to change."
         },
         "name": {
-          "description": "What the secret is listed as from now on, which is also the name a\nprogram asks for it by.",
+          "description": "What the secret is listed as from now on. Programs fetch a login by this\nname, and stop finding it under the old one.",
           "type": "string"
         }
       },
@@ -2128,7 +2128,7 @@
           "type": "array"
         },
         "egress_hosts": {
-          "description": "The hosts a sandboxed command reaches without the request judge being\nasked, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
+          "description": "The hosts a sandboxed command reaches without asking, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
           "items": {
             "type": "string"
           },
@@ -3581,13 +3581,14 @@
     "CreateConversationBranchRequest": {
       "properties": {
         "before": {
-          "description": "End the copied history immediately before the anchor message.",
+          "description": "True ends the copied history immediately before that message.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "from_message_id": {
+          "description": "The message to branch at. The branch copies the thread up to it, itself\nincluded, and goes on separately; the thread it came from is unchanged.",
           "format": "uuid",
           "type": "string"
         },
@@ -3654,6 +3655,7 @@
       "type": "object"
     },
     "CreateMaterialRequest": {
+      "description": "Text attached to a conversation or a topic for its turns to read. The text\nitself is kept, so a later change to the file it came from is not in it.",
       "properties": {
         "content_text": {
           "type": "string"
@@ -3668,6 +3670,7 @@
           "type": "string"
         },
         "scope_kind": {
+          "description": "`session`, with `session_id`, for one conversation, or `topic`, with\n`topic_id`, for every conversation in a topic.",
           "type": "string"
         },
         "session_id": {
@@ -3753,9 +3756,10 @@
       "type": "object"
     },
     "CreateSecretRequest": {
+      "description": "Store a secret.\n\nA secret is a login unless its kind is `provider_key`, `channel_token`,\n`device_credential`, `shared_token`, `plugin_secret`, `oauth_access_token`\nor `oauth_refresh_token`. The gateway or a plugin uses those directly, and\nthey are never typed on a website or fetched by a program. A login goes\nwhere its scope says: `global`, on any website and to any program that\nfetches it; `site`, on that one site and no other, not even a subdomain of\nit, and to no program; any other scope, neither. A `totp_secret` is given\nout as the code valid at that moment, never as the key.\n\nNo two logins can have the same name, however it is capitalised.\n\nWith the header `x-swage-separate-login`, one that would answer an agent's\nwaiting request for a login is refused.",
       "properties": {
         "backend_kind": {
-          "description": "Where the value lives: `managed`, kept by the gateway, which needs\n`value`; or `env`, `file` or `command`, read from the gateway's\nenvironment, from a file on its host or from what a command prints\nthere, which needs `external_reference`. An agent stores only a\n`managed` secret.",
+          "description": "Where the value lives: `managed`, kept by the gateway, which needs\n`value`; or `env`, `file` or `command`, read from the gateway's\nenvironment, from a file on its host or from what a command prints\nthere, which needs `external_reference`. An agent stores only a\n`managed` secret, which becomes a `command` one where a login is saved\nin the person's own password store.",
           "type": "string"
         },
         "details": {
@@ -3792,7 +3796,7 @@
           "type": "string"
         },
         "scope_id": {
-          "description": "The plugin or provider the scope names, or for `site` the website's\naddress alone, such as `https://example.org`. Left out for `global`.",
+          "description": "The plugin or provider the scope names, or for `site` the website's\naddress alone: its scheme, host and any port, such as\n`https://example.org`, with no page. Left out for `global`.",
           "type": [
             "string",
             "null"
@@ -3925,6 +3929,7 @@
           ]
         },
         "path": {
+          "description": "The folder's own full path. One that leads to another folder by a link,\nat its end or anywhere above, is refused to an agent with the place it\nleads to.",
           "type": "string"
         },
         "permissions": {
@@ -4784,7 +4789,7 @@
           "type": "array"
         },
         "egress_hosts": {
-          "description": "The hosts a sandboxed command reaches without the request judge being\nasked, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
+          "description": "The hosts a sandboxed command reaches without asking, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
           "items": {
             "type": "string"
           },
@@ -5474,6 +5479,7 @@
       ]
     },
     "GenerateSecretRequest": {
+      "description": "Make a secret's value and store it. The value is shown to nobody. A password\nfor one website has `material_kind` `password`, `scope_kind` `site` and the\nsite's address in `scope_id`, and is typed on that site and no other.",
       "properties": {
         "details": {
           "$ref": "#/$defs/LoginDetails",
@@ -5512,7 +5518,7 @@
           "type": "string"
         },
         "scope_id": {
-          "description": "The plugin or provider the scope names, or for `site` the website's\naddress alone, such as `https://example.org`. Left out for `global`.",
+          "description": "The plugin or provider the scope names, or for `site` the website's\naddress alone: its scheme, host and any port, such as\n`https://example.org`, with no page. Left out for `global`.",
           "type": [
             "string",
             "null"
@@ -6030,29 +6036,6 @@
         "revision"
       ],
       "type": "object"
-    },
-    "JudgeConfig": {
-      "additionalProperties": false,
-      "description": "The judging model: who answers for a request a session's grants do\nnot cover — alone in an unattended turn, and first in an attended one,\nwhere the person takes the cases it is not sure of.",
-      "properties": {
-        "model": {
-          "default": "",
-          "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests wait for your answer.",
-          "title": "Judge model",
-          "type": "string",
-          "x-input-label": "Judge model",
-          "x-settings-levels": [
-            "Global"
-          ],
-          "x-settings-offers": "offered_model"
-        }
-      },
-      "required": [
-        "model"
-      ],
-      "type": "object",
-      "x-settings-panel": "automation",
-      "x-settings-save-route": "general"
     },
     "KeptFolder": {
       "description": "A folder Swage made for a conversation's agent to keep files in, left on\nthe disk when the conversation was deleted.",
@@ -9481,7 +9464,8 @@
       "description": "Propose a new revision: validated, recorded, and activated if valid.",
       "properties": {
         "graph": {
-          "$ref": "#/$defs/TurnGraph"
+          "$ref": "#/$defs/TurnGraph",
+          "description": "The whole graph to serve: the `graph` of the revision serving now, with\nthe change made. `composed` is not that graph, since it also holds the\nsteps and hooks that plugins place for themselves, each marked\n`placed_by`, and a proposal carrying one is refused. A plugin named here\nhas to be installed and switched on, and a workflow saved in the general\nscope."
         },
         "replaces": {
           "description": "The number of the revision `graph` was made from: `active`, as the\nturn graph gave it when that graph was read. If another revision\nserves by the time the proposal arrives, the proposal is refused as a\nconflict and nothing is recorded, because accepting it would undo a\nchange the sender had not seen.",
@@ -11254,6 +11238,7 @@
     "RelinkWorkspaceAttachmentRequest": {
       "properties": {
         "path": {
+          "description": "The own full path of the folder the attachment is to point at from now\non. One that leads to another folder by a link is refused to an agent\nwith the place it leads to.",
           "type": "string"
         }
       },
@@ -11904,7 +11889,7 @@
           "description": "Replaces the notes kept with the secret; left out, they stay."
         },
         "value": {
-          "description": "The new value, for a `managed` secret and for a login that was saved in\nthe person's own password store. That login's value is saved there\nagain, in an entry of its own, and the secret is read from it.",
+          "description": "The new value, for a `managed` secret and for a login that was saved in\nthe person's own password store. That login's value is saved there\nagain, in an entry of its own, and the secret is read from it. A value\nthat is empty, or that does not suit the secret's kind, is refused and\nthe stored one stays.",
           "type": [
             "string",
             "null"
@@ -12053,17 +12038,6 @@
           ],
           "default": null
         },
-        "judge": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/JudgeConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
         "logins": {
           "anyOf": [
             {
@@ -12151,7 +12125,7 @@
           "type": "boolean"
         },
         "egress_hosts": {
-          "description": "Under the recorded proxy, the hosts a sandboxed command reaches\nwithout the judge being asked: an exact host, or `*.suffix` for a\nhost and every name beneath it. Any other host goes to the request\njudge and fails closed without its yes. Read only when `network` is\n`proxy`.",
+          "description": "Under the recorded proxy, the hosts a sandboxed command reaches\nwithout asking: an exact host, or `*.suffix` for a\nhost and every name beneath it. Other hosts outside the run’s grants\nneed a yes from a plugin the person chose. Read only when `network` is\n`proxy`.",
           "items": {
             "type": "string"
           },
@@ -12204,7 +12178,7 @@
         },
         {
           "const": "proxy",
-          "description": "Only through the gateway's recording proxy: every destination is\nrecorded, a listed host is reached, and any other host is put to the\nrequest judge.",
+          "description": "Only through the gateway's recording proxy: every destination is\nrecorded, and a host outside the run’s grants is refused unless a\nplugin the person chose allows it.",
           "type": "string"
         }
       ]
@@ -12354,7 +12328,7 @@
     },
     "SaveProviderWrappersRequest": {
       "additionalProperties": false,
-      "description": "Replaces the list of wrappers around the install's provider calls.",
+      "description": "Replaces the list of wrappers around the install's provider calls, from the\ngateway's next start. A conversation that runs in a maker's installed\nprogram, such as Codex, passes through none.\n\nThe save is refused where the saved list has changed or can no longer be\nread, or where a file that could not be read has been edited or repaired.\nA conflict can also mean Swage could not check whether the write took\neffect. In that case Swage records the outcome as uncertain. Tell the\nperson the save is unconfirmed.\n\nRead the list again. If the change is already there, report what the file\nholds without saving again. Otherwise make only the wanted change to what it\nholds now. Where that would undo somebody else's edit, the person chooses\nwhich to keep.\n\nAn entry whose reading carries a `problem` can be kept, moved to an offered\nrevision or left out. Leaving it out lets calls go without what it was there\nto do, so that is the person's to choose, and so is overwriting a file that\ncould not be read, which may still hold wrappers.",
       "properties": {
         "replace_unreadable": {
           "description": "Only when the person chooses to overwrite the unreadable file, copy\nunreadable_revision from that reading and send replaces: [] alongside the\ncomplete wrappers list. A changed or repaired file invalidates the request.",
@@ -12364,7 +12338,7 @@
           ]
         },
         "replaces": {
-          "description": "The saved list this one was made from, as it was read. Given, the\nsave is refused where another list has been saved since.",
+          "description": "The saved list this one was made from: every entry of `saved`, in its\norder, or `[]` where it was empty or could not be read. The save is\nrefused where another list has been saved since. An agent always gives\nit.",
           "items": {
             "$ref": "#/$defs/ProviderWrapperChoice"
           },
@@ -12374,7 +12348,7 @@
           ]
         },
         "wrappers": {
-          "description": "The wrappers in the order a request passes them; its reply passes\nthem in reverse. An empty list places none.",
+          "description": "The complete list wanted, every entry to keep included, in the order a\nrequest passes them; its reply passes them in reverse. An empty list\nplaces none.",
           "items": {
             "$ref": "#/$defs/ProviderWrapperChoice"
           },
@@ -12573,17 +12547,6 @@
           "anyOf": [
             {
               "$ref": "#/$defs/HitlConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "judge": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/JudgeConfig"
             },
             {
               "type": "null"
@@ -15842,15 +15805,17 @@
     },
     "SetDefaultAgentRequest": {
       "additionalProperties": false,
-      "description": "Set a topic's starting agent, or the installation choice when topic_id is absent.\nA null agent_id clears this scope's choice.",
+      "description": "Choose the agent that new sessions start with where none is named for them.\nSessions already started keep theirs. Where the chosen agent is later\ndeleted or can no longer be selected, sessions start with the built-in\nassistant until another is chosen.",
       "properties": {
         "agent_id": {
+          "description": "The `id` of an agent listed as `selectable`. Null clears the choice, so\nthat a topic follows the installation's and the installation starts\nsessions with the built-in assistant.",
           "type": [
             "string",
             "null"
           ]
         },
         "topic_id": {
+          "description": "The topic the choice is for, which takes any agent that can be selected\nin it. Absent or null, the choice is the installation's: sessions in no\ntopic follow it, and so does every topic without a choice of its own. It\ntakes a global agent or the built-in assistant.",
           "format": "uuid",
           "type": [
             "string",
@@ -15958,7 +15923,7 @@
     },
     "SettingsChangeRequest": {
       "additionalProperties": false,
-      "description": "A change to the install's Settings, naming only what it changes.\n\n`change` is a JSON merge patch (RFC 7396) over the document as a save\ntakes it. That reads as `get_settings` answers, but for what the reading\nreports and a save cannot set: `revision`, `listed_model_counts`,\n`model_effort_choices`, `agent_set_addresses`, `provider_problems`,\n`restart_required`, `can_restart`, a provider's `has_credential`, a model's `listed`,\n`missing_from_listing` and `from_listing`, and `sandbox` and the security\nchecks, which are changed through their own routes. Naming one to set it,\nor a name that is no setting, is refused. A field given a value takes it;\nan object is merged into the object it names, so\n`{\"sessions\": {\"archive_after_days\": 30}}` changes that one setting and\nkeeps the rest of its section, and `{\"generation_presets\": {\"careful\":\n{\"temperature\": 0.2}}}` adds or changes one preset; `null` removes an\nentry from a map, such as a preset or a provider, or clears a setting\nthat can be unset. Where a setting is one of several choices, naming\nanother choice replaces the first: `{\"context\": {\"compaction_threshold\":\n{\"tokens\": 90000}}}` leaves nothing of a threshold in messages. A list is\nreplaced whole. Everything the change does\nnot name stays as it stands, read when the change is applied, so a\nchange made meanwhile by someone else is kept. The changed document is\nchecked, saved and applied as a save of the whole is.",
+      "description": "A change to the install's Settings, naming only what it changes.\n\n`change` is a JSON merge patch (RFC 7396) over the document as a save\ntakes it. That reads as `get_settings` answers, but for what the reading\nreports and a save cannot set: `revision`, `listed_model_counts`,\n`model_effort_choices`, `agent_set_addresses`, `provider_problems`,\n`restart_required`, `can_restart`, a provider's `has_credential`, a model's `listed`,\n`missing_from_listing` and `from_listing`, and `sandbox` and the security\nchecks, which are changed through their own routes. Naming one to set it,\nor a name that is no setting, is refused. A field given a value takes it;\nan object is merged into the object it names, so\n`{\"sessions\": {\"archive_after_days\": 30}}` changes that one setting and\nkeeps the rest of its section, and `{\"generation_presets\": {\"careful\":\n{\"temperature\": 0.2}}}` adds or changes one preset; `null` removes an\nentry from a map, such as a preset or a provider, or clears a setting\nthat can be unset. Where a setting is one of several choices, naming\nanother choice replaces the first: `{\"context\": {\"compaction_threshold\":\n{\"tokens\": 90000}}}` leaves nothing of a threshold in messages. A list is\nreplaced whole. Everything the change does\nnot name stays as it stands, read when the change is applied, so a\nchange made meanwhile by someone else is kept. The changed document is\nchecked, saved and applied as a save of the whole is.\n\nAn address reads as its origin alone, so a change names one only to set it.\nAn agent gives a provider or the search backend a public address, or one the\nperson has already given such a service. A provider's key is given as\n`api_key` in its entry, is stored as a secret and never reads back. Choosing\n`default_model` makes the provider that serves it the default provider too.\nA choice in `display` that is unset leaves each browser to its own.\n\nSome settings are the person's alone, on the Providers page or in\n`config.toml`: attaching a stored secret to a provider, naming the\nenvironment variable that holds its key, a provider's program and sign-in\ndirectory, and the Python interpreter and browser executable the gateway\nruns. A provider holding a stored or an environment key keeps its endpoint\nand its `plaintext_credentials` policy unless the person changes them.",
       "properties": {
         "change": {
           "additionalProperties": true,
@@ -16087,9 +16052,6 @@
         "hitl": {
           "$ref": "#/$defs/HitlConfig"
         },
-        "judge": {
-          "$ref": "#/$defs/JudgeConfig"
-        },
         "light_model": {
           "default": "",
           "description": "The installation's Light work model, by catalogue key: what work\nmarked light runs on. Empty where none is chosen, and light work\nthen runs on the model the same work would run on unmarked.",
@@ -16187,7 +16149,6 @@
         "default_model_automatic",
         "generation_presets",
         "sandbox",
-        "judge",
         "memory",
         "attachments",
         "logins",
@@ -16754,6 +16715,7 @@
     },
     "SubmitTurnRequest": {
       "additionalProperties": false,
+      "description": "Send a message to a conversation.\n\nTo send again what was sent before, build the request from the thread's\nmessages. A turn's request is every message with `origin` `user` that\ncarries its `turn_id`, in order, because several sent while a reply was\nrunning are one request. Its text is their texts joined with a blank line\n(two newlines), each taken from `submitted_content` where the message has it\nand from `content` otherwise. Its attachments are all of theirs, in order.\n\n- Edit and resend: branch before the message (`create_conversation_branch`\n  with `before` true), then send the edited text on the new branch with that\n  message's attachments.\n- Ask again: branch the same way before the first message of the request,\n  then send the whole request on the new branch.\n- Retry a turn that failed: send the whole request on the branch it failed\n  on, with `retry_of` naming that turn.",
       "properties": {
         "attachments": {
           "description": "Content parts submitted beside the text, in order. Absent means\ntext only.",
@@ -16791,6 +16753,7 @@
           ]
         },
         "thread_id": {
+          "description": "The branch to send on. Absent, the first branch, the one the\nconversation began on.",
           "format": "uuid",
           "type": [
             "string",
@@ -17207,7 +17170,7 @@
       "description": "Switch a session's preset. A switch to unrestricted that no remembered\nanswer covers is not made here: the response names the question that\nconfirms it, answered like any other through `/api/approvals`, and the\nswitch is made when the person allows it.",
       "properties": {
         "ask_before_changes": {
-          "description": "Whether what the agent would change waits for the person's yes after\nthe switch. Absent means it does not.",
+          "description": "Whether what the agent would change waits for the person's yes after the\nswitch, whichever the preset. Absent means it does not, so a switch that\nis to keep it on sends true.",
           "type": [
             "boolean",
             "null"
@@ -19356,6 +19319,7 @@
           ]
         },
         "name": {
+          "description": "The name people see. The topic's directory keeps its `slug`, whatever\nthe name.",
           "type": [
             "string",
             "null"

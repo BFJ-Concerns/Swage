@@ -326,14 +326,28 @@ pub(crate) fn hidden_from(root: &Path, path: &Path, private: &[PrivatePlace]) ->
         .any(|place| path.starts_with(&place.path) && !root.starts_with(&place.path))
 }
 
-/// The private places `root` does not open, which a walk of the tree under
-/// it passes by.
-pub(crate) fn closed_places(ctx: &dyn ToolContext, root: &Path) -> Vec<PathBuf> {
-    private_places(ctx)
-        .into_iter()
-        .filter(|place| !root.starts_with(&place.path))
-        .map(|place| place.path)
-        .collect()
+/// The places a command that may only look has under `ctx`: those the file
+/// tools read, private places left out as they are from them. One that sees
+/// names alone still reads what the session's own calls returned.
+pub(crate) fn places_to_look(
+    ctx: &dyn ToolContext,
+    sees: super::looking_shell::Sees,
+) -> Result<swage_sandbox::LookOnly, String> {
+    use super::looking_shell::Sees;
+    let folders = context_roots(ctx, LocationAccess::Read)?;
+    let (places, listed) = match sees {
+        Sees::Contents => (folders, Vec::new()),
+        Sees::Names => (tool_output_read_root(ctx).into_iter().collect(), folders),
+    };
+    let closed = private_places(ctx).into_iter().flat_map(|place| {
+        let leads_to = place.path.canonicalize().ok();
+        std::iter::once(place.path).chain(leads_to)
+    });
+    Ok(swage_sandbox::LookOnly {
+        places,
+        listed,
+        closed: closed.collect(),
+    })
 }
 
 /// What a person is told a location holds before they allow it, where it
@@ -790,10 +804,7 @@ fn is_open_for_writing(
 /// Whether `tool_name` is a file tool, which finds a place shut to it as it
 /// runs and asks for it then.
 pub(crate) fn asks_for_its_places(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "file_write" | "file_edit" | "file_read" | "file_list" | "file_search"
-    )
+    matches!(tool_name, "file_write" | "file_edit" | "file_read")
 }
 
 /// The places that such a call would find shut under `ctx`, the context it
@@ -816,20 +827,16 @@ pub(crate) fn places_shut_to(
         };
         let open =
             found.is_ok() && held.is_none_or(|held| is_open_for_writing(held, opened, path, ctx));
-        (!open).then_some((path, Write, false))
+        (!open).then_some((path, Write))
     });
-    let read = match tool_name {
-        "file_read" => params["path"].as_str().map(|path| (path, false)),
-        "file_list" | "file_search" => Some((params["path"].as_str().unwrap_or("."), true)),
-        _ => None,
-    };
+    let read = params["path"].as_str().filter(|_| tool_name == "file_read");
     let shut_to_reads = read
-        .filter(|(path, _)| resolve_context_path(ctx, path).is_err())
-        .map(|(path, is_folder)| (path, Read, is_folder));
+        .filter(|path| resolve_context_path(ctx, path).is_err())
+        .map(|path| (path, Read));
     shut_to_writes
         .chain(shut_to_reads)
-        .filter_map(|(path, access, is_folder)| {
-            match location_approval_error(tool_name, ctx, path, access, is_folder) {
+        .filter_map(|(path, access)| {
+            match location_approval_error(tool_name, ctx, path, access, false) {
                 ToolError::RequiresLocationApproval { request } => Some(
                     swage_protocol::client::resource::Resource::folder(request.path, access),
                 ),
@@ -2198,10 +2205,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn file_tools_read_search_and_edit_unicode_notes() {
-        use crate::tool::{
-            Tool, file_edit::FileEditTool, file_read::FileReadTool, file_search::FileSearchTool,
-        };
+    async fn file_tools_read_and_edit_unicode_notes() {
+        use crate::tool::{Tool, file_edit::FileEditTool, file_read::FileReadTool};
 
         let dir = tempfile::tempdir().unwrap();
         let ctx = writable_test_context(dir.path(), vec![]);
@@ -2217,14 +2222,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(read["output"], text);
-
-        let search = FileSearchTool {
-            max_output_bytes: 1024,
-        }
-        .execute(json!({"pattern": "दुनिया"}), &ctx)
-        .await
-        .unwrap();
-        assert!(search["output"].as_str().unwrap().contains("नमस्ते दुनिया"));
 
         FileEditTool
             .execute(
@@ -2402,7 +2399,7 @@ mod tests {
             turn_id: None,
         };
         let target = dir.path().join("missing-Annexe");
-        for name in ["inspect_tree", "file_list"] {
+        for name in ["inspect_tree", "file_read"] {
             for directory_target in [true, false] {
                 let error = location_approval_error(
                     name,
@@ -2687,16 +2684,6 @@ mod private_place_tests {
             holds.contains("database") && holds.contains("secret store"),
             "{holds}"
         );
-
-        let found = crate::tool::file_search::FileSearchTool {
-            max_output_bytes: 1 << 20,
-        }
-        .execute(json!({"pattern": "needle"}), &ctx)
-        .await
-        .unwrap();
-        let output = found["output"].as_str().unwrap();
-        assert!(output.contains("notes.txt"), "{output}");
-        assert!(!output.contains("config.toml"), "{output}");
 
         // Allowed, the data root is reached through its own grant.
         let allowed = workspace_holding_the_data_root(&dir, vec![dir.clone(), dir.join("data")]);

@@ -106,26 +106,12 @@ impl swage_tool::tool::Tool for WriteFileTool {
 
 struct MockProvider {
     rounds: std::sync::Mutex<Vec<Vec<StreamChunk>>>,
-    /// What a plain completion answers — the judge's verdict in the tests
-    /// that configure a judge; the streaming turns never use it.
-    completion_reply: Option<&'static str>,
-    completion_requests: Arc<std::sync::Mutex<Vec<CompletionRequest>>>,
 }
 
 impl MockProvider {
     fn new(rounds: Vec<Vec<StreamChunk>>) -> Self {
         Self {
             rounds: std::sync::Mutex::new(rounds),
-            completion_reply: None,
-            completion_requests: Arc::default(),
-        }
-    }
-
-    fn with_completion_reply(rounds: Vec<Vec<StreamChunk>>, reply: &'static str) -> Self {
-        Self {
-            rounds: std::sync::Mutex::new(rounds),
-            completion_reply: Some(reply),
-            completion_requests: Arc::default(),
         }
     }
 }
@@ -138,21 +124,9 @@ impl LlmProvider for MockProvider {
 
     async fn complete(
         &self,
-        request: CompletionRequest,
+        _request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        self.completion_requests.lock().unwrap().push(request);
-        let Some(reply) = self.completion_reply else {
-            unimplemented!("not used in streaming tests")
-        };
-        Ok(CompletionResponse {
-            content: reply.to_owned(),
-            usage: Some(swage_core::TokenUsage::new(1, 1)),
-            finish_reason: FinishReason::Stop,
-            provider_stop_reason: None,
-            cost: None,
-            model: None,
-            upstream: None,
-        })
+        panic!("a file request must not cause a model call")
     }
 
     async fn complete_with_tools(
@@ -199,6 +173,15 @@ async fn start_test_server_with_tools(
     config: ResolvedConfig,
     tools: Vec<Arc<dyn swage_tool::tool::Tool>>,
 ) -> (Router, SocketAddr, Arc<SqliteStorage>) {
+    serve_with_judge(provider, config, tools, None).await
+}
+
+async fn serve_with_judge(
+    provider: impl LlmProvider + 'static,
+    config: ResolvedConfig,
+    tools: Vec<Arc<dyn swage_tool::tool::Tool>>,
+    decision: Option<&str>,
+) -> (Router, SocketAddr, Arc<SqliteStorage>) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
@@ -208,6 +191,9 @@ async fn start_test_server_with_tools(
         swage_gateway::tool::ToolDispatcher::allow_all(tools),
         None,
     );
+    if let Some(decision) = decision {
+        swage_gateway::fixtures::install_judge(&state, decision).await;
+    }
     let router = build_router(state);
 
     let (addr, _server) = start_live_server(router.clone()).await;
@@ -325,26 +311,6 @@ fn config_with_approval(tool_name: &str, timeout_secs: u64, policy: &str) -> Res
     config
 }
 
-/// A config whose `[judge]` names a catalogue entry served by the mock
-/// provider, or no judge when `judge_model` is empty.
-fn config_with_judge(judge_model: &str) -> ResolvedConfig {
-    let mut config = ResolvedConfig::default();
-    config.providers.entries.insert(
-        "judge-provider".into(),
-        swage_config::ProviderEndpointConfig::default(),
-    );
-    config.models.entries.insert(
-        "judge-model".into(),
-        swage_config::ModelEndpointConfig {
-            provider_id: "judge-provider".into(),
-            model_id: "small-judge".into(),
-            ..Default::default()
-        },
-    );
-    config.runtime.judge.model = judge_model.to_owned();
-    config
-}
-
 /// Two rounds: the model reads a file outside its grants (with a reason),
 /// then replies with whatever it was told.
 fn outside_read_rounds(plan: &std::path::Path) -> Vec<Vec<StreamChunk>> {
@@ -390,13 +356,14 @@ struct UnattendedRead {
 }
 
 /// Drive an unattended REST turn through the outside read.
-async fn unattended_outside_read(provider: MockProvider, config: ResolvedConfig) -> UnattendedRead {
-    let (_router, address, storage) = start_test_server_with_tools(
+async fn unattended_outside_read(provider: MockProvider, decision: Option<&str>) -> UnattendedRead {
+    let (_router, address, storage) = serve_with_judge(
         provider,
-        config,
+        ResolvedConfig::default(),
         vec![Arc::new(swage_gateway::tool::file_read::FileReadTool {
             max_output_bytes: 64 * 1024,
         }) as Arc<dyn swage_tool::tool::Tool>],
+        decision,
     )
     .await;
     let (status, conversation) =
@@ -466,7 +433,7 @@ async fn unattended_rest_turn_leaves_an_out_of_grant_location_with_the_person_wi
     let (folder, plan) = plan_outside();
     let read = unattended_outside_read(
         MockProvider::new([outside_read_rounds(&plan), outside_read_rounds(&plan)].concat()),
-        config_with_judge(""),
+        None,
     )
     .await;
     assert_eq!(read.status.as_deref(), Some("waiting"));
@@ -528,11 +495,13 @@ async fn unattended_rest_turn_runs_an_out_of_grant_location_the_judge_allowed() 
         storage,
         ..
     } = unattended_outside_read(
-        MockProvider::with_completion_reply(
-            outside_read_rounds(&plan),
-            r#"{"decision": "allow", "reason": "the task names this plan"}"#,
+        MockProvider::new(outside_read_rounds(&plan)),
+        Some(
+            r#"{decision: request.reach.kind === "location" && request.reach.access === "read"
+            && request.task.includes("Read the plan") && request.tool_name === "file_read"
+            && request.arguments.path.endsWith("plan.md") ? "allow" : "refuse",
+            confident: true, reason: "the task names this plan"}"#,
         ),
-        config_with_judge("judge-model"),
     )
     .await;
     assert_eq!(status.as_deref(), Some("success"));
@@ -541,8 +510,21 @@ async fn unattended_rest_turn_runs_an_out_of_grant_location_the_judge_allowed() 
         panic!("one judgement recorded: {judgements:?}");
     };
     assert_eq!(judgement["verdict"], "allowed");
-    assert_eq!(judgement["judge"], "judge-model");
+    assert_eq!(judgement["judge"], "request-review");
     assert_eq!(judgement["reason"], "the task names this plan");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unattended_rest_turn_cannot_use_an_incomplete_plugin_answer() {
+    let _guard = SwageHomeGuard::isolate();
+    let (_folder, plan) = plan_outside();
+    let read = unattended_outside_read(
+        MockProvider::new(outside_read_rounds(&plan)),
+        Some(r#"{decision: "allow", confident: true}"#),
+    )
+    .await;
+    assert_ne!(read.status.as_deref(), Some("success"));
+    assert_eq!(read.judgements[0]["verdict"], "unavailable");
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,12 +1543,6 @@ fn native_file_tools() -> Vec<Arc<dyn swage_tool::tool::Tool>> {
             max_output_bytes: 65536,
         }),
         Arc::new(swage_gateway::tool::file_write::FileWriteTool),
-        Arc::new(swage_gateway::tool::file_list::FileListTool {
-            max_output_bytes: 100_000,
-        }),
-        Arc::new(swage_gateway::tool::file_search::FileSearchTool {
-            max_output_bytes: 65536,
-        }),
     ]
 }
 
@@ -1674,23 +1650,16 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
             json!({"path": "../project-Annexe/build/reviews/README.md", "content": "native approval marker"}),
         )
     };
-    let list = || {
+    let look = |id: &str| {
         native_call(
-            "list",
-            "file_list",
-            json!({"path": if read { "../project-Annexe" } else { "../project-Annexe/build/reviews" }}),
-        )
-    };
-    let search = || {
-        native_call(
-            "search",
-            "file_search",
-            json!({"path": if read { "../project-Annexe" } else { "../project-Annexe/build/reviews" }, "pattern": "native approval marker"}),
+            id,
+            "file_read",
+            json!({"path": if read { "../project-Annexe/source.txt" } else { "../project-Annexe/build/reviews/README.md" }}),
         )
     };
     let next = || {
         if read {
-            native_call("next", "file_list", json!({"path": "../project-Annexe"}))
+            look("next")
         } else {
             native_call(
                 "next",
@@ -1700,11 +1669,11 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
         }
     };
     let mut responses = vec![
-        if read { list() } else { write() },
+        if read { look("read") } else { write() },
         native_done(),
-        if read { search() } else { list() },
+        look("read"),
         native_done(),
-        if read { list() } else { search() },
+        look("read"),
         native_done(),
     ];
     if !read {
@@ -1728,11 +1697,7 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
     let id = conversation["id"].as_str().unwrap();
     attach_native_workspace(&storage, id, &project).await;
     let (mut sink, mut stream) = connect_ws(addr, id).await;
-    let calls = if read {
-        ["list", "search", "list"]
-    } else {
-        ["write", "list", "search"]
-    };
+    let calls = [if read { "read" } else { "write" }, "read", "read"];
     for (index, call_id) in calls.into_iter().enumerate() {
         let needs_approval = index == 0 || scope == "once";
         ws_send(
@@ -1792,16 +1757,10 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
                 std::fs::read_to_string(annexe.join("build/reviews/README.md")).unwrap(),
                 "native approval marker"
             );
-        } else if call_id == "list" {
-            assert!(
-                result.contains(if read { "source.txt" } else { "README.md" }),
-                "native list must see the tool's write: {result}"
-            );
         } else {
             assert!(
-                result.contains(if read { "source.txt" } else { "README.md" })
-                    && result.contains("native approval marker"),
-                "native search must read the written content: {result}"
+                result.contains("native approval marker"),
+                "native read must give the written content: {result}"
             );
         }
     }
@@ -1880,7 +1839,12 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
         assert_eq!(prompts, 0);
         assert_eq!(call.status.as_deref(), Some("success"), "{:?}", call.result);
         if read {
-            assert!(call.result.as_deref().unwrap().contains("source.txt"));
+            assert!(
+                call.result
+                    .as_deref()
+                    .unwrap()
+                    .contains("native approval marker")
+            );
         } else {
             assert_eq!(
                 std::fs::read_to_string(annexe.join("build/reviews/VERIFICATION.md")).unwrap(),
@@ -2103,104 +2067,6 @@ async fn native_file_approval_missing_read_keeps_workspace_and_granted_path_read
     }
 }
 
-async fn native_missing_directory_approval(tool_name: &str) {
-    let _guard = SwageHomeGuard::isolate();
-    let files = tempfile::TempDir::new().unwrap();
-    let project = files.path().join("project");
-    let sibling = files.path().join("other-Annexe");
-    std::fs::create_dir(&project).unwrap();
-    std::fs::create_dir(&sibling).unwrap();
-    let arguments = |path: &str| {
-        if tool_name == "file_search" {
-            json!({"path": path, "pattern": "marker"})
-        } else {
-            json!({"path": path})
-        }
-    };
-    let provider = MockProvider::new(vec![
-        native_call("missing", tool_name, arguments("../not-created-Annexe")),
-        native_done(),
-        native_call("sibling", tool_name, arguments("../other-Annexe")),
-        native_done(),
-    ]);
-    let mut config = ResolvedConfig::default();
-    config.sandbox.enabled = false;
-    config.sandbox.allow_degraded_execution = true;
-    let (router, addr, storage) =
-        start_test_server_with_tools(provider, config, native_file_tools()).await;
-    let (_, conversation) = http(&router, "POST", "/api/conversations").await;
-    let id = conversation["id"].as_str().unwrap();
-    attach_native_workspace(&storage, id, &project).await;
-    let (mut sink, mut stream) = connect_ws(addr, id).await;
-    for call_id in ["missing", "sibling"] {
-        ws_send(
-            &mut sink,
-            json!({"type": "send_message", "content": call_id}),
-        )
-        .await;
-        let mut prompts = 0;
-        let complete = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let event = ws_recv_lenient(&mut stream).await.unwrap();
-                if event["type"] == "approval_required" {
-                    prompts += 1;
-                    let expected = files.path().join(if call_id == "missing" { "not-created-Annexe" } else { "other-Annexe" });
-                    assert_eq!(event["subject"]["path"], expected.to_string_lossy().as_ref(), "a directory approval must not cover its siblings");
-                    assert_eq!(event["subject"]["access"], "read");
-                    let approval_id = event["approval_id"].as_str().unwrap();
-                    let (status, body) = live_http_json(addr, reqwest::Method::POST,
-                        &format!("/api/approvals/{approval_id}"),
-                        Some(json!({"decision": if call_id == "missing" { "approved" } else { "rejected" }, "scope": "session"}))).await;
-                    assert_eq!(status, StatusCode::OK, "{body}");
-                    let approval = storage.get_approval(approval_id.parse().unwrap()).await.unwrap().unwrap();
-                    assert_eq!(
-                        approval.subject,
-                        swage_protocol::client::question::QuestionSubject::Location {
-                            path: expected.to_string_lossy().into_owned(),
-                            access: swage_protocol::client::question::LocationAccess::Read,
-                        }
-                    );
-                }
-                if event["type"] == "turn_complete" { break event; }
-                assert_ne!(event["type"], "error", "{event}");
-            }
-        }).await.expect("directory-read turn completes");
-        assert_eq!(
-            prompts, 1,
-            "a grant must not suppress another sibling's approval"
-        );
-        let call = native_result(&storage, &complete, call_id).await;
-        if call_id == "missing" {
-            let result = call.result.as_deref().unwrap();
-            assert!(!result.contains("requires read approval"), "{result}");
-            assert_eq!(call.status.as_deref(), Some("error"), "{result}");
-            if tool_name == "file_list" {
-                assert!(
-                    result.contains("Directory not found: ../not-created-Annexe"),
-                    "{result}"
-                );
-            } else {
-                assert!(result.contains("Cannot search"), "{result}");
-                assert!(result.contains("not-created-Annexe"), "{result}");
-                assert!(result.contains("No such file or directory"), "{result}");
-            }
-        } else {
-            assert_eq!(call.status.as_deref(), Some("rejected"));
-        }
-        assert!(!files.path().join("not-created-Annexe").exists());
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn native_file_approval_missing_list_grants_only_that_directory() {
-    native_missing_directory_approval("file_list").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn native_file_approval_missing_search_grants_only_that_directory() {
-    native_missing_directory_approval("file_search").await;
-}
-
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_file_approval_symlinked_workspace_releases_sibling_write() {
@@ -2222,30 +2088,27 @@ async fn reaching_tool_justification(name: &str) {
         "file_edit" => {
             json!({"changes": [{"path": path, "edits": [{"type":"replace", "old_text":"original", "new_text":"updated"}]}]})
         }
-        "file_list" => json!({"path": outside}),
-        "file_search" => json!({"path": outside, "pattern": "original plan"}),
         _ => unreachable!(),
     };
     args["justification"] = json!(7);
     let invalid = native_call("invalid-reason", name, args.clone());
     args["justification"] = json!(reason);
-    let provider = MockProvider::with_completion_reply(
-        vec![
-            invalid,
-            native_done(),
-            native_call("valid-reason", name, args),
-            native_done(),
-        ],
-        r#"{"decision":"allow","reason":"the task needs it","confident":true}"#,
-    );
-    let requests = provider.completion_requests.clone();
-    let mut config = config_with_judge("judge-model");
+    let provider = MockProvider::new(vec![
+        invalid,
+        native_done(),
+        native_call("valid-reason", name, args),
+        native_done(),
+    ]);
+    let mut config = ResolvedConfig::default();
     config.sandbox.enabled = false;
     config.sandbox.allow_degraded_execution = true;
     config.runtime.tools.permissions.require_approval.clear();
     let mut tools = native_file_tools();
     tools.push(Arc::new(swage_gateway::tool::file_edit::FileEditTool));
-    let (router, addr, storage) = start_test_server_with_tools(provider, config, tools).await;
+    let (router, addr, storage) = serve_with_judge(provider, config, tools, Some(
+        r#"{decision: request.justification === "the task names the plan outside this workspace" ? "allow" : "refuse",
+        reason: "the task needs it", confident: true}"#
+    )).await;
     allow_tools_everywhere(&storage, FILE_WRITERS).await;
     let (_, conv) = http(&router, "POST", "/api/conversations").await;
     let id = conv["id"].as_str().unwrap();
@@ -2279,32 +2142,17 @@ async fn reaching_tool_justification(name: &str) {
                 Some("success"),
                 "a non-text justification must fail validation"
             );
-            assert!(
-                requests.lock().unwrap().is_empty(),
-                "invalid reasons never reach the judge"
-            );
         } else {
             assert_eq!(call.status.as_deref(), Some("success"), "{:?}", call.result);
             let result = call.result.as_deref().unwrap();
             assert!(
                 result.contains(match name {
                     "file_write" => "Wrote",
-                    "file_edit" => "plan.md",
-                    "file_list" => "plan.md",
-                    _ => "original plan",
+                    _ => "plan.md",
                 }),
                 "{result}"
             );
         }
-    }
-    {
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        let prompt = requests[0].messages[0].text_content();
-        assert!(
-            prompt.contains(&format!("```text\n{reason}\n```")),
-            "{prompt}"
-        );
     }
     let records = storage
         .list_audit_events_filtered(swage_storage::AuditEventFilter {
@@ -2316,9 +2164,7 @@ async fn reaching_tool_justification(name: &str) {
         .unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].metadata["justification"], reason);
-    if matches!(name, "file_write" | "file_edit") {
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "updated plan");
-    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "updated plan");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2329,15 +2175,6 @@ async fn file_write_justification_reaches_the_judge() {
 async fn file_edit_justification_reaches_the_judge() {
     reaching_tool_justification("file_edit").await;
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn file_list_justification_reaches_the_judge() {
-    reaching_tool_justification("file_list").await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn file_search_justification_reaches_the_judge() {
-    reaching_tool_justification("file_search").await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_edits_answer_each_location_before_writing() {
     let files = tempfile::tempdir().unwrap();
@@ -2443,21 +2280,14 @@ async fn attended_repeated_reads(confident: bool) {
             json!({"path": path, "justification":"the task names the plan"}),
         )
     };
-    let provider = MockProvider::with_completion_reply(
-        vec![read(), native_done(), read(), native_done()],
-        if confident {
-            r#"{"decision":"allow","reason":"needed","confident":true}"#
-        } else {
-            r#"{"decision":"allow","reason":"uncertain","confident":false}"#
-        },
-    );
-    let requests = provider.completion_requests.clone();
-    let mut config = config_with_judge("judge-model");
+    let provider = MockProvider::new(vec![read(), native_done(), read(), native_done()]);
+    let decision = format!(r#"{{decision:"allow",reason:"needed",confident:{confident}}}"#);
+    let mut config = ResolvedConfig::default();
     config.sandbox.enabled = false;
     config.sandbox.allow_degraded_execution = true;
     config.runtime.tools.permissions.require_approval.clear();
     let (router, addr, storage) =
-        start_test_server_with_tools(provider, config, native_file_tools()).await;
+        serve_with_judge(provider, config, native_file_tools(), Some(&decision)).await;
     allow_tools_everywhere(&storage, FILE_WRITERS).await;
     let (_, conv) = http(&router, "POST", "/api/conversations").await;
     let id = conv["id"].as_str().unwrap();
@@ -2497,11 +2327,6 @@ async fn attended_repeated_reads(confident: bool) {
         assert!(call.result.unwrap().contains("the plan the task needs"));
     }
     assert_eq!(cards, if confident { 0 } else { 1 });
-    assert_eq!(
-        requests.lock().unwrap().len(),
-        if confident { 2 } else { 1 },
-        "only the person's session approval suppresses later judgements"
-    );
     let records = storage
         .list_audit_events_filtered(swage_storage::AuditEventFilter {
             session_id: Some(id.parse().unwrap()),
@@ -2552,26 +2377,8 @@ async fn shipped_guidance_reads_without_approval_and_stays_read_only() {
         let mut calls = vec![
             ("skill", "file_read", json!({"path": skill}), false),
             ("workflow", "file_read", json!({"path": workflow}), false),
-            (
-                "list",
-                "file_list",
-                json!({"path": projection.join("research/workflows")}),
-                false,
-            ),
-            (
-                "search",
-                "file_search",
-                json!({"path": projection.join("research/workflows"), "pattern": "export const defaults"}),
-                false,
-            ),
             ("outside", "file_read", json!({"path": outside}), true),
             ("sibling", "file_read", json!({"path": sibling}), true),
-            (
-                "parent",
-                "file_list",
-                json!({"path": data_root.join("generated")}),
-                true,
-            ),
         ];
         #[cfg(unix)]
         calls.push((
@@ -2672,7 +2479,6 @@ async fn shipped_guidance_reads_without_approval_and_stays_read_only() {
                         .find_map(|line| line.strip_prefix("# "))
                         .expect("the skill has a title"),
                     "workflow" => "export const defaults",
-                    "list" | "search" => "research-sweep.js",
                     _ => unreachable!(),
                 };
                 assert!(result.contains(expected), "{result}");
@@ -2918,7 +2724,6 @@ async fn folder_taken_away_during_a_turn(
             json!({"path": named("new.txt"), "content": "written after"}),
         ),
         native_call("read", "file_read", json!({"path": named("notes.txt")})),
-        native_call("list", "file_list", json!({"path": named(".")})),
         native_done(),
     ]);
     let (reached, go_on) = (
@@ -3020,7 +2825,7 @@ async fn folder_taken_away_during_a_turn(
 
     let before = native_result(&storage, &complete, "before").await;
     assert_eq!(before.status.as_deref(), Some("success"), "{case}");
-    for call_id in ["write", "read", "list"] {
+    for call_id in ["write", "read"] {
         let call = native_result(&storage, &complete, call_id).await;
         let expected = if also_allowed { "success" } else { "rejected" };
         assert_eq!(
@@ -3033,7 +2838,7 @@ async fn folder_taken_away_during_a_turn(
     assert_eq!(folder.join("new.txt").exists(), also_allowed, "{case}");
     assert_eq!(
         asked.len(),
-        if also_allowed { 0 } else { 3 },
+        if also_allowed { 0 } else { 2 },
         "{case}: {asked:?}"
     );
     for subject in asked {

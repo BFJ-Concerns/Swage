@@ -1027,6 +1027,90 @@
         }
       ]
     },
+    "JudgeDecision": {
+      "enum": [
+        "allow",
+        "refuse"
+      ],
+      "type": "string"
+    },
+    "JudgeReply": {
+      "additionalProperties": false,
+      "description": "A decision on this request alone. An attended file request goes to\nthe person when the plugin is unsure.",
+      "properties": {
+        "confident": {
+          "type": "boolean"
+        },
+        "decision": {
+          "$ref": "#/$defs/JudgeDecision"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "decision",
+        "confident",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "JudgeRequest": {
+      "description": "Everything the judge is given about one request.",
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "arguments": {
+          "description": "The call's arguments as the model sent them."
+        },
+        "justification": {
+          "description": "The agent's stated reason for the request, when it gave one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reach": {
+          "$ref": "#/$defs/RequestedReach"
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "task": {
+          "description": "The task the turn was given — a person's, a schedule's or a\ndelegating agent's own words, as the turn's record holds them — the\none thing the judge reads that this agent did not write, which is why\nit says what the request is for and never that it is permitted;\n`None` when the record has none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "turn_id",
+        "agent_id",
+        "tool_name",
+        "arguments",
+        "reach"
+      ],
+      "type": "object"
+    },
+    "LocationAccess": {
+      "description": "What a location is asked for.",
+      "enum": [
+        "read",
+        "write"
+      ],
+      "type": "string"
+    },
     "ModelAnswer_boolean": {
       "description": "One answer about a model as things stand, with where it comes from and\nwhy it is so. Most answers are yes or no; one that is not, such as\nwhich levels of effort a model takes, carries its own type the same\nway, so every answer is read with its source in one shape.\n\nThe schema names each kind of answer's own type (`ModelAnswer_boolean`).",
       "properties": {
@@ -2121,6 +2205,57 @@
       ],
       "type": "object"
     },
+    "RequestedReach": {
+      "description": "The reach a request asks for beyond the session's grants.",
+      "oneOf": [
+        {
+          "description": "A filesystem location outside the session's granted locations.",
+          "properties": {
+            "access": {
+              "$ref": "#/$defs/LocationAccess",
+              "description": "`read` or `write`, as the tool reported it."
+            },
+            "kind": {
+              "const": "location",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "access"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A network host a sandboxed command asked to reach that no standing\nlist allows.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "network_host",
+              "type": "string"
+            },
+            "port": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "host",
+            "port"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "RequireApprovalEntry": {
       "anyOf": [
         {
@@ -3051,6 +3186,12 @@
     "handler_context": {
       "$ref": "#/$defs/PluginHandlerContext"
     },
+    "judge_reply": {
+      "$ref": "#/$defs/JudgeReply"
+    },
+    "judge_request": {
+      "$ref": "#/$defs/JudgeRequest"
+    },
     "model_call_input": {
       "$ref": "#/$defs/ModelRequest",
       "description": "Passed to and returned by each step before the model call."
@@ -3114,6 +3255,8 @@
     "succession_summary",
     "tool_dispatch_input",
     "tool_dispatch_output",
+    "judge_request",
+    "judge_reply",
     "curator_input",
     "curator_output"
   ],

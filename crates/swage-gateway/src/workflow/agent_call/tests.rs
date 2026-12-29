@@ -609,11 +609,19 @@ async fn fresh_topic_workflow_call_grants_a_role_through_its_call_scoped_tools()
         ])),
         requests: std::sync::Mutex::new(Vec::new()),
     });
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.search = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider_type": "searxng",
+            "base_url": "http://localhost:8080",
+        }))
+        .unwrap(),
+    );
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
-        swage_config::ResolvedConfig::default(),
+        config,
         crate::tool::ToolDispatcher::allow_all([
             Arc::new(NamedTool::new("knowledge_record")) as Arc<dyn crate::tool::Tool>,
             Arc::new(NamedTool::new("web_search")) as Arc<dyn crate::tool::Tool>,

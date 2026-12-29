@@ -607,18 +607,6 @@ impl PricingConfig {
 }
 
 runtime_settings! {
-    /// The judging model: who answers for a request a session's grants do
-    /// not cover — alone in an unattended turn, and first in an attended one,
-    /// where the person takes the cases it is not sure of.
-    section judge in "automation" as JudgeConfig / PartialJudgeConfig {
-        /// The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests wait for your answer.
-        model: String = String::new() => {
-            label: "Judge model",
-            levels: [Global],
-            offers: OfferedModel,
-            input_label: "Judge model",
-        },
-    }
     /// Memory curation for attended conversations.
     section memory in "automation" as MemoryConfig / PartialMemoryConfig {
         /// Whether the curator reads conversations you are in into your memory once they go quiet. Off stops every pass it would run unasked; an instruction you give it in Settings still runs.

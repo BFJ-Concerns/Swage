@@ -141,7 +141,7 @@ topic's) deletes one and answers with `schedules_without_agent`. A complete
   "description": "Finds information in files and on the web.",
   "instructions": "Cite the file path or web address for each finding.",
   "tool_permissions": {
-    "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "file_list", "file_search", "url_fetch", "web_search"],
+    "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "url_fetch", "web_search"],
     "deny": ["file_write", "file_edit", "shell", "python_execute", "configuration", "memory-authoring", "surfaces-write", "knowledge-write", "scheduling", "browser_actions"],
     "bundles": {}
   }
@@ -868,7 +868,10 @@ workspace roots appear as `Topic`.
 `[tools.search]` configures `web_search`. SearxNG is the only supported backend.
 The only fields are `provider_type` (must be `"searxng"`) and `base_url` (the
 SearxNG instance URL). Unsupported provider types and unrecognised keys are
-refused when configuration loads and when settings are saved.
+refused when configuration loads and when settings are saved. Without a
+provider `web_search` is not registered for a turn (`Tool::cannot_work_here`),
+nothing the model is sent names it, and a call of it, as from a Python program,
+is refused with the reason.
 
 The web search provider can be edited in the web UI under **Settings**; saved
 changes apply to new turns.
@@ -1370,7 +1373,7 @@ sandbox (`swage-sandbox`):
    `tool/workspace.rs`, from `masked_paths`): a path in a masked place
    resolves only through a granted root at or beneath that place, so an
    attached workspace that contains one raises a location question, whose
-   prompt names what the place holds, and `file_search` walks past it.
+   prompt names what the place holds.
 2. **Landlock** — kernel-enforced per-path filesystem access control,
    applied inside the child process with the same write set; everything
    else is readable and executable. Supports ABI 1 (Linux 5.13+), ABI 2
@@ -1441,7 +1444,7 @@ the tool alone.
 
 | Kind | How it is named | What opens it |
 |---|---|---|
-| `folder:` | In `needs`, of `shell`, `python_execute`, `file_write` and `file_edit`. A file tool that raises a location is answered by `TurnAccess::reach_place`: a folder to write in that was not named is refused with its name, since a path is easily mistaken | The sandbox policy, and `GatewayToolContext::taken_places` for the file tools |
+| `folder:` | In `needs`, of `shell`, `shell_read_only` and `shell_list_only` (`folder.read:` alone, as they write nowhere), `python_execute`, `file_write` and `file_edit`. A file tool that raises a location is answered by `TurnAccess::reach_place`: a folder to write in that was not named is refused with its name, since a path is easily mistaken | The sandbox policy, and `GatewayToolContext::taken_places` for the file tools |
 | `folder.read:` | Nothing to name under `takes_what_it_needs`, where a command reads it anyway; otherwise by the file tool that reads there | The same |
 | `tool:` | By calling it (`ToolExecutionStrategy::have_tool`), or in `needs`. It is offered to the model from the next round | The dispatcher |
 | `site:` | The browser names the site it opens. `url_fetch` names local and private sites and those in `waits_for_yes`, redirects included. A command under `sandbox.network = "proxy"` names it in `needs` | The browser's site gate, `url_fetch`, the egress proxy. The gateway's own address stays shut |
@@ -1451,6 +1454,9 @@ the tool alone.
 
 `setting:` and `administrator` can be named, and are answered that nothing
 opens them yet.
+
+A request explains `needs` whole in one of the tools it lists, `shell` where
+that is one, and the others point to it (`run_access::explain_needs_once`).
 
 A run starts with its workspaces, the answers the person gave, the tools its
 configuration grants, and the entries of `tools.browser.allow_hosts`,
@@ -1689,7 +1695,7 @@ Each is recorded as an `egress_connection` audit event. Where `waits_for_yes`
 applies, only the person can allow a connection to a site on it, even if
 the site is public or matches an entry in `egress_hosts` or `browser_hosts`.
 For other sites, the proxy lets the turn reach hosts it already has and
-refuses the rest unless the request judge (`[judge] model`) allows them.
+refuses the rest unless a plugin selected for the `judge` slot allows them.
 
 With no sandbox setting in the configuration cascade, per-turn sandboxing is
 on (`SandboxConfig::default()` in `swage-protocol/src/client/settings.rs`). A
@@ -1823,25 +1829,24 @@ accepts. The fallback has no mount layer, so masked paths stay readable (the
 degraded record's `unmasked:` list), and it shares the host's network whatever
 `sandbox.network` says: under `proxy` only programs that honour the proxy
 variables are judged and recorded. Where no Python runtime resolves or the
-worker pool cannot start, the registered tool refuses each call with the
-reason (`PythonExecuteTool::unavailable`).
+worker pool cannot start, no turn is offered the tool
+(`PythonExecuteTool::cannot_work_here`), and a call to it refuses with the reason.
 
 ### Requests beyond the grants
 
-A file tool's request for a location outside the session's granted
-locations goes to the request judge (`swage-agent/src/judge.rs`, the
-gateway's `request_judge.rs`) before it runs. Unattended, the judge decides
-alone and anything but a clear yes refuses, the reason told to the agent;
-with no `[judge] model` configured the question is left with the person.
-Attended,
-a confident verdict stands and the rest go to the person. Each judgement is
-a `request_judged` audit event (`tool`, `call_id`, `arguments`, `reach`,
-`justification`, `verdict`, `reason`, `judge`, `confident`; `task` too for a
-network host). A nested Python call's location request never goes to the
-judge. The model is the install's `[judge] model` alone. The judge's instruction is the
-`prompts.request_judge` experiment location, with variants `default` and
-`reach-tiers`; its completion is capped at 4096 tokens so a judge that
-reasons first still answers.
+A file request beyond the grants follows `TurnAccess::reach_place`.
+Where a question is needed it goes to the person, and unattended work
+continues without the call. The install's old `[judge] model` is ignored.
+
+An enabled plugin selected for the `judge` slot can decide a file request
+outside the grants or a connection the proxy would refuse. The person's
+list takes precedence. A nested Python call's location request never goes
+to the plugin. See `swage-agent/src/judge.rs` and the gateway's
+`turn/access/judge.rs`. An attended file request goes to the person unless
+the plugin answers confidently. Unattended calls and connections require
+an explicit allow. A decision covers one request and is recorded before
+use as a `request_judged` audit event with the reach, arguments, reason,
+verdict, confidence and plugin name.
 
 ### Questions and remembered answers
 
@@ -2296,7 +2301,6 @@ The shipped locations:
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
 | `prompts.memory_curator` | The memory curator's instructions | `default` |
 | `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
-| `prompts.request_judge` | The request judge's instruction | `default`, `reach-tiers` |
 | `prompts.model_check` | What a model is told in the requests that [find out what it does](interfaces-and-tooling.md#checks-of-a-model), chosen for each check | `authored` |
 | `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
 | `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
@@ -2318,9 +2322,6 @@ its default. A web action also has the default `built_in`, which serves when
 the location is absent. The same `enabled` and `forced_variant` keys apply. A
 turn-graph branch that shadows succession adds `turn_graph.<branch id>`, with
 variants `live` (the default) and `shadow`.
-
-`prompts.request_judge` is read from the install's settings alone; a topic's
-or an agent's entry for it has no effect.
 
 ### Alternatives
 
@@ -6366,9 +6367,11 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   and `judge` once each. It may include `succession` and `curator` once. A graph without
   `curator` runs no idle curation pass, as `memory.curator = false` does;
   a sweep already under way starts no further pass. All slots take built-in
-  fillers. Only `context_program`, `succession` and `curator` take plugins, and only
+  fillers. Only `context_program`, `succession`, `curator` and `judge` take plugins. Only
   `succession` takes a saved general-scope workflow. A plugin must serve
-  the named slot.
+  the named slot. The built-in `judge` applies the person's rules. An isolate
+  plugin serving it receives `JudgeRequest` and returns `JudgeReply`, both
+  in `plugin-isolate.json`.
 - A step may carry `position: "before"` or `"after"` around a slot's body,
   filled by a plugin (registering the step's ID with
   `swage.provide.slot`) or a saved workflow. Every slot but `judge` takes
@@ -6698,28 +6701,53 @@ turn's grants and installed capabilities.
 | `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. |
 | `file_write` | Write `content` at `path`. |
 | `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
-| `file_list` | List one directory or supply `glob` for recursive file discovery. |
-| `file_search` | Search for a literal `pattern`. Optional `glob` filters files, `case_sensitive` matches case and `files_only` returns each matching path once. |
 | `shell` | Run `command` under the turn’s execution policy. |
+| `shell_read_only` | Run `command` held to reading the turn's folders (`tool/looking_shell.rs`). Every grant of a file tool brings it. |
+| `shell_list_only` | Run `command` held to listing the turn's folders: names, and no contents but the session's own saved output. Every grant of a file tool brings it. |
 | `python_execute` | Run `code` under the turn’s execution policy. |
 
-A filename glob matches at any depth. A glob with a slash matches relative
-to `path`, so `./*.rs` selects only direct children. Globs are case-sensitive.
-`**` crosses directories. Brace alternatives are rejected. Recursive listing
-and content search share directory exclusions and include Git-ignored files
-outside those exclusions. Both default to the working directory.
+Find files, and text in them, from a shell with `rg`: `rg 'pattern'` searches
+with a regular expression, `rg --files -g '*.rs'` lists by name, `-l` gives
+one path per matching file, `-F` takes the pattern literally. Hidden files and
+those a `.gitignore` names are passed over without `--hidden` or
+`--no-ignore`, save any that a `-g` pattern matches. `rg` is ripgrep, vendored as a library (`vendor/ripgrep`) and
+run by the gateway's own executable under that name (`programs.rs`); a `rg`
+already on the command's `PATH` is used instead. A paired
+device running this release has it too.
 
-`partial: true` means the result covers only part of the search. Read
-`skipped` and `first_error` for unreadable entries or `timed_out` for a
-deadline. An empty partial page cannot rule out a match.
+`shell_read_only` and `shell_list_only` confine themselves, in or out of the sandbox
+(`SandboxPolicy::looks_only`, `swage_sandbox::looking_shell`): Landlock leaves
+readable `LookOnly::places` and the machine's program directories, listable
+`LookOnly::listed`, writable nothing, and a seccomp filter refuses sockets and
+changes to a file's metadata. Where the kernel lacks what that takes
+(`KernelRefusals::holds_to_looking`) a call takes one `rg` or `ls` command and
+no shell syntax (`tool/lone_command.rs`). The gateway's own executable runs it
+as the bundled ripgrep or its own listing, and checks each path it opens itself
+(`swage_sandbox::held_program`, `ripgrep::main_held`). `ls` and `rg --files`
+need a folder to be listable and a search needs it readable. The one pipe
+taken is `tail -c +N -- <path> | head -c M`, the command a result's follow-up
+gives, so that a follow-up works on either kind of system. For a session on a
+paired device, that device's kernel decides, and the device checks the command.
+Name a further folder in `needs` as `folder.read:<path>`. Each is unlisted, and
+still callable, beside a shell that does more and runs without asking.
 
-File listing, search and Python default to 300 seconds, web search and URL
-fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
+`permission.rs` reads `file_list` and `file_search`, tools of 0.4.0 and
+earlier, as `shell_list_only` and `shell_read_only` in every rule: allow,
+deny, approval and bundle. A denial of `file_read` or `file_list` also
+withholds `shell_read_only`, except where `*` or the name `file_search` grants
+it (`permission::withholds`). A review asked for on either holds for
+`shell_read_only` too.
+
+A result's `follow_up` fields name a tool the agent holds: where it lacks
+`file_read`, the dispatcher gives the same read as a command of a shell it
+has (`Tool::stands_in_for`), or leaves the field out where none can.
+
+Python defaults to 300 seconds, web search and URL fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
 Pass `timeout_secs` (1–3,600) to override one of these calls.
 `max_output_bytes` can reduce a page of file, web, documentation,
 reference material or stored tool output below the configured `[tools]`
 limit (default 100,000 bytes). Follow `follow_up` for the next
-page, which can repeat a search or fetch. An HTML `url_fetch` result has no
+page, which can repeat a fetch. An HTML `url_fetch` result has no
 `follow_up` and refuses a positive `offset_bytes`; it reports the saved raw
 body in `raw_body_artifact_path`, and where the body ran past the part
 rendered (`truncated: true`, `total_bytes`), `raw_body_follow_up` is a
@@ -6752,7 +6780,7 @@ call raises `swage.ToolError`, whose `result` holds any returned data.
 
 | Tool | Use |
 |---|---|
-| `browser_navigate` | Open a URL. |
+| `browser_navigate` | Open a URL. This and the others below are offered where a browser is installed. |
 | `browser_snapshot` | Inspect the current page. |
 | `browser_act` | Click, type, select or scroll on the current page. |
 | `browser_hand_over` | Ask the person to use the current page themselves, for the `reason` given, and wait until they hand it back. |
@@ -6939,6 +6967,14 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 ### Workflow
 
+A tool that serves the users of a skill says so (`Tool::comes_with_a_skill`)
+and is unlisted unless a skill that is on names it in its frontmatter's
+`tools` or the agent's allow list names it; its grant stands, a call reaches
+it, and a run that names it in `needs` is told of it. `workflow_list`,
+`workflow_save`, `workflow_hold`, `workflow_run_account`, `run_event_post`,
+`workflow` and `workflow_question` are such tools, named by
+`workflow-authoring` (`assembly` names some).
+
 | Tool | Use |
 |---|---|
 | `workflow_run` | Start a workflow: exactly one of `name`, a saved one, or `source`, JavaScript to run once unsaved; optional `args`, `budget` and `wait`. `wait: true` returns when the run first leaves `running`, or after ten minutes. |
@@ -6990,7 +7026,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable`, `disable` or `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`; `revoke_secret` with the first three of those. `revision` is the one `list` gives; any other is refused. A secret to grant must be active, managed or saved by Swage in the person's store, owned by `agent`, and scoped `global` or to the plugin. Each change returns `changed`, a sentence, and all but `remove` return `plugin` as `list` shows it. Optional on `install`, `enable` and `disable`: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable`, `disable` or `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`; `revoke_secret` with the first three of those. `revision` is the one `list` gives; any other is refused. A secret to grant must be active, managed or saved by Swage in the person's store, owned by `agent`, and scoped `global` or to the plugin. Each change returns `changed`, a sentence, and all but `remove` return `plugin` as `list` shows it. Optional on `install`, `enable` and `disable`: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: name it in a shell call's `needs` as `folder.read:<path>` first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
 
 ### Session and memory
 
@@ -9613,8 +9649,8 @@ saved scripts plus the workflows carried by every skill
 `discover_available_for_session` returns for it — available, not only
 activated. Discovery leaves out a skill switched off
 (`skill::switches::SkillSwitches::is_on`), so its workflows are not listed and
-do not start. `assembly`, `commission`, `email`, `maestro`, `project-docs` and
-`shakedown` ship off (`ShippedSkill::on_by_default`): switch one on in
+do not start. `assembly`, `commission`, `email`, `maestro`, `project-docs`,
+`shakedown` and `workflow-authoring` ship off (`ShippedSkill::on_by_default`): switch one on in
 Settings → Skills or with the `skill` tool's `switch_skill`. `workflow_list`
 projects that list, and `workflow_run` starts any entry by `name`. Starting a
 carried workflow with `workflow_run` activates its skill in the calling

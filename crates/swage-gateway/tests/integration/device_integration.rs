@@ -28,6 +28,8 @@ use crate::support::{ProcessEnvGuard, start_live_server};
 
 struct DeviceIdentityTool {
     marker: &'static str,
+    /// Whether the machine it is on has what it needs.
+    works: bool,
 }
 
 #[async_trait]
@@ -42,6 +44,10 @@ impl Tool for DeviceIdentityTool {
 
     fn description(&self) -> &str {
         "Returns the device marker."
+    }
+
+    fn cannot_work_here(&self) -> Option<String> {
+        (!self.works).then(|| "it lacks what this needs".to_owned())
     }
 
     fn parameters(&self) -> Value {
@@ -78,7 +84,7 @@ async fn start_test_server(
     (addr, state)
 }
 
-async fn create_secret_ref(state: &AppState, name: &str, value: &str) -> String {
+pub(crate) async fn create_secret_ref(state: &AppState, name: &str, value: &str) -> String {
     state
         .secret_manager
         .create_secret(CreateSecretRequest {
@@ -100,7 +106,7 @@ async fn create_secret_ref(state: &AppState, name: &str, value: &str) -> String 
 
 /// Start a device process in this test: it dials `addr`, and its run loop
 /// redials whenever the connection drops until the returned token fires.
-fn dial_device(
+pub(crate) fn dial_device(
     addr: SocketAddr,
     device_id: &str,
     shared_token: &str,
@@ -125,7 +131,7 @@ fn dial_device(
 }
 
 /// Wait until the gateway's presence reads the device in `expected` state.
-async fn wait_for_device_state(addr: SocketAddr, device_id: &str, expected: &str) {
+pub(crate) async fn wait_for_device_state(addr: SocketAddr, device_id: &str, expected: &str) {
     let client = GatewayClient::new(&format!("http://{addr}"));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -148,7 +154,10 @@ async fn wait_for_device_state(addr: SocketAddr, device_id: &str, expected: &str
 }
 
 fn identity_tools(marker: &'static str) -> Vec<Arc<dyn Tool>> {
-    vec![Arc::new(DeviceIdentityTool { marker }) as Arc<dyn Tool>]
+    vec![Arc::new(DeviceIdentityTool {
+        marker,
+        works: true,
+    }) as Arc<dyn Tool>]
 }
 
 type WsSink = futures::stream::SplitSink<
@@ -319,6 +328,7 @@ async fn same_machine_gateway_executes_turns_without_a_registered_local_device()
     let dispatcher =
         swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(DeviceIdentityTool {
             marker: "local-device",
+            works: true,
         }) as Arc<dyn Tool>]);
     let (addr, state) = start_test_server(provider, dispatcher).await;
 
@@ -441,6 +451,75 @@ async fn a_paired_device_dials_in_advertises_and_serves_operations_over_its_conn
     device_shutdown.cancel();
     device_task.await.unwrap().unwrap();
     wait_for_device_state(addr, "remote-device-a", "disconnected").await;
+}
+
+/// Which of a paired machine's tools work is for that machine to say: the
+/// gateway's own may lack what they need, or the other way about.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_device_and_not_the_gateway_says_which_of_its_tools_work() {
+    let _guard = with_secret_env();
+    let workspace = tempfile::TempDir::new().unwrap();
+    let another = tempfile::TempDir::new().unwrap();
+    let identity = |marker, works| -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(DeviceIdentityTool { marker, works })]
+    };
+    let (tx1, rx1) = tokio::sync::mpsc::channel(10);
+    let (tx2, rx2) = tokio::sync::mpsc::channel(10);
+    let (addr, state) = start_test_server(
+        ChannelProvider::new("device-test", vec![rx1, rx2]),
+        swage_gateway::tool::ToolDispatcher::allow_all(identity("gateway", false)),
+    )
+    .await;
+    let mut running = Vec::new();
+    for (device_id, works, folder) in [
+        ("works", true, workspace.path()),
+        ("does-not", false, another.path()),
+    ] {
+        // Not the device's name, which a reply is masked of where it is secret.
+        let token = format!("token-of-{device_id}");
+        let shared_token_secret_ref = create_secret_ref(&state, device_id, &token).await;
+        DeviceConnection::register(
+            &format!("http://{addr}"),
+            &RegisterDeviceRequest {
+                device_id: device_id.into(),
+                label: None,
+                kind: "attached_device".into(),
+                shared_token_secret_ref,
+                workspace_root: folder.to_string_lossy().into_owned(),
+                workspace_roots: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        running.push(dial_device(
+            addr,
+            device_id,
+            &token,
+            identity("device", works),
+            folder,
+        ));
+        wait_for_device_state(addr, device_id, "connected").await;
+    }
+    {
+        let devices = state.devices.lock().await;
+        assert!(devices.devices["does-not"].capabilities.is_empty());
+    }
+
+    let result = run_turn_and_collect_tool_result(
+        addr,
+        &state,
+        tx1,
+        tx2,
+        Some(workspace.path()),
+        Some(json!({"device_id": "works"})),
+    )
+    .await;
+    assert_eq!(result["device"], "device", "{result:?}");
+
+    for (shutdown, task) in running {
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

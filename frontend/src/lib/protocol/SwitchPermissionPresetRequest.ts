@@ -9,7 +9,8 @@ import type { PermissionPreset } from "./PermissionPreset";
  */
 export type SwitchPermissionPresetRequest = { preset: PermissionPreset,
 /**
- * Whether what the agent would change waits for the person's yes after
- * the switch. Absent means it does not.
+ * Whether what the agent would change waits for the person's yes after the
+ * switch, whichever the preset. Absent means it does not, so a switch that
+ * is to keep it on sends true.
  */
 ask_before_changes?: boolean | null, };

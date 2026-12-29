@@ -136,6 +136,82 @@ impl LlmProvider for ChannelProvider {
     }
 }
 
+pub(crate) async fn install_judge_plugin(
+    state: &AppState,
+    name: &str,
+    decision: &str,
+    alternative: bool,
+) {
+    let variant = if alternative {
+        r#"variant_of = ["slot.judge"]"#
+    } else {
+        ""
+    };
+    let root = tempfile::tempdir().expect("create a temporary directory");
+    let plugin = root.path().join(name);
+    std::fs::create_dir(&plugin).expect("create the plugin folder");
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        format!(
+            r#"
+        name = "{name}"
+        {variant}
+        version = "1"
+        description = "Review requests"
+        script = "plugin.js"
+        [[provides.slots]]
+        name = "judge"
+    "#
+        ),
+    )
+    .expect("write the plugin manifest");
+    std::fs::write(
+        plugin.join("plugin.js"),
+        format!(r#"swage.provide.slot("judge", (request) => ({decision}));"#),
+    )
+    .expect("write the plugin script");
+    state
+        .plugins
+        .install(&plugin, &[], None)
+        .await
+        .expect("install the plugin");
+    state
+        .plugins
+        .set_enablement(name, None, true, None)
+        .await
+        .expect("enable the plugin");
+}
+
+/// Install and select an isolate whose handler evaluates the supplied
+/// JavaScript expression for each request.
+pub async fn install_judge(state: &AppState, decision: &str) {
+    use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};
+    install_judge_plugin(state, "request-review", decision, false).await;
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = if step.slot == TurnSlot::Judge {
+            StepFiller::Plugin {
+                name: "request-review".into(),
+            }
+        } else {
+            StepFiller::Builtin
+        };
+    }
+    state.turn_graph.load().await.expect("load the turn graph");
+    let serving = state.turn_graph.active().revision;
+    let revision = state
+        .turn_graph
+        .propose_replacing(graph, serving, None)
+        .await
+        .expect("select the plugin");
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

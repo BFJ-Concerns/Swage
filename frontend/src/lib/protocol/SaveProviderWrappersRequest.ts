@@ -2,17 +2,38 @@
 import type { ProviderWrapperChoice } from "./ProviderWrapperChoice";
 
 /**
- * Replaces the list of wrappers around the install's provider calls.
+ * Replaces the list of wrappers around the install's provider calls, from the
+ * gateway's next start. A conversation that runs in a maker's installed
+ * program, such as Codex, passes through none.
+ *
+ * The save is refused where the saved list has changed or can no longer be
+ * read, or where a file that could not be read has been edited or repaired.
+ * A conflict can also mean Swage could not check whether the write took
+ * effect. In that case Swage records the outcome as uncertain. Tell the
+ * person the save is unconfirmed.
+ *
+ * Read the list again. If the change is already there, report what the file
+ * holds without saving again. Otherwise make only the wanted change to what it
+ * holds now. Where that would undo somebody else's edit, the person chooses
+ * which to keep.
+ *
+ * An entry whose reading carries a `problem` can be kept, moved to an offered
+ * revision or left out. Leaving it out lets calls go without what it was there
+ * to do, so that is the person's to choose, and so is overwriting a file that
+ * could not be read, which may still hold wrappers.
  */
 export type SaveProviderWrappersRequest = {
 /**
- * The wrappers in the order a request passes them; its reply passes
- * them in reverse. An empty list places none.
+ * The complete list wanted, every entry to keep included, in the order a
+ * request passes them; its reply passes them in reverse. An empty list
+ * places none.
  */
 wrappers: Array<ProviderWrapperChoice>,
 /**
- * The saved list this one was made from, as it was read. Given, the
- * save is refused where another list has been saved since.
+ * The saved list this one was made from: every entry of `saved`, in its
+ * order, or `[]` where it was empty or could not be read. The save is
+ * refused where another list has been saved since. An agent always gives
+ * it.
  */
 replaces?: Array<ProviderWrapperChoice> | null,
 /**

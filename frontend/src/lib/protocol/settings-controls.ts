@@ -704,24 +704,6 @@ export const settingsControls = [
   },
   {
     "fields": {
-      "model": {
-        "default": "",
-        "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests wait for your answer.",
-        "title": "Judge model",
-        "type": "string",
-        "x-input-label": "Judge model",
-        "x-settings-levels": [
-          "Global"
-        ],
-        "x-settings-offers": "offered_model"
-      }
-    },
-    "panel": "automation",
-    "saveRoute": "general",
-    "section": "judge"
-  },
-  {
-    "fields": {
       "read_command": {
         "default": "",
         "description": "A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. Where there is no such entry it must succeed and print nothing, unless all three commands use SWAGE_LOGIN_ID, when it may fail as well: a locked store fails too, and Swage cannot tell the two apart.",

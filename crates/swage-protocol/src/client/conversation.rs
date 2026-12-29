@@ -421,8 +421,10 @@ pub struct ConversationBranchListResponse {
 #[ts(optional_fields = nullable)]
 pub struct CreateConversationBranchRequest {
     pub thread_id: Uuid,
+    /// The message to branch at. The branch copies the thread up to it, itself
+    /// included, and goes on separately; the thread it came from is unchanged.
     pub from_message_id: Uuid,
-    /// End the copied history immediately before the anchor message.
+    /// True ends the copied history immediately before that message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<bool>,
 }

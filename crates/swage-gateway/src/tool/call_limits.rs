@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 
-pub(super) use swage_sandbox::{DISCOVERY_TIMEOUT, tool_timeout as timeout};
+pub(super) use swage_sandbox::tool_timeout as timeout;
 pub(super) const WEB_TIMEOUT: Duration = Duration::from_secs(120);
 use swage_sandbox::MAX_TOOL_TIMEOUT_SECS as MAX_SECONDS;
 
@@ -43,10 +43,8 @@ mod tests {
     #[test]
     fn call_limits_preserve_defaults_and_only_lower_page_sizes() {
         assert_eq!(
-            timeout(&json!({}), "test", DISCOVERY_TIMEOUT)
-                .unwrap()
-                .as_secs(),
-            300
+            timeout(&json!({}), "test", WEB_TIMEOUT).unwrap().as_secs(),
+            120
         );
         assert_eq!(
             timeout(&json!({"timeout_secs":3600}), "test", WEB_TIMEOUT)

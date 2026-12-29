@@ -49,7 +49,8 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         question can be allowed later from the conversation that asked, or on the Schedules \
         page for a schedule's question (`schedule_id` is set).\n\n\
         What is asked about at all is changed with `security_settings`. A question a workflow \
-        run is waiting on is answered with `workflow_question`.",
+        run waits on is `workflow_question`'s, which you can have by naming \
+        `tool:workflow_question` in a call's `needs`.",
     about_other_tools: &[],
     operations: &["list_pending_questions", "answer_pending_question"],
     admits: &[],

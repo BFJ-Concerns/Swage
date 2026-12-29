@@ -10,7 +10,7 @@ use crate::model::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 pub use swage_protocol::client::settings::{
-    PartialAttachmentsConfig, PartialJudgeConfig, PartialMemoryConfig, PartialSessionsConfig,
+    PartialAttachmentsConfig, PartialMemoryConfig, PartialSessionsConfig,
 };
 
 use swage_protocol::client::runtime_settings::PartialRuntimeSettings;

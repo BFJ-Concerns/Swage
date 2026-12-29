@@ -159,7 +159,7 @@
 
 <section class="settings-group">
   <h2>Questions an agent asks you</h2>
-  <RuntimeSettingsFields panel="automation" sections={["hitl", "judge"]} bind:settings {refusals} {choices} fieldNote={kindTimersNote} />
+  <RuntimeSettingsFields panel="automation" sections={["hitl"]} bind:settings {refusals} {choices} fieldNote={kindTimersNote} />
 </section>
 
 <section class="settings-group">

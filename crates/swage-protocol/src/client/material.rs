@@ -62,9 +62,13 @@ pub struct QueuedAttachmentResponse {
     pub job: BackgroundJobResponse,
 }
 
+/// Text attached to a conversation or a topic for its turns to read. The text
+/// itself is kept, so a later change to the file it came from is not in it.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct CreateMaterialRequest {
+    /// `session`, with `session_id`, for one conversation, or `topic`, with
+    /// `topic_id`, for every conversation in a topic.
     pub scope_kind: String,
     pub session_id: Option<Uuid>,
     pub topic_id: Option<Uuid>,

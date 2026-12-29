@@ -8,9 +8,9 @@ export type SandboxConfig = { enabled: boolean, allow_degraded_execution: boolea
 network: SandboxNetwork,
 /**
  * Under the recorded proxy, the hosts a sandboxed command reaches
- * without the judge being asked: an exact host, or `*.suffix` for a
- * host and every name beneath it. Any other host goes to the request
- * judge and fails closed without its yes. Read only when `network` is
+ * without asking: an exact host, or `*.suffix` for a
+ * host and every name beneath it. Other hosts outside the run’s grants
+ * need a yes from a plugin the person chose. Read only when `network` is
  * `proxy`.
  */
 egress_hosts: Array<string>,

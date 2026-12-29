@@ -17,6 +17,75 @@ use crate::test_support::{
 };
 use crate::turn::test_support::{location_question, remember_for_test};
 
+/// An agent given work is sent only tools that can work here, as the agent
+/// that gave it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_is_not_sent_a_tool_that_cannot_work_here() {
+    let _swage_home = SwageHomeGuard::isolate();
+    for has_search in [false, true] {
+        let mut config = swage_config::ResolvedConfig::default();
+        config.sandbox.enabled = false;
+        if has_search {
+            config.runtime.tools.search = Some(
+                serde_json::from_value(serde_json::json!({
+                    "provider_type": "searxng",
+                    "base_url": "http://localhost:8080",
+                }))
+                .unwrap(),
+            );
+        }
+        let fixture = delegation_bounds_state(vec![delegation_answer()], config).await;
+        fixture
+            .storage
+            .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                light_work: false,
+                id: "a".into(),
+                topic_id: Some(fixture.topic),
+                display_name: "Worker".into(),
+                description: String::new(),
+                instructions: String::new(),
+                model_id: None,
+                tool_permissions: Some(serde_json::json!({
+                    "allow": ["delegate", "web_search"],
+                    "deny": [], "bundles": {}, "require_approval": []
+                })),
+                skills: vec![],
+                output_schema: None,
+                output_max_retries: None,
+            })
+            .await
+            .unwrap();
+        GatewayDelegationHandler::unlimited_for_tests(fixture.state.clone())
+            .handle_delegation(
+                "a",
+                "look into it",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                DispatchContextComposition::default(),
+                "first",
+                "root",
+                fixture.parent_turn,
+                fixture.topic,
+                CancellationToken::new(),
+                DelegateCompletionMode::Wait,
+                false,
+            )
+            .await
+            .expect("the child completes");
+        let requests = fixture.captured.lock().unwrap();
+        let is_sent = |name| {
+            let tools = requests[0].tool_definitions.iter();
+            tools.into_iter().any(|tool| tool["name"] == name)
+        };
+        assert!(is_sent("delegate"));
+        assert_eq!(is_sent("web_search"), has_search);
+    }
+}
+
 async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
     let _swage_home = SwageHomeGuard::isolate();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());

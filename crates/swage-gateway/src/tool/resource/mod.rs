@@ -267,6 +267,11 @@ impl Tool for ResourceTool {
         true
     }
 
+    fn comes_with_a_skill(&self) -> bool {
+        self.kind == workflow::WORKFLOW.resource.kind()
+            || self.kind == workflow_question::WORKFLOW_QUESTION.resource.kind()
+    }
+
     fn effect(&self, params: &Value) -> CallEffect {
         let operation = params[OPERATION].as_str();
         let reading = operation

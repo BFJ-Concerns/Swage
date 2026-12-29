@@ -83,6 +83,8 @@ pub struct SecretDestination {
 /// which of them a neighbouring job belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AboutOtherTools {
+    /// Every tool it is about. It goes where one of them is not listed, so
+    /// what holds for each by itself takes a stretch for each.
     pub tools: &'static [&'static str],
     /// The stretch as the description holds it, with the space or
     /// punctuation that goes when it does.
@@ -102,6 +104,13 @@ pub trait Tool: Send + Sync {
     /// lists none of those tools leaves the stretch out.
     fn about_other_tools(&self) -> &[AboutOtherTools] {
         &[]
+    }
+
+    /// The arguments with which this tool does what a call of `tool` with
+    /// `arguments` would, if it can. A result that names the call to make next
+    /// names this one to an agent that has this tool and not that.
+    fn stands_in_for(&self, _tool: &str, _arguments: &Value) -> Option<Value> {
+        None
     }
 
     /// The call's arguments in the form this tool reads them in: `params`
@@ -190,6 +199,21 @@ pub trait Tool: Send + Sync {
     /// a child inherits from its parent does not carry it. For a tool
     /// whose work rests on the person's own words reaching the session.
     fn person_conversation_only(&self) -> bool {
+        false
+    }
+
+    /// Why the tool cannot do its work here as Swage is set up now, for want
+    /// of a program or a service it goes through. One that cannot is offered
+    /// to nobody, and a call of it is refused with this.
+    fn cannot_work_here(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the tool serves only those who use a skill for its kind of
+    /// work. An agent given every tool is told of it where a skill that is
+    /// switched on names it among its `tools`, and one given it by name always
+    /// is. The grant stands either way.
+    fn comes_with_a_skill(&self) -> bool {
         false
     }
 

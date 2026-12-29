@@ -1195,7 +1195,8 @@ precedence order supplies it.
 
 Of the shipped skills, commission, maestro, assembly and shakedown, which are
 for developing software, carry their pipelines, and research carries its
-sweep. The development-process skills ship switched off; a skill switched off
+sweep. The development-process skills, and the `workflow-authoring` skill for
+writing workflows of your own, ship switched off; a skill switched off
 carries no workflows until it is switched on in Settings → Skills. A session's
 workflows are those saved in its topic and those carried by every skill
 available to the session's topic and agent, whether or not the skill has been

@@ -2,7 +2,7 @@
 //!
 //! A tool call that reaches beyond the session's grants — a filesystem
 //! location outside its granted locations — needs someone to answer for it.
-//! The judging model sees the call and the agent's stated justification and
+//! A judging plugin sees the call and the agent's stated justification and
 //! says yes or no with a reason. In an attended session it decides confident
 //! cases and passes uncertain or unavailable judgements to the person. In an
 //! unattended session nobody is watching, so without a yes — a refusal or an
@@ -13,7 +13,7 @@
 //!
 //! The agent runtime owns the seam and the fail-closed rule; what judges, and
 //! how, is the caller's: the gateway supplies a [`RequestJudge`] backed by its
-//! configured judging model and records every judgement in the audit trail.
+//! selected plugin and records every judgement in the audit trail.
 //! A judged yes covers that one request and nothing else — it never widens
 //! the session's grants.
 
@@ -21,7 +21,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use uuid::Uuid;
 
 /// The parameter an agent attaches to a call to say why it reaches beyond
 /// its grants. Tools that may reach outside the session's granted locations
@@ -36,76 +35,7 @@ pub const JUSTIFICATION_DESCRIPTION: &str = "Why this file is needed, in one or 
      with the request, and a judge configured to answer such requests weighs it; a person asked \
      to allow the request sees the location, not this reason.";
 
-/// The reach a request asks for beyond the session's grants.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RequestedReach {
-    /// A filesystem location outside the session's granted locations.
-    Location {
-        path: String,
-        /// `read` or `write`, as the tool reported it.
-        access: String,
-    },
-    /// A network host a sandboxed command asked to reach that no standing
-    /// list allows.
-    NetworkHost { host: String, port: u16 },
-}
-
-impl RequestedReach {
-    /// The reach in a few words for an audit summary: `read /srv/data`,
-    /// `connect example.org:443`.
-    pub fn summary(&self) -> String {
-        match self {
-            RequestedReach::Location { path, access } => format!("{access} {path}"),
-            RequestedReach::NetworkHost { host, port } => format!("connect {host}:{port}"),
-        }
-    }
-
-    /// The reach as the audit record keeps it.
-    pub fn record(&self) -> Value {
-        match self {
-            RequestedReach::Location { path, access } => {
-                serde_json::json!({ "kind": "location", "path": path, "access": access })
-            }
-            RequestedReach::NetworkHost { host, port } => {
-                serde_json::json!({ "kind": "network_host", "host": host, "port": port })
-            }
-        }
-    }
-
-    /// The reach in one clause, as the judge and the record read it.
-    pub fn describe(&self) -> String {
-        match self {
-            RequestedReach::Location { path, access } => format!(
-                "{access} access to the location `{path}`, which is outside the session's \
-                 granted locations"
-            ),
-            RequestedReach::NetworkHost { host, port } => format!(
-                "a network connection to `{host}` on port {port}, which no standing list of \
-                 reachable hosts allows"
-            ),
-        }
-    }
-}
-
-/// Everything the judge is given about one request.
-#[derive(Debug, Clone)]
-pub struct JudgeRequest {
-    pub session_id: Uuid,
-    pub turn_id: Uuid,
-    pub agent_id: String,
-    pub tool_name: String,
-    /// The call's arguments as the model sent them.
-    pub arguments: Value,
-    /// The agent's stated reason for the request, when it gave one.
-    pub justification: Option<String>,
-    /// The task the turn was given — a person's, a schedule's or a
-    /// delegating agent's own words, as the turn's record holds them — the
-    /// one thing the judge reads that this agent did not write, which is why
-    /// it says what the request is for and never that it is permitted;
-    /// `None` when the record has none.
-    pub task: Option<String>,
-    pub reach: RequestedReach,
-}
+pub use swage_protocol::plugin::isolate::{JudgeRequest, RequestedReach};
 
 /// What the judge decided, or why it could not decide.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +44,7 @@ pub enum JudgeVerdict {
     Allowed,
     /// The request may not proceed.
     Refused,
-    /// No judgement was made: no judge is configured, its model could not be
+    /// No judgement was made: no judge is configured, the plugin could not be
     /// reached, or its reply was unreadable. Treated as a refusal.
     Unavailable,
 }
@@ -131,7 +61,7 @@ impl JudgeVerdict {
 }
 
 /// One judgement: the verdict, confidence, the judge's reason, and the
-/// model that gave it (absent when none did).
+/// plugin that gave it (absent when none did).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Judgement {
     pub verdict: JudgeVerdict,
@@ -142,7 +72,7 @@ pub struct Judgement {
 }
 
 impl Judgement {
-    /// A judgement no model made, with the reason none could.
+    /// A judgement no plugin made, with the reason none could.
     pub fn unavailable(reason: impl Into<String>) -> Self {
         Self {
             verdict: JudgeVerdict::Unavailable,
@@ -170,7 +100,7 @@ pub trait RequestJudge: Send + Sync {
 pub type SharedRequestJudge = Arc<dyn RequestJudge>;
 
 /// Characters of a turn's task the judge reads; a longer task is cut here,
-/// its tail marked, so one request's judgement stays one capped completion.
+/// its tail marked.
 pub const TASK_EXCERPT_CHARS: usize = 2000;
 
 /// The turn's task as the judge reads it: its opening `TASK_EXCERPT_CHARS`
@@ -265,7 +195,7 @@ mod tests {
     fn refusal_text_names_the_tool_the_location_and_the_reason() {
         let reach = RequestedReach::Location {
             path: "/srv/data".into(),
-            access: "write".into(),
+            access: swage_protocol::client::question::LocationAccess::Write,
         };
         let refused = refused_feedback(
             "file_write",
@@ -287,8 +217,8 @@ mod tests {
         let unavailable = refused_feedback(
             "file_read",
             &reach,
-            &Judgement::unavailable("no judge model is configured"),
+            &Judgement::unavailable("no plugin is configured"),
         );
-        assert!(unavailable.contains("no judge could allow it (no judge model is configured)"));
+        assert!(unavailable.contains("no judge could allow it (no plugin is configured)"));
     }
 }

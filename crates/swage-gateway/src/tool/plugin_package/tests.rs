@@ -371,10 +371,7 @@ async fn a_package_outside_the_session_s_places_is_refused_until_the_place_is_op
         .reviewed()
         .dispatch_approved(NAME, install.clone(), &ctx, "gateway")
         .await;
-    let refusal = refused
-        .expect_err("an unopened place is refused")
-        .to_string();
-    assert!(refusal.contains("file_list"), "{refusal}");
+    refused.expect_err("an unopened place is refused");
 
     let blank = fixture
         .reviewed()
@@ -415,8 +412,7 @@ async fn a_package_outside_the_session_s_places_is_refused_until_the_place_is_op
         "nothing is installed from a place the session was not given"
     );
 
-    // The person allows the conversation to read the place, as `file_list`
-    // asks them to.
+    // The person allows the conversation to read the place.
     fixture
         .storage
         .remember_answer(
