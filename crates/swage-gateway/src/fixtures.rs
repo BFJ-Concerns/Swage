@@ -21,10 +21,10 @@ use tokio::sync::mpsc;
 
 use crate::{state::AppState, tool::ToolDispatcher};
 
-/// A Workspace-preset configuration whose turns run in the sandbox, with
-/// every permission checked and only the named tools requiring a call
-/// approval. A turn whose sandbox cannot be built does not run without it
-/// unasked: an attended turn asks whether to, and an unattended one fails.
+/// Request sandbox isolation under the Workspace preset, with no automatic
+/// fallback to unsandboxed execution. The Cargo harness reports isolation
+/// but skips the sandbox unless a unit test enables the policy-enforcing
+/// test sandbox.
 pub fn sandboxed_config_with_approvals(
     require_approval: Vec<RequireApprovalEntry>,
 ) -> ResolvedConfig {
@@ -34,9 +34,7 @@ pub fn sandboxed_config_with_approvals(
     config
 }
 
-/// A Workspace-preset configuration whose turns run without the sandbox,
-/// with every permission checked and only the named tools requiring a call
-/// approval.
+/// Use the Workspace preset with sandbox isolation disabled.
 pub fn unsandboxed_config_with_approvals(
     require_approval: Vec<RequireApprovalEntry>,
 ) -> ResolvedConfig {
@@ -46,8 +44,8 @@ pub fn unsandboxed_config_with_approvals(
     config
 }
 
-/// The permission posture both fixtures above share, stated whole so that a
-/// change of a shipped default moves only the tests that are about it.
+/// Set the preset and call approvals explicitly. Tool allow and deny sets
+/// and the sandbox network policy follow the shipped defaults.
 fn workspace_config_with_approvals(require_approval: Vec<RequireApprovalEntry>) -> ResolvedConfig {
     let mut config = ResolvedConfig {
         dangerously_skip_permissions: false,

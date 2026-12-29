@@ -42,9 +42,8 @@
 //!   ([`Step::left_behind`]);
 //! - rows the next form builds from several of the previous one's
 //!   ([`Step::afterwards`]);
-//! - rows whose next form depends on what the release kept beside the store,
-//!   in the data root's configuration ([`Step::from_data_root`], which reads
-//!   it through [`DataRoot`]).
+//! - rows that need Rust to convert them ([`Step::from_data_root`]), including
+//!   any that depend on configuration beside the store, read through [`DataRoot`].
 //!
 //! A change to what a stored value means is a change of form like any
 //! other, and is said in `schema.sql` — in the column's name, a constraint
@@ -130,8 +129,8 @@ pub(super) struct Step {
     /// the schema `previous`; unqualified names are the next form's.
     pub afterwards: &'static str,
     /// Run after `afterwards`, on the same connection with the same names
-    /// in reach, for rows whose next form depends on what the release kept
-    /// beside the store. It records each row it rewrites in `audit_events`:
+    /// in reach, for conversions SQL alone cannot do. A conversion that
+    /// uses configuration beside the store records its decisions in `audit_events`:
     /// the store it reads is not kept, so the audit trail is where what it
     /// decided, and from what, can be read afterwards.
     pub from_data_root: Option<FromDataRoot>,

@@ -53,7 +53,7 @@ export function watchGatewaySignals(
   };
 }
 
-const SESSION_LIST_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["session_updated", "settings_changed", "lagged"]);
+const SESSION_LIST_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["session_updated", "schedules_changed", "settings_changed", "lagged"]);
 
 /** Re-read a mounted session list on gateway changes and gaps in delivery. */
 export function watchSessionList(
@@ -62,3 +62,8 @@ export function watchSessionList(
 ): () => void {
   return watchGatewaySignals(SESSION_LIST_SIGNALS, refresh, createChannel);
 }
+
+/** Both the schedules and Activity reflect sessions, agents and runs. */
+export const WORK_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set([
+  "schedules_changed", "session_updated", "workflow_run_updated", "agent_definitions_changed", "settings_changed", "lagged",
+]);

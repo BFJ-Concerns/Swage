@@ -2525,12 +2525,34 @@
             "null"
           ]
         },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What started this work, including a schedule continuing an existing session."
+        },
         "parent_session_id": {
           "format": "uuid",
           "type": [
             "string",
             "null"
           ]
+        },
+        "schedule_trigger": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScheduleRunTrigger"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What started the schedule run, while its record is available."
         },
         "source": {
           "description": "The schedule or workflow run that opened this session, when applicable.",
@@ -4236,6 +4258,13 @@
         "creator": {
           "$ref": "#/$defs/ScheduleCreator",
           "description": "Where this schedule came from — a person or an agent."
+        },
+        "creator_display_name": {
+          "description": "The agent's name in the conversation that made the schedule.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "gate": {
           "anyOf": [

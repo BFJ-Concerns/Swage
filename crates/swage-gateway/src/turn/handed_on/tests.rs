@@ -793,9 +793,28 @@ async fn changes_made_at_once_each_leave_their_limits() {
             async move { crate::schedule::resume_schedule(&state, schedule).await }
         });
         let (one, two, resumed) = tokio::join!(edits(&agents[0]), edits(&agents[1]), resumes);
-        one.unwrap().unwrap();
-        two.unwrap().unwrap();
-        resumed.unwrap().unwrap();
+        // A stale write must be proposed again against the saved revision.
+        // Once both edits have succeeded, neither agent's limits may be lost.
+        for (attempt, agent) in [(one, &agents[0]), (two, &agents[1])] {
+            match attempt.unwrap() {
+                Err(GatewayError::Storage(swage_core::StorageError::Superseded { .. })) => {
+                    edits(agent).await.unwrap().unwrap();
+                }
+                result => {
+                    result.unwrap();
+                }
+            }
+        }
+        match resumed.unwrap() {
+            Err(GatewayError::Storage(swage_core::StorageError::Superseded { .. })) => {
+                crate::schedule::resume_schedule(&state, schedule)
+                    .await
+                    .unwrap();
+            }
+            result => {
+                result.unwrap();
+            }
+        }
         let saved = state.storage.get_schedule(schedule).await.unwrap().unwrap();
         assert!(kept_from_both(saved.limits_handed_on.as_ref()), "{round}");
 

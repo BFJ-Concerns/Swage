@@ -6,6 +6,7 @@ use uuid::Uuid;
 use swage_core::StorageError;
 use swage_protocol::hosting::PromptCacheVerdict;
 
+use super::record_content::{self, Record};
 use crate::model::{
     AuditEvent, AuditEventFilter, INSTALLED_PROGRAM_TURN_EVENT, ModelCallFilter, ModelCallPage,
     ModelCallRecord, ModelCallTotals, NewAuditEvent, NewModelCall, ProgramTurnCalls,
@@ -32,15 +33,21 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
         })
 }
 
+const EVENT_COLUMNS: &str = "id, session_id, entity_kind, entity_id, event_kind, summary,
+    metadata_json, created_at, shared_bytes";
+
 fn row_to_audit_event(
     conn: &rusqlite::Connection,
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<AuditEvent> {
     let session_id: Option<String> = row.get(1)?;
-    let metadata_json: String = row.get(6)?;
     let created_at: String = row.get(7)?;
 
     let id: String = row.get(0)?;
+    let metadata_json: String = match row.get(8)? {
+        Some(size) => Record::Event(&id).read(conn, size)?,
+        None => row.get(6)?,
+    };
     let mut metadata = serde_json::from_str(&metadata_json).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(error))
     })?;
@@ -75,10 +82,18 @@ pub(super) fn insert_audit_event_at(
     created_at: DateTime<Utc>,
 ) -> rusqlite::Result<AuditEvent> {
     let packed = super::audit_payloads::pack(conn, &event.metadata)?;
+    let shared = matches!(
+        event.event_kind.as_str(),
+        "turn_graph_step" | "provider_call_leaving"
+    ) && packed.metadata_json.len() >= record_content::MIN_BYTES;
+    let keys = shared
+        .then(|| record_content::search_keys(conn, &packed.metadata_json))
+        .transpose()?;
     conn.execute(
-        "INSERT INTO audit_events (
-            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        &format!(
+            "INSERT INTO audit_events ({EVENT_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+        ),
         params![
             event.id,
             event.session_id.map(|id| id.to_string()),
@@ -86,14 +101,17 @@ pub(super) fn insert_audit_event_at(
             event.entity_id,
             event.event_kind,
             event.summary,
-            packed.metadata_json,
+            keys.as_ref().unwrap_or(&packed.metadata_json),
             created_at.to_rfc3339(),
+            shared.then_some(packed.metadata_json.len() as i64),
         ],
     )?;
+    if shared {
+        Record::Event(&event.id).store(conn, &packed.metadata_json)?;
+    }
     super::audit_payloads::store(conn, &event.id, &packed)?;
     conn.query_row(
-        "SELECT id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
-         FROM audit_events WHERE id = ?1",
+        &format!("SELECT {EVENT_COLUMNS} FROM audit_events WHERE id = ?1"),
         [&event.id],
         |row| row_to_audit_event(conn, row),
     )
@@ -112,12 +130,13 @@ pub(super) fn last_removal<T: serde::de::DeserializeOwned>(
 ) -> rusqlite::Result<Option<T>> {
     let event = conn
         .query_row(
-            "SELECT id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json,
-                    created_at
-             FROM audit_events
-             WHERE entity_kind = 'surface' AND entity_id = ?1 AND event_kind = ?2
-               AND json_extract(metadata_json, ?3) = ?4
-             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            &format!(
+                "SELECT {EVENT_COLUMNS}
+                 FROM audit_events
+                 WHERE entity_kind = 'surface' AND entity_id = ?1 AND event_kind = ?2
+                   AND json_extract(metadata_json, ?3) = ?4
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ),
             params![surface_id.to_string(), event_kind, named_at, id.to_string()],
             |row| row_to_audit_event(conn, row),
         )
@@ -437,11 +456,11 @@ impl AuditStore for SqliteStorage {
 
     async fn list_audit_events(&self) -> Result<Vec<AuditEvent>, StorageError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {EVENT_COLUMNS}
                  FROM audit_events
-                 ORDER BY julianday(created_at) DESC, rowid DESC",
-            )?;
+                 ORDER BY julianday(created_at) DESC, rowid DESC"
+            ))?;
             let rows = stmt.query_map([], |row| row_to_audit_event(conn, row))?;
             rows.collect()
         })
@@ -453,13 +472,15 @@ impl AuditStore for SqliteStorage {
         session_id: Uuid,
     ) -> Result<Vec<AuditEvent>, StorageError> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {EVENT_COLUMNS}
                  FROM audit_events
                  WHERE session_id = ?1
-                 ORDER BY julianday(created_at) DESC, rowid DESC",
-            )?;
-            let rows = stmt.query_map(params![session_id.to_string()], |row| row_to_audit_event(conn, row))?;
+                 ORDER BY julianday(created_at) DESC, rowid DESC"
+            ))?;
+            let rows = stmt.query_map(params![session_id.to_string()], |row| {
+                row_to_audit_event(conn, row)
+            })?;
             rows.collect()
         })
         .await
@@ -774,7 +795,7 @@ impl AuditStore for SqliteStorage {
                 format!("WHERE {}", predicates.join(" AND "))
             };
             let mut stmt = conn.prepare(&format!(
-                "SELECT id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+                "SELECT {EVENT_COLUMNS}
                  FROM audit_events
                  {where_clause}
                  ORDER BY julianday(created_at) DESC, rowid DESC

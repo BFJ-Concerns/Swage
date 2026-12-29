@@ -524,6 +524,19 @@ describe("SessionIndex", () => {
     expect(onSelectSession).toHaveBeenCalledWith("old");
   });
 
+  it("refreshes a schedule heading when only its instructions change", async () => {
+    const channel = fakeChannel();
+    const entry = scheduleEntry();
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValueOnce([entry]).mockResolvedValueOnce([
+      { ...entry, source: { kind: "schedule", id: "sched-1", message: "New instructions" } },
+    ]);
+    component = mount(SessionIndex, { target: document.body, props: { channelFactory: () => channel } });
+    await settle();
+    channel.emit({ type: "schedules_changed" });
+    await settle();
+    expect(document.body.textContent).toContain("New instructions");
+  });
+
   it("names a schedule by its instruction and toggles its runs rather than opening it as a session", async () => {
     const run = makeSession({ id: "run-session", origin: { kind: "schedule_run", schedule_id: "sched-1" }, message_preview: "Inbox summarised" });
     vi.mocked(sessionsApi.listRecentSessions).mockResolvedValueOnce([

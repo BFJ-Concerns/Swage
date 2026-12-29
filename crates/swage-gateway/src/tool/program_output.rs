@@ -602,20 +602,26 @@ mod tests {
         }
     }
 
+    // The writer can put one more byte into the full pipe only once
+    // the capture has consumed the input. Stop there with the pipe open.
+    async fn interrupt_pipe(stream: &mut Capture, ctx: &dyn ToolContext, input: &[u8]) {
+        let (mut writer, reader) = tokio::io::duplex(input.len());
+        writer.write_all(input).await.unwrap();
+        tokio::select! {
+            biased;
+            result = stream.read(ctx, reader) => panic!("open pipe ended: {result:?}"),
+            sent = writer.write_all(b"!") => sent.unwrap(),
+            () = tokio::time::sleep(crate::test_support::HANG_BOUND) => panic!("pipe was never read"),
+        }
+    }
+
     #[tokio::test]
     async fn a_pipe_still_open_at_the_drain_deadline_keeps_its_saved_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
         ctx.working_directory = dir.path().into();
-        let (mut writer, reader) = tokio::io::duplex(32);
-        writer.write_all(b"unfinished output").await.unwrap();
         let mut stream = Capture::sharing(8, "stdout.txt");
-        let read = stream.read(&ctx, reader);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), read)
-                .await
-                .is_err()
-        );
+        interrupt_pipe(&mut stream, &ctx, b"unfinished output").await;
         let mut result = json!({});
         let (text, _) = stream.report(&ctx, "stdout", 8, false, &mut result).await;
         assert!(text.starts_with("unfi"));
@@ -626,46 +632,80 @@ mod tests {
             std::fs::read(dir.path().join(path)).unwrap(),
             b"unfinished output"
         );
-        drop(writer);
     }
 
-    /// A read dropped while its file is still being opened, after a chunk
-    /// longer than the capture holds, leaves every byte it read to be saved
-    /// by the report, whether or not the chunk ends part-way through a
-    /// character.
-    #[tokio::test]
-    async fn a_read_dropped_while_its_file_opens_keeps_the_whole_chunk() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
-        ctx.working_directory = dir.path().into();
-        let inputs: [&[u8]; 2] = [b"twenty bytes of text", b"twenty bytes of text\xc3"];
-        for (input, leading) in inputs
-            .into_iter()
-            .flat_map(|input| [(input, false), (input, true)])
-        {
-            let mut stream = if leading {
-                Capture::leading(4, "stdout.txt")
-            } else {
-                Capture::sharing(8, "stdout.txt")
-            };
+    // File creation and Tokio file writes both run on the blocking pool.
+    // Occupy its only worker before reading from an immediately ready slice.
+    // With a file already open, limit each write so the file accepts only
+    // part of the chunk before it needs the worker again.
+    async fn interrupt_file_io(stream: &mut Capture, ctx: &dyn ToolContext, input: &[u8]) {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        ready.await.unwrap();
+        tokio::select! {
+            biased;
+            result = stream.read(ctx, input) => panic!("file operation was not blocked: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(release);
+        worker.await.unwrap();
+    }
+
+    fn check_interrupted_capture(prefix: &[u8]) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let inputs: [&[u8]; 2] = [b"twenty bytes of text", b"twenty bytes of text\xc3"];
+            for (input, leading) in inputs
+                .into_iter()
+                .flat_map(|input| [(input, false), (input, true)])
             {
-                let mut read = Box::pin(stream.read(&ctx, input));
-                assert!(
-                    futures::poll!(read.as_mut()).is_pending(),
-                    "the file was opened within one poll"
+                let dir = tempfile::tempdir().unwrap();
+                let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+                ctx.working_directory = dir.path().into();
+                let mut stream = if leading {
+                    Capture::leading(4, "stdout.txt")
+                } else {
+                    Capture::sharing(8, "stdout.txt")
+                };
+                if !prefix.is_empty() {
+                    stream.read(&ctx, prefix).await.unwrap();
+                    let (file, _, _) = stream.artifact.as_mut().expect("prefix spilled to disk");
+                    file.flush().await.unwrap();
+                    file.set_max_buf_size(4);
+                }
+                interrupt_file_io(&mut stream, &ctx, input).await;
+                let mut result = json!({});
+                if leading {
+                    stream.report_leading(&ctx, 4, &mut result).await;
+                } else {
+                    stream.report(&ctx, "stdout", 8, false, &mut result).await;
+                }
+                assert_eq!(result.get("partial"), None, "{result}");
+                let path = result["stdout_artifact_path"].as_str().unwrap();
+                assert_eq!(
+                    std::fs::read(dir.path().join(path)).unwrap(),
+                    [prefix, input].concat()
                 );
             }
-            assert_eq!(stream.total_bytes, input.len());
-            let mut result = json!({});
-            if leading {
-                stream.report_leading(&ctx, 4, &mut result).await;
-            } else {
-                stream.report(&ctx, "stdout", 8, false, &mut result).await;
-            }
-            assert_eq!(result.get("partial"), None, "{result}");
-            let path = result["stdout_artifact_path"].as_str().unwrap();
-            assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), input);
-        }
+        });
+    }
+
+    #[test]
+    fn a_read_dropped_while_its_file_opens_keeps_the_whole_chunk() {
+        check_interrupted_capture(b"");
+    }
+
+    #[test]
+    fn a_read_dropped_mid_write_keeps_what_it_read_in_the_file() {
+        check_interrupted_capture(b"already on disk");
     }
 
     /// A read cut short part-way through a character, for either kind of
@@ -676,19 +716,12 @@ mod tests {
         let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
         ctx.working_directory = dir.path().into();
         for leading in [false, true] {
-            let (mut writer, reader) = tokio::io::duplex(32);
-            writer.write_all(b"caf\xc3").await.unwrap();
             let mut stream = if leading {
                 Capture::leading(100, "stdout.txt")
             } else {
                 Capture::sharing(100, "stdout.txt")
             };
-            let read = stream.read(&ctx, reader);
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(200), read)
-                    .await
-                    .is_err()
-            );
+            interrupt_pipe(&mut stream, &ctx, b"caf\xc3").await;
             let mut result = json!({});
             if leading {
                 stream.report_leading(&ctx, 100, &mut result).await;
@@ -698,63 +731,7 @@ mod tests {
             assert_eq!(result["stdout_not_utf8"], true, "{result}");
             let path = result["stdout_artifact_path"].as_str().unwrap();
             assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), b"caf\xc3");
-            drop(writer);
         }
-    }
-
-    fn walkdir(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut found = Vec::new();
-        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                found.extend(walkdir(&path));
-            } else {
-                found.push(path);
-            }
-        }
-        found
-    }
-
-    /// A read dropped while it is writing the saved file keeps every byte
-    /// it had read, and the report finishes writing them.
-    #[tokio::test]
-    async fn a_read_dropped_mid_write_keeps_what_it_read_in_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
-        ctx.working_directory = dir.path().into();
-        let input: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8 | 1).collect();
-        let mut stream = Capture::sharing(8, "stdout.txt");
-        let saved = || {
-            walkdir(dir.path())
-                .into_iter()
-                .any(|path| path.ends_with("stdout.txt"))
-        };
-        {
-            let read = stream.read(&ctx, input.as_slice());
-            tokio::pin!(read);
-            // Polled until its file exists and once more, which starts a
-            // write, then dropped there.
-            let mut after_saved = 0;
-            while after_saved < 2 {
-                assert!(
-                    futures::poll!(read.as_mut()).is_pending(),
-                    "the read finished before it could be dropped"
-                );
-                if saved() {
-                    after_saved += 1;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        }
-        let read_bytes = stream.total_bytes;
-        assert!(read_bytes > 0 && read_bytes < input.len());
-        let mut result = json!({});
-        stream.report(&ctx, "stdout", 8, false, &mut result).await;
-        let path = result["stdout_artifact_path"].as_str().unwrap();
-        assert_eq!(
-            std::fs::read(dir.path().join(path)).unwrap(),
-            &input[..read_bytes]
-        );
     }
 
     #[tokio::test]

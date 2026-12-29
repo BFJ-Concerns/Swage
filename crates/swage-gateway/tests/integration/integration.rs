@@ -521,9 +521,18 @@ async fn http_turn_queue_keeps_schema_and_compaction_focus() {
         let completed = ws_recv_until(&mut reader, |event| event["type"] == "turn_complete").await;
         assert_eq!(completed["turn_id"], drained["turn_id"]);
         assert_eq!(completed["structured_output"], json!({"answer":42}));
-        let (status, result) = poll().await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(result["turn_id"], queued_id);
+        // The HTTP view withholds success until the session relay has
+        // closed, which can follow receipt of its last event. The journey
+        // bounds the wait. Any other state must be the completed turn.
+        let result = loop {
+            let (status, result) = poll().await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(result["turn_id"], queued_id);
+            if result["state"] != "processing" {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         assert_eq!(result["state"], "completed");
         assert_eq!(result["structured_output"], json!({"answer":42}));
         let summary = summary_requests

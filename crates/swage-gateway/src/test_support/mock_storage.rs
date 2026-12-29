@@ -642,6 +642,8 @@ pub(crate) struct InMemoryDb {
     pub(crate) turn_openings: HashMap<Uuid, TurnOpeningRecord>,
     pub(crate) sent_tool_definitions: HashMap<String, serde_json::Value>,
     pub(crate) messages: Vec<Message>,
+    // An inherited input awaits the original even through nested branches.
+    branch_input_sources: HashMap<Uuid, Uuid>,
     pub(crate) tool_calls: Vec<ToolCallRecord>,
     /// When each tool call was settled, which the SQLite store keeps in a
     /// column the record does not carry; a branch cut reads it.
@@ -762,6 +764,14 @@ impl InMemoryDb {
             .collect();
         queued.sort_by_key(|queued| queued.seq);
         queued
+    }
+
+    fn finish_branch_inputs(&mut self, source: Uuid, discard: bool) {
+        if discard {
+            self.messages
+                .retain(|message| self.branch_input_sources.get(&message.id) != Some(&source));
+        }
+        self.branch_input_sources.retain(|_, id| *id != source);
     }
 
     /// Copy a turn whose reply or recorded request survives the cut. The
@@ -2264,34 +2274,19 @@ impl ScheduleStore for MockStorage {
         update: UpdateSchedule,
     ) -> Result<Schedule, StorageError> {
         let mut db = self.db.lock().await;
-        let schedule = db
+        let before = db
             .schedules
-            .get_mut(&id)
+            .get(&id)
             .ok_or_else(|| StorageError::NotFound {
                 entity: "Schedule".into(),
                 id: id.to_string(),
             })?;
-        if let Some(expected) = update.expected_delivery_routing
-            && schedule.delivery_routing != expected
-        {
-            return Err(StorageError::ConstraintViolation(
-                "schedule destinations changed".into(),
-            ));
-        }
+        let mut schedule = before.clone();
+        let updated_at = update.next_revision(before)?;
         match update.limits_handed_on {
             None => {}
             Some(LimitsChange::Lift) => schedule.limits_handed_on = None,
-            Some(LimitsChange::Hold {
-                to,
-                worked_out_from,
-            }) => {
-                if schedule.limits_handed_on != worked_out_from {
-                    return Err(StorageError::Superseded {
-                        entity: "schedule".into(),
-                    });
-                }
-                schedule.limits_handed_on = Some(to);
-            }
+            Some(LimitsChange::Hold { to, .. }) => schedule.limits_handed_on = Some(to),
         }
         if let Some(message) = update.message {
             schedule.message = message;
@@ -2320,13 +2315,16 @@ impl ScheduleStore for MockStorage {
         if let Some(last_run_at) = update.last_run_at {
             schedule.last_run_at = last_run_at;
         }
-        schedule.updated_at = chrono::Utc::now();
-        let updated = schedule.clone();
-        drop(db);
-        if let Some(event) = update.beside {
-            swage_storage::AuditStore::create_audit_event(self, event).await?;
-        }
-        Ok(updated)
+        schedule.updated_at = updated_at;
+        let events = update
+            .beside
+            .into_iter()
+            .chain(update.audit.map(|audit| audit(before, &schedule)))
+            .map(|event| self.prepare_audit_event(event, updated_at))
+            .collect::<Result<Vec<_>, _>>()?;
+        db.audit_events.extend(events);
+        db.schedules.insert(id, schedule.clone());
+        Ok(schedule)
     }
 
     async fn delete_schedule(&self, id: Uuid) -> Result<bool, StorageError> {
@@ -3209,9 +3207,20 @@ impl ThreadStore for MockStorage {
             messages_to_copy.extend(ending);
         }
         for message in messages_to_copy {
+            let id = Uuid::new_v4();
+            let source = db.branch_input_sources.get(&message.id).copied().or_else(|| {
+                db.turn_input_accounts.iter().find_map(|(_, account)| {
+                    (account.message_id == message.id
+                        && account.outcome == swage_storage::turn_input_account::InputOutcome::AwaitingAdmission)
+                        .then_some(message.id)
+                })
+            });
+            if let Some(source) = source {
+                db.branch_input_sources.insert(id, source);
+            }
             db.messages.push(swage_storage::Message {
                 workflow_run_id: message.workflow_run_id,
-                id: Uuid::new_v4(),
+                id,
                 thread_id: branch.child_thread_id,
                 turn_id: message
                     .turn_id
@@ -3833,13 +3842,18 @@ impl TurnStore for MockStorage {
         message: &str,
     ) -> Result<(), StorageError> {
         let mut db = self.db.lock().await;
-        if let Some(turn) = db.turns.get_mut(&id) {
-            turn.step_failure_notices.push(message.to_owned());
-            db.step_failure_notice_recorded_at
-                .entry(id)
-                .or_default()
-                .push(chrono::Utc::now());
-        }
+        let turn = db
+            .turns
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "Turn".into(),
+                id: id.to_string(),
+            })?;
+        turn.step_failure_notices.push(message.to_owned());
+        db.step_failure_notice_recorded_at
+            .entry(id)
+            .or_default()
+            .push(chrono::Utc::now());
         Ok(())
     }
 
@@ -3895,6 +3909,12 @@ impl ContextSnapshotStore for MockStorage {
                 })
             });
         let mut db = self.db.lock().await;
+        if !db.turns.contains_key(&turn_id) {
+            return Err(StorageError::NotFound {
+                entity: "Turn".into(),
+                id: turn_id.to_string(),
+            });
+        }
         db.snapshots
             .insert(turn_id, (report_json.to_owned(), chrono::Utc::now()));
         if history_compacted {
@@ -4067,13 +4087,21 @@ impl MessageStore for MockStorage {
         match admission {
             swage_storage::QueuedInputAdmission::Admitted(rows) => {
                 for (id, content) in rows {
-                    if let Some(message) = db
+                    if db
                         .messages
-                        .iter_mut()
-                        .find(|message| message.id == id && awaiting(message))
+                        .iter()
+                        .any(|message| message.id == id && awaiting(message))
                     {
-                        message.content = content;
-                        message.history = swage_storage::MessageHistory::Replay;
+                        let db = &mut *db;
+                        for message in &mut db.messages {
+                            if message.id == id
+                                || db.branch_input_sources.get(&message.id) == Some(&id)
+                            {
+                                message.content.clone_from(&content);
+                                message.history = swage_storage::MessageHistory::Replay;
+                            }
+                        }
+                        db.finish_branch_inputs(id, false);
                         if let Some((_, account)) =
                             db.turn_input_accounts.iter_mut().find(|(batch, account)| {
                                 *batch == turn_id
@@ -4086,11 +4114,23 @@ impl MessageStore for MockStorage {
                     }
                 }
             }
-            swage_storage::QueuedInputAdmission::Discarded => {
-                db.messages.retain(|message| !awaiting(message));
+            swage_storage::QueuedInputAdmission::Discarded
+            | swage_storage::QueuedInputAdmission::Refused => {
+                let discard = matches!(admission, swage_storage::QueuedInputAdmission::Discarded);
+                let sources: Vec<_> = db
+                    .messages
+                    .iter()
+                    .filter(|m| awaiting(m))
+                    .map(|m| m.id)
+                    .collect();
+                for source in sources {
+                    db.finish_branch_inputs(source, discard);
+                }
+                if discard {
+                    db.messages.retain(|message| !awaiting(message));
+                }
             }
-            swage_storage::QueuedInputAdmission::Refused
-            | swage_storage::QueuedInputAdmission::Unreached => {}
+            swage_storage::QueuedInputAdmission::Unreached => {}
         }
         if refused {
             for (_, account) in db
@@ -4200,6 +4240,10 @@ impl MessageStore for MockStorage {
                 account.outcome = swage_storage::turn_input_account::InputOutcome::Refused;
                 account.turn_id = refused.id;
             }
+            db.finish_branch_inputs(
+                message_id,
+                refusal == swage_storage::QueuedMessageRefusal::Discarded,
+            );
             match refusal {
                 swage_storage::QueuedMessageRefusal::Kept => {
                     if let Some(row) = db.messages.iter_mut().find(|row| row.id == message_id) {
@@ -4361,7 +4405,7 @@ impl ToolCallStore for MockStorage {
             position: tool_call.position,
             created_at: chrono::Utc::now(),
             parent_call_id: tool_call.parent_call_id,
-            display_summary: None,
+            display_summary: tool_call.display_summary,
         };
         let mut db = self.db.lock().await;
         // A call created with its result is settled as it is made.
@@ -4472,7 +4516,7 @@ impl ToolCallStore for MockStorage {
             .filter(|tc| tc.turn_id == turn_id)
             .cloned()
             .collect();
-        calls.sort_by_key(|tc| tc.position);
+        calls.sort_by_key(|tc| (tc.provider_round, tc.position));
         Ok(calls)
     }
 }
@@ -5446,11 +5490,11 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
     }
 }
 
-#[async_trait]
-impl swage_storage::store::AuditStore for MockStorage {
-    async fn create_audit_event(
+impl MockStorage {
+    fn prepare_audit_event(
         &self,
         event: swage_storage::NewAuditEvent,
+        created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<swage_storage::AuditEvent, StorageError> {
         if self.fail_audit_writes.load(Ordering::SeqCst)
             || *self.fail_audit_writes_of_kind.lock().unwrap() == Some(event.event_kind.as_str())
@@ -5467,8 +5511,19 @@ impl swage_storage::store::AuditStore for MockStorage {
             event_kind: event.event_kind,
             summary: event.summary,
             metadata: event.metadata,
-            created_at: chrono::Utc::now(),
+            created_at,
         };
+        Ok(event)
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::AuditStore for MockStorage {
+    async fn create_audit_event(
+        &self,
+        event: swage_storage::NewAuditEvent,
+    ) -> Result<swage_storage::AuditEvent, StorageError> {
+        let event = self.prepare_audit_event(event, chrono::Utc::now())?;
         self.db.lock().await.audit_events.push(event.clone());
         Ok(event)
     }

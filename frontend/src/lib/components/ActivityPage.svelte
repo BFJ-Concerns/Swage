@@ -11,11 +11,12 @@
   import { stopConversationTurn } from "../api/conversations";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import { approvePendingAction, fetchOperatorOverview, rejectPendingAction, stopScheduleScript, type ApprovalChoice } from "../api/operator";
+  import { watchGatewaySignals, WORK_SIGNALS } from "../gateway-signal-updates";
   import { channelName } from "../channel-names";
   import { messagePreview } from "../message-preview";
   import { takeSessionPage } from "../browser-page";
   import { conversationPath, type ModelCallsAddress } from "../router";
-  import { momentWords, scheduleName, scriptRunning, scriptTrouble, undeliveredWords } from "../schedule-words";
+  import { momentWords, runTriggerWords, scheduleName, scriptRunning, scriptTrouble, undeliveredWords } from "../schedule-words";
   import { workedRun } from "../session-origin-label";
   import { runningWork, type RunningWork } from "../running-work";
   import { relativeTime } from "../utils/relative-time";
@@ -97,21 +98,6 @@
     } finally {
       if (generation === loadGeneration) isLoading = false;
     }
-  }
-
-  // The gateway signals when a session's turn begins, waits on the person or
-  // settles and when a run starts, parks or ends; signals come in bursts, so
-  // one read answers each.
-  const SIGNAL_COALESCE_MS = 100;
-  const WATCHED_SIGNALS = new Set(["session_updated", "workflow_run_updated", "schedules_changed", "agent_definitions_changed", "settings_changed", "lagged"]);
-  let signalTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function reloadOnSignal(): void {
-    if (signalTimer !== null) return;
-    signalTimer = setTimeout(() => {
-      signalTimer = null;
-      void loadOverview();
-    }, SIGNAL_COALESCE_MS);
   }
 
   async function runAction(actionKey: string, task: () => Promise<void>): Promise<void> {
@@ -216,7 +202,9 @@
 
   // What started a session that neither a person nor a workflow started.
   function startedBy(session: OperatorSessionSummary): string | null {
-    if (session.source?.startsWith("Schedule")) return "Started by a schedule";
+    if (session.schedule_trigger) return runTriggerWords({ trigger: session.schedule_trigger });
+    if (session.origin?.kind === "schedule_run") return "Schedule run";
+    if (session.origin?.kind === "memory_curation") return "Memory curation";
     return session.source ?? null;
   }
 
@@ -315,15 +303,7 @@
 
   onMount(() => {
     void loadOverview();
-    const channel = channelFactory();
-    channel.onSignal((event) => {
-      if (WATCHED_SIGNALS.has(event.type)) reloadOnSignal();
-    });
-    channel.onReconnect(reloadOnSignal);
-    return () => {
-      channel.close();
-      if (signalTimer !== null) clearTimeout(signalTimer);
-    };
+    return watchGatewaySignals(WORK_SIGNALS, loadOverview, channelFactory);
   });
 </script>
 
@@ -347,7 +327,7 @@
   {#if session.parent_session_id && session.parent_session_id !== session.id}
     {@render parentSession(
       session.parent_session_id,
-      session.source === "Memory curation" ? "For" : worker || origin ? "From" : "Started by",
+      session.origin?.kind === "memory_curation" ? "For" : worker || origin ? "From" : "Started by",
     )}
   {/if}
 {/snippet}

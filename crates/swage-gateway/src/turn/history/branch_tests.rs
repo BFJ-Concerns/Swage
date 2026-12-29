@@ -6,7 +6,7 @@ use swage_protocol::client::conversation::{
 };
 use swage_storage::model::{AppendMessage, NewTurn, TurnState};
 use swage_storage::sqlite::SqliteStorage;
-use swage_storage::store::{MessageStore, ToolCallStore, TurnQueueStore, TurnStore};
+use swage_storage::store::{MessageStore, ToolCallStore, TurnStore};
 use swage_storage::{
     Message, MessageOrigin, NewQueuedTurnInput, NewToolCall, QueuedInputAdmission,
     QueuedMessageRefusal,
@@ -17,7 +17,12 @@ use super::rebuild_thread_history_messages;
 use crate::service::ConversationService;
 
 async fn conversation() -> (Arc<SqliteStorage>, ConversationService, Uuid, Uuid) {
-    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    conversation_in(Arc::new(SqliteStorage::in_memory().expect("storage"))).await
+}
+
+async fn conversation_in<S: swage_storage::Storage + swage_storage::TopicStore + 'static>(
+    storage: Arc<S>,
+) -> (Arc<S>, ConversationService, Uuid, Uuid) {
     let service = ConversationService::new(storage.clone(), storage.clone());
     let session_id = service
         .create_conversation()
@@ -49,7 +54,14 @@ async fn branch_from(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn inherited_queued_input_settles_in_branches_without_erasing_lineage() {
-    let (storage, service, session, root) = conversation().await;
+    check_inherited_input(Arc::new(SqliteStorage::in_memory().unwrap())).await;
+    check_inherited_input(Arc::new(crate::test_support::MockStorage::new())).await;
+}
+
+async fn check_inherited_input(
+    storage: Arc<impl swage_storage::Storage + swage_storage::TopicStore + 'static>,
+) {
+    let (storage, service, session, root) = conversation_in(storage).await;
     let accepted_client_id = Uuid::new_v4();
     let vetoed_client_id = Uuid::new_v4();
     for (content, client_id) in [

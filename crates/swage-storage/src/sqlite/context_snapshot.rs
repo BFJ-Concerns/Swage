@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use swage_core::StorageError;
 
+use super::record_content::{self, Record};
 use crate::model::ContextSnapshotRecord;
 use crate::sqlite::SqliteStorage;
 use crate::store::ContextSnapshotStore;
@@ -53,23 +54,29 @@ fn write_snapshot(
     report_json: &str,
     facts: Option<&TurnFacts>,
 ) -> rusqlite::Result<()> {
-    // INSERT OR REPLACE: one snapshot per turn; newer report wins.
+    // REPLACE deletes the earlier snapshot and cascades to its parts.
+    let id = turn_id.to_string();
+    let shared = report_json.len() >= record_content::MIN_BYTES;
     tx.execute(
-        "INSERT OR REPLACE INTO context_snapshots (turn_id, report_json, created_at)
-         VALUES (?1, ?2, ?3)",
-        params![turn_id.to_string(), report_json, Utc::now().to_rfc3339()],
+        "INSERT OR REPLACE INTO context_snapshots (turn_id, report_json, created_at, shared_bytes)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            id,
+            if shared { "" } else { report_json },
+            Utc::now().to_rfc3339(),
+            shared.then_some(report_json.len() as i64)
+        ],
     )?;
+    if shared {
+        Record::Snapshot(&id).store(tx, report_json)?;
+    }
     // Branch copies, transcripts and position queries need these small
     // facts without reading the full context report for every turn.
     match facts {
         Some(facts) => {
             tx.execute(
                 "UPDATE turns SET history_compacted = ?2, loaded_skills = ?3 WHERE id = ?1",
-                params![
-                    turn_id.to_string(),
-                    facts.history_compacted,
-                    facts.loaded_skills
-                ],
+                params![id, facts.history_compacted, facts.loaded_skills],
             )?;
         }
         None => {
@@ -79,7 +86,7 @@ fn write_snapshot(
                     WHERE record.value ->> 'element' IN ('history', 'agent_history')
                       AND CAST(record.value ->> 'messages_removed' AS INTEGER) > 0
                  ), loaded_skills = json_extract(?2, '$.loaded_skills') WHERE id = ?1",
-                params![turn_id.to_string(), report_json],
+                params![id, report_json],
             )?;
         }
     }
@@ -115,24 +122,20 @@ impl SqliteStorage {
     fn write_prepared_snapshot(
         tx: &rusqlite::Transaction<'_>,
         turn_id: Uuid,
-        prepared: &PreparedSnapshot,
+        mut prepared: PreparedSnapshot,
         secret_values: &swage_core::RegisteredSecretValues,
         skip_trigger: &AtomicBool,
     ) -> rusqlite::Result<()> {
-        // Skip the SQLite trigger only when the registered secret set has
-        // not changed since we pre-masked `report_json` outside `conn`.
-        let _skip_guard = if Arc::ptr_eq(&prepared.secrets_at_mask, &secret_values.current()) {
-            skip_trigger.store(true, Ordering::Relaxed);
-            Some(SkipTriggerGuard(skip_trigger))
-        } else {
-            None
-        };
-        write_snapshot(
-            tx,
-            turn_id,
-            &prepared.report_json,
-            _skip_guard.as_ref().and(prepared.facts.as_ref()),
-        )
+        // The trigger can see only the inline column. If registration
+        // changed while this writer waited, mask the whole report again
+        // before splitting it or deriving facts for the turn.
+        let current = secret_values.current();
+        if !Arc::ptr_eq(&prepared.secrets_at_mask, &current) {
+            prepared.facts = redaction::prepare_for_store(&mut prepared.report_json, &current);
+        }
+        skip_trigger.store(true, Ordering::Relaxed);
+        let _skip_guard = SkipTriggerGuard(skip_trigger);
+        write_snapshot(tx, turn_id, &prepared.report_json, prepared.facts.as_ref())
     }
 }
 
@@ -145,7 +148,7 @@ impl ContextSnapshotStore for SqliteStorage {
 
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            Self::write_prepared_snapshot(&tx, turn_id, &prepared, &secret_values, &skip_trigger)?;
+            Self::write_prepared_snapshot(&tx, turn_id, prepared, &secret_values, &skip_trigger)?;
             tx.commit()?;
             Ok(())
         })
@@ -165,7 +168,7 @@ impl ContextSnapshotStore for SqliteStorage {
 
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            Self::write_prepared_snapshot(&tx, turn_id, &prepared, &secret_values, &skip_trigger)?;
+            Self::write_prepared_snapshot(&tx, turn_id, prepared, &secret_values, &skip_trigger)?;
             let pinned = tx.execute(
                 "UPDATE sessions SET selected_model_id = ?2, updated_at = ?3
                  WHERE id = ?1 AND unmatched_model_choice IS NULL
@@ -180,10 +183,14 @@ impl ContextSnapshotStore for SqliteStorage {
 
     async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError> {
         self.with_conn(move |conn| {
+            let id = turn_id.to_string();
             conn.query_row(
-                "SELECT report_json FROM context_snapshots WHERE turn_id = ?1",
-                params![turn_id.to_string()],
-                |row| row.get::<_, String>(0),
+                "SELECT report_json, shared_bytes FROM context_snapshots WHERE turn_id = ?1",
+                [&id],
+                |row| match row.get(1)? {
+                    Some(size) => Record::Snapshot(&id).read(conn, size),
+                    None => row.get(0),
+                },
             )
             .optional()
         })
@@ -231,7 +238,7 @@ impl ContextSnapshotStore for SqliteStorage {
     ) -> Result<Vec<ContextSnapshotRecord>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT cs.turn_id, th.session_id, s.topic_id, cs.created_at, cs.report_json
+                "SELECT cs.turn_id, th.session_id, s.topic_id, cs.created_at, cs.report_json, cs.shared_bytes
                  FROM context_snapshots cs
                  INNER JOIN turns t ON t.id = cs.turn_id
                  INNER JOIN threads th ON th.id = t.thread_id
@@ -264,7 +271,10 @@ impl ContextSnapshotStore for SqliteStorage {
                         )
                     })?,
                     created_at: parse_dt(&row.get::<_, String>(3)?)?,
-                    report_json: row.get(4)?,
+                    report_json: match row.get(5)? {
+                        Some(size) => Record::Snapshot(row.get_ref(0)?.as_str()?).read(conn, size)?,
+                        None => row.get(4)?,
+                    },
                 })
             })?;
             rows.collect()

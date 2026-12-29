@@ -3702,7 +3702,7 @@ none while the session's folders lie outside the device's workspace; plugin
 tools are left out.
 
 **Filesystem and shell** — `file_read`, `file_write`, `file_edit`, `shell`,
-`shell_read_only`, `shell_list_only` `python_execute` and
+`shell_read_only`, `shell_list_only`, `python_execute` and
 [`administrator_command`](guides/run-administrator-commands.md).
 
 On the gateway, a file path starting with `~/` uses the gateway account’s
@@ -4368,7 +4368,7 @@ An agent installs, enables, removes and grants secrets to plugins through the
 | Action | Arguments | Does |
 |---|---|---|
 | `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, the browser controls it can replace and the buttons it puts under a reply with what serves each for the install and in the conversation's topic, the secrets it asks for with the `id` of the stored secret granted to each, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
-| `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent looks there from a shell first, naming the folder in that call's `needs`, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
+| `install` | `source_path`; `scope`, `topic_id` | Installs the package on the gateway with the chosen enablement. A path outside the places the session may already read is refused: the agent looks there from a shell first, naming the folder in that call's `needs`, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 | `remove` | `plugin` | Takes the plugin out of the whole install and clears its enablement, secret grants and settings. A plugin Swage ships cannot be removed, only disabled |
 | `grant_secret` | `plugin`, `revision`, `secret_name`, `secret_id` | Grants a stored secret to one the plugin asks for, so that its code can read the value. The secret must be active, kept by Swage or saved through it in your own password store, owned by `agent` (one an agent stored, until you give it a value yourself), and scoped `global` or to this plugin. On the Plugins page you can also grant an active secret in either scope that is not managed or not an agent's |

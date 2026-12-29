@@ -12,6 +12,10 @@ import type { ScheduleSpec } from "./ScheduleSpec";
  */
 export type UpdateScheduleRequest = {
 /**
+ * Refuse the edit if the schedule changed since the caller read it.
+ */
+expected_updated_at?: string | null,
+/**
  * Recognised so an attempted agent change receives an actionable refusal.
  * The agent is fixed when the schedule is created.
  */
