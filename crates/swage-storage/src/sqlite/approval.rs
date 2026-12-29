@@ -849,11 +849,11 @@ impl ApprovalStore for SqliteStorage {
                             for answer in remember {
                                 store_remembered_answer(tx, answer, Some(id))?;
                             }
-                        tx.execute(
-                            "DELETE FROM unsettled_changes WHERE question_id = ?1",
-                            [id.to_string()],
-                        )?;
-
+                            tx.execute(
+                                "DELETE FROM unsettled_changes WHERE question_id = ?1",
+                                [id.to_string()],
+                            )?;
+                            (ApprovalState::Approved, reason)
                         }
                         SessionQuestionDecision::AllowPreset {
                             choice,
@@ -1370,6 +1370,12 @@ impl ApprovalStore for SqliteStorage {
         read: Vec<UnsettledChange>,
         mut edit: UnsettledChangesEdit,
     ) -> Result<bool, StorageError> {
+        let digest = edit.ask.as_ref().and_then(|(_, question)| {
+            call_digest(
+                question.tool_name.as_deref(),
+                question.tool_arguments.as_ref(),
+            )
+        });
         edit.ask = edit
             .ask
             .map(|(id, question)| (id, self.masked_question(question)));
@@ -1388,7 +1394,7 @@ impl ApprovalStore for SqliteStorage {
                 return Ok(false);
             }
             if let Some((id, question)) = &edit.ask {
-                insert_question(&tx, *id, question)?;
+                insert_question(&tx, *id, question, digest.as_deref())?;
             }
             tx.execute("DELETE FROM unsettled_changes", [])?;
             for row in &edit.now {
