@@ -923,6 +923,11 @@ impl TurnAccess {
         }
     }
 
+    /// The current standing of `name` under this turn's limits.
+    pub(crate) async fn tool_standing(&self, name: &str) -> Standing {
+        self.now().await.standing(&tool_named(name))
+    }
+
     /// Have `tool`, which the turn's grants do not reach, for the call that
     /// was just made of it. `reviewed` says that the call goes on to a
     /// question of its own. Where there is somebody to put that one to, it

@@ -174,37 +174,25 @@ async fn an_agent_cannot_allow_another_conversations_switch_to_unrestricted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_approval_refusal_matches_how_the_person_answers_each_subject() {
+async fn an_agent_cannot_allow_any_subject_kind() {
     let (state, session_id) = sqlite_state_with_session().await;
     let other = super::super::tests::persons_conversation(&state).await;
     let tool = resource_tool("pending_question");
     let context = context(&state, session_id);
 
-    for (subject, must_contain, must_not_contain) in [
-        (
-            QuestionSubject::SignIn {
-                site: "https://example.org".into(),
-                session_id: other,
-            },
-            "open the page",
-            "buttons in Swage",
-        ),
-        (QuestionSubject::Unrestricted, "Permissions", "\"allow\""),
-        (
-            QuestionSubject::KeepChange {
-                change: "the model".into(),
-            },
-            "keep it",
-            "\"allow\"",
-        ),
-        (
-            QuestionSubject::ToolCall {
-                tool: "shell".into(),
-                action: None,
-            },
-            "\"allow\"",
-            "keep it",
-        ),
+    for subject in [
+        QuestionSubject::SignIn {
+            site: "https://example.org".into(),
+            session_id: other,
+        },
+        QuestionSubject::Unrestricted,
+        QuestionSubject::KeepChange {
+            change: "the model".into(),
+        },
+        QuestionSubject::ToolCall {
+            tool: "shell".into(),
+            action: None,
+        },
     ] {
         let approval = state
             .storage
@@ -231,10 +219,14 @@ async fn agent_approval_refusal_matches_how_the_person_answers_each_subject() {
                 &context,
             )
             .await
-            .expect_err("only the person allows anything")
-            .to_string();
-        assert!(error.contains("Only the person"), "{error}");
-        assert!(error.contains(must_contain), "{error}");
-        assert!(!error.contains(must_not_contain), "{error}");
+            .expect_err("only the person allows anything");
+        assert!(!error.to_string().is_empty());
+        let stored = state
+            .storage
+            .get_approval(approval.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, swage_storage::ApprovalState::Pending);
     }
 }

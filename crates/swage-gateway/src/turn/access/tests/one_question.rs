@@ -721,6 +721,85 @@ async fn impossible_needs_alongside_a_reviewed_tool_are_refused_without_asking()
     working.end().await;
 }
 
+/// When approval is triggered by `have_tool` (`reviewed == false`, e.g. an
+/// ungranted tool under Workspace without command review) or
+/// `have_granted_tool` (`reviewed == false`, a granted tool added to the ask
+/// list mid-turn), impossible or malformed `needs` must still be refused
+/// without asking the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn impossible_needs_alongside_an_unreviewed_tool_asking_for_itself_are_refused_without_asking()
+ {
+    // 1. `have_tool` with `reviewed == false`: ungranted `shell` under Workspace
+    //    with command review off asks for itself; denied/malformed `needs` must
+    //    be refused before asking.
+    let Some(turn) = turn_with(PermissionPreset::Workspace, ATTENDED, None, |config| {
+        config.runtime.tools.permissions.allow.clear();
+        config.runtime.tools.permissions.require_approval.clear();
+        config.runtime.tools.permissions.deny = vec!["file_write".into()];
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work(vec![(Approved, AnswerScope::Once)]).await;
+    for needs in [json!(["tool:file_write"]), json!(["not-a-valid-resource"])] {
+        let result = working
+            .call("shell", json!({ "command": "echo hi", NEEDS: needs }))
+            .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            working.asked().is_empty(),
+            "have_tool(!reviewed) must not ask when needs cannot be had: {:?}",
+            working.asked()
+        );
+    }
+    // Without bad `needs`, the same unreviewed ungranted tool does ask.
+    let valid = working.call("shell", json!({ "command": "echo hi" })).await;
+    assert!(!valid.is_error, "{}", valid.content);
+    assert_eq!(working.asked().len(), 1);
+    working.end().await;
+
+    // 2. `have_granted_tool` with `reviewed == false`: `shell` was granted at
+    //    turn start with command review off, then added to `require_approval`
+    //    mid-turn so `granted_tool_waits` asks for it.
+    let Some(turn) = turn_with(PermissionPreset::Workspace, ATTENDED, None, |config| {
+        config.runtime.tools.permissions.allow = vec!["shell".into()];
+        config.runtime.tools.permissions.require_approval.clear();
+        config.runtime.tools.permissions.deny = vec!["file_write".into()];
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work(vec![(Approved, AnswerScope::Once)]).await;
+    let change: swage_protocol::client::security_settings::SaveSecuritySettingsRequest =
+        serde_json::from_value(json!({ "require_approval": ["shell"] })).unwrap();
+    crate::security_settings::save_security_settings(
+        &working.turn.state,
+        swage_protocol::client::security_settings::SettingsScope::Install,
+        change,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+    )
+    .await
+    .unwrap();
+    for needs in [json!(["tool:file_write"]), json!(["not-a-valid-resource"])] {
+        let result = working
+            .call("shell", json!({ "command": "echo hi", NEEDS: needs }))
+            .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            working.asked().is_empty(),
+            "have_granted_tool(!reviewed) must not ask when needs cannot be had: {:?}",
+            working.asked()
+        );
+    }
+    // Without bad `needs`, the same unreviewed granted tool does ask.
+    let valid = working.call("shell", json!({ "command": "echo hi" })).await;
+    assert!(!valid.is_error, "{}", valid.content);
+    assert_eq!(working.asked().len(), 1);
+    working.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn installed_program_folder_question_warns_about_private_places_inside_it() {
     let Some(turn) = turn_with(PermissionPreset::Workspace, ATTENDED, None, |_| {}).await else {

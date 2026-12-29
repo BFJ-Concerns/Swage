@@ -707,17 +707,53 @@ impl GatewayExecutionStrategy {
         Ok(needs)
     }
 
-    /// Have the question whether the call may have `tool` say what else the
-    /// call would ask for.
+    /// Check that everything `call` names alongside `tool` can be settled and
+    /// had, refusing impossible or malformed `needs` before the person is
+    /// asked to approve a call that cannot run.
+    async fn check_needs_before_review(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        ctx: &dyn ToolContext,
+        access: &crate::turn::TurnAccess,
+    ) -> Result<(), ToolError> {
+        let needs = self.collect_needs(tool, params, ctx, access).await?;
+        let naming = self.naming_context(ctx);
+        let call = crate::turn::NamingCall {
+            tool,
+            arguments: params,
+            ctx: &naming,
+            here: self.remote_device().is_none(),
+        };
+        access.check_for_review(&needs, call).await
+    }
+
+    /// Validate everything `call` names alongside `tool` and have the question
+    /// whether the call may have `tool` say what else the call would ask for.
+    /// Malformed or impossible `needs` are refused here so the person is never
+    /// asked to approve a call that cannot run.
     async fn tell_what_else_it_needs(
         &self,
         tool: &dyn Tool,
         params: &Value,
         ctx: &dyn ToolContext,
-    ) {
-        if let Some(admission) = ctx.call_admission() {
-            admission.tell(self.also_opens(tool, params, ctx).await);
+        access: &crate::turn::TurnAccess,
+    ) -> Result<(), ToolError> {
+        let needs = self.collect_needs(tool, params, ctx, access).await?;
+        let naming = self.naming_context(ctx);
+        let call = crate::turn::NamingCall {
+            tool,
+            arguments: params,
+            ctx: &naming,
+            here: self.remote_device().is_none(),
+        };
+        if let Some(waiting) = access.waiting_among(&needs, call).await {
+            if let Some(admission) = ctx.call_admission() {
+                admission.tell(waiting);
+            }
+            return Ok(());
         }
+        access.check_for_review(&needs, call).await
     }
 }
 
@@ -769,14 +805,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             crate::tool::resource::refuse_own_work(state, tool.name(), params, ctx).await?;
         }
         if let Some(access) = &self.access {
-            let needs = self.collect_needs(tool, params, ctx, access).await?;
-            let call = crate::turn::NamingCall {
-                tool,
-                arguments: params,
-                ctx: &self.naming_context(ctx),
-                here: self.remote_device().is_none(),
-            };
-            access.check_for_review(&needs, call).await?;
+            self.check_needs_before_review(tool, params, ctx, access)
+                .await?;
         }
         let Some(state) = self
             .app_state
@@ -944,8 +974,16 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let Some(access) = &self.access else {
             return Err(refusal);
         };
-        if !reviewed {
-            self.tell_what_else_it_needs(tool, params, ctx).await;
+        if access.tool_standing(tool.name()).await
+            != swage_protocol::client::resource::Standing::CannotHave
+        {
+            if !reviewed {
+                self.tell_what_else_it_needs(tool, params, ctx, access)
+                    .await?;
+            } else {
+                self.check_needs_before_review(tool, params, ctx, access)
+                    .await?;
+            }
         }
         let call = crate::turn::NamingCall {
             tool,
@@ -971,7 +1009,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             return Ok(());
         }
         if !reviewed {
-            self.tell_what_else_it_needs(tool, params, ctx).await;
+            self.tell_what_else_it_needs(tool, params, ctx, access)
+                .await?;
         }
         let call = crate::turn::NamingCall {
             tool,
