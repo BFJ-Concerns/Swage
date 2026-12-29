@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use swage_core::extract_tool_result_metadata;
+use swage_protocol::client::conversation::ToolInvocation;
 use swage_protocol::client::question::QuestionSubject;
 use swage_python::worker_protocol::WorkerToolError;
 use swage_storage::model::NewToolCall;
@@ -121,6 +122,25 @@ impl NestedToolRuntime {
     }
 }
 
+/// Both Python hosts open a record of their own, before dispatch.
+pub(crate) fn nested_call(
+    dispatcher: &ToolDispatcher,
+    name: &str,
+    arguments: Value,
+) -> Result<ToolInvocation, WorkerToolError> {
+    let target = dispatcher
+        .registry()
+        .resolve_call(name, &arguments)
+        .map_err(|error| WorkerToolError {
+            message: error.to_string(),
+            result: None,
+        })?;
+    Ok(target.unwrap_or_else(|| ToolInvocation {
+        tool: name.into(),
+        arguments,
+    }))
+}
+
 #[async_trait]
 impl swage_python::NestedToolHost for NestedToolRuntime {
     fn stop_dispatch(&self, answer_by: tokio::time::Instant) {
@@ -132,6 +152,26 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, WorkerToolError> {
+        let call = self.resolve(tool_name, arguments)?;
+        self.dispatch_resolved(call).await
+    }
+}
+
+impl NestedToolRuntime {
+    pub(crate) fn resolve(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<ToolInvocation, WorkerToolError> {
+        nested_call(&self.dispatcher, name, arguments)
+    }
+
+    pub(crate) async fn dispatch_resolved(
+        &self,
+        call: ToolInvocation,
+    ) -> Result<Value, WorkerToolError> {
+        let tool_name = call.tool.as_str();
+        let arguments = call.arguments;
         let call_id = Uuid::new_v4().to_string();
         let position = self.position_counter.fetch_add(1, Ordering::Relaxed);
         let start = Instant::now();

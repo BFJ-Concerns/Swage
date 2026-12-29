@@ -192,6 +192,12 @@ pub trait ToolExecutionStrategy: Send + Sync {
         crate::question::QuestionError::Unavailable
     }
 
+    /// What this run may obtain through `have_tool`, for discovery only.
+    /// Without a run of its own a strategy advertises only the grants.
+    async fn discovery_access(&self) -> Option<crate::run_access::RunAccess> {
+        None
+    }
+
     /// Have `tool` for this call of it, which the grants gave `refusal` for:
     /// `Ok` where the turn now has it. `reviewed` says that the call goes on
     /// to a question of its own.
@@ -333,7 +339,15 @@ pub struct ToolDispatcher {
     call_policy: Option<TurnCallPolicy>,
     /// The definitions a request carries where they are not the offered
     /// tools' own: see [`ToolDispatcher::with_sent_definitions`].
-    sent_definitions: Option<Vec<Value>>,
+    sent_definitions: SentDefinitions,
+}
+
+enum SentDefinitions {
+    Current,
+    /// Include tools the turn takes after opening.
+    Kept(Vec<Value>),
+    /// Discoveries stay in the conversation, leaving the request prefix alone.
+    Fixed(Vec<Value>),
 }
 
 /// The review a call of `tool` with `params` meets at dispatch: the session
@@ -441,7 +455,7 @@ impl ToolDispatcher {
             call_hook: None,
             advertisement_filter: None,
             call_policy: None,
-            sent_definitions: None,
+            sent_definitions: SentDefinitions::Current,
         }
     }
 
@@ -474,7 +488,7 @@ impl ToolDispatcher {
             call_hook: None,
             advertisement_filter: None,
             call_policy: None,
-            sent_definitions: None,
+            sent_definitions: SentDefinitions::Current,
         }
     }
 
@@ -863,15 +877,24 @@ impl ToolDispatcher {
     /// sent when a tool in it is withdrawn. What may be called is untouched:
     /// a call to a tool that is listed and not offered is refused.
     pub fn with_sent_definitions(mut self, definitions: Vec<Value>) -> Self {
-        self.sent_definitions = Some(definitions);
+        self.sent_definitions = match self.sent_definitions {
+            SentDefinitions::Fixed(_) => SentDefinitions::Fixed(definitions),
+            _ => SentDefinitions::Kept(definitions),
+        };
+        self
+    }
+
+    /// Set the definition list before settling the opening. The opening can
+    /// restore withdrawn definitions without turning growth back on.
+    pub fn with_fixed_definitions(mut self, definitions: Vec<Value>) -> Self {
+        self.sent_definitions = SentDefinitions::Fixed(definitions);
         self
     }
 
     /// The tools this dispatcher offers the model, by name: registered,
     /// permitted (an approval requirement keeps a granted tool offered), and
-    /// admitted by the advertisement filter — the names `tool_definitions`
-    /// advertises, for a caller that composes text around tools and must not
-    /// name one the model cannot call.
+    /// admitted by the advertisement filter. This is the current reach used
+    /// by context elements, even when only some definitions are sent whole.
     pub fn offered_tools(&self) -> std::collections::BTreeSet<String> {
         self.registry
             .list()
@@ -893,6 +916,10 @@ impl ToolDispatcher {
         if !granted && !self.has_taken(tool_name) {
             return None;
         }
+        self.available_tool(tool_name)
+    }
+
+    fn available_tool(&self, tool_name: &str) -> Option<Arc<dyn Tool>> {
         let tool = self.registry.get(tool_name)?;
         self.advertisement_filter
             .as_ref()
@@ -902,12 +929,11 @@ impl ToolDispatcher {
 
     /// Returns tool schemas suitable for `ToolCompletionRequest.tool_definitions`.
     ///
-    /// Only tools that the dispatcher would permit the agent to invoke are
-    /// advertised to the model. An approval requirement keeps a tool visible
-    /// only when a direct, wildcard, or bundle-expanded allow entry grants it;
-    /// execution then pauses for human approval before the tool runs.
+    /// Normally these are the offered tools. An opening may keep withdrawn
+    /// definitions or send a fixed selection for discovery. Dispatch always
+    /// checks the current permission for the tool itself.
     pub fn tool_definitions(&self) -> Vec<serde_json::Value> {
-        let Some(sent) = &self.sent_definitions else {
+        let SentDefinitions::Kept(sent) = &self.sent_definitions else {
             return self.definitions_beside(|_| false);
         };
         let is_sent = |name: &str| sent.iter().any(|definition| definition["name"] == name);
@@ -923,11 +949,56 @@ impl ToolDispatcher {
     /// `also_listed` names, offered or not: what a definition says of other
     /// tools goes by which of them are listed with it.
     pub fn definitions_beside(&self, also_listed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
+        if let SentDefinitions::Fixed(sent) = &self.sent_definitions {
+            return sent.clone();
+        }
+        self.definitions_for(|name| self.offered_tool(name), also_listed)
+    }
+
+    /// Search and exact lookup share this view of the scoped registry.
+    /// A tool the run can obtain by naming it is discoverable too. Keep
+    /// explicit denials, device limits and deliberate omissions in force.
+    pub async fn discoverable_definitions(&self) -> Vec<Value> {
+        use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
+
+        let access = match &self.execution_strategy {
+            Some(strategy) => strategy.discovery_access().await,
+            None => None,
+        };
+        self.definitions_for(
+            |name| {
+                let Some(access) = &access else {
+                    return self.offered_tool(name);
+                };
+                if !self.registry.is_listed(name)
+                    || access.standing(&Resource::here(ResourceItem::Tool { name: name.into() }))
+                        == Standing::CannotHave
+                {
+                    return None;
+                }
+                match check_permission(&self.permissions, name) {
+                    Ok(_)
+                    | Err(ToolError::PermissionDenied {
+                        reason: swage_core::PermissionDeniedReason::NotAllowed,
+                        ..
+                    }) => self.available_tool(name),
+                    Err(_) => None,
+                }
+            },
+            |_| false,
+        )
+    }
+
+    fn definitions_for(
+        &self,
+        include: impl Fn(&str) -> Option<Arc<dyn Tool>>,
+        also_listed: impl Fn(&str) -> bool,
+    ) -> Vec<Value> {
         let offered: Vec<_> = self
             .registry
             .list()
             .into_iter()
-            .filter_map(|name| self.offered_tool(name))
+            .filter_map(include)
             .collect();
         let listed =
             |name: &str| also_listed(name) || offered.iter().any(|tool| tool.name() == name);
@@ -1318,12 +1389,7 @@ impl ToolDispatcher {
     /// or not.
     fn would_run(&self, name: &str) -> bool {
         let is_granted = check_permission(&self.permissions, name).is_ok();
-        (is_granted || self.has_taken(name))
-            && self.registry.get(name).is_some_and(|tool| {
-                self.advertisement_filter
-                    .as_ref()
-                    .is_none_or(|filter| filter(tool.as_ref()))
-            })
+        (is_granted || self.has_taken(name)) && self.available_tool(name).is_some()
     }
 
     /// Whether the turn has taken the tool `name` since it began.

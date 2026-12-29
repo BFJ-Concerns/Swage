@@ -19,7 +19,6 @@ use serde_json::Value;
 use swage_core::ToolError;
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, ToolDeclaration};
 use swage_protocol::plugin::ConversationPosition;
-use swage_python::NestedToolHost;
 use swage_tool::context::ToolContext;
 use uuid::Uuid;
 
@@ -306,6 +305,18 @@ struct GatewayPluginHost {
 #[async_trait]
 impl PluginHost for GatewayPluginHost {
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
+        let Some(nested) = &self.nested else {
+            return Err(HostCallFailure {
+                name: "HostCapabilityError".to_owned(),
+                message: "this plugin was not granted 'tools'".to_owned(),
+            });
+        };
+        let failure = |error: swage_python::worker_protocol::WorkerToolError| HostCallFailure {
+            name: "ToolError".to_owned(),
+            message: error.message,
+        };
+        let call = nested.resolve(name, arguments).map_err(failure)?;
+        let name = &call.tool;
         if self.state.plugins.provides_tool(name) {
             return Err(HostCallFailure {
                 name: "HostCapabilityError".to_owned(),
@@ -314,12 +325,6 @@ impl PluginHost for GatewayPluginHost {
                 ),
             });
         }
-        let Some(nested) = &self.nested else {
-            return Err(HostCallFailure {
-                name: "HostCapabilityError".to_owned(),
-                message: "this plugin was not granted 'tools'".to_owned(),
-            });
-        };
         // A host call can run on a task the invocation's end does not
         // abort (a process plugin's), so the call is dropped here once the
         // invocation stops: a Stop then cuts it short, and it settles with
@@ -330,12 +335,7 @@ impl PluginHost for GatewayPluginHost {
             () = stop.cancelled() => Err(super::invocation::interrupted(
                 "the plugin call was interrupted",
             )),
-            result = nested.dispatch_tool(name, arguments) => {
-                result.map_err(|error| HostCallFailure {
-                    name: "ToolError".to_owned(),
-                    message: error.message,
-                })
-            }
+            result = nested.dispatch_resolved(call) => result.map_err(failure),
         }
     }
 
