@@ -468,11 +468,11 @@ broken call is never reported as a failed worker slot.
 ## Journal and replay
 
 The gateway stores a `started` intent before a journalled host call begins. It
-settles the row as `completed` or `failed`. When the run ends, however it
-ends, the gateway settles each entry still open as `failed` with the reason it
-was cut off, and shows it as `cut_short` in the run detail. If the gateway
-crashes before settlement, replay re-executes work whose row is still
-`started`.
+settles the row as `completed` or `failed`. When a run finishes, fails or is cancelled,
+the gateway marks open entries `failed` with the reason the work was cut
+short. They appear as `cut_short` in the run detail. After a crash, replay
+can pick up work whose entry is still `started`. If the gateway cannot
+resume the run, those entries stay `started`.
 
 ### Replay matching
 
@@ -499,7 +499,7 @@ asked for nothing for 30 seconds, whatever else it is waiting for reaches it.
 
 An armed timer has a `started` entry in the journal. It becomes `completed`
 only if the timer wins its `wait()`; a timer that lost to a worker finishing
-stays `started` until the run ends, and is then shown as `cut_short`.
+stays `started` until the gateway settles the entry as `cut_short`.
 
 ## Budget partitions
 
@@ -739,9 +739,9 @@ review. The script checks the answer itself. A supplied note must be text.
 The page shows the answer as sent until the script has read it.
 
 Assembly is a shipped skill, switched off until you switch it on, whose
-workflows build a piece of work and have it reviewed. When a review has
-findings, the run asks you what to do. Choose one of these beside each
-finding:
+build and documentation workflows ask you to decide after review and any
+automatic repairs. Even a clean review waits for your **land** before the
+work can go ahead. For each finding you can choose one of the following.
 
 - **Fix** sends it back to be repaired and reviewed again, after which the run
   asks you afresh.
@@ -749,10 +749,16 @@ finding:
 - **Contract question** says it can't be settled without a decision about what
   was asked for.
 
-Then choose an answer for the whole. **fix** starts the repairs. **land**
-finishes the work, once each severe finding is accepted with a note. **park**
-stops the run there, and is the only answer that goes with a contract
-question. The page shows what was chosen, and why, beside each finding.
+Choose **park** to end the run without checking individual choices. This
+is the only option for a contract question. Choose **fix** to send back at
+least one finding for repair. To proceed with **land**, decide every severe
+finding. If you asked for any repairs, even **land** sends the work back
+for another review and a fresh decision.
+
+After five rounds of repairs, including automatic ones, the workflow refuses
+any request for more. If the question comes back, check the run's log for
+the reason. You can accept the remaining severe findings with notes and
+choose **land**, or **park** the work.
 
 For events in any other form, post the event yourself or ask an agent.
 
@@ -883,7 +889,8 @@ return await agent("Shorten it to one paragraph.", { session: draft.session });
 ```
 
 The session must come from the same run; one from any other run is refused.
-The worker keeps its model, so a continued call that names one is refused too.
+The worker keeps its model. A continued call that selects one directly or
+through a role is refused. You can use a role with no model of its own.
 So is one with a `cwd` or `isolation`, or with `tools` or `skills` other than
 those the worker started with. The script's `defaults` never cause this: what
 they give a new worker is left out of a call that continues one. The session can still be continued after
@@ -918,11 +925,10 @@ carries the parent's Stop until its ending can be written with it.
 A run whose start returned an error never runs: it ends as failed.
 
 A run whose ending fails to write keeps the outcome its script reached and
-writes it again until it succeeds; meanwhile the run stays `running`, with
-nothing of its ending visible, and open views are told it changed. The gateway
-also records that outcome on its own, so a gateway that stops before the
-ending is written writes that same ending the next time the run is taken up,
-and the script never runs again. Only if neither could be written is the run
+tries again until it succeeds. Meanwhile the run still shows as `running`.
+The audit trail can already show the outcome under `ending_reached`. If Swage
+stops after saving this event, it uses the recorded outcome the next time
+it takes up the run, without running the script again. Only if neither could be written is the run
 treated as after a crash: one a cancellation was accepted for, even while its
 last work drained, is ended as cancelled, and any other is replayed from its
 journal. A composed child whose parent has been stopped, has ended, has

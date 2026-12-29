@@ -961,7 +961,9 @@ would take for an open question, and otherwise the note says whether a started
 `await_event` names its kind.
 
 `dispositions` is for the build and documentation workflows of the Assembly
-skill, which ask what to do about each finding of a review. `finding` is the
+skill. After automatic repairs, even a clean review needs a `land` to
+proceed. `park` returns `outcome: "parked"` before checking dispositions.
+For `fix` and `land`, `finding` is the
 finding's zero-based index and `disposition` is `fix`, `accept-with-note` or
 `contract-question`. Such a workflow refuses an answer, writes the reason to
 the run's log alone and asks again under a new nonce where:
@@ -969,9 +971,9 @@ the run's log alone and asks again under a new nonce where:
 - an index repeats or is out of range, or the disposition is none of the
   three;
 - an `accept-with-note` has no note;
-- a `contract-question` comes with a verdict other than `park`;
-- the verdict is `fix` and no finding is to be fixed, or the fix rounds are
-  used up;
+- a disposition is `contract-question`;
+- the verdict is `fix` and no finding is to be fixed;
+- either verdict requests fixes after five rounds including automatic ones;
 - the verdict is `land` and a severe finding has no disposition.
 
 A `land` that asks for fixes has them made and reviewed, and then asks again.
@@ -1062,7 +1064,8 @@ model calls run outside workflow agent-call accounting.
 ### Event delivery
 
 `deliverEvents` stamps pending events as delivered. Journalled, idempotent. A
-sequence that is not a non-negative safe integer throws `RunEventError`.
+sequence that is not a non-negative safe integer rejects the promise with
+an `Error` whose `message` starts with `RunEventError:`.
 
 ## Worker session continuity
 
@@ -1073,7 +1076,9 @@ Pass a finished `agentStart()` handle's `.session` as the `session` option of
 the next `agent()` or `agentStart()` call; that call continues the worker's
 session and thread. The session must have been created by this run; any other
 is refused with `AgentCallError`, as is a continued call that names a `model`
-or `role`, or `tools` or `skills` other than the worker's. One with `cwd` or
+or a `role` that resolves to a model, or `tools` or `skills` other than the
+worker's. A known role without a model leaves the worker's model in place.
+One with `cwd` or
 `isolation` is refused with `WorkerPlacementError`. What `defaults` gives a new
 worker is not asked of one already open (*Defaults header*). It holds through
 parking and replay.
@@ -1119,8 +1124,7 @@ cancellation half-written.
 - **An ending whose write fails.** The supervisor keeps the outcome the engine
   settled and writes it again (`write_ending_until_written`, backing off from
   100 ms to 5 s), telling open views with `WorkflowRunUpdated`; the run stays
-  `running` and nothing of its ending is visible until the whole of it is
-  written. A parent's or a turn-graph step's Stop whose own record could not
+  `running` until the terminal account is written. A parent's or a turn-graph step's Stop whose own record could not
   be written rides on the generation (`ActiveWorkflowRun::request_stop`) and
   is written with the ending; a Stop from the route or an agent is refused
   with a server error instead. After the first failure the outcome is also

@@ -505,9 +505,10 @@ saying so.
 holds a NUL; a `timeout_secs` outside 1 to 3600 (absent, the agent's shell
 limit holds); and `deliver_output` together with a gate.
 
-Run supervision counts an unfinished run as `stuck` five minutes after its
-script's time limit while the script runs, after the script's end once it has
-ended, and after the run's creation where it has none.
+Run supervision marks an unfinished run `stuck` five minutes after script
+completion, or five minutes after run creation without a script. While the
+script runs, the threshold is `timeout_secs` plus five minutes from script
+start. Without `timeout_secs` it is 65 minutes regardless of the shell limit.
 
 `schedule_runs.script_json` holds a `ScriptRun`, written as the script
 starts and again as it ends; the run stays `pending` in between.
