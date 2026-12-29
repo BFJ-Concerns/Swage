@@ -187,12 +187,13 @@ pub(super) async fn session_tool_surface(
     }
     base_registry.leave_unlisted(unlisted);
     let base_registry = Arc::new(base_registry);
+    let runs_here = device
+        .as_ref()
+        .is_none_or(|device| device.kind == crate::device::DeviceKind::Local);
     let mut registry = base_registry.for_agent(agent_id, person_conversation);
     // A gateway isolate cannot implement a tool forwarded to a paired device.
-    if device
-        .as_ref()
-        .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
-    {
+    if runs_here {
+        registry = registry.working_here();
         state
             .plugins
             .register_scoped_tools(

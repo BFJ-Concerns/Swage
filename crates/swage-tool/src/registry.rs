@@ -120,21 +120,31 @@ impl ToolRegistry {
         !self.unlisted.contains(name)
     }
 
+    /// The registry without the tools that cannot work here
+    /// (`Tool::works_here`), for a session whose tools run here. Where they
+    /// run on another machine, that one says what works on it.
+    pub fn working_here(&self) -> Self {
+        let idle: Vec<String> = self
+            .tools
+            .iter()
+            .filter(|(_, tool)| !tool.works_here())
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.withholding(&idle)
+    }
+
     /// The registry as one agent sees it in one session: every tool except
-    /// those that cannot work here (`Tool::works_here`), those a different
-    /// platform agent holds (`Tool::platform_holder`) and, unless a person
-    /// opened the session to talk to the agent, those that serve only such a
-    /// conversation (`Tool::person_conversation_only`).
+    /// those a different platform agent holds (`Tool::platform_holder`) and,
+    /// unless a person opened the session to talk to the agent, those that
+    /// serve only such a conversation (`Tool::person_conversation_only`).
     pub fn for_agent(&self, agent_id: &str, person_conversation: bool) -> Self {
         Self {
             tools: self
                 .tools
                 .iter()
                 .filter(|(_, tool)| {
-                    tool.works_here()
-                        && tool
-                            .platform_holder()
-                            .is_none_or(|holder| holder == agent_id)
+                    tool.platform_holder()
+                        .is_none_or(|holder| holder == agent_id)
                         && (person_conversation || !tool.person_conversation_only())
                 })
                 .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
