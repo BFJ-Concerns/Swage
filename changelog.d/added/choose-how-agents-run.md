@@ -1,5 +1,5 @@
-- You choose how freely agents run: **Only what you gave it**, **Gets what it
-  needs**, **No limits, but asks about the short list** or **No limits**. The
-  same four, each with what it means, are offered for the install, for a topic
-  and for a session. Where the sandbox is off, or this machine cannot hold an
-  agent to its limits, Swage says so beside the choice.
+- Choose how freely agents run in **Settings → Security**, in a topic’s
+  security settings or under **Permissions** in a conversation. The four
+  choices are **Only what you gave it**, **Gets what it needs**, **No limits,
+  but asks about the short list** and **No limits**. Check the warning beside
+  your choice if the sandbox is off or cannot enforce its limits.

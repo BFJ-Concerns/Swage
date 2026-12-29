@@ -16,11 +16,12 @@ glibc, such as Debian or Ubuntu.
    a directory on it. The store, `config.toml`, the secret key and the runtime
    metadata under `run/` all live there.
 
-   The gateway also keeps a record of its start outside the data root, in
-   `/run/user/<uid>` where that exists and otherwise under `.local/state` in
-   the user's home directory. So give the user it runs as a home that it can
-   write to and that is not the data root or inside it. `XDG_RUNTIME_DIR` can
-   name another directory.
+   Give the gateway user a writable directory for the launch record.
+   Swage uses the first location outside the data root, in order of
+   preference, under `$XDG_RUNTIME_DIR` if set, `/run/user/<uid>` if it
+   exists, then `~/.local/state`. If it cannot create the record there
+   it refuses to start. Set `XDG_RUNTIME_DIR` to a writable directory
+   outside the volume to choose the location explicitly.
 
 2. **Listen on every address inside the container.** In `config.toml` in the
    data root:
@@ -119,8 +120,13 @@ the warning in step 6 names what this one cannot refuse.
 
 ## Where the sandbox cannot run
 
-Switch the sandbox off and deny the tools that run code, so that no turn runs
-commands beside the data root:
+The first three [ways of running](../README.md#choose-how-agents-run) try
+to start a sandbox by default. If that fails, [an attended session can ask
+to continue](agents-and-permissions.md#a-machine-that-cannot-sandbox).
+**No limits** runs commands without the sandbox from the start.
+
+If you must switch the sandbox off, also deny the shell and Python tools
+to keep them from running commands beside the data root.
 
 ```toml
 [sandbox]

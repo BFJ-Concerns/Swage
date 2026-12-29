@@ -1,3 +1,3 @@
-- A tool call you refused can be allowed after all, from the call itself, and
-  what a schedule was refused from the **Schedules** page. The agent is told and
-  takes the work up again.
+- If you change your mind after refusing a tool call, look for **Allow after
+  all** on the call or, for a schedule, in **Schedules**. Swage can tell the
+  agent to pick up the work again.

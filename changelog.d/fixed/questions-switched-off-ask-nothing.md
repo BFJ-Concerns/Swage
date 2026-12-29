@@ -1,3 +1,4 @@
-- With `dangerously_skip_permissions` on for the install, a `false` in a topic's
-  or an agent's file no longer has a file call outside the workspace ask, or
-  refused where nobody can answer.
+- With `dangerously_skip_permissions` on for the installation, a topic or
+  agent file that sets it to `false` no longer brings back questions about
+  access to files outside the workspace. **Ask me before it changes
+  anything** still applies.

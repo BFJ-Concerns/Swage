@@ -1,4 +1,4 @@
-- Claude Code and Antigravity go on with the conversations they were in after
-  an upgrade, and when a tool's description or the context's assembly changes.
-  Each was begun again with the whole conversation at its next message. Where
-  their instructions have changed as well, your next message tells them so.
+- Claude Code and Antigravity can reuse a conversation after an upgrade or a
+  change to tool descriptions or context assembly. The same program must
+  still have the conversation, with the same setup, from the preceding turn.
+  A first change of instructions can pass without a notice to the program.
