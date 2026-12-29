@@ -227,6 +227,53 @@ async fn scope_for_session(
     }
 }
 
+/// Look up the stored agent definition addressed by `params` in `session_id`'s
+/// scope (best-effort, for wording/diff rendering).
+pub(crate) async fn stored_for_session(
+    state: &AppState,
+    session_id: Uuid,
+    params: &Value,
+) -> Option<AgentDefinition> {
+    let id = params.get("id").and_then(Value::as_str)?;
+    let topic_id = scope_for_session(params, state, session_id).await.ok()?;
+    stored(state, id, topic_id).await.ok().flatten()
+}
+
+/// Exhaustive snapshot of the stored agent definition fields an approval turns
+/// on; omits only `created_at` and `updated_at` timestamps so restoring an
+/// identical definition still matches while any field change invalidates it.
+fn agent_snapshot(def: &AgentDefinition) -> Value {
+    let AgentDefinition {
+        id,
+        topic_id,
+        display_name,
+        description,
+        instructions,
+        model_id,
+        tool_permissions,
+        skills,
+        output_schema,
+        output_max_retries,
+        light_work,
+        // Timestamps do not change what the agent does.
+        created_at: _,
+        updated_at: _,
+    } = def;
+    json!({
+        "id": id,
+        "topic_id": topic_id,
+        "display_name": display_name,
+        "description": description,
+        "instructions": instructions,
+        "model_id": model_id,
+        "tool_permissions": tool_permissions,
+        "skills": skills,
+        "output_schema": output_schema,
+        "output_max_retries": output_max_retries,
+        "light_work": light_work,
+    })
+}
+
 /// What an agent that exists may call once a call with `params`, made in
 /// `session_id`, has added, updated, or removed a definition of it, where that
 /// is not what it may call now. Uses the exact same identifier and scope
@@ -245,15 +292,22 @@ pub(crate) async fn changed_tools(
     };
     let topic_id = scope_for_session(params, state, session_id).await?;
     let here = stored(state, id, topic_id).await?;
-    let general = match topic_id {
+    let general_def = match topic_id {
         Some(_) => stored(state, id, None).await?,
         None => None,
-    }
-    .map(|definition| definition.tool_permissions);
+    };
+    let general = general_def
+        .as_ref()
+        .map(|definition| definition.tool_permissions.clone());
     let target = json!({
         "kind": "agent",
         "id": id,
         "scope": topic_id.map(|id| id.to_string()),
+    });
+    let snapshot = json!({
+        "existing": here.as_ref().map(agent_snapshot),
+        "general": general_def.as_ref().map(agent_snapshot),
+        "params": params,
     });
     let (now, then, force_review) = match (action, here) {
         ("create", None) => {
@@ -280,7 +334,8 @@ pub(crate) async fn changed_tools(
         ("delete", Some(here)) => (here.tool_permissions, general.flatten(), false),
         _ => return Ok(None),
     };
-    Ok((force_review || now != then).then_some(DefinedTools::new(target, now, then)))
+    Ok((force_review || now != then)
+        .then_some(DefinedTools::with_snapshot(target, now, then, snapshot)))
 }
 
 /// Format every field that `params` sets or changes on an agent definition,
@@ -395,11 +450,16 @@ async fn version_identity(
     let id = agent_id(params)?;
     let topic_id = scope(params, state, ctx).await?;
     let existing = stored(state, &id, topic_id).await?;
+    let general = match topic_id {
+        Some(_) => stored(state, &id, None).await?,
+        None => None,
+    };
     let identity = json!({
         "action": action,
         "id": id,
         "topic_id": topic_id,
-        "existing": existing,
+        "existing": existing.as_ref().map(agent_snapshot),
+        "general": general.as_ref().map(agent_snapshot),
         "params": params,
     });
     let scope_text = scope_phrase(topic_id);

@@ -284,6 +284,22 @@ fn delivery_targets_for_display(routing: &DeliveryRoutingRequest) -> Vec<Deliver
     targets
 }
 
+/// Format a webhook destination with its origin and a short SHA-384 tag of the
+/// full URL so distinct endpoints on the same host are distinguishable without
+/// exposing any path, query, or credential segments.
+pub(crate) fn describe_webhook_target(name: Option<&str>, url: &str) -> String {
+    use sha2::{Digest, Sha384};
+    let origin = reqwest::Url::parse(url)
+        .map(|parsed| parsed.origin().ascii_serialization())
+        .unwrap_or_else(|_| "unreadable address".to_owned());
+    let digest = Sha384::digest(url.as_bytes());
+    let tag: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    match name {
+        Some(name) => format!("Webhook “{name}” ({origin}) [#{tag}]"),
+        None => format!("Webhook ({origin}) [#{tag}]"),
+    }
+}
+
 fn describe_delivery_target(target: &DeliveryTarget) -> String {
     match target {
         DeliveryTarget::LocalStorage => "Swage (local log)".to_owned(),
@@ -296,13 +312,7 @@ fn describe_delivery_target(target: &DeliveryTarget) -> String {
             integration.as_metadata_value()
         ),
         DeliveryTarget::Surface { surface_id } => format!("Surface {surface_id}"),
-        DeliveryTarget::Webhook { url } => {
-            // A webhook's path and query often hold a key, so show only the origin.
-            let origin = reqwest::Url::parse(url)
-                .map(|parsed| parsed.origin().ascii_serialization())
-                .unwrap_or_else(|_| "unreadable address".to_owned());
-            format!("Webhook ({origin})")
-        }
+        DeliveryTarget::Webhook { url } => describe_webhook_target(None, url),
     }
 }
 
@@ -512,8 +522,9 @@ pub(crate) async fn append_session_policy(
                 .map(|topic| topic.id);
             let (topic_label, lookup_topic) = match topic_id {
                 Some(id) if Some(*id) != general_id => {
+                    let short_id = &id.simple().to_string()[..8];
                     let label = match state.topic_store.get(*id).await.ok().flatten() {
-                        Some(topic) => format!("the topic “{}”", topic.name),
+                        Some(topic) => format!("the topic “{}” ({short_id})", topic.name),
                         None => format!("topic {id}"),
                     };
                     (label, *id)
@@ -523,14 +534,23 @@ pub(crate) async fn append_session_policy(
             };
             let agent =
                 crate::question::wording::agent_name_in(state, agent_id, lookup_topic).await;
+            let agent_label = if agent_id == crate::service::BUILTIN_ASSISTANT_ID
+                || agent == format!("the agent {agent_id}")
+            {
+                agent
+            } else {
+                format!("{agent} ({agent_id})")
+            };
             text.push_str(&format!(
-                "\n\nRuns as: a fresh session for {agent} in {topic_label}."
+                "\n\nRuns as: a fresh session for {agent_label} in {topic_label}."
             ));
         }
         wire::SessionPolicy::Continuation { session_id } => {
-            let conv = crate::question::wording::conversation_name(state, *session_id)
-                .await
-                .unwrap_or_else(|| session_id.to_string());
+            let short_id = &session_id.simple().to_string()[..8];
+            let conv = match crate::question::wording::conversation_name(state, *session_id).await {
+                Some(title) => format!("{title} ({short_id})"),
+                None => session_id.to_string(),
+            };
             let agent_part = match state.storage.get_session(*session_id).await.ok().flatten() {
                 Some(session) => {
                     let agent = crate::question::wording::agent_name_in(

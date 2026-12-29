@@ -1431,11 +1431,18 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
         _ => agent_name(state, arguments["id"].as_str()?, session_id).await,
     };
     let renamed = given.filter(|_| action == "update");
+    let scope_line = if arguments["scope"] == "topic" {
+        "- Scope: for this topic"
+    } else {
+        "- Scope: for every topic"
+    };
+    let existing =
+        crate::tool::agent_definition::stored_for_session(state, session_id, arguments).await;
     Some(match action {
         "set_default" => format!("start {place} with {agent}"),
         "update" if arguments.get("tool_permissions").is_some() => {
             let mut text = format!(
-                "{}\n\n{}",
+                "{}\n\n{}\n{scope_line}",
                 match renamed {
                     Some(name) =>
                         format!("call the agent {agent} {name} and change which tools it may use"),
@@ -1451,7 +1458,11 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
                     "every tool your settings allow"
                 )
             );
-            let other = crate::tool::agent_definition::format_agent_changes(arguments, None, false);
+            let other = crate::tool::agent_definition::format_agent_changes(
+                arguments,
+                existing.as_ref(),
+                false,
+            );
             if !other.is_empty() {
                 text.push('\n');
                 text.push_str(&other);
@@ -1463,21 +1474,61 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
                 Some(name) => format!("change the agent {agent}, and call it {name}"),
                 None => format!("change the agent {agent}"),
             };
-            let other = crate::tool::agent_definition::format_agent_changes(arguments, None, true);
+            text.push_str("\n\n");
+            text.push_str(scope_line);
+            let other = crate::tool::agent_definition::format_agent_changes(
+                arguments,
+                existing.as_ref(),
+                true,
+            );
             if !other.is_empty() {
-                text.push_str("\n\n");
+                text.push('\n');
                 text.push_str(&other);
             }
             text
+        }
+        "create" => {
+            let act = format!("create the agent {agent}");
+            match changed_tools(state, session_id, arguments).await {
+                Ok(Some(tools)) => {
+                    let mut text = format!(
+                        "{act}, which changes the tools its conversations have\n\n{}\n{scope_line}",
+                        tool_lines(tools, "every tool your settings allow")
+                    );
+                    let other = crate::tool::agent_definition::format_agent_changes(
+                        arguments,
+                        existing.as_ref(),
+                        false,
+                    );
+                    if !other.is_empty() {
+                        text.push('\n');
+                        text.push_str(&other);
+                    }
+                    text
+                }
+                _ => {
+                    let mut text = format!("{act}\n\n{scope_line}");
+                    let other = crate::tool::agent_definition::format_agent_changes(
+                        arguments,
+                        existing.as_ref(),
+                        true,
+                    );
+                    if !other.is_empty() {
+                        text.push('\n');
+                        text.push_str(&other);
+                    }
+                    text
+                }
+            }
         }
         action => {
             let act = format!("{} the agent {agent}", spaced(action));
             match changed_tools(state, session_id, arguments).await {
                 Ok(Some(tools)) => format!(
-                    "{act}, which changes the tools its conversations have\n\n{}",
+                    "{act}, which changes the tools its conversations have\n\n{}\n{scope_line}",
                     tool_lines(tools, "every tool your settings allow")
                 ),
-                _ => act,
+                _ => format!("{act}\n\n{scope_line}"),
             }
         }
     })
@@ -1485,16 +1536,19 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
 
 /// A task by its id, which is the only name it has.
 async fn task_words(state: &AppState, arguments: &Value) -> Option<String> {
-    let task = quoted(arguments["id"].as_str()?);
+    let id = arguments["id"].as_str()?;
+    let task = quoted(id);
     let tools = crate::tool::task_definition::changed_tools(state, arguments)
         .await
         .ok()
         .flatten()?;
+    let existing = state.storage.get_task_definition(id).await.ok().flatten();
     let mut text = format!(
         "change the task {task}, which changes the tools whoever does it has\n\n{}",
         tool_lines(tools, "every tool the agent that hands it on has")
     );
-    let other = crate::tool::task_definition::format_task_changes(arguments, None, false);
+    let other =
+        crate::tool::task_definition::format_task_changes(arguments, existing.as_ref(), false);
     if !other.is_empty() {
         text.push('\n');
         text.push_str(&other);

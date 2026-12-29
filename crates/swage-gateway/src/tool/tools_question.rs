@@ -14,14 +14,16 @@ use swage_tool::context::ToolContext;
 use swage_tool::session_policy::SessionPolicy;
 
 /// Which tools a definition changes from and to, bound to the exact target
-/// (`agent` or `task` and scope). Including `before` ensures a concurrent edit
-/// that alters the prior tools invalidates an earlier yes even when `after`
-/// matches.
+/// (`agent` or `task` and scope) plus a whole-record snapshot of the stored
+/// definition and proposed call. Including `before` and `snapshot` ensures a
+/// concurrent edit to either tools or non-tool fields (such as model,
+/// instructions, output schema, or retries) invalidates an earlier yes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DefinedTools {
     pub(crate) target: Value,
     pub(crate) before: Option<Value>,
     pub(crate) after: Option<Value>,
+    pub(crate) snapshot: Value,
 }
 
 impl DefinedTools {
@@ -30,6 +32,21 @@ impl DefinedTools {
             target,
             before,
             after,
+            snapshot: Value::Null,
+        }
+    }
+
+    pub(crate) fn with_snapshot(
+        target: Value,
+        before: Option<Value>,
+        after: Option<Value>,
+        snapshot: Value,
+    ) -> Self {
+        Self {
+            target,
+            before,
+            after,
+            snapshot,
         }
     }
 
@@ -39,6 +56,7 @@ impl DefinedTools {
             "target": self.target,
             "before": self.before,
             "after": self.after,
+            "snapshot": self.snapshot,
         })
     }
 }
@@ -3070,10 +3088,9 @@ mod tests {
             ScheduleRunTrigger, ScheduleScript, ScheduleSpec, ScriptFollowUp, SessionPolicy,
         };
         use swage_storage::{
-            AgentDefinitionStore, ApprovalRequest, ApprovalState, DeliveryStore,
+            AgentDefinitionStore, ApprovalRequest, ApprovalState, DeliveryStore, MessageStore,
             NewAgentDefinition, NewScheduleDeliveries, NewScheduleRun, NewTaskDefinition, NewTopic,
-            ScheduleCreator, ScheduleRunUpdate, ScheduleStore, SessionStore, TaskDefinitionStore,
-            TopicStore,
+            ScheduleCreator, ScheduleRunUpdate, ScheduleStore, TaskDefinitionStore, TopicStore,
         };
         use swage_tool::admission::Admission;
         use swage_tool::tool::Tool;
@@ -3091,18 +3108,54 @@ mod tests {
             .await
             .unwrap();
 
-        // Create two conversations, two agents, one task, two saved workflows,
-        // and two schedules (one with a failed run delivery for send_again).
-        let conv_a = gateway
-            .storage
-            .create_session(swage_storage::fixtures::new_session(general_id))
+        // Create two populated conversations with the same agent whose opening
+        // messages share the first 80+ characters so the continuation test
+        // exercises the real populated-conversation path rather than empty-chat fallback.
+        let conv_service = crate::service::ConversationService::new(
+            gateway.state.storage.clone(),
+            gateway.state.topic_store.clone(),
+        )
+        .with_config(
+            gateway.state.active_config(),
+            gateway.state.config_root.clone(),
+        );
+        let conv_a = conv_service
+            .create_session_in_topic(general_id)
             .await
             .unwrap();
-        let conv_b = gateway
-            .storage
-            .create_session(swage_storage::fixtures::new_session(general_id))
+        let conv_b = conv_service
+            .create_session_in_topic(general_id)
             .await
             .unwrap();
+        let shared_prefix =
+            "Please prepare the quarterly operations and compliance summary ahead of the ";
+        for (session, suffix) in [
+            (&conv_a, "weekly reconciliation for North."),
+            (&conv_b, "weekly reconciliation for South."),
+        ] {
+            let thread = crate::thread_selection::resolve_thread_for_session(
+                gateway.storage.as_ref(),
+                session.id,
+                None,
+            )
+            .await
+            .unwrap();
+            gateway
+                .storage
+                .append_message(swage_storage::model::AppendMessage {
+                    client_id: None,
+                    thread_id: thread.id,
+                    turn_id: None,
+                    role: swage_core::Role::User,
+                    origin: swage_storage::MessageOrigin::User,
+                    delivered: false,
+                    content: format!("{shared_prefix}{suffix}"),
+                    attachments: vec![],
+                    agent_id: gateway.agent_id.clone(),
+                })
+                .await
+                .unwrap();
+        }
 
         for (id, display) in [("writer", "Writer Bot"), ("reviewer", "Reviewer Bot")] {
             gateway
@@ -3786,5 +3839,539 @@ mod tests {
                 "changing task_definition `{arg}` alone must change the chat question"
             );
         }
+    }
+
+    /// Exercises the real limits-question route (via `changed_by` ->
+    /// `Resource::the_limits()` -> `wording::in_words_for_schedule`) for
+    /// `agent_definition` and `task_definition`, plus same-origin webhook
+    /// disambiguation and populated long-opening continuation conversations.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limits_route_wording_same_origin_webhooks_and_long_conversation_openings() {
+        use std::sync::Arc;
+
+        use swage_protocol::client::delivery::DeliveryTarget;
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_protocol::client::resource::Resource;
+        use swage_protocol::client::schedule::{
+            CreateScheduleRequest, RunDeliveryStatus, ScheduleRunState, ScheduleRunTrigger,
+            ScheduleSpec, SessionPolicy,
+        };
+        use swage_storage::{
+            AgentDefinitionStore, DeliveryStore, MessageStore, NewAgentDefinition,
+            NewScheduleDeliveries, NewScheduleRun, NewTaskDefinition, NewWorkflowScript,
+            ScheduleCreator, ScheduleRunUpdate, ScheduleStore, TaskDefinitionStore, TopicStore,
+            WorkflowStore,
+        };
+        use swage_tool::admission::Admission;
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        let topic_id = gateway.storage.general_scope().await.unwrap().id;
+        let limits_subject = QuestionSubject::for_resource(&Resource::the_limits());
+
+        // 1. Agent definition: topic-scoped shadow create changing tools shows
+        //    scope and all proposed fields (instructions, model, skills, etc.),
+        //    and global vs topic updates with identical display names differ.
+        gateway
+            .storage
+            .upsert_agent_definition(NewAgentDefinition {
+                id: "shadowed".into(),
+                topic_id: None,
+                display_name: "Shared Name".into(),
+                description: "Global desc".into(),
+                instructions: "Global instructions".into(),
+                model_id: None,
+                tool_permissions: Some(json!({"allow": ["file_read"], "deny": [], "bundles": {}})),
+                skills: vec![],
+                output_schema: None,
+                output_max_retries: None,
+                light_work: false,
+            })
+            .await
+            .unwrap();
+        let shadow_create = json!({
+            "action": "create",
+            "id": "shadowed",
+            "scope": "topic",
+            "display_name": "Shared Name",
+            "description": "Topic desc",
+            "instructions": "Topic-only secret instructions",
+            "model_id": "local:first",
+            "light_work": true,
+            "tool_permissions": {"allow": ["shell"], "deny": [], "bundles": {}},
+            "skills": ["skill-alpha"],
+            "output_schema": {"type": "object"},
+            "output_max_retries": 2,
+        });
+        assert!(
+            super::changed_by(
+                &gateway.state,
+                &gateway.session_id.to_string(),
+                "agent_definition",
+                &shadow_create
+            )
+            .await
+            .unwrap()
+            .is_some(),
+            "topic shadow create changing tools must route through limits question"
+        );
+        let shadow_worded = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            &gateway.agent_id,
+            None,
+            &limits_subject,
+            Some(&("agent_definition".into(), shadow_create)),
+            String::new(),
+        )
+        .await;
+        for expected in [
+            "for this topic",
+            "Topic-only secret instructions",
+            "local:first",
+            "skill-alpha",
+            "Light work: yes",
+            "Output max retries: 2",
+            "shell",
+        ] {
+            assert!(
+                shadow_worded.contains(expected),
+                "topic shadow create limits question missing `{expected}`: {shadow_worded}"
+            );
+        }
+
+        // Add topic definition with the exact same display_name and compare
+        // global vs topic update with tool_permissions.
+        gateway
+            .storage
+            .upsert_agent_definition(NewAgentDefinition {
+                id: "shadowed".into(),
+                topic_id: Some(topic_id),
+                display_name: "Shared Name".into(),
+                description: "Topic desc".into(),
+                instructions: "Topic instructions".into(),
+                model_id: None,
+                tool_permissions: Some(json!({"allow": ["file_read"], "deny": [], "bundles": {}})),
+                skills: vec![],
+                output_schema: None,
+                output_max_retries: None,
+                light_work: false,
+            })
+            .await
+            .unwrap();
+        let update_global = json!({
+            "action": "update",
+            "id": "shadowed",
+            "scope": "global",
+            "tool_permissions": {"allow": ["shell"], "deny": [], "bundles": {}},
+        });
+        let update_topic = json!({
+            "action": "update",
+            "id": "shadowed",
+            "scope": "topic",
+            "tool_permissions": {"allow": ["shell"], "deny": [], "bundles": {}},
+        });
+        let global_q = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            &gateway.agent_id,
+            None,
+            &limits_subject,
+            Some(&("agent_definition".into(), update_global)),
+            String::new(),
+        )
+        .await;
+        let topic_q = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            &gateway.agent_id,
+            None,
+            &limits_subject,
+            Some(&("agent_definition".into(), update_topic)),
+            String::new(),
+        )
+        .await;
+        assert_ne!(global_q, topic_q);
+        assert!(global_q.contains("for every topic"), "{global_q}");
+        assert!(topic_q.contains("for this topic"), "{topic_q}");
+
+        // 2. Task definition: replacing an existing task while changing its tools
+        //    and omitting model_id, output_schema, and output_max_retries must
+        //    show all three removals, and a concurrent edit to model_id must
+        //    invalidate the earlier limits approval.
+        gateway
+            .storage
+            .upsert_task_definition(NewTaskDefinition {
+                id: "rich-task".into(),
+                instructions: "Old contract".into(),
+                model_id: Some("local:first".into()),
+                tool_permissions: Some(
+                    json!({"allow": ["file_read"], "deny": [], "bundles": {}, "require_approval": []}),
+                ),
+                output_schema: Some(json!({"type": "object"})),
+                output_max_retries: Some(3),
+            })
+            .await
+            .unwrap();
+        let replace_task = json!({
+            "action": "upsert",
+            "id": "rich-task",
+            "instructions": "New contract",
+            "tool_permissions": {"allow": ["shell"], "deny": [], "bundles": {}, "require_approval": []},
+        });
+        let before_change = super::changed_by(
+            &gateway.state,
+            &gateway.session_id.to_string(),
+            "task_definition",
+            &replace_task,
+        )
+        .await
+        .unwrap()
+        .expect("task tool change must trigger limits question");
+        let task_worded = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            &gateway.agent_id,
+            None,
+            &limits_subject,
+            Some(&("task_definition".into(), replace_task.clone())),
+            String::new(),
+        )
+        .await;
+        for expected in [
+            "New contract",
+            "Model: cleared",
+            "Output schema: cleared",
+            "Output max retries: cleared",
+        ] {
+            assert!(
+                task_worded.contains(expected),
+                "task limits question must show `{expected}`: {task_worded}"
+            );
+        }
+
+        // Concurrently change only model_id on the stored task while approval waits.
+        gateway
+            .storage
+            .upsert_task_definition(NewTaskDefinition {
+                id: "rich-task".into(),
+                instructions: "Old contract".into(),
+                model_id: Some("local:second".into()),
+                tool_permissions: Some(
+                    json!({"allow": ["file_read"], "deny": [], "bundles": {}, "require_approval": []}),
+                ),
+                output_schema: Some(json!({"type": "object"})),
+                output_max_retries: Some(3),
+            })
+            .await
+            .unwrap();
+        let after_change = super::changed_by(
+            &gateway.state,
+            &gateway.session_id.to_string(),
+            "task_definition",
+            &replace_task,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_ne!(
+            before_change.as_change(),
+            after_change.as_change(),
+            "concurrent change to task model_id must invalidate DefinedTools approval"
+        );
+
+        // 3. Same-origin distinct webhook URLs must read differently across
+        //    schedule routing, send_again, and named workflow grants without
+        //    exposing path/query credentials.
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        reg.register_builtin(Arc::new(crate::tool::schedule::ScheduleTool))
+            .unwrap();
+        reg.register_builtin(Arc::new(crate::tool::workflow_run::WorkflowRunTool))
+            .unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![
+                    swage_tool::permission::RequireApprovalEntry {
+                        tool_name: "schedule".into(),
+                        ..Default::default()
+                    },
+                    swage_tool::permission::RequireApprovalEntry {
+                        tool_name: "workflow_run".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+
+        let agent_id = gateway.agent_id.as_str();
+        let url_a = "https://hooks.example.com/team-a?token=SECRET_A";
+        let url_b = "https://hooks.example.com/team-b?token=SECRET_B";
+        let routing_prompt = |url: &str| {
+            let dispatcher = &dispatcher;
+            let ctx = &ctx;
+            let params = json!({
+                "action": "create",
+                "message": "Ping",
+                "timing": "every",
+                "every": "every 1 hours",
+                "session": "fresh",
+                "agent_id": agent_id,
+                "routing": {
+                    "deliver_to_origin": false,
+                    "store_local_output": true,
+                    "explicit_targets": {
+                        "team": {"kind": "webhook", "url": url}
+                    }
+                }
+            });
+            async move {
+                let c = ctx.clone().with_call_admission(Admission::default());
+                let _ = dispatcher
+                    .dispatch("schedule", params.clone(), &c, agent_id)
+                    .await
+                    .unwrap_err();
+                dispatcher
+                    .approval_prompt("schedule", None, &params, &c)
+                    .await
+            }
+        };
+        let p_a = routing_prompt(url_a).await;
+        let p_b = routing_prompt(url_b).await;
+        assert_ne!(
+            p_a, p_b,
+            "same-origin webhooks must produce distinct schedule questions"
+        );
+        for secret in ["team-a", "team-b", "SECRET_A", "SECRET_B"] {
+            assert!(
+                !p_a.contains(secret) && !p_b.contains(secret),
+                "leaked `{secret}`"
+            );
+        }
+
+        // Same-origin webhooks in `send_again`.
+        let sched = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: "Dual webhook".into(),
+                spec: ScheduleSpec::Interval {
+                    every: "every 1 hours".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: gateway.agent_id.clone(),
+                },
+                routing: None,
+                gate: None,
+                script: None,
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+        let run = gateway
+            .storage
+            .create_schedule_run(NewScheduleRun::pending(
+                sched.id,
+                ScheduleRunTrigger::Manual,
+                None,
+            ))
+            .await
+            .unwrap();
+        gateway
+            .storage
+            .update_schedule_run(
+                run.id,
+                ScheduleRunUpdate {
+                    state: Some(ScheduleRunState::Failed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut deliveries = gateway
+            .storage
+            .begin_schedule_deliveries(NewScheduleDeliveries {
+                run_id: run.id,
+                session_id: None,
+                turn_id: None,
+                targets: vec![
+                    serde_json::to_value(DeliveryTarget::Webhook { url: url_a.into() }).unwrap(),
+                    serde_json::to_value(DeliveryTarget::Webhook { url: url_b.into() }).unwrap(),
+                ],
+                content: "payload".into(),
+                is_output: true,
+            })
+            .await
+            .unwrap();
+        for d in &mut deliveries {
+            d.status = RunDeliveryStatus::Failed;
+            gateway
+                .storage
+                .record_schedule_progress(d, false)
+                .await
+                .unwrap();
+        }
+        let send_prompt = |dest: u32| {
+            let dispatcher = &dispatcher;
+            let ctx = &ctx;
+            let params = json!({
+                "action": "send_again",
+                "schedule_id": sched.id.to_string(),
+                "run_id": run.id.to_string(),
+                "destination": dest,
+            });
+            async move {
+                let c = ctx.clone().with_call_admission(Admission::default());
+                let _ = dispatcher
+                    .dispatch("schedule", params.clone(), &c, agent_id)
+                    .await
+                    .unwrap_err();
+                dispatcher
+                    .approval_prompt("schedule", None, &params, &c)
+                    .await
+            }
+        };
+        let sa_0 = send_prompt(0).await;
+        let sa_1 = send_prompt(1).await;
+        assert_ne!(
+            sa_0, sa_1,
+            "send_again must distinguish same-origin webhooks"
+        );
+
+        // Same-origin webhooks with identical grant label in `workflow_run`.
+        for (name, url) in [("wf-hook-a", url_a), ("wf-hook-b", url_b)] {
+            gateway
+                .storage
+                .create_workflow_script(NewWorkflowScript {
+                    topic_id,
+                    name: name.into(),
+                    description: "Hook".into(),
+                    source: "export default async () => await deliver({ content: 'ok' });".into(),
+                    delivery_grant: Some(
+                        json!([{"kind": "webhook", "name": "alerts", "url": url}]),
+                    ),
+                    captured_sources_grant: false,
+                    authoring_session_id: None,
+                    limits_handed_on: None,
+                    held_by: None,
+                })
+                .await
+                .unwrap();
+        }
+        let wf_prompt = |name: &str| {
+            let dispatcher = &dispatcher;
+            let ctx = &ctx;
+            let params = json!({"name": name});
+            async move {
+                let c = ctx.clone().with_call_admission(Admission::default());
+                let _ = dispatcher
+                    .dispatch("workflow_run", params.clone(), &c, agent_id)
+                    .await
+                    .unwrap_err();
+                dispatcher
+                    .approval_prompt("workflow_run", None, &params, &c)
+                    .await
+            }
+        };
+        let wf_a = wf_prompt("wf-hook-a").await;
+        let wf_b = wf_prompt("wf-hook-b").await;
+        assert_ne!(
+            wf_a.replace("wf-hook-a", "wf"),
+            wf_b.replace("wf-hook-b", "wf"),
+            "workflow_run must distinguish same-origin webhook grants with the same label"
+        );
+        for secret in ["team-a", "team-b", "SECRET_A", "SECRET_B"] {
+            assert!(
+                !wf_a.contains(secret) && !wf_b.contains(secret),
+                "leaked `{secret}`"
+            );
+        }
+
+        // 4. Two continuation conversations whose opening messages differ only
+        //    after character 80 must still produce distinct schedule questions.
+        let conv_service = crate::service::ConversationService::new(
+            gateway.state.storage.clone(),
+            gateway.state.topic_store.clone(),
+        )
+        .with_config(
+            gateway.state.active_config(),
+            gateway.state.config_root.clone(),
+        );
+        let conv_n = conv_service
+            .create_session_in_topic(topic_id)
+            .await
+            .unwrap();
+        let conv_s = conv_service
+            .create_session_in_topic(topic_id)
+            .await
+            .unwrap();
+        let long_prefix =
+            "Please prepare the quarterly operations and compliance summary ahead of the ";
+        for (sess, ending) in [
+            (&conv_n, "weekly reconciliation for North."),
+            (&conv_s, "weekly reconciliation for South."),
+        ] {
+            let thread = crate::thread_selection::resolve_thread_for_session(
+                gateway.storage.as_ref(),
+                sess.id,
+                None,
+            )
+            .await
+            .unwrap();
+            gateway
+                .storage
+                .append_message(swage_storage::model::AppendMessage {
+                    client_id: None,
+                    thread_id: thread.id,
+                    turn_id: None,
+                    role: swage_core::Role::User,
+                    origin: swage_storage::MessageOrigin::User,
+                    delivered: false,
+                    content: format!("{long_prefix}{ending}"),
+                    attachments: vec![],
+                    agent_id: gateway.agent_id.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        // Confirm `conversation_name` alone would collide after truncation.
+        assert_eq!(
+            crate::question::wording::conversation_name(&gateway.state, conv_n.id).await,
+            crate::question::wording::conversation_name(&gateway.state, conv_s.id).await,
+        );
+        let cont_prompt = |id: uuid::Uuid| {
+            let dispatcher = &dispatcher;
+            let ctx = &ctx;
+            let params = json!({
+                "action": "create",
+                "message": "Continue summary",
+                "timing": "every",
+                "every": "every 1 hours",
+                "session": "continuation",
+                "continuation_session_id": id.to_string(),
+            });
+            async move {
+                let c = ctx.clone().with_call_admission(Admission::default());
+                let _ = dispatcher
+                    .dispatch("schedule", params.clone(), &c, agent_id)
+                    .await
+                    .unwrap_err();
+                dispatcher
+                    .approval_prompt("schedule", None, &params, &c)
+                    .await
+            }
+        };
+        assert_ne!(
+            cont_prompt(conv_n.id).await,
+            cont_prompt(conv_s.id).await,
+            "continuation schedules for conversations sharing their first 80 chars must differ"
+        );
     }
 }

@@ -40,16 +40,12 @@ async fn append_workflow_grants(
         for target in targets {
             let label = match target.get("kind").and_then(Value::as_str) {
                 Some("webhook") => {
-                    let origin = target
+                    let url = target
                         .get("url")
                         .and_then(Value::as_str)
-                        .and_then(|url| reqwest::Url::parse(url).ok())
-                        .map(|parsed| parsed.origin().ascii_serialization())
-                        .unwrap_or_else(|| "unreadable address".to_owned());
-                    match target.get("name").and_then(Value::as_str) {
-                        Some(name) => format!("Webhook “{name}” ({origin})"),
-                        None => format!("Webhook ({origin})"),
-                    }
+                        .unwrap_or_default();
+                    let name = target.get("name").and_then(Value::as_str);
+                    crate::tool::schedule::describe_webhook_target(name, url)
                 }
                 Some("surface") => {
                     let surface_label = match target

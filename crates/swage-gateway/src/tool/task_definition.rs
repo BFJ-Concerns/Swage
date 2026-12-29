@@ -40,6 +40,31 @@ fn map(error: GatewayError) -> ToolError {
     }
 }
 
+/// Exhaustive snapshot of the stored task definition fields an approval turns
+/// on; omits only `created_at` and `updated_at` timestamps so restoring an
+/// identical definition still matches while any field change invalidates it.
+fn task_snapshot(def: &swage_storage::TaskDefinition) -> Value {
+    let swage_storage::TaskDefinition {
+        id,
+        instructions,
+        model_id,
+        tool_permissions,
+        output_schema,
+        output_max_retries,
+        // Timestamps do not change what the task does.
+        created_at: _,
+        updated_at: _,
+    } = def;
+    json!({
+        "id": id,
+        "instructions": instructions,
+        "model_id": model_id,
+        "tool_permissions": tool_permissions,
+        "output_schema": output_schema,
+        "output_max_retries": output_max_retries,
+    })
+}
+
 /// What a task that exists may use once a call with `params` has replaced its
 /// definition, where that is not what it may use now. A new task has no tools
 /// to change, and a deleted one is no longer done by anybody.
@@ -57,10 +82,18 @@ pub(crate) async fn changed_tools(
         .map_err(|error| map(error.into()))?;
     let then = tool_permissions(params);
     Ok(stored.and_then(|task| {
-        (task.tool_permissions != then).then_some(DefinedTools::new(
+        if task.tool_permissions == then {
+            return None;
+        }
+        let snapshot = json!({
+            "existing": task_snapshot(&task),
+            "params": params,
+        });
+        Some(DefinedTools::with_snapshot(
             json!({ "kind": "task", "id": id }),
             task.tool_permissions,
             then,
+            snapshot,
         ))
     }))
 }
@@ -154,7 +187,7 @@ async fn version_identity(
     let identity = json!({
         "action": action,
         "id": id,
-        "existing": existing,
+        "existing": existing.as_ref().map(task_snapshot),
         "params": params,
     });
     let mut note = match (action, existing.is_some()) {
