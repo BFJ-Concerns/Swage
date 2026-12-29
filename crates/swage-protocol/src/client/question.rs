@@ -109,6 +109,17 @@ pub enum QuestionSubject {
         #[ts(optional = nullable)]
         action: Option<String>,
     },
+    /// One call against the version the person saw. Even a remembered
+    /// answer requires both the same arguments and the same inspection.
+    /// Neither digest grants use of the tool by name.
+    ToolVersion {
+        tool: String,
+        /// SHA-384 of the canonical call arguments.
+        arguments_hash: String,
+        /// SHA-384 of the tool's account of what the call would act on
+        /// and change, independent of how the question is worded.
+        digest: String,
+    },
     /// Activation or a direct call to a bundled script. A remembered
     /// answer covers the skill in this directory, however its files change.
     Skill {
@@ -593,6 +604,7 @@ impl QuestionSubject {
             Self::Site { host } => Some(Resource::here(ResourceItem::Site { host: host.clone() })),
             Self::Resource { resource } => Some(resource.clone()),
             Self::ToolCall { .. }
+            | Self::ToolVersion { .. }
             | Self::Skill { .. }
             | Self::Secret { .. }
             | Self::ScheduleNeeds { .. }
@@ -641,6 +653,7 @@ impl QuestionSubject {
     pub fn kind(&self) -> QuestionKind {
         match self {
             Self::ToolCall { .. }
+            | Self::ToolVersion { .. }
             | Self::Skill { .. }
             | Self::Secret { .. }
             | Self::ScheduleNeeds { .. }
@@ -676,6 +689,7 @@ impl QuestionSubject {
             // Each change to what holds an agent is asked about by itself.
             Self::Resource { resource } if resource.is_the_limits() => &[AnswerScope::Once],
             Self::ToolCall { .. }
+            | Self::ToolVersion { .. }
             | Self::Skill { .. }
             | Self::Location { .. }
             | Self::Secret { .. }
@@ -717,7 +731,7 @@ impl QuestionSubject {
     /// question names, however the work comes to use it.
     pub fn is_about_the_call(&self) -> bool {
         match self {
-            Self::ToolCall { .. } | Self::Secret { .. } => true,
+            Self::ToolCall { .. } | Self::ToolVersion { .. } | Self::Secret { .. } => true,
             Self::Resource { resource } => {
                 resource.is_the_limits()
                     || matches!(
@@ -745,6 +759,7 @@ impl QuestionSubject {
     pub fn allowed_by_word(&self) -> bool {
         match self {
             Self::ToolCall { .. }
+            | Self::ToolVersion { .. }
             | Self::Skill { .. }
             | Self::Location { .. }
             | Self::Site { .. }
@@ -761,6 +776,7 @@ impl QuestionSubject {
     /// covers what was asked, with the access that was asked, and never a
     /// question of another kind. Two questions about a tool are the same
     /// question only where they name the same tool and the same action.
+    /// A versioned call also binds the arguments and the version exactly.
     pub fn covers(&self, asked: &QuestionSubject) -> bool {
         match (self, asked) {
             // The same tool and the same action, or the whole tool on both
@@ -814,10 +830,12 @@ impl QuestionSubject {
             (Self::SignIn { .. }, Self::SignIn { .. }) => false,
             (Self::Unsandboxed, Self::Unsandboxed) => true,
             (Self::Unrestricted, Self::Unrestricted) => true,
-            (Self::KeepChange { .. }, Self::KeepChange { .. })
+            (Self::ToolVersion { .. }, Self::ToolVersion { .. })
+            | (Self::KeepChange { .. }, Self::KeepChange { .. })
             | (Self::ScheduleNeeds { .. }, Self::ScheduleNeeds { .. }) => self == asked,
             (
                 Self::ToolCall { .. }
+                | Self::ToolVersion { .. }
                 | Self::Skill { .. }
                 | Self::Location { .. }
                 | Self::Site { .. }

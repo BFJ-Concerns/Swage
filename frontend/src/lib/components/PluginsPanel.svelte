@@ -181,9 +181,9 @@
       sourcePath = "";
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Could not install the plugin.";
-      // The install would no longer change what was shown: show what it
-      // would change now, so the next press agrees to that.
-      if (err instanceof ApiError && err.status === 409) retryPreview++;
+      // Even a validation failure may mean the directory has changed.
+      preview = null;
+      retryPreview++;
       // A refused enablement can follow an install that stands.
       await reload();
     } finally {
@@ -242,7 +242,7 @@
     return plugin.enabled_for_install;
   }
 
-  function topicAnswer(plugin: PluginSummary, topic: string): string {
+  function topicAnswer(plugin: PluginSummary | PluginControlPreview, topic: string): string {
     if (plugin.enabled_topics.includes(topic)) return "enabled by this topic";
     if (plugin.disabled_topics.includes(topic)) return "disabled by this topic";
     return plugin.enabled_for_install ? "enabled by this installation" : "not enabled";
@@ -330,10 +330,10 @@
   {/if}
 {/snippet}
 
-{#snippet controls(name: string, actions: ProvidedWebAction[], buttons: ProvidedReplyControl[], showTopic: boolean)}
+{#snippet controls(name: string, actions: ProvidedWebAction[], buttons: ProvidedReplyControl[], showTopic: boolean, removed = false)}
   <div class="controls">
     {#if actions.length}
-      <p><strong>{name}</strong> can replace these browser controls when enabled and selected.</p>
+      <p><strong>{name}</strong> {removed ? "will stop offering these browser controls." : "can replace these browser controls when enabled and selected."}</p>
       <ul class="plain">
         {#each actions as action (action.name)}
           <li><strong>{action.label}</strong> — {@render served(action, showTopic)}</li>
@@ -341,10 +341,10 @@
       </ul>
     {/if}
     {#if buttons.length}
-      <p><strong>{name}</strong> puts these buttons under a reply. Where another plugin has the same button, a conversation gets it from one of them.</p>
+      <p><strong>{name}</strong> {removed ? "will stop offering these reply buttons." : "puts these buttons under a reply."} A private button belongs to one plugin. For a shared button, one of the plugins serves it.</p>
       <ul class="plain">
         {#each buttons as button (button.name)}
-          <li><strong>{button.label}</strong> — {@render served(button, showTopic)}</li>
+          <li><strong>{button.label}</strong> ({button.shared ? "shared" : "private"}{button.text_label ? `, text field “${button.text_label}”` : ""}) — {@render served(button, showTopic)}</li>
         {/each}
       </ul>
     {/if}
@@ -581,21 +581,47 @@
         <DirectoryPicker id="plugin-source" bind:value={sourcePath} placeholder="/path/to/plugin" disabled={installing} />
       </div>
     </div>
-    <div class="setting">
-      <label class="setting-text" for="plugin-enable">Enable plugin for</label>
-      <div class="setting-control">
-        <select id="plugin-enable" class="input" bind:value={enableIn}>
-          <option value="install">This installation</option>
-          {#if topicId}<option value="topic">This topic</option>{/if}
-          <option value="unchanged">Do not change</option>
-        </select>
+    {#if !preview?.provider_wrappers.length}
+      <div class="setting">
+        <label class="setting-text" for="plugin-enable">Enable plugin for</label>
+        <div class="setting-control">
+          <select id="plugin-enable" class="input" bind:value={enableIn} disabled={installing}>
+            <option value="install">This installation</option>
+            {#if topicId}<option value="topic">This topic</option>{/if}
+            <option value="unchanged">Do not change</option>
+          </select>
+        </div>
       </div>
-    </div>
+    {/if}
     <div role="status">
       {#if previewError}
         <p class="notice warning">{previewError} <button type="button" class="btn small" onclick={() => retryPreview++}>Retry</button></p>
-      {:else if preview?.web_actions.length || preview?.reply_controls.length}
-        {@render controls(preview.name, preview.web_actions, preview.reply_controls, !!previewTopic && previewTopic === topicId)}
+      {:else if preview}
+        {@const showTopic = !!previewTopic && previewTopic === topicId}
+        <p><strong>{preview.name}</strong> v{preview.version}{preview.replaced_revision ? ` replaces revision ${preview.replaced_revision}` : " is a new plugin"}.</p>
+        {#if preview.grants.length}
+          <p>Host grants requested: {preview.grants.join(", ")}.</p>
+        {/if}
+        {#if preview.provider_wrappers.length}
+          <p>Provider call wrappers: {preview.provider_wrappers.join(", ")}. Enablement stays unchanged. Place the wrapper in Settings → Providers and restart Swage for it to take effect.</p>
+        {:else}
+          <p>{preview.enabled_for_install ? "Enabled for this installation." : "Off for this installation."}
+            {#if showTopic && topicId}This topic is {topicAnswer(preview, topicId)}.{/if}
+          </p>
+          {#if preview.enabled_topics.length || preview.disabled_topics.length}
+            <details>
+              <summary>Topic overrides after installation</summary>
+              {#if preview.enabled_topics.length}<p>Enabled in {preview.enabled_topics.join(", ")}.</p>{/if}
+              {#if preview.disabled_topics.length}<p>Off in {preview.disabled_topics.join(", ")}.</p>{/if}
+            </details>
+          {/if}
+        {/if}
+        {#if preview.removed_web_actions.length || preview.removed_reply_controls.length}
+          {@render controls(preview.name, preview.removed_web_actions, preview.removed_reply_controls, showTopic, true)}
+        {/if}
+        {#if preview.web_actions.length || preview.reply_controls.length}
+          {@render controls(preview.name, preview.web_actions, preview.reply_controls, showTopic)}
+        {/if}
       {:else if sourcePath.trim() && !preview}
         Reading package…
       {/if}

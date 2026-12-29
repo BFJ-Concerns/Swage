@@ -4,6 +4,7 @@
   them, which the gateway takes up when it starts.
 -->
 <script lang="ts">
+  import { ApiError } from "../../api/error";
   import { untrack } from "svelte";
   import { fetchProviderWrappers, saveProviderWrappers } from "../../api/settings";
   import type { ProviderCallPlacement } from "../../protocol/ProviderCallPlacement";
@@ -147,7 +148,10 @@
         problem += " Could not reload the saved list.";
         return;
       }
-      if (!live.problem && keysOf(live.saved) !== keysOf(original)) {
+      if (err instanceof ApiError && err.is("save_unconfirmed") && !live.problem && keysOf(live.saved) === keysOf(draft)) {
+        show(live);
+        problem = "Swage could not confirm the save. The file now contains the list you requested.";
+      } else if (!live.problem && keysOf(live.saved) !== keysOf(original)) {
         keepEdits(original, live);
         problem += " Check the combined list before saving again.";
       } else held = live;

@@ -171,7 +171,10 @@ pub(crate) fn take_off_the_list(
 /// Whether a yes to `subject` opens `thing` or a part of it.
 fn opens(subject: &QuestionSubject, thing: &Resource) -> bool {
     match (subject, &thing.item) {
-        (QuestionSubject::ToolCall { tool, .. }, ResourceItem::Tool { name }) => tool == name,
+        (
+            QuestionSubject::ToolCall { tool, .. } | QuestionSubject::ToolVersion { tool, .. },
+            ResourceItem::Tool { name },
+        ) => tool == name,
         (QuestionSubject::Unsandboxed, ResourceItem::Unconfined) => true,
         _ => subject.resource().is_some_and(|allowed| {
             thing.lists(&allowed)

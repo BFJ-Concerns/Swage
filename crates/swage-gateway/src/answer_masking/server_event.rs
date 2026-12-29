@@ -199,6 +199,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
                             .is_some_and(|action| mask_record_text(action, secrets));
                         mask_record_text(tool, secrets) || action_masked
                     }
+                    QuestionSubject::ToolVersion { tool, .. } => mask_record_text(tool, secrets),
                     QuestionSubject::Skill {
                         name, directory, ..
                     } => mask_record_text(name, secrets) | mask_record_text(directory, secrets),

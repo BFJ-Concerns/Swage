@@ -19,7 +19,7 @@ use swage_protocol::client::turn_graph::DeclaredPlacement;
 use uuid::Uuid;
 
 use super::PluginServiceError;
-use super::control_account::{ControlSettings, Prospect, SettingsLayers};
+use super::control_account::{ControlSettings, Prospect};
 use crate::state::AppState;
 
 /// Every installed plugin, each with what became of its placements, and
@@ -69,17 +69,48 @@ fn provider_call_placement(state: &AppState) -> ProviderCallPlacement {
     }
 }
 
-/// Install the package at `source` on this host as a new revision of
-/// its plugin, then enable it as `enable` says. `session_id` names the
-/// session the change is recorded against; none for the settings surface.
-///
-/// A topic must exist before anything is installed. The revision and
-/// requested enablement commit together.
-pub async fn install(
+/// The Plugins page can also install directly, without a prior preview.
+pub async fn install_as_shown(
+    state: &AppState,
+    source: &Path,
+    enable: PluginInstallEnablement,
+    shown: Option<Shown<'_>>,
+) -> Result<PluginSummary, PluginServiceError> {
+    install(
+        state,
+        source,
+        enable,
+        None,
+        shown.map(|shown| Agreement::Page(state, shown)),
+    )
+    .await
+}
+
+pub(crate) async fn install_for_session(
     state: &AppState,
     source: &Path,
     enable: PluginInstallEnablement,
     session_id: Option<Uuid>,
+    reviewed: Option<String>,
+) -> Result<PluginSummary, PluginServiceError> {
+    install(
+        state,
+        source,
+        enable,
+        session_id,
+        reviewed.map(|digest| Agreement::Agent(state, session_id, digest)),
+    )
+    .await
+}
+
+/// The revision and its enablement commit together, after comparison
+/// with the preview or question under the install lock.
+async fn install(
+    state: &AppState,
+    source: &Path,
+    enable: PluginInstallEnablement,
+    session_id: Option<Uuid>,
+    agreement: Option<Agreement<'_>>,
 ) -> Result<PluginSummary, PluginServiceError> {
     if source.as_os_str().is_empty() {
         return Err(PluginServiceError::Refused(
@@ -96,12 +127,13 @@ pub async fn install(
     };
     let summary = state
         .plugins
-        .install_from(
+        .install_checked(
             source,
             &reserved,
             session_id,
             PluginProvenance::Installed,
             enable,
+            agreement,
         )
         .await?;
     drop(installing);
@@ -118,88 +150,163 @@ fn account_topic(enable: &PluginInstallEnablement, shown_topic_id: Option<Uuid>)
     })
 }
 
-/// The controls of the page the package of `manifest` declares, each with
-/// who serves it once the package is installed and enabled as `enable`
-/// says: for the installation, and in the topic [`account_topic`] gives.
+pub(super) fn effective_enablement(
+    manifest: &swage_plugin::PluginManifest,
+    requested: PluginInstallEnablement,
+) -> PluginInstallEnablement {
+    if manifest.provides.provider_wrappers.is_empty() {
+        requested
+    } else {
+        PluginInstallEnablement::Unchanged
+    }
+}
+
+pub(crate) async fn inspect(
+    source: &Path,
+) -> Result<(swage_plugin::PluginManifest, String), PluginServiceError> {
+    let source = source.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let package = swage_plugin::read_package(&source).map_err(super::package_error)?;
+        let digest = package
+            .digest()
+            .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
+        Ok((package.manifest, digest))
+    })
+    .await
+    .map_err(|error| PluginServiceError::Refused(error.to_string()))?
+}
+
+/// Called with installs serialised. Read settings here so the final check
+/// includes changes made while the package was being copied.
 pub(crate) async fn preview(
     state: &AppState,
     manifest: &swage_plugin::PluginManifest,
+    digest: &str,
     enable: &PluginInstallEnablement,
     shown_topic_id: Option<Uuid>,
 ) -> PluginControlPreview {
-    let prospect = Prospect::Install { manifest, enable };
+    let enable = effective_enablement(manifest, enable.clone());
+    let prospect = Prospect::Install {
+        manifest,
+        enable: &enable,
+    };
     ControlSettings::read_with(
         state,
-        account_topic(enable, shown_topic_id),
+        account_topic(&enable, shown_topic_id),
         None,
         Some(prospect),
     )
     .await
-    .preview(manifest)
+    .preview(
+        manifest,
+        digest.to_owned(),
+        enable,
+        state.plugins.summary(&manifest.name),
+    )
 }
 
-/// What a person was shown before an install: the [`preview`], and the
-/// topic chosen on the page it was made for.
 pub struct Shown<'a> {
     pub topic_id: Option<Uuid>,
     pub preview: &'a PluginControlPreview,
 }
 
-/// [`install`] for a person who was shown what the package would change
-/// (`shown`). The package is read again when it is installed, and the
-/// plugins and settings beside it may have changed too. Where the copy taken
-/// for the install would now be previewed differently, the install is
-/// refused, naming the difference, and nothing changes until they have seen
-/// it.
-pub async fn install_as_shown(
-    state: &AppState,
-    source: &Path,
-    enable: PluginInstallEnablement,
-    shown: Option<Shown<'_>>,
-) -> Result<PluginSummary, PluginServiceError> {
-    let Some(shown) = shown else {
-        return install(state, source, enable, None).await;
-    };
-    let reserved = super::built_in_tool_names(state);
-    let installing = state.plugins.install_lock.lock().await;
-    let topic_id = if let PluginInstallEnablement::Topic { topic_id } = enable {
-        require_topic(state, topic_id).await?;
-        Some(topic_id)
-    } else {
-        None
-    };
-    let layers = SettingsLayers::read(state, account_topic(&enable, shown.topic_id), None).await;
-    let asked = enable.clone();
-    let summary = state
-        .plugins
-        .install_checked(
-            source,
-            &reserved,
-            None,
-            PluginProvenance::Installed,
-            enable,
-            &|manifest| {
-                let prospect = Prospect::Install {
-                    manifest,
-                    enable: &asked,
-                };
-                let now = layers
-                    .clone()
-                    .over(&state.plugins, Some(prospect))
-                    .preview(manifest);
-                if now == *shown.preview {
-                    return Ok(());
+pub(super) enum Agreement<'a> {
+    Page(&'a AppState, Shown<'a>),
+    Agent(&'a AppState, Option<Uuid>, String),
+}
+
+impl Agreement<'_> {
+    pub(super) async fn check(
+        self,
+        manifest: &swage_plugin::PluginManifest,
+        digest: &str,
+        enable: &PluginInstallEnablement,
+    ) -> Result<(), PluginServiceError> {
+        match self {
+            Self::Page(state, shown) => {
+                let now = preview(state, manifest, digest, enable, shown.topic_id).await;
+                if now != *shown.preview {
+                    return Err(PluginServiceError::Stale(format!(
+                        "What this install would change is no longer what was shown: {}. Nothing was installed. Check the package and install again.",
+                        changes_since(shown.preview, &now).join("; ")
+                    )));
                 }
-                Err(PluginServiceError::Stale(format!(
-                    "What this install would change is no longer what was shown: {}. Nothing was installed. Check the controls listed and install again.",
-                    changes_since(shown.preview, &now).join("; ")
-                )))
-            },
-        )
-        .await?;
-    drop(installing);
-    choices_changed(state);
-    Ok(with_placements(state, summary, topic_id).await)
+            }
+            Self::Agent(state, session, reviewed) => {
+                let now = Review::read(state, manifest, digest, enable, session).await?;
+                if swage_core::canonical_json_hash(&now.identity()) != reviewed {
+                    return Err(PluginServiceError::Stale("Nothing was installed. The package or what it would change differs from what was approved. Submit a new install request for fresh approval.".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An install question also accounts for the conversation's own agent.
+pub(crate) struct Review {
+    pub preview: PluginControlPreview,
+    pub topic_id: Option<Uuid>,
+    pub agent: Option<(String, ControlSettings)>,
+}
+
+impl Review {
+    pub(crate) async fn read(
+        state: &AppState,
+        manifest: &swage_plugin::PluginManifest,
+        digest: &str,
+        enable: &PluginInstallEnablement,
+        session_id: Option<Uuid>,
+    ) -> Result<Self, PluginServiceError> {
+        let session = match session_id {
+            Some(id) => state.storage.get_session(id).await?,
+            None => None,
+        };
+        let enable = effective_enablement(manifest, enable.clone());
+        let topic_id =
+            account_topic(&enable, None).or_else(|| session.as_ref().map(|s| s.topic_id));
+        let preview = preview(state, manifest, digest, &enable, topic_id).await;
+        let agent = match session {
+            Some(session) if Some(session.topic_id) == topic_id => {
+                let after = Prospect::Install {
+                    manifest,
+                    enable: &enable,
+                };
+                let settings = ControlSettings::read_with(
+                    state,
+                    topic_id,
+                    Some(&session.agent_id),
+                    Some(after),
+                )
+                .await;
+                Some((session.agent_id, settings))
+            }
+            _ => None,
+        };
+        Ok(Self {
+            preview,
+            topic_id,
+            agent,
+        })
+    }
+
+    pub(crate) fn identity(&self) -> serde_json::Value {
+        let agent = self.agent.as_ref().map(|(name, settings)| {
+            let mut choices = self.preview.clone();
+            settings.describe(
+                &choices.name,
+                &mut choices.web_actions,
+                &mut choices.reply_controls,
+            );
+            settings.describe(
+                &choices.name,
+                &mut choices.removed_web_actions,
+                &mut choices.removed_reply_controls,
+            );
+            (name, choices)
+        });
+        serde_json::json!([self.preview, self.topic_id, agent])
+    }
 }
 
 /// How the preview `now` differs from the one `shown`, in words.
@@ -262,6 +369,14 @@ fn changes_since(shown: &PluginControlPreview, now: &PluginControlPreview) -> Ve
         "adds the reply button",
         &mut changes,
     );
+    if shown.package_digest != now.package_digest {
+        changes.push("the package contents have changed".into());
+    }
+    if changes.is_empty() {
+        changes.push(
+            "the installed revision, enablement or controls being replaced have changed".into(),
+        );
+    }
     changes
 }
 

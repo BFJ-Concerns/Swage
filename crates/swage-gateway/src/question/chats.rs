@@ -248,7 +248,8 @@ fn allowed_for_longer(subject: &QuestionSubject) -> Option<String> {
             tool,
             action: Some(action),
         } => Some(format!("every later `{action}` by `{tool}` there")),
-        QuestionSubject::Skill { .. }
+        QuestionSubject::ToolVersion { .. }
+        | QuestionSubject::Skill { .. }
         | QuestionSubject::Location { .. }
         | QuestionSubject::Site { .. }
         | QuestionSubject::Secret { .. }

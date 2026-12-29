@@ -387,6 +387,7 @@ pub(crate) async fn close_what_it_opened(state: &AppState, answer: RememberedAns
             }
         }
         QuestionSubject::ToolCall { .. }
+        | QuestionSubject::ToolVersion { .. }
         | QuestionSubject::Skill { .. }
         | QuestionSubject::Secret { .. }
         | QuestionSubject::ScheduleNeeds { .. }
@@ -630,7 +631,7 @@ impl SessionAnswers {
     /// Whether an answer the person gave allows every call of the tool
     /// named `tool_name`, so that a review configured for that name has
     /// nothing left to ask before any call is made. Only a tool asked about
-    /// as a whole can have such an answer. One asked about action by action
+    /// as a whole can have such an answer. One asked by action or version
     /// (`swage_tool::approval_subject`) keeps its review whatever is
     /// remembered under its name: each call's own subject is weighed
     /// against the answers where the call is held.
@@ -641,6 +642,7 @@ impl SessionAnswers {
     ) -> bool {
         tools.get(tool_name).is_some_and(|tool| {
             !swage_tool::approval_subject::asked_about_by_action(tool.as_ref())
+                && tool.version_review().is_none()
                 && self.cover_whole_tool(tool_name)
         })
     }
@@ -716,6 +718,7 @@ impl SessionAnswers {
             .filter_map(|subject| match subject {
                 QuestionSubject::Location { path, access } => Some((PathBuf::from(path), *access)),
                 QuestionSubject::ToolCall { .. }
+                | QuestionSubject::ToolVersion { .. }
                 | QuestionSubject::Skill { .. }
                 | QuestionSubject::Site { .. }
                 | QuestionSubject::Secret { .. }

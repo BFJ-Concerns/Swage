@@ -63,11 +63,16 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         person chooses to replace that file, copy `unreadable_revision` from this reading \
         into `body.replace_unreadable` alongside `replaces: []` and `wrappers`. This opaque \
         string identifies the bytes Swage read. Without it the file cannot be replaced here.\n\n\
-        Swage refuses the save if the list changes or becomes unreadable, or if someone \
-        edits or repairs the unreadable file. Read again. Use the fresh list, if readable, \
-        for `replaces` and rebuild `wrappers` by applying only the requested change to it. \
-        If that would undo someone else's edit, ask the person which to keep. Ask again \
-        before replacing a different unreadable revision.\n\n\
+        Swage refuses a save if the list has changed or become unreadable, or if someone \
+        has edited or repaired the unreadable file. A conflict can also mean Swage could \
+        not check whether the write took effect. In that case Swage records the outcome \
+        as uncertain. Tell the person the save is unconfirmed.\n\n\
+        After a conflict, call `get_provider_wrappers` again. If the file is readable, \
+        compare the requested change with `saved`, including revisions and order. If the \
+        change is already there, report what the file holds without saving again. Otherwise \
+        use the fresh list for `replaces` and build `wrappers` from it with only the changes \
+        still needed. If that would undo someone else's edit, ask the person which to keep. \
+        Ask again before replacing a different unreadable revision.\n\n\
         Changing the list or replacing an unreadable file leaves a `configuration_change` \
         in this session. Saving an identical list leaves no such entry.\n\n\
         A saved entry's `evidence` lists the sources the gateway reads for it. A `problem` on \

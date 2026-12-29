@@ -131,7 +131,32 @@ pub async fn save(
         .spawn(async move {
             let _config_update = config_update;
             let state = &state;
-            write(state, placement.clone(), expected).await?;
+            if let Confirmation::Uncertain(reason) = write(state, placement.clone(), expected).await? {
+                // Startup compares with the last confirmed configuration
+                // change. This attempt is evidence of intent only.
+                let recorded = state.storage.create_audit_event(swage_storage::NewAuditEvent {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    session_id,
+                    entity_kind: PLACEMENT_ENTITY.into(),
+                    entity_id: swage_config::PROVIDER_CALLS_FILE.into(),
+                    event_kind: "configuration_change_attempt".into(),
+                    summary: "The save of the provider call wrappers could not be confirmed".into(),
+                    metadata: serde_json::json!({
+                        "action": "save_provider_wrappers",
+                        "source": source,
+                        "outcome": "uncertain",
+                        "reason": reason.to_string(),
+                        "prior_state": prior_state,
+                        "attempted_state": snapshot(&placement),
+                    }),
+                }).await;
+                let _ = state.broadcast.send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+                if let Err(error) = recorded {
+                    tracing::error!(%error, "Could not record an unconfirmed provider wrapper save");
+                }
+                return Err(ApiError::new(swage_protocol::client::error::ErrorCode::SaveUnconfirmed,
+                    "Swage could not confirm whether the wrapper list was saved. Reload the list and check which changes are still needed before saving again."));
+            }
             #[cfg(test)]
             crate::settings::config_write_pause::wait(&ProviderCallPlacement::path(
                 &state.config_root,
@@ -232,11 +257,16 @@ async fn load(state: &AppState) -> Result<Reading, ApiError> {
     .map_err(|error| ApiError::internal(error.to_string()))
 }
 
+enum Confirmation {
+    Saved,
+    Uncertain(std::io::ErrorKind),
+}
+
 async fn write(
     state: &AppState,
     placement: ProviderCallPlacement,
     expected: Vec<u8>,
-) -> Result<(), ApiError> {
+) -> Result<Confirmation, ApiError> {
     let root = state.config_root.clone();
     let outcome =
         tokio::task::spawn_blocking(move || placement.save_if_unchanged(&root, &expected))
@@ -245,7 +275,8 @@ async fn write(
             .map_err(|problem| ApiError::validation(problem.to_string()))?;
     let file = file(state);
     let happened = match outcome {
-        SaveOutcome::Saved => return Ok(()),
+        SaveOutcome::Saved => return Ok(Confirmation::Saved),
+        SaveOutcome::Unconfirmed(reason) => return Ok(Confirmation::Uncertain(reason)),
         SaveOutcome::Locked => {
             return Err(conflict(format!(
                 "Nothing was saved: another program holds a lock on {file}, which it may be \

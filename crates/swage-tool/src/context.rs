@@ -312,6 +312,17 @@ pub trait ToolContext: Send + Sync {
         None
     }
 
+    /// The digest of the identity the question described, where this call
+    /// had a version review. A nested call has its own, never its parent's.
+    fn reviewed_version(&self) -> Option<String> {
+        match self.call_admission()?.review()? {
+            swage_protocol::client::question::QuestionSubject::ToolVersion { digest, .. } => {
+                Some(digest)
+            }
+            _ => None,
+        }
+    }
+
     /// The execution strategy's report that the admitted call's work is
     /// starting, from which a call cancelled mid-flight is settled as
     /// started or not.

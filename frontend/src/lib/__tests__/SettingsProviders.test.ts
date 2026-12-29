@@ -7,6 +7,7 @@ import { fromStore, writable } from "svelte/store";
 import { emptySettings } from "./fixtures/settings";
 import SettingsPage from "../components/SettingsPage.svelte";
 import type { SettingsResponse } from "../types";
+import { ApiError } from "../api/error";
 import * as settingsApi from "../api/settings";
 import * as pluginsApi from "../api/plugins";
 import {
@@ -762,6 +763,32 @@ describe("SettingsPage: providers", () => {
     await flushUi();
     expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([wrapper], [], "second");
     expect(document.body.textContent).not.toContain("Unfinished hand edit");
+  });
+
+  it("reconciles an unconfirmed save that the file now shows as complete", async () => {
+    const wrapper = { plugin: "sealed-calls", wrapper: "sealed", revision: 1 };
+    const file = "provider-calls.toml";
+    vi.mocked(settingsApi.fetchProviderWrappers)
+      .mockResolvedValueOnce({ file, saved: [], restart_required: false, offered: [wrapper] })
+      .mockResolvedValue({ file, saved: [wrapper], restart_required: true, offered: [wrapper] });
+    const response = new Response(JSON.stringify({ code: "save_unconfirmed", message: "Check the list." }), { status: 409 });
+    vi.mocked(settingsApi.saveProviderWrappers).mockRejectedValueOnce(await ApiError.fromResponse(response, "PUT", file));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const choices = document.querySelector<HTMLSelectElement>('[aria-label="Wrapper to add"]')!;
+    choose(choices, choices.options[1].value);
+    await flushUi();
+    buttonNamed("Add wrapper").click();
+    await flushUi();
+    buttonNamed("Save").click();
+    await flushUi();
+    const panel = document.querySelector<HTMLElement>('[aria-label="Provider call wrappers"]')!;
+    expect(panel.textContent).toContain("Restart Swage");
+    expect(panel.textContent).toContain("sealed · sealed-calls");
+    expect(panel.textContent).not.toContain("saving again");
+    expect(panel.textContent).not.toContain("save_unconfirmed");
+    expect(settingsApi.saveProviderWrappers).toHaveBeenCalledTimes(1);
+    expect([...panel.querySelectorAll("button")].some(button => button.textContent === "Save")).toBe(false);
   });
 
   it("keeps local wrapper removals and moves alongside a new remote revision and addition", async () => {
