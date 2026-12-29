@@ -10,6 +10,7 @@
   import AllowAfterAll from "./AllowAfterAll.svelte";
   import Icon from "./Icon.svelte";
   import StatusBadge from "./StatusBadge.svelte";
+  import { ApiError } from "../api/error";
   import { createSchedule } from "../api/workflows";
   import {
     deleteSchedule,
@@ -27,7 +28,7 @@
   import { listRecentSessions } from "../api/sessions";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import { LINKED_BY_CODE } from "../channel-names";
-  import { watchGatewaySignals } from "../gateway-signal-updates";
+  import { watchGatewaySignals, WORK_SIGNALS } from "../gateway-signal-updates";
   import { messagePreview } from "../message-preview";
   import { allowedWords } from "../question-words";
   import { originLabel, workedRun } from "../session-origin-label";
@@ -44,6 +45,7 @@
     intervalParts,
     intervalText,
     LOCAL_LOG,
+    localCronExample,
     momentWords,
     runOutcomeWords,
     runRegister,
@@ -82,7 +84,7 @@
   import type { ScriptFollowUp } from "../protocol/ScriptFollowUp";
   import type { UpdateScheduleRequest } from "../protocol/UpdateScheduleRequest";
   import type { SessionPolicy } from "../protocol/SessionPolicy";
-  import type { ServerEvent, Topic } from "../types";
+  import type { Topic } from "../types";
 
   interface Props {
     generalName?: string;
@@ -117,14 +119,14 @@
   // What each schedule asked for and was not allowed.
   let refusedById = $state<Record<string, ApprovalSummary[]>>({});
 
-  async function readRefused(): Promise<void> {
+  async function readRefused(generation: number): Promise<void> {
     try {
       const { approvals } = await listPendingQuestions(null, null, true);
       const byId: Record<string, ApprovalSummary[]> = {};
       for (const question of approvals) {
         if (question.schedule_id) (byId[question.schedule_id] ??= []).push(question);
       }
-      refusedById = byId;
+      if (generation === listGeneration) refusedById = byId;
     } catch (err) {
       console.warn("Could not read what was refused to the schedules:", err);
     }
@@ -156,24 +158,22 @@
   async function loadSchedules(): Promise<void> {
     const generation = ++listGeneration;
     try {
-      const [result] = await Promise.all([listSchedules(), readRefused()]);
+      const [result] = await Promise.all([listSchedules(), readRefused(generation)]);
       if (generation !== listGeneration) return;
       schedules = result.schedules;
       listError = null;
-      const shown = schedules
-        .filter((schedule) => passedOneShot(schedule) || schedule.id === openRunsId)
-        .map((schedule) => schedule.id);
-      await Promise.all(shown.map(readRuns));
     } catch (err) {
-      if (generation === listGeneration) listError = reasonFrom(err, "Could not load schedules.");
-    } finally {
-      if (generation === listGeneration) loaded = true;
+      if (generation !== listGeneration) return;
+      listError = reasonFrom(err, "Could not load schedules.");
     }
+    // Run history has its own endpoint. Run now opens it even when the
+    // schedule list cannot be refreshed.
+    const shown = schedules
+      .filter((schedule) => passedOneShot(schedule) || schedule.id === openRunsId)
+      .map((schedule) => schedule.id);
+    await Promise.all(shown.map(readRuns));
+    if (generation === listGeneration) loaded = true;
   }
-
-  const SCHEDULE_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set([
-    "schedules_changed", "session_updated", "workflow_run_updated", "agent_definitions_changed", "settings_changed", "lagged",
-  ]);
 
   onMount(() => {
     void loadSchedules();
@@ -182,9 +182,11 @@
       if (type === "agent_definitions_changed" || type === "settings_changed" || type === "lagged") agentReads.clear();
     });
     channel.onReconnect(() => agentReads.clear());
-    return watchGatewaySignals(SCHEDULE_SIGNALS, async () => {
-      if (formOpen && policy === "continuation" && !editing) void loadSessions();
-      await loadSchedules();
+    return watchGatewaySignals(WORK_SIGNALS, async () => {
+      await Promise.all([
+        loadSchedules(),
+        formOpen && policy === "continuation" && !editing ? loadSessions() : undefined,
+      ]);
     }, () => channel);
   });
 
@@ -253,7 +255,13 @@
 
   function setPaused(schedule: Schedule, paused: boolean): Promise<void> {
     return act(schedule, async () => {
-      await (paused ? pauseSchedule(schedule.id) : resumeSchedule(schedule.id));
+      try {
+        await (paused ? pauseSchedule(schedule.id) : resumeSchedule(schedule.id));
+      } catch (err) {
+        if (!(err instanceof ApiError && err.is("conflict"))) throw err;
+        await loadSchedules();
+        throw new Error("This schedule changed. Check its current status and try again.");
+      }
       return null;
     });
   }
@@ -289,6 +297,7 @@
   // A catalogue includes every agent's model choices. Reuse the read across
   // run updates until a definition changes or signal delivery has a gap.
   const agentReads = new Map<string, Promise<EffectiveAgentDefinitionResponse[]>>();
+  let agentErrors = $state<Record<string, string>>({});
   let agentsByScope = $state<Record<string, EffectiveAgentDefinitionResponse[]>>({});
 
   function topicName(id: string | null | undefined): string {
@@ -323,6 +332,7 @@
 
   // ---- The form: a new schedule, or changes to one ---------------------------
 
+  let formGeneration = 0;
   let formOpen = $state(false);
   // The schedule being changed; null while the form makes a new one.
   let editing = $state<Schedule | null>(null);
@@ -385,27 +395,30 @@
       const read = agentReads.get(scope) ?? listEffectiveAgentDefinitions(scope || null);
       agentReads.set(scope, read);
       read.then((definitions) => {
-          if (current) agentsByScope[scope] = definitions;
-        })
-        .catch((err: unknown) => {
-          if (!current) return;
-          agentReads.delete(scope);
-          delete agentsByScope[scope];
-          if (formOpen && !editing && formTopicId === scope) formError = reasonFrom(err, "Could not load agents.");
-        });
+        if (!current || agentReads.get(scope) !== read) return;
+        agentsByScope[scope] = definitions;
+        delete agentErrors[scope];
+      }).catch((err: unknown) => {
+        if (agentReads.get(scope) !== read) return;
+        agentReads.delete(scope);
+        delete agentsByScope[scope];
+        agentErrors[scope] = reasonFrom(err, "Could not load agents.");
+      });
     }
     return () => { current = false; };
   });
 
-  async function loadLinkedChats(): Promise<void> {
+  async function loadLinkedChats(generation: number): Promise<void> {
     try {
       const links = await listChannelLinks();
+      if (generation !== formGeneration) return;
       linkedChats = links.flatMap(({ integration, account, conversation }) => {
         const known = LINKED_BY_CODE.find((candidate) => candidate === integration);
         return known ? [{ kind: "channel" as const, integration: known, account, conversation }] : [];
       });
       linksError = null;
     } catch (err) {
+      if (generation !== formGeneration) return;
       linksError = reasonFrom(err, "The linked chats could not be read.");
     }
   }
@@ -520,13 +533,17 @@
   let initialDestinations = "";
 
   function openForm(schedule: Schedule | null): void {
+    formGeneration++;
+    saving = false;
     editing = schedule;
     formError = null;
     message = schedule?.message ?? "";
     fillGate(schedule?.gate);
     fillScript(schedule?.script);
     fillDestinations(schedule);
-    void loadLinkedChats();
+    linkedChats = [];
+    linksError = null;
+    void loadLinkedChats(formGeneration);
     if (schedule) {
       const spec = schedule.spec;
       kind = spec.kind;
@@ -557,6 +574,7 @@
   }
 
   function closeForm(): void {
+    formGeneration++;
     formOpen = false;
     editing = null;
     formError = null;
@@ -647,6 +665,8 @@
     };
   }
 
+  const editConflict = "This schedule changed while you were editing. Reopen it to review the changes before saving.";
+
   async function save(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     formError = null;
@@ -657,6 +677,7 @@
       return;
     }
 
+    const generation = formGeneration;
     saving = true;
     try {
       if (editing) {
@@ -672,8 +693,9 @@
           const script = scriptFromForm();
           patch.script = script ? { action: "set", ...script } : { action: "clear" };
         }
+        const latest = schedules.find(({ id }) => id === editing?.id);
+        if (!latest) throw new Error("This schedule is no longer listed. Reload schedules before saving.");
         if (destinationFields() !== initialDestinations) {
-          const latest = schedules.find(({ id }) => id === editing?.id) ?? editing;
           patch.routing = routingFromForm(latest);
           patch.expected_routing = latest.routing;
         }
@@ -681,23 +703,35 @@
           closeForm();
           return;
         }
+        // Destinations were merged above. Keep unrelated changes, but never
+        // replace a field edited elsewhere since this draft was opened.
+        for (const key of ["message", "spec", "gate", "script"] as const) {
+          if (patch[key] !== undefined && JSON.stringify(latest[key]) !== JSON.stringify(editing[key])) {
+            throw new Error(editConflict);
+          }
+        }
+        patch.expected_updated_at = latest.updated_at;
         await updateSchedule(editing.id, patch);
-        notice = "Schedule updated.";
+        if (generation === formGeneration) notice = "Schedule updated.";
       } else {
         const created = await createSchedule({
           message: instruction, spec: specFromForm(), session: sessionFromForm(), routing: routingFromForm(), gate: gateFromForm(),
           script: scriptFromForm(),
         });
-        notice = created.next_run_at
+        if (generation === formGeneration) notice = created.next_run_at
           ? `Schedule created. First run: ${momentWords(created.next_run_at)}.`
           : "Schedule created.";
       }
-      closeForm();
+      if (generation === formGeneration) closeForm();
       await loadSchedules();
     } catch (err) {
-      formError = reasonFrom(err, "Could not save schedule.");
+      const conflict = err instanceof ApiError && err.is("conflict");
+      const problem = conflict ? editConflict : reasonFrom(err, "Could not save schedule.");
+      if (generation === formGeneration) formError = problem;
+      else error = `Could not save “${messagePreview(instruction)}”. ${problem}`;
+      if (conflict) await loadSchedules();
     } finally {
-      saving = false;
+      if (generation === formGeneration) saving = false;
     }
   }
 </script>
@@ -730,7 +764,7 @@
   <header class="page-head">
     <div>
       <h1>Schedules</h1>
-      <p>Work an agent starts by itself: every so often, at set times, or once at a moment you choose.</p>
+      <p>Run times are shown in your local time. Cron expressions use UTC.</p>
     </div>
     {#if !formOpen}
       <button type="button" class="btn primary reactive" onclick={() => openForm(null)}>
@@ -740,7 +774,10 @@
   </header>
 
   {#if error || listError}
-    <p class="notice error" role="alert"><span>{error ?? listError}</span></p>
+    <p class="notice error" role="alert">
+      <span>{error ?? listError}</span>
+      {#if listError}<button class="text-btn" type="button" onclick={loadSchedules}>Reload schedules</button>{/if}
+    </p>
   {/if}
   {#if notice}
     <p class="notice success" role="status"><span>{notice}</span></p>
@@ -769,7 +806,7 @@
       <div class="setting">
         <span class="setting-text" id="schedule-when">
           When
-          <small>A schedule starts running as soon as it is saved.</small>
+          <small>{editing?.status === "paused" ? "This schedule stays paused until you resume it." : "Choose how often the schedule runs."}</small>
         </span>
         <div class="setting-control stack">
           <div class="segmented" role="group" aria-labelledby="schedule-when">
@@ -790,11 +827,14 @@
           {:else if kind === "cron"}
             <input class="input mono" aria-label="Cron expression" bind:value={cron} spellcheck="false" />
             <p class="setting-note">
-              A cron expression that starts with seconds: second, minute, hour, day of the month, month, day of the week.
-              <code>0 0 9 * * *</code> is nine o’clock every morning, and <code>0 30 17 * * Mon-Fri</code> is half past five on weekdays.
+              Enter a cron expression in UTC, starting with seconds, then minutes, hours, day of the month, month and day of the week.
+              <code>0 0 9 * * *</code> runs daily at 09:00 UTC. Its next run in your local time is {localCronExample()}.
+              <code>0 30 17 * * Mon-Fri</code> runs at 17:30 UTC on weekdays.
+              Your local time for these runs can change when the clocks change.
             </p>
           {:else}
             <input class="input moment" type="datetime-local" step="1" aria-label="Date and time" bind:value={at} />
+            <p class="setting-note">Choose a date and time in your local time.</p>
           {/if}
         </div>
       </div>
@@ -839,8 +879,12 @@
                   </select>
                 </label>
               </div>
+              {#if agentErrors[formTopicId]}
+                <p class="setting-error" role="alert">{agentErrors[formTopicId]}</p>
+              {/if}
             {:else if sessionsError}
               <p class="setting-error" role="alert">{sessionsError}</p>
+              <button type="button" class="text-btn" onclick={loadSessions}>Reload sessions</button>
             {:else}
               <select class="input" aria-label="Session to continue" bind:value={continuedSessionId}>
                 <option value="">Choose a session</option>
@@ -1043,7 +1087,7 @@
                 <dt>Check</dt>
                 <dd class="check">
                   <p>Checked first by {schedule.gate.model}</p>
-                  {#if schedule.gate.criteria}
+                  {#if schedule.gate.criteria?.trim()}
                     <p>It wakes the agent when this is so:</p>
                     <p class="criteria">{schedule.gate.criteria}</p>
                   {:else}
@@ -1067,7 +1111,7 @@
             {/if}
             <div>
               <dt>Created by</dt>
-              <dd>{schedule.creator.kind === "agent" ? `the agent ${agentName(schedule.creator.agent_id, schedule.session.policy === "fresh" ? schedule.session.topic_id : undefined)}` : "you"}</dd>
+              <dd>{schedule.creator.kind === "agent" ? `the agent ${schedule.creator_display_name ?? schedule.creator.agent_id}` : "you"}</dd>
             </div>
           </dl>
 

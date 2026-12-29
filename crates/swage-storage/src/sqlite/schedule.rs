@@ -475,76 +475,42 @@ impl ScheduleStore for SqliteStorage {
         let next_run_set = update.next_run_at.is_some();
         let last_run_set = update.last_run_at.is_some();
 
-        let message = update.message;
+        let message = update.message.take();
         let status = update.status.map(|status| status.to_string());
         let kind = update.kind.map(|kind| kind.to_string());
-        let expression = update.expression;
+        let expression = update.expression.take();
         let delivery_json = update
             .delivery_routing
             .as_ref()
             .map(serialise_json)
             .transpose()?;
-        let expected_delivery = update
-            .expected_delivery_routing
-            .as_ref()
-            .map(serialise_json)
-            .transpose()?;
-        let gate = update.gate.flatten();
+        let gate = update.gate.take().flatten();
         let (gate_model, gate_criteria, gate_observations) = gate_columns(gate.as_ref());
         let limits_set = update.limits_handed_on.is_some();
-        let (limits, worked_out_from) = match update.limits_handed_on {
-            Some(LimitsChange::Hold {
-                to,
-                worked_out_from,
-            }) => (super::json_text(Some(&to)), Some(worked_out_from)),
-            Some(LimitsChange::Lift) | None => (None, None),
+        let limits = match &update.limits_handed_on {
+            Some(LimitsChange::Hold { to, .. }) => super::json_text(Some(to)),
+            Some(LimitsChange::Lift) | None => None,
         };
-        let script_json = json_column(update.script.flatten().as_ref())?;
+        let script_json = json_column(update.script.take().flatten().as_ref())?;
         let next_run_at = update.next_run_at.map(serialise_optional_dt);
         let last_run_at = update.last_run_at.map(serialise_optional_dt);
-        let updated_at = Utc::now().to_rfc3339();
         let id_text = id.to_string();
 
-        enum UpdateOutcome {
-            Updated(usize),
-            LimitsSuperseded,
-            WorkSuperseded,
-        }
-        let beside = update.beside;
-        let expected_work_digest = update.expected_work_digest;
-        let outcome = self
-            .with_conn(move |conn| {
-                super::secret::keep_ends_reached(conn, Utc::now())?;
-                let tx = conn.unchecked_transaction()?;
-                if let Some(expected_work) = expected_work_digest {
-                    let current = tx
-                        .query_row(
-                            &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id = ?1"),
-                            params![&id_text],
-                            row_to_schedule,
-                        )
-                        .optional()?;
-                    match current {
-                        Some(current)
-                            if crate::model::schedule_work_digest(&current) == expected_work => {}
-                        Some(_) => return Ok(UpdateOutcome::WorkSuperseded),
-                        None => return Ok(UpdateOutcome::Updated(0)),
-                    }
-                }
-                if let Some(worked_out_from) = worked_out_from {
-                    let held_to = tx
-                        .query_row(
-                            "SELECT limits_handed_on_json FROM schedules WHERE id = ?1",
-                            params![&id_text],
-                            |row| super::optional_json(row, 0),
-                        )
-                        .optional()?;
-                    if held_to.is_some_and(|held_to| held_to != worked_out_from) {
-                        return Ok(UpdateOutcome::LimitsSuperseded);
-                    }
-                }
-                let affected = tx.execute(
-                    "UPDATE schedules
+        self.with_conn(move |conn| {
+            super::secret::keep_ends_reached(conn, Utc::now())?;
+            let tx = conn.unchecked_transaction()?;
+            let Some(before) = get_schedule_in(&tx, id)? else {
+                return Ok(Err(StorageError::NotFound {
+                    entity: "Schedule".into(),
+                    id: id_text,
+                }));
+            };
+            let updated_at = match update.next_revision(&before) {
+                Ok(at) => at,
+                Err(error) => return Ok(Err(error)),
+            };
+            tx.execute(
+                "UPDATE schedules
                  SET message = CASE WHEN ?1 THEN ?2 ELSE message END,
                      status = CASE WHEN ?3 THEN ?4 ELSE status END,
                      kind = CASE WHEN ?5 THEN ?6 ELSE kind END,
@@ -558,76 +524,45 @@ impl ScheduleStore for SqliteStorage {
                      next_run_at = CASE WHEN ?14 THEN ?15 ELSE next_run_at END,
                      last_run_at = CASE WHEN ?16 THEN ?17 ELSE last_run_at END,
                      updated_at = ?18
-                 WHERE id = ?19 AND (?25 IS NULL OR delivery_json = ?25)",
-                    params![
-                        message_set,
-                        &message,
-                        status_set,
-                        &status,
-                        kind_set,
-                        &kind,
-                        expression_set,
-                        &expression,
-                        delivery_set,
-                        &delivery_json,
-                        gate_set,
-                        &gate_model,
-                        &gate_criteria,
-                        next_run_set,
-                        &next_run_at,
-                        last_run_set,
-                        &last_run_at,
-                        &updated_at,
-                        &id_text,
-                        &gate_observations,
-                        limits_set,
-                        &limits,
-                        script_set,
-                        &script_json,
-                        &expected_delivery,
-                    ],
-                )?;
-                if let Some(event) = beside.filter(|_| affected > 0) {
-                    super::audit::insert_audit_event(&tx, event)?;
-                }
-                tx.commit()?;
-                Ok(UpdateOutcome::Updated(affected))
-            })
-            .await?;
-        let affected = match outcome {
-            UpdateOutcome::Updated(affected) => affected,
-            UpdateOutcome::LimitsSuperseded => {
-                return Err(StorageError::Superseded {
-                    entity: "schedule".into(),
-                });
+                 WHERE id = ?19",
+                params![
+                    message_set,
+                    &message,
+                    status_set,
+                    &status,
+                    kind_set,
+                    &kind,
+                    expression_set,
+                    &expression,
+                    delivery_set,
+                    &delivery_json,
+                    gate_set,
+                    &gate_model,
+                    &gate_criteria,
+                    next_run_set,
+                    &next_run_at,
+                    last_run_set,
+                    &last_run_at,
+                    updated_at.to_rfc3339(),
+                    &id_text,
+                    &gate_observations,
+                    limits_set,
+                    &limits,
+                    script_set,
+                    &script_json,
+                ],
+            )?;
+            let after = get_schedule_in(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            if let Some(event) = update.beside {
+                super::audit::insert_audit_event_at(&tx, event, updated_at)?;
             }
-            UpdateOutcome::WorkSuperseded => {
-                return Err(StorageError::Superseded {
-                    entity: "schedule work".into(),
-                });
+            if let Some(audit) = update.audit {
+                super::audit::insert_audit_event_at(&tx, audit(&before, &after), updated_at)?;
             }
-        };
-        if affected == 0
-            && update.expected_delivery_routing.is_some()
-            && self.get_schedule(id).await?.is_some()
-        {
-            return Err(StorageError::ConstraintViolation(
-                "schedule destinations changed".into(),
-            ));
-        }
-        if affected == 0 {
-            return Err(StorageError::NotFound {
-                entity: "Schedule".into(),
-                id: id.to_string(),
-            });
-        }
-
-        self.get_schedule(id)
-            .await?
-            .ok_or_else(|| StorageError::NotFound {
-                entity: "Schedule".into(),
-                id: id.to_string(),
-            })
+            tx.commit()?;
+            Ok(Ok(after))
+        })
+        .await?
     }
 
     async fn delete_schedule(&self, id: Uuid) -> Result<bool, StorageError> {
@@ -641,26 +576,19 @@ impl ScheduleStore for SqliteStorage {
         .await
     }
 
-    async fn delete_schedule_expecting_work(
+    async fn delete_schedule_at_revision(
         &self,
         id: Uuid,
-        expected_work_digest: serde_json::Value,
+        expected_updated_at: DateTime<Utc>,
     ) -> Result<bool, StorageError> {
         let id_text = id.to_string();
         let outcome = self
             .with_conn(move |conn| {
                 let tx = conn.unchecked_transaction()?;
-                let current = tx
-                    .query_row(
-                        &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id = ?1"),
-                        params![&id_text],
-                        row_to_schedule,
-                    )
-                    .optional()?;
-                let Some(current) = current else {
+                let Some(current) = get_schedule_in(&tx, id)? else {
                     return Ok(Some(false));
                 };
-                if crate::model::schedule_work_digest(&current) != expected_work_digest {
+                if current.updated_at != expected_updated_at {
                     return Ok(None);
                 }
                 let affected =
@@ -670,7 +598,7 @@ impl ScheduleStore for SqliteStorage {
             })
             .await?;
         outcome.ok_or_else(|| StorageError::Superseded {
-            entity: "schedule work".into(),
+            entity: "schedule".into(),
         })
     }
 

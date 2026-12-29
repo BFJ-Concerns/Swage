@@ -766,7 +766,7 @@ async fn resolve_update_plan(
     let gate = build_gate_update(params)?;
     let routing = build_routing(params)?;
     let needs = runs_need(state, params).await?;
-    let script = build_script_update(state, params, schedule_id).await?;
+    let script = build_script_update(params, existing.script.clone())?;
     let changed_agent = params
         .get("agent_id")
         .map(|_| required_str(SCHEDULE_TOOL, params, "agent_id").map(str::to_owned))
@@ -790,6 +790,7 @@ async fn resolve_update_plan(
         spec: spec.clone(),
         routing: routing.clone(),
         expected_routing: None,
+        expected_updated_at: Some(existing.updated_at),
         gate: gate.clone(),
         script: script.clone(),
     };
@@ -1973,20 +1974,13 @@ fn build_script(
 
 /// Build the script change for an update: none where no script parameter is
 /// given.
-async fn build_script_update(
-    state: &AppState,
+fn build_script_update(
     params: &Value,
-    schedule_id: Uuid,
+    existing: Option<wire::ScheduleScript>,
 ) -> Result<Option<wire::ScheduleScriptUpdate>, ToolError> {
     if params.get("remove_script").and_then(Value::as_bool) == Some(true) {
         return Ok(Some(wire::ScheduleScriptUpdate::Clear));
     }
-    let existing = state
-        .storage
-        .get_schedule(schedule_id)
-        .await
-        .map_err(|error| map_service_error(SCHEDULE_TOOL, error.into()))?
-        .and_then(|schedule| schedule.script);
     Ok(build_script(params, existing)?.map(wire::ScheduleScriptUpdate::Set))
 }
 

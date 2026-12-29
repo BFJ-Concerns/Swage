@@ -2605,20 +2605,19 @@ pub trait ScheduleStore: Send + Sync {
 
     async fn delete_schedule(&self, id: Uuid) -> Result<bool, StorageError>;
 
-    /// Delete `id` only if its stored [`crate::model::schedule_work_digest`]
-    /// still equals `expected_work_digest`; otherwise fail with
-    /// [`StorageError::Superseded`].
-    async fn delete_schedule_expecting_work(
+    /// Delete `id` only if its stored `updated_at` still equals
+    /// `expected_updated_at`; otherwise fail with [`StorageError::Superseded`].
+    async fn delete_schedule_at_revision(
         &self,
         id: Uuid,
-        expected_work_digest: serde_json::Value,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, StorageError> {
         let Some(current) = self.get_schedule(id).await? else {
             return Ok(false);
         };
-        if crate::model::schedule_work_digest(&current) != expected_work_digest {
+        if current.updated_at != expected_updated_at {
             return Err(StorageError::Superseded {
-                entity: "schedule work".into(),
+                entity: "schedule".into(),
             });
         }
         self.delete_schedule(id).await

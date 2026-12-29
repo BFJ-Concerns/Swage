@@ -580,6 +580,49 @@ describe("ActivityPage", () => {
     }
   });
 
+  it.each([
+    ["manual", "Manual run"], ["tick", "Scheduled run"], ["agent", "Started by an agent"],
+  ] as const)("names the %s trigger the same way as Schedules", async (trigger, label) => {
+    const overview = makeOverview();
+    overview.sessions[0] = {
+      ...overview.sessions[0],
+      source: "Schedule schedule-1",
+      origin: { kind: "schedule_run", schedule_id: "schedule-1" },
+      schedule_trigger: trigger,
+    };
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    expect(rowLinkingTo("/conversations/conv-1").textContent).toContain(label);
+  });
+
+  it("shows progress even when another signal arrives during every overview read", async () => {
+    vi.useFakeTimers();
+    const channel = fakeChannel();
+    const slow = Promise.withResolvers<ReturnType<typeof makeOverview>>();
+    const later = Promise.withResolvers<ReturnType<typeof makeOverview>>();
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValueOnce(liveFleet())
+      .mockReturnValueOnce(slow.promise).mockReturnValueOnce(later.promise);
+    try {
+      component = mount(ActivityPage, { target: document.body, props: { channelFactory: () => channel } });
+      await vi.advanceTimersByTimeAsync(0);
+      channel.signal({ type: "schedules_changed" });
+      await vi.advanceTimersByTimeAsync(150);
+      channel.signal({ type: "schedules_changed" });
+      await vi.advanceTimersByTimeAsync(150);
+      const changed = liveFleet();
+      changed.sessions[0].topic_name = "Fieldwork";
+      slow.resolve(changed);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(document.body.textContent).toContain("Fieldwork");
+      later.resolve(liveFleet());
+      await vi.advanceTimersByTimeAsync(150);
+      expect(document.body.textContent).not.toContain("Fieldwork");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("follows the gateway's signals without a refresh", async () => {
     vi.useFakeTimers();
     const channel = fakeChannel();

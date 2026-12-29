@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { buttonContaining, findButtonContaining } from "./fixtures/buttons";
 import { mount, unmount, type ComponentProps } from "svelte";
 
+import { ApiError } from "../api/error";
 import SchedulesPage from "../components/SchedulesPage.svelte";
 import * as workflowApi from "../api/workflows";
 import * as operatorApi from "../api/operator";
@@ -211,6 +212,137 @@ describe("SchedulesPage", () => {
     });
   }
 
+  it("shows the full cron expression and its clock on a saved schedule", async () => {
+    const cron = "0 30 9 * * Mon-Fri *";
+    const weekdays = makeSchedule({ spec: { kind: "cron", cron } });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [weekdays] });
+    render();
+    await flushUi();
+    const when = fact(scheduleItem(weekdays.message), "When");
+    expect(when).toContain(cron);
+    expect(when).toContain("UTC");
+  });
+
+  it("shows the UTC cron example in local time before saving and labels the one-off clock", async () => {
+    render();
+    await flushUi();
+    buttonContaining("New schedule").click();
+    await flushUi();
+    buttonContaining("At set times").click();
+    await flushUi();
+    const example = new Date();
+    if (example.getUTCHours() >= 9) example.setUTCDate(example.getUTCDate() + 1);
+    example.setUTCHours(9, 0, 0, 0);
+    const form = document.querySelector("form")!;
+    expect(form.textContent).toContain("UTC");
+    expect(form.textContent).toContain(example.toLocaleTimeString(undefined, { timeStyle: "short" }));
+    buttonContaining("Once").click();
+    await flushUi();
+    expect(form.textContent).toMatch(/local time/i);
+  });
+
+  it("keeps the form opened while another save finishes", async () => {
+    const other = makeSchedule({ id: "other", message: "Other instructions" });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE, other] });
+    const save = Promise.withResolvers<void>();
+    vi.mocked(operatorApi.updateSchedule).mockReturnValueOnce(save.promise);
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "First edit");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    buttonIn(scheduleItem(other.message), "Edit")!.click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "Unfinished draft");
+    save.resolve();
+    await flushUi();
+    expect(fieldLabelled("Instruction").value).toBe("Unfinished draft");
+  });
+
+  it("shows a pending manual run even if refreshing the schedule list fails", async () => {
+    vi.mocked(operatorApi.triggerSchedule).mockResolvedValueOnce({ run: { ...RUN, state: "pending" } });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValueOnce({ runs: [{ ...RUN, state: "pending" }] });
+    render();
+    await flushUi();
+    vi.mocked(operatorApi.listSchedules).mockRejectedValueOnce(new Error("List unavailable"));
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Run now")!.click();
+    await flushUi();
+    expect(document.querySelector('[role="status"]')?.textContent).toMatch(/waiting/i);
+    expect(item.querySelector("ol")?.textContent).toContain("Waiting to start");
+    expect(document.body.textContent).toContain("List unavailable");
+  });
+
+  it("uses the instructions for a check with only whitespace as its condition", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [
+      { ...SCHEDULE, gate: { model: "cheap", criteria: "   " } },
+    ] });
+    render();
+    await flushUi();
+    expect(fact(scheduleItem(SCHEDULE.message), "Check")).toContain("from the instructions");
+  });
+
+  it("retries the agents for a topic after leaving it during a failed read", async () => {
+    const read = Promise.withResolvers<ReturnType<typeof makeAgentDefinition>[]>();
+    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions)
+      .mockImplementation((scope) => scope === "other" ? read.promise : Promise.resolve([makeAgentDefinition("gateway", "built_in")]));
+    render({ topics: [{ id: "other", name: "Other", slug: "other", description: "", created_at: "" }] });
+    await flushUi();
+    buttonContaining("New schedule").click();
+    await flushUi();
+    const topic = document.querySelector<HTMLSelectElement>("form select:not([aria-label])")!;
+    const choose = async (id: string) => {
+      topic.value = id;
+      topic.dispatchEvent(new Event("change", { bubbles: true }));
+      await flushUi();
+    };
+    await choose("other");
+    await choose("");
+    read.reject(new Error("Read failed"));
+    await flushUi();
+    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions)
+      .mockResolvedValue([makeAgentDefinition("writer", "topic", { display_name: "Reporter" })]);
+    await choose("other");
+    expect(document.querySelector("form")?.textContent).toContain("Reporter");
+  });
+
+  it("keeps the draft and reads the latest schedule when a save conflicts at the gateway", async () => {
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "My draft");
+    vi.mocked(operatorApi.updateSchedule).mockRejectedValueOnce(new ApiError(409, "conflict", "Superseded"));
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [
+      { ...SCHEDULE, message: "Their edit", updated_at: "2026-03-01T00:00:00Z" },
+    ] });
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(fieldLabelled("Instruction").value).toBe("My draft");
+    expect(document.querySelector("form [role=alert]")?.textContent).toMatch(/reopen/i);
+    expect(scheduleItem("Their edit")).toBeTruthy();
+  });
+
+  it("does not replace someone else's change to the instructions while editing", async () => {
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "My draft");
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [
+      { ...SCHEDULE, message: "Their edit", updated_at: "2026-03-01T00:00:00Z" },
+    ] });
+    for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).not.toHaveBeenCalled();
+    expect(fieldLabelled("Instruction").value).toBe("My draft");
+    expect(document.querySelector("form [role=alert]")?.textContent).toMatch(/changed/i);
+  });
+
   it("offers what a schedule asked for and was refused, on that schedule", async () => {
     const other = makeSchedule({ id: "schedule-2", message: "Water the plants" });
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE, other] });
@@ -342,6 +474,21 @@ describe("SchedulesPage", () => {
     expect(fact(scheduleItem("Agent sweep."), "Created by")).toBe("the agent researcher");
   });
 
+  it("names the maker in the topic that made the schedule, even when the same id runs it elsewhere", async () => {
+    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([
+      makeAgentDefinition("reader", "topic", { display_name: "News reader" }),
+    ]);
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{
+      ...SCHEDULE, session: { policy: "fresh", topic_id: "target", agent_id: "reader" },
+      creator: { kind: "agent", agent_id: "reader" }, creator_display_name: "Book reader",
+    }] });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    expect(fact(item, "Where")).toContain("News reader");
+    expect(fact(item, "Created by")).toBe("the agent Book reader");
+  });
+
   it("names agents by their display names where their definitions are known", async () => {
     vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([
       makeAgentDefinition("gateway", "built_in", { display_name: "Assistant" }),
@@ -352,6 +499,7 @@ describe("SchedulesPage", () => {
         {
           ...SCHEDULE,
           session: { policy: "fresh", agent_id: "gateway" },
+          creator_display_name: "Researcher",
           creator: { kind: "agent", agent_id: "researcher" },
         },
       ],
@@ -939,6 +1087,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenLastCalledWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       gate: { action: "clear" },
       script: {
         action: "set",
@@ -954,7 +1103,7 @@ describe("SchedulesPage", () => {
     await flushUi();
     buttonContaining("Save changes").click();
     await flushUi();
-    expect(operatorApi.updateSchedule).toHaveBeenLastCalledWith(SCHEDULE.id, { script: { action: "clear" } });
+    expect(operatorApi.updateSchedule).toHaveBeenLastCalledWith(SCHEDULE.id, { expected_updated_at: SCHEDULE.updated_at, script: { action: "clear" } });
   });
 
   it("shows what a schedule's script is, when it last ran, what it wrote and that it failed", async () => {
@@ -1090,6 +1239,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: routing,
       routing: { deliver_to_origin: false, explicit_targets: [{ kind: "webhook", url: "https://hooks.example/new" }], store_local_output: true },
     });
@@ -1114,6 +1264,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: routing,
       routing: { ...routing, explicit_targets: [first, { kind: "webhook", url: "https://hooks.example/two" }] },
     });
@@ -1149,6 +1300,7 @@ describe("SchedulesPage", () => {
       return;
     }
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: latest,
       routing: {
         deliver_to_origin: false, store_local_output: change === "add",
@@ -1173,6 +1325,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: SCHEDULE.routing,
       routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false },
     });
@@ -1191,6 +1344,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: { deliver_to_origin: false, home_target: TELEGRAM, store_local_output: true },
       routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false },
     });
@@ -1215,6 +1369,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM, surface], store_local_output: false },
       routing: { deliver_to_origin: false, explicit_targets: [surface], store_local_output: false },
     });
@@ -1261,6 +1416,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: { deliver_to_origin: false, explicit_targets: [...targets], store_local_output: true },
       routing: { deliver_to_origin: false, explicit_targets: [...targets.slice(2), targets[0]], store_local_output: true },
     });
@@ -1523,7 +1679,7 @@ describe("SchedulesPage", () => {
     setFieldValue(fieldLabelled("Instruction"), "Check again.");
     buttonContaining("Save changes").click();
     await flushUi();
-    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, { message: "Check again." });
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, { expected_updated_at: SCHEDULE.updated_at, message: "Check again." });
   });
 
   it("re-arms a changed interval without overwriting the instruction or gate", async () => {
@@ -1534,7 +1690,7 @@ describe("SchedulesPage", () => {
     setFieldValue(fieldLabelled("Every"), "3");
     buttonContaining("Save changes").click();
     await flushUi();
-    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, { spec: { kind: "interval", every: "every 3 hours" } });
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, { expected_updated_at: SCHEDULE.updated_at, spec: { kind: "interval", every: "every 3 hours" } });
   });
 
   it("names a schedule in its own topic while the form uses another topic", async () => {
@@ -1585,6 +1741,7 @@ describe("SchedulesPage", () => {
 
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
     expect(operatorApi.updateSchedule).toHaveBeenCalledWith("schedule-1", {
+      expected_updated_at: SCHEDULE.updated_at,
       message: "Review the whole queue.",
       gate: { action: "clear" },
     });
@@ -1634,6 +1791,20 @@ describe("SchedulesPage", () => {
       ["delegated", `Delegated · Check the changelog · General · ${momentWords(session({}).created_at)}`],
       ["scheduled", `Scheduled run · General · ${momentWords(session({}).created_at)}`],
     ]);
+
+    // A steady stream of updates must not keep the picker on its first reading.
+    const slow = Promise.withResolvers<Awaited<ReturnType<typeof sessionsApi.listRecentSessions>>>();
+    const later = Promise.withResolvers<Awaited<ReturnType<typeof sessionsApi.listRecentSessions>>>();
+    vi.mocked(sessionsApi.listRecentSessions).mockReturnValueOnce(slow.promise).mockReturnValueOnce(later.promise);
+    for (let count = 0; count < 2; count++) {
+      for (const signal of gatewaySignals) signal({ type: "session_updated", session_id: "conversation" });
+      await flushUi();
+    }
+    slow.resolve([]);
+    await flushUi();
+    expect(document.querySelectorAll('select[aria-label="Session to continue"] option')).toHaveLength(1);
+    later.resolve([]);
+    await flushUi();
 
     const repeated = (id: string) => session({
       id, origin: { kind: "schedule_run", schedule_id: "schedule-1" }, opening_message: null, message_preview: "Done",

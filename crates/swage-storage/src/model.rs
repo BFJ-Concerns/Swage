@@ -3519,22 +3519,23 @@ pub struct NewSchedule {
     pub last_run_at: Option<DateTime<Utc>>,
 }
 
+/// Build the configuration record from the two rows inside the write transaction.
+pub type ScheduleChangeAudit = Box<dyn FnOnce(&Schedule, &Schedule) -> NewAuditEvent + Send>;
+
 /// Partial update for an existing schedule.
 ///
 /// The session policy is fixed at creation; there is deliberately no way
 /// to move a schedule between sessions or agents after the fact.
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct UpdateSchedule {
     pub message: Option<String>,
     pub status: Option<ScheduleStatus>,
     pub kind: Option<ScheduleKind>,
     pub expression: Option<String>,
     pub delivery_routing: Option<serde_json::Value>,
-    /// Match the routing read before validation, even if another field changed.
-    pub expected_delivery_routing: Option<serde_json::Value>,
-    /// Match [`schedule_work_digest`] inside the write transaction so a
-    /// concurrent edit during validation or after review cannot be overwritten.
-    pub expected_work_digest: Option<serde_json::Value>,
+    /// The revision used to validate this change or select this occurrence.
+    pub expected_updated_at: Option<DateTime<Utc>>,
+    pub audit: Option<ScheduleChangeAudit>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
     pub limits_handed_on: Option<LimitsChange<serde_json::Value>>,
@@ -3544,6 +3545,31 @@ pub struct UpdateSchedule {
     pub last_run_at: Option<Option<DateTime<Utc>>>,
     /// An event written with the update, and only where it is made.
     pub beside: Option<NewAuditEvent>,
+}
+
+impl UpdateSchedule {
+    /// Check the snapshot while holding the write transaction. The timestamp
+    /// doubles as a revision, so advance even on a coarse or corrected clock.
+    pub fn next_revision(&self, current: &Schedule) -> Result<DateTime<Utc>, StorageError> {
+        if self
+            .expected_updated_at
+            .is_some_and(|at| at != current.updated_at)
+            || matches!(&self.limits_handed_on, Some(LimitsChange::Hold { worked_out_from, .. })
+                if worked_out_from != &current.limits_handed_on)
+        {
+            return Err(StorageError::Superseded {
+                entity: "schedule".into(),
+            });
+        }
+        let now = Utc::now();
+        if now > current.updated_at {
+            return Ok(now);
+        }
+        current
+            .updated_at
+            .checked_add_signed(chrono::Duration::nanoseconds(1))
+            .ok_or_else(|| StorageError::QueryFailed("schedule timestamp out of range".into()))
+    }
 }
 
 /// What a change to work kept for later does to the limits its runs are held

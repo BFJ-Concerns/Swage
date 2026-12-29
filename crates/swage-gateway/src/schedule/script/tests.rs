@@ -2503,9 +2503,10 @@ async fn a_destination_edit_checks_what_was_read_both_before_and_after_validatio
         message: Some("Do not partially apply".into()),
         ..Default::default()
     };
+    let before = crate::schedule::get_schedule(state, id).await.unwrap();
     let (_, validated) = crate::schedule::resolve_update_schedule(
         state,
-        id,
+        &before,
         edit.clone(),
         crate::turn::Limits::NONE,
     )

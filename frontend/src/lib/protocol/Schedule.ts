@@ -18,7 +18,11 @@ export type Schedule = { id: string, message: string, status: ScheduleStatus, sp
 /**
  * Where this schedule came from — a person or an agent.
  */
-creator: ScheduleCreator, routing: DeliveryRoutingRequest, gate?: GateConfig | null,
+creator: ScheduleCreator,
+/**
+ * The agent's name in the conversation that made the schedule.
+ */
+creator_display_name?: string | null, routing: DeliveryRoutingRequest, gate?: GateConfig | null,
 /**
  * Declaration-time flags on the gate, derived from it as stored; empty
  * when there is no gate or nothing to flag.
