@@ -213,6 +213,9 @@ pub(crate) async fn check_schedule_currency(
             if place.session_id != target_conversation {
                 offered.retain(|scope| *scope != AnswerScope::Session);
             }
+            if subject.is_about_the_call() && question.tool_name.is_none() {
+                offered.retain(|scope| !scope.is_once());
+            }
             let also_opens = AlsoOpens::told_in(question.context.as_ref());
             let mut context = swage_storage::model::with_schedule_work(None, &schedule);
             if !also_opens.is_empty()
@@ -230,9 +233,9 @@ pub(crate) async fn check_schedule_currency(
                     agent_id: question.agent_id.clone(),
                     subject: subject.clone(),
                     offered,
-                    tool_name: None,
-                    tool_arguments: None,
-                    hook_name: None,
+                    tool_name: question.tool_name.clone(),
+                    tool_arguments: question.tool_arguments.clone(),
+                    hook_name: question.hook_name.clone(),
                     prompt: wording::reopened_schedule_question(&schedule, subject),
                     context,
                     timeout_at: None,

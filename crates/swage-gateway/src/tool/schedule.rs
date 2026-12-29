@@ -266,10 +266,50 @@ struct CreateSchedulePlan {
 
 struct UpdateSchedulePlan {
     schedule_id: Uuid,
+    before_work_digest: Value,
     request: wire::UpdateScheduleRequest,
     needs: Vec<Resource>,
     identity: Value,
     note: String,
+}
+
+struct ExistingScheduleActionPlan {
+    work_digest: Value,
+    identity: Value,
+    note: String,
+}
+
+async fn resolve_existing_action_plan(
+    state: &AppState,
+    action: &str,
+    params: &Value,
+) -> Result<ExistingScheduleActionPlan, ToolError> {
+    let schedule_id = schedule_id(params)?;
+    let existing = state
+        .storage
+        .get_schedule(schedule_id)
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error.into()))?
+        .ok_or_else(|| invalid(SCHEDULE_TOOL, format!("no schedule with id {schedule_id}")))?;
+    let work_digest = swage_storage::model::schedule_work_digest(&existing);
+    let identity = json!({
+        "action": action,
+        "schedule_id": schedule_id,
+        "work_digest": work_digest,
+    });
+    let mut note = format!("Instructions:\n\n{}", existing.message);
+    append_resolved_work(
+        &mut note,
+        existing.script.as_ref(),
+        false,
+        existing.gate.as_ref(),
+        false,
+    );
+    Ok(ExistingScheduleActionPlan {
+        work_digest,
+        identity,
+        note,
+    })
 }
 
 async fn resolve_create_plan(
@@ -384,10 +424,11 @@ async fn resolve_update_plan(
         gate: gate.clone(),
         script: script.clone(),
     };
+    let before_work_digest = swage_storage::model::schedule_work_digest(&existing);
     let identity = json!({
         "action": "update",
         "schedule_id": schedule_id,
-        "existing_work": swage_storage::model::schedule_work_digest(&existing),
+        "existing_work": before_work_digest,
         "existing_expression": existing.expression,
         "existing_routing": existing.delivery_routing,
         "agent_id": changed_agent,
@@ -425,6 +466,7 @@ async fn resolve_update_plan(
     }
     Ok(UpdateSchedulePlan {
         schedule_id,
+        before_work_digest,
         request,
         needs,
         identity,
@@ -448,6 +490,10 @@ impl VersionReview for ScheduleTool {
             }
             Some("update") => {
                 let plan = resolve_update_plan(state, params).await?;
+                Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
+            }
+            Some(action @ ("run_now" | "resume" | "remove" | "pause")) => {
+                let plan = resolve_existing_action_plan(state, action, params).await?;
                 Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
             }
             _ => Ok(None),
@@ -912,15 +958,23 @@ impl Tool for ScheduleTool {
                 )
                 .await
             }
-            "pause" => self.pause(state, &params, session_id).await,
+            "pause" => {
+                self.pause(state, &params, session_id, reviewed.as_deref())
+                    .await
+            }
             "resume" => {
                 let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
-                self.resume(state, &params, asked_in, limits).await
+                self.resume(state, &params, asked_in, limits, reviewed.as_deref())
+                    .await
             }
-            "remove" => self.remove(state, &params, session_id).await,
+            "remove" => {
+                self.remove(state, &params, session_id, reviewed.as_deref())
+                    .await
+            }
             "run_now" => {
                 let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
-                self.run_now(state, &params, caller).await
+                self.run_now(state, &params, caller, reviewed.as_deref())
+                    .await
             }
             "stop_script" => {
                 let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
@@ -1042,13 +1096,15 @@ impl ScheduleTool {
                  Review the schedule again before retrying.",
             ));
         }
-        let schedule = crate::schedule::update_schedule_change(
+        let expected_work = reviewed.map(|_| plan.before_work_digest.clone());
+        let schedule = crate::schedule::update_schedule_change_expecting(
             state,
             plan.schedule_id,
             plan.request,
             SCHEDULE_TOOL,
             Some(asked_in),
             limits,
+            expected_work,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -1069,13 +1125,28 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         session_id: Uuid,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
+        let expected_work = if let Some(reviewed) = reviewed {
+            let plan = resolve_existing_action_plan(state, "remove", params).await?;
+            if swage_core::canonical_json_hash(&plan.identity) != reviewed {
+                return Err(invalid(
+                    SCHEDULE_TOOL,
+                    "this schedule changed while waiting for your answer, so nothing was done. \
+                     Review the schedule again before retrying.",
+                ));
+            }
+            Some(plan.work_digest)
+        } else {
+            None
+        };
         let schedule_id = schedule_id(params)?;
-        let removed = crate::schedule::delete_schedule_change(
+        let removed = crate::schedule::delete_schedule_change_expecting(
             state,
             schedule_id,
             SCHEDULE_TOOL,
             Some(session_id),
+            expected_work,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -1093,13 +1164,28 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         session_id: Uuid,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
+        let expected_work = if let Some(reviewed) = reviewed {
+            let plan = resolve_existing_action_plan(state, "pause", params).await?;
+            if swage_core::canonical_json_hash(&plan.identity) != reviewed {
+                return Err(invalid(
+                    SCHEDULE_TOOL,
+                    "this schedule changed while waiting for your answer, so nothing was done. \
+                     Review the schedule again before retrying.",
+                ));
+            }
+            Some(plan.work_digest)
+        } else {
+            None
+        };
         let schedule_id = schedule_id(params)?;
-        let schedule = crate::schedule::pause_schedule_change(
+        let schedule = crate::schedule::pause_schedule_change_expecting(
             state,
             schedule_id,
             SCHEDULE_TOOL,
             Some(session_id),
+            expected_work,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -1112,14 +1198,29 @@ impl ScheduleTool {
         params: &Value,
         asked_in: AskedIn,
         limits: Limits,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
+        let expected_work = if let Some(reviewed) = reviewed {
+            let plan = resolve_existing_action_plan(state, "resume", params).await?;
+            if swage_core::canonical_json_hash(&plan.identity) != reviewed {
+                return Err(invalid(
+                    SCHEDULE_TOOL,
+                    "this schedule changed while waiting for your answer, so nothing was done. \
+                     Review the schedule again before retrying.",
+                ));
+            }
+            Some(plan.work_digest)
+        } else {
+            None
+        };
         let schedule_id = schedule_id(params)?;
-        let schedule = crate::schedule::resume_schedule_change(
+        let schedule = crate::schedule::resume_schedule_change_expecting(
             state,
             schedule_id,
             SCHEDULE_TOOL,
             Some(asked_in),
             limits,
+            expected_work,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -1141,7 +1242,21 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         caller: AgentCaller,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
+        let expected_work = if let Some(reviewed) = reviewed {
+            let plan = resolve_existing_action_plan(state, "run_now", params).await?;
+            if swage_core::canonical_json_hash(&plan.identity) != reviewed {
+                return Err(invalid(
+                    SCHEDULE_TOOL,
+                    "this schedule changed while waiting for your answer, so nothing was done. \
+                     Review the schedule again before retrying.",
+                ));
+            }
+            Some(plan.work_digest)
+        } else {
+            None
+        };
         let schedule_id = schedule_id(params)?;
         let found = state
             .storage
@@ -1155,10 +1270,15 @@ impl ScheduleTool {
             ));
         }
         let run = async {
-            crate::schedule::fire_now(state, schedule_id, caller.into())
-                .await?
-                .begun_within(state, RUN_NOW_WAIT)
-                .await
+            crate::schedule::fire_now_expecting(
+                state,
+                schedule_id,
+                caller.into(),
+                expected_work.as_ref(),
+            )
+            .await?
+            .begun_within(state, RUN_NOW_WAIT)
+            .await
         }
         .await
         .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
@@ -1846,7 +1966,12 @@ mod tests {
             .await
             .unwrap();
         let error = ScheduleTool
-            .pause(&state, &json!({"schedule_id": schedule_id}), session.id)
+            .pause(
+                &state,
+                &json!({"schedule_id": schedule_id}),
+                session.id,
+                None,
+            )
             .await
             .unwrap_err();
 
@@ -1942,6 +2067,7 @@ mod tests {
                 &state,
                 &json!({"schedule_id": Uuid::new_v4()}),
                 caller_in(session_id),
+                None,
             )
             .await
             .unwrap_err();
@@ -1954,6 +2080,7 @@ mod tests {
                 &state,
                 &json!({"schedule_id": schedule_id}),
                 caller_in(session_id),
+                None,
             )
             .await
             .expect("the run starts");
@@ -2146,6 +2273,7 @@ mod tests {
                     &state,
                     &json!({"schedule_id": schedule_id}),
                     caller_in(session_id),
+                    None,
                 )
                 .await
                 .expect("an answer for the run")

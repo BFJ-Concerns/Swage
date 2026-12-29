@@ -784,6 +784,7 @@ impl Tool for AgentDefinitionTool {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
                 tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
+                let guard = gateway.config_updates.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
                 tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
                 if let Some(reviewed) = ctx.reviewed_version() {
@@ -821,10 +822,15 @@ impl Tool for AgentDefinitionTool {
                     output_schema: given_object(&params, "output_schema")?.into_option(),
                     output_max_retries: given_u32(&params, "output_max_retries")?.into_option(),
                 };
-                let change =
-                    service::upsert_agent_definition(gateway, definition, NAME, session_id(ctx))
-                        .await
-                        .map_err(map)?;
+                let change = service::upsert_agent_definition_locked(
+                    gateway,
+                    guard,
+                    definition,
+                    NAME,
+                    session_id(ctx),
+                )
+                .await
+                .map_err(map)?;
                 let result = changed(gateway, change).await;
                 drop(write);
                 tools_question::tell(gateway, ctx, notice).await;
@@ -833,6 +839,7 @@ impl Tool for AgentDefinitionTool {
             "update" => {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
+                let guard = gateway.config_updates.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
                 tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
                 if let Some(reviewed) = ctx.reviewed_version() {
@@ -847,7 +854,6 @@ impl Tool for AgentDefinitionTool {
                 }
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
-                let guard = gateway.config_updates.lock().await;
                 let Some(current) = stored(gateway, &id, topic_id).await? else {
                     return Err(invalid(format!(
                         "no agent definition '{id}' exists {}; use action 'create' to add one",
@@ -916,6 +922,7 @@ impl Tool for AgentDefinitionTool {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
                 tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
+                let guard = gateway.config_updates.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
                 tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
                 if let Some(reviewed) = ctx.reviewed_version() {
@@ -932,10 +939,16 @@ impl Tool for AgentDefinitionTool {
                     tools_question::notice(gateway, ctx, now.is_some(), NAME, &params).await;
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
-                let change =
-                    service::delete_agent_definition(gateway, &id, topic_id, NAME, session_id(ctx))
-                        .await
-                        .map_err(map)?;
+                let change = service::delete_agent_definition_locked(
+                    gateway,
+                    guard,
+                    &id,
+                    topic_id,
+                    NAME,
+                    session_id(ctx),
+                )
+                .await
+                .map_err(map)?;
                 drop(write);
                 tools_question::tell(gateway, ctx, notice).await;
                 let mut answer = json!({

@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::workflow::WorkflowBudget;
+use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
 use uuid::Uuid;
 
@@ -18,7 +19,63 @@ use crate::tool_executor::GatewayToolContext;
 pub struct WorkflowRunTool;
 
 #[async_trait]
+impl VersionReview for WorkflowRunTool {
+    async fn inspect(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        let Some(name) = params
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        let Ok(session_id) = Uuid::parse_str(ctx.session_id()) else {
+            return Ok(None);
+        };
+        let Ok(gateway) =
+            super::require_gateway_context(ctx, self.name(), "workflow_run requires gateway")
+        else {
+            return Ok(None);
+        };
+        let Some(state) = gateway.app_state() else {
+            return Ok(None);
+        };
+        let Ok(Some(session)) = state.storage.get_session(session_id).await else {
+            return Ok(None);
+        };
+        let Ok(skills) = crate::skill::discover_available_for_session(state, session_id).await
+        else {
+            return Ok(None);
+        };
+        let Ok(Some(script)) = crate::workflow::resolution::resolve_workflow_by_name(
+            state,
+            session.topic_id,
+            name,
+            &skills,
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        let identity = json!({
+            "name": name,
+            "script_version_id": script.script_version_id,
+            "source": script.source,
+        });
+        let note = format!("Workflow “{name}”:\n\n{}", script.source);
+        Ok(Some(ReviewedVersion::new(&identity, note)))
+    }
+}
+
+#[async_trait]
 impl Tool for WorkflowRunTool {
+    fn version_review(&self) -> Option<&dyn VersionReview> {
+        Some(self)
+    }
+
     fn name(&self) -> &str {
         "workflow_run"
     }
@@ -173,10 +230,18 @@ impl Tool for WorkflowRunTool {
         let launcher = GatewayWorkflowLauncher::new(state.clone())
             .called_by(ctx)
             .within(limits);
+        let reviewed = ctx.reviewed_version();
         let result = match (name, source) {
             (Some(name), None) => {
                 launcher
-                    .start_by_name(session_id, name, args, budget, wait)
+                    .start_by_name_expecting(
+                        session_id,
+                        name,
+                        args,
+                        budget,
+                        wait,
+                        reviewed.as_deref(),
+                    )
                     .await
             }
             (None, Some(source)) => {

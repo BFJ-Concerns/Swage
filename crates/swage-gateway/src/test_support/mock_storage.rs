@@ -5037,7 +5037,7 @@ impl ApprovalStore for MockStorage {
         Ok(())
     }
 
-    async fn use_answer(
+    async fn use_answer_for_change(
         &self,
         sessions: Vec<Uuid>,
         _turn_id: Option<Uuid>,
@@ -5045,6 +5045,7 @@ impl ApprovalStore for MockStorage {
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<swage_protocol::client::question::AlsoOpens>,
+        expected_change_digest: Option<String>,
     ) -> Result<Option<ApprovalRequest>, StorageError> {
         use swage_protocol::client::question::QuestionOwner;
         let mut db = self.db.lock().await;
@@ -5055,7 +5056,13 @@ impl ApprovalStore for MockStorage {
                 answer.state == ApprovalState::Approved
                     && answer.used_at.is_none()
                     && matches!(answer.owner, QuestionOwner::Session(id) if sessions.contains(&id))
-                    && answer.allows_once(&asked, call.as_ref(), &also_opens, schedule_id)
+                    && answer.allows_once(
+                        &asked,
+                        call.as_ref(),
+                        &also_opens,
+                        schedule_id,
+                        expected_change_digest.as_deref(),
+                    )
             })
             .collect();
         unused.sort_by_key(|answer| answer.created_at);

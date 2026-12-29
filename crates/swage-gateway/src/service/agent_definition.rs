@@ -376,7 +376,27 @@ pub async fn delete_agent_definition(
         ));
     }
 
-    let _config_update = state.config_updates.lock().await;
+    let guard = state.config_updates.lock().await;
+    delete_agent_definition_locked(state, guard, agent_id, topic_id, source, session_id).await
+}
+
+/// Delete a durable agent definition while holding the configuration lock so a
+/// concurrent bundle rename cannot land between the caller's review check and
+/// deletion.
+pub(crate) async fn delete_agent_definition_locked(
+    state: &AppState,
+    _guard: tokio::sync::MutexGuard<'_, ()>,
+    agent_id: &str,
+    topic_id: Option<Uuid>,
+    source: &str,
+    session_id: Option<Uuid>,
+) -> Result<AgentDefinitionChange, GatewayError> {
+    if agent_id.trim().is_empty() {
+        return Err(GatewayError::ValidationError(
+            "deleting a definition needs its agent id".into(),
+        ));
+    }
+
     let prior = snapshot_definition(state, agent_id, topic_id).await?;
     let removed = state
         .storage

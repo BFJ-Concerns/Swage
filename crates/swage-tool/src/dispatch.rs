@@ -146,6 +146,7 @@ pub trait ToolExecutionStrategy: Send + Sync {
         _subject: &QuestionSubject,
         _call: Option<(String, Value)>,
         _also_opens: &[AlsoOpens],
+        _expected_change_digest: Option<&str>,
         _ctx: &dyn ToolContext,
     ) -> Option<crate::question::TakenYes> {
         None
@@ -162,6 +163,7 @@ pub trait ToolExecutionStrategy: Send + Sync {
         &self,
         _subject: &QuestionSubject,
         _call: Option<&(String, Value)>,
+        _expected_change_digest: Option<&str>,
         _ctx: &dyn ToolContext,
     ) -> bool {
         false
@@ -624,10 +626,15 @@ impl ToolDispatcher {
         subject: &swage_protocol::client::question::QuestionSubject,
         call: Option<(String, Value)>,
         also_opens: &[AlsoOpens],
+        expected_change_digest: Option<&str>,
         ctx: &dyn ToolContext,
     ) -> Option<crate::question::TakenYes> {
         match &self.execution_strategy {
-            Some(strategy) => strategy.use_answer(subject, call, also_opens, ctx).await,
+            Some(strategy) => {
+                strategy
+                    .use_answer(subject, call, also_opens, expected_change_digest, ctx)
+                    .await
+            }
             None => None,
         }
     }
@@ -646,10 +653,15 @@ impl ToolDispatcher {
         &self,
         subject: &swage_protocol::client::question::QuestionSubject,
         call: Option<&(String, Value)>,
+        expected_change_digest: Option<&str>,
         ctx: &dyn ToolContext,
     ) -> bool {
         match &self.execution_strategy {
-            Some(strategy) => strategy.question_waits(subject, call, ctx).await,
+            Some(strategy) => {
+                strategy
+                    .question_waits(subject, call, expected_change_digest, ctx)
+                    .await
+            }
             None => false,
         }
     }
@@ -702,7 +714,13 @@ impl ToolDispatcher {
         {
             admission.tell(strategy.also_opens(tool.as_ref(), arguments, ctx).await);
         }
-        AlsoOpens::kept_in(&admission.to_tell(), context)
+        let mut context = AlsoOpens::kept_in(&admission.to_tell(), context);
+        if let Some(change) = admission.reviewed_change() {
+            let digest = swage_core::canonical_json_hash(&change);
+            context =
+                swage_protocol::client::question::keep_reviewed_change_digest(&digest, context);
+        }
+        context
     }
 
     /// What a person is told beneath the question about a held call of

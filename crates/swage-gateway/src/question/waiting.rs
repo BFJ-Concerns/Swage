@@ -157,15 +157,25 @@ pub(crate) async fn leave(
                 })
         }
         Some(_) => None,
-        None => state
-            .storage
-            .list_pending_by_session(conversation)
-            .await?
-            .into_iter()
-            .find(|asked| {
-                asked.subject == question.subject
-                    && asked.allows_once(&question.subject, Some(&call), &also_opens, None)
-            }),
+        None => {
+            let expected_change_digest =
+                swage_protocol::client::question::reviewed_change_digest(question.context.as_ref());
+            state
+                .storage
+                .list_pending_by_session(conversation)
+                .await?
+                .into_iter()
+                .find(|asked| {
+                    asked.subject == question.subject
+                        && asked.allows_once(
+                            &question.subject,
+                            Some(&call),
+                            &also_opens,
+                            None,
+                            expected_change_digest,
+                        )
+                })
+        }
     };
     match earlier.map(|asked| (asked.state, asked.owner)) {
         Some((ApprovalState::Pending, QuestionOwner::Session(_))) => {
@@ -373,17 +383,42 @@ pub(crate) async fn use_answer(
     call: Option<(String, serde_json::Value)>,
     also_opens: &[AlsoOpens],
 ) -> Result<Option<TakenYes>, GatewayError> {
+    use_answer_for_change(
+        state,
+        session_id,
+        turn_id,
+        schedule_id,
+        asked,
+        call,
+        also_opens,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn use_answer_for_change(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
+    schedule_id: Option<Uuid>,
+    asked: &QuestionSubject,
+    call: Option<(String, serde_json::Value)>,
+    also_opens: &[AlsoOpens],
+    expected_change_digest: Option<&str>,
+) -> Result<Option<TakenYes>, GatewayError> {
     let sessions = asked_from(state, session_id).await?;
     let login_marks = super::login_marks(state, asked).await?;
     Ok(state
         .storage
-        .use_answer(
+        .use_answer_for_change(
             sessions,
             turn_id,
             schedule_id,
             asked.clone(),
             call,
             also_opens.to_vec(),
+            expected_change_digest.map(str::to_owned),
         )
         .await?
         .map(|answered| TakenYes {
@@ -400,6 +435,7 @@ pub(crate) async fn is_open(
     schedule_id: Option<Uuid>,
     asked: &QuestionSubject,
     call: Option<&(String, serde_json::Value)>,
+    expected_change_digest: Option<&str>,
 ) -> Result<bool, GatewayError> {
     for session_id in asked_from(state, session_id).await? {
         let pending = state.storage.list_pending_by_session(session_id).await?;
@@ -409,7 +445,7 @@ pub(crate) async fn is_open(
         if pending.iter().any(|question| {
             matches!(question.owner, QuestionOwner::Session(_))
                 && question.subject == *asked
-                && question.allows_once(asked, call, &[], schedule_id)
+                && question.allows_once(asked, call, &[], schedule_id, expected_change_digest)
         }) {
             return Ok(true);
         }

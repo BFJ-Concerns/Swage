@@ -505,11 +505,32 @@ impl ScheduleStore for SqliteStorage {
         let updated_at = Utc::now().to_rfc3339();
         let id_text = id.to_string();
 
+        enum UpdateOutcome {
+            Updated(usize),
+            LimitsSuperseded,
+            WorkSuperseded,
+        }
         let beside = update.beside;
-        let affected = self
+        let expected_work_digest = update.expected_work_digest;
+        let outcome = self
             .with_conn(move |conn| {
                 super::secret::keep_ends_reached(conn, Utc::now())?;
                 let tx = conn.unchecked_transaction()?;
+                if let Some(expected_work) = expected_work_digest {
+                    let current = tx
+                        .query_row(
+                            &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id = ?1"),
+                            params![&id_text],
+                            row_to_schedule,
+                        )
+                        .optional()?;
+                    match current {
+                        Some(current)
+                            if crate::model::schedule_work_digest(&current) == expected_work => {}
+                        Some(_) => return Ok(UpdateOutcome::WorkSuperseded),
+                        None => return Ok(UpdateOutcome::Updated(0)),
+                    }
+                }
                 if let Some(worked_out_from) = worked_out_from {
                     let held_to = tx
                         .query_row(
@@ -519,7 +540,7 @@ impl ScheduleStore for SqliteStorage {
                         )
                         .optional()?;
                     if held_to.is_some_and(|held_to| held_to != worked_out_from) {
-                        return Ok(None);
+                        return Ok(UpdateOutcome::LimitsSuperseded);
                     }
                 }
                 let affected = tx.execute(
@@ -570,12 +591,22 @@ impl ScheduleStore for SqliteStorage {
                     super::audit::insert_audit_event(&tx, event)?;
                 }
                 tx.commit()?;
-                Ok(Some(affected))
+                Ok(UpdateOutcome::Updated(affected))
             })
-            .await?
-            .ok_or_else(|| StorageError::Superseded {
-                entity: "schedule".into(),
-            })?;
+            .await?;
+        let affected = match outcome {
+            UpdateOutcome::Updated(affected) => affected,
+            UpdateOutcome::LimitsSuperseded => {
+                return Err(StorageError::Superseded {
+                    entity: "schedule".into(),
+                });
+            }
+            UpdateOutcome::WorkSuperseded => {
+                return Err(StorageError::Superseded {
+                    entity: "schedule work".into(),
+                });
+            }
+        };
         if affected == 0
             && update.expected_delivery_routing.is_some()
             && self.get_schedule(id).await?.is_some()
@@ -608,6 +639,39 @@ impl ScheduleStore for SqliteStorage {
             Ok(affected > 0)
         })
         .await
+    }
+
+    async fn delete_schedule_expecting_work(
+        &self,
+        id: Uuid,
+        expected_work_digest: serde_json::Value,
+    ) -> Result<bool, StorageError> {
+        let id_text = id.to_string();
+        let outcome = self
+            .with_conn(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                let current = tx
+                    .query_row(
+                        &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id = ?1"),
+                        params![&id_text],
+                        row_to_schedule,
+                    )
+                    .optional()?;
+                let Some(current) = current else {
+                    return Ok(Some(false));
+                };
+                if crate::model::schedule_work_digest(&current) != expected_work_digest {
+                    return Ok(None);
+                }
+                let affected =
+                    tx.execute("DELETE FROM schedules WHERE id = ?1", params![&id_text])?;
+                tx.commit()?;
+                Ok(Some(affected > 0))
+            })
+            .await?;
+        outcome.ok_or_else(|| StorageError::Superseded {
+            entity: "schedule work".into(),
+        })
     }
 
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {

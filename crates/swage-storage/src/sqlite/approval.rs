@@ -1165,7 +1165,7 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn use_answer(
+    async fn use_answer_for_change(
         &self,
         sessions: Vec<Uuid>,
         turn_id: Option<Uuid>,
@@ -1173,6 +1173,7 @@ impl ApprovalStore for SqliteStorage {
         asked: QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<AlsoOpens>,
+        expected_change_digest: Option<String>,
     ) -> Result<Option<ApprovalRequest>, StorageError> {
         // Compute the unmasked call digest before masking so two calls
         // differing only in which stored secret they hold never compare equal.
@@ -1224,7 +1225,13 @@ impl ApprovalStore for SqliteStorage {
                         _ => true,
                     };
                 if digest_matches
-                    && answer.allows_once(&asked, call.as_ref(), &also_opens, schedule_id)
+                    && answer.allows_once(
+                        &asked,
+                        call.as_ref(),
+                        &also_opens,
+                        schedule_id,
+                        expected_change_digest.as_deref(),
+                    )
                     && schedule_matches_in_tx(&tx, answer.id)?
                 {
                     matched = Some(answer);

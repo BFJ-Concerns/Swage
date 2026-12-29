@@ -75,17 +75,17 @@ impl GatewayWorkflowLauncher {
         self.wait_limit = wait_limit;
         self
     }
-}
 
-#[async_trait::async_trait]
-impl WorkflowLauncher for GatewayWorkflowLauncher {
-    async fn start_by_name(
+    /// Start a named workflow only if the resolved script still matches
+    /// `expected_version_digest` (when supplied from `VersionReview`).
+    pub(crate) async fn start_by_name_expecting(
         &self,
         session_id: Uuid,
         name: &str,
         args: Value,
         budget: Option<WorkflowBudget>,
         wait: bool,
+        expected_version_digest: Option<&str>,
     ) -> Result<Value, String> {
         let session = self
             .state
@@ -98,6 +98,20 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
         let script = resolve_workflow_by_name(&self.state, session.topic_id, name, &skills)
             .await?
             .ok_or_else(|| format!("workflow script {name:?} was not found"))?;
+        if let Some(expected) = expected_version_digest {
+            let identity = serde_json::json!({
+                "name": name,
+                "script_version_id": script.script_version_id,
+                "source": script.source,
+            });
+            if swage_core::canonical_json_hash(&identity) != expected {
+                return Err(
+                    "this workflow changed while waiting for your answer, so nothing was started. \
+                     Review the workflow again before retrying."
+                        .into(),
+                );
+            }
+        }
         let hold = script
             .hold(&self.state, session.topic_id, &self.limits)
             .await
@@ -118,6 +132,21 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
             hold,
         )
         .await
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkflowLauncher for GatewayWorkflowLauncher {
+    async fn start_by_name(
+        &self,
+        session_id: Uuid,
+        name: &str,
+        args: Value,
+        budget: Option<WorkflowBudget>,
+        wait: bool,
+    ) -> Result<Value, String> {
+        self.start_by_name_expecting(session_id, name, args, budget, wait, None)
+            .await
     }
 
     async fn start_inline(

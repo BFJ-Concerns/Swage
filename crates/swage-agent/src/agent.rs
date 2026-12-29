@@ -1166,6 +1166,7 @@ mod approval_tests {
                 _subject: &QuestionSubject,
                 _call: Option<(String, serde_json::Value)>,
                 _also_opens: &[swage_protocol::client::question::AlsoOpens],
+                _expected_change_digest: Option<&str>,
                 _ctx: &dyn swage_tool::context::ToolContext,
             ) -> Option<TakenYes> {
                 Some(TakenYes {
@@ -5739,8 +5740,10 @@ impl Agent {
             let ctx = self.question_context(execution);
             let raised = tool_name.clone().zip(tool_arguments.clone());
             let also_opens = AlsoOpens::told_in(context.as_ref());
+            let change_digest =
+                swage_protocol::client::question::reviewed_change_digest(context.as_ref());
             if let Some(yes) = dispatcher
-                .use_answer(&subject, raised.clone(), &also_opens, &ctx)
+                .use_answer(&subject, raised.clone(), &also_opens, change_digest, &ctx)
                 .await
             {
                 approval_scope.taken.answers.push((yes.id, subject));
@@ -5751,7 +5754,7 @@ impl Agent {
             }
             if self.config.approval_prompts_enabled
                 && dispatcher
-                    .question_waits(&subject, raised.as_ref(), &ctx)
+                    .question_waits(&subject, raised.as_ref(), change_digest, &ctx)
                     .await
             {
                 return Ok(ApprovalGateOutcome::Waiting {

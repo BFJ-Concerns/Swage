@@ -631,8 +631,9 @@ fn is_question_mark(character: char) -> bool {
 
 /// Whether a whitespace-delimited token carries a sentence-ending question
 /// mark (at its end or mid-token in an unspaced line such as
-/// `Continue?I can wait.` or `続けてもいいですか？次へ`), ignoring URLs and
-/// query strings (`https://example.org/?q=1`, `/search?q=1`, `page.html?x=1`).
+/// `Continue?I can wait.`, `Continue?👍`, `続けますか？①`, or
+/// `Continue?https://example.org`), ignoring `?` inside URLs and query strings
+/// (`https://example.org/?q=1`, `/search?q=1`, `page.html?x=1`).
 fn token_asks_something(word: &str) -> bool {
     let trimmed = word.trim_end_matches([
         '*', '_', ')', ']', '"', '”', '\'', '’', '」', '』', '）', '》',
@@ -647,28 +648,40 @@ fn token_asks_something(word: &str) -> bool {
     let bare = word.trim_matches([
         '*', '_', '(', ')', '[', ']', '<', '>', '"', '\'', '“', '”', '‘', '’',
     ]);
-    if bare.contains("://")
-        || bare.starts_with('/')
-        || bare.starts_with("www.")
-        || bare.starts_with("mailto:")
-    {
-        return false;
-    }
     for (idx, ch) in bare.char_indices() {
         if !is_question_mark(ch) {
             continue;
         }
+        let before = &bare[..idx];
         let after = &bare[idx + ch.len_utf8()..];
-        if after.is_empty() {
-            return true;
-        }
-        // Skip URL query parameters like `file.html?a=1` or `foo?bar=baz`.
-        if ch == '?' && after.contains('=') {
+        if before.is_empty() && ch != '¿' {
             continue;
         }
-        if after.chars().any(char::is_alphabetic) {
-            return true;
+        if ch == '?' {
+            // Skip `?` belonging to a URL or path that began before it.
+            if before.contains("://")
+                || before.starts_with('/')
+                || before.starts_with("www.")
+                || before.starts_with("mailto:")
+            {
+                continue;
+            }
+            // Skip query strings on relative files/paths like `index.html?x=2`
+            // or `search?q=1`, while keeping sentence `?` followed by a URL
+            // (`Continue?https://example.org/?q=1`).
+            if let Some((key, _)) = after.split_once('=')
+                && !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '%'))
+                && before.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '~' | '%')
+                })
+            {
+                continue;
+            }
         }
+        return true;
     }
     false
 }

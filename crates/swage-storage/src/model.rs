@@ -3159,9 +3159,15 @@ impl ApprovalRequest {
         call: Option<&(String, serde_json::Value)>,
         also_opens: &[AlsoOpens],
         schedule_id: Option<Uuid>,
+        expected_change_digest: Option<&str>,
     ) -> bool {
         let question_schedule = self.place.as_ref().and_then(|place| place.schedule_id);
         if question_schedule != schedule_id {
+            return false;
+        }
+        if swage_protocol::client::question::reviewed_change_digest(self.context.as_ref())
+            != expected_change_digest
+        {
             return false;
         }
         let raised_by_it = call.is_some_and(|(tool, arguments)| {
@@ -3500,6 +3506,9 @@ pub struct UpdateSchedule {
     pub delivery_routing: Option<serde_json::Value>,
     /// Match the routing read before validation, even if another field changed.
     pub expected_delivery_routing: Option<serde_json::Value>,
+    /// Match [`schedule_work_digest`] inside the write transaction so a
+    /// concurrent edit during validation or after review cannot be overwritten.
+    pub expected_work_digest: Option<serde_json::Value>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
     pub limits_handed_on: Option<LimitsChange<serde_json::Value>>,

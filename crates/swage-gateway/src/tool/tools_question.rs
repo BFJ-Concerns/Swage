@@ -81,12 +81,17 @@ pub(crate) async fn yes_to(
     {
         return Ok(());
     }
+    let digest = swage_core::canonical_json_hash(&changed.as_change());
+    let context = swage_protocol::client::question::keep_reviewed_change_digest(
+        &digest,
+        swage_storage::model::with_tool_call_id(None, ctx.call_id()),
+    );
     ctx.ask(swage_tool::question::ToolQuestion {
         subject: QuestionSubject::for_resource(&Resource::the_limits()),
         tool_name: tool.into(),
         arguments: params.clone(),
         prompt: format!("Approval required to execute tool: {tool}"),
-        context: swage_storage::model::with_tool_call_id(None, ctx.call_id()),
+        context,
         timeout_secs: None,
         timeout_policy: None,
         hook_name: None,
@@ -840,5 +845,653 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored_task.instructions, "Contract B.");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delayed_yes_to_agent_or_task_tool_change_does_not_cover_different_stored_tools() {
+        use std::sync::Arc;
+        use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
+        use swage_protocol::client::question::AnswerScope;
+        use swage_storage::{ApprovalStore, TaskDefinitionStore};
+        use swage_tool::admission::Admission;
+        use swage_tool::question::ToolQuestion;
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        AgentDefinitionTool
+            .execute(
+                json!({
+                    "action": "create",
+                    "id": "finch",
+                    "display_name": "Finch",
+                    "description": "Checks notes.",
+                    "instructions": "Check notes.",
+                    "tool_permissions": {"allow": ["file_read"], "deny": [], "bundles": {}},
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        gateway
+            .storage
+            .upsert_task_definition(swage_storage::NewTaskDefinition {
+                id: "audit".into(),
+                instructions: "Audit A.".into(),
+                model_id: None,
+                tool_permissions: Some(json!({
+                    "allow": ["file_read"], "deny": [], "bundles": {}, "require_approval": []
+                })),
+                output_schema: None,
+                output_max_retries: None,
+            })
+            .await
+            .unwrap();
+
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let strategy = crate::tool_executor::GatewayExecutionStrategy::new(
+            None,
+            ws_tx,
+            None,
+            gateway.state.secret_manager.clone(),
+            gateway.storage.clone(),
+            Some(gateway.state.clone()),
+        );
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        reg.register_builtin(Arc::new(AgentDefinitionTool)).unwrap();
+        reg.register_builtin(Arc::new(crate::tool::task_definition::TaskDefinitionTool))
+            .unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        )
+        .with_execution_strategy(Arc::new(strategy));
+
+        let agent_call = json!({
+            "action": "update",
+            "id": "finch",
+            "tool_permissions": {"allow": ["file_read", "web_search"], "deny": [], "bundles": {}},
+        });
+        let task_call = json!({
+            "action": "upsert",
+            "id": "audit",
+            "instructions": "Audit C.",
+            "tool_permissions": {
+                "allow": ["file_read", "web_search"], "deny": [], "bundles": {}, "require_approval": []
+            },
+        });
+
+        for (tool_name, args, is_agent) in [
+            ("agent_definition", agent_call, true),
+            ("task_definition", task_call, false),
+        ] {
+            // 1. Original attempt against stored tools A leaves a limits question
+            //    carrying the A -> C reviewed_change_digest in its context.
+            let first_ctx = ctx.clone().with_call_admission(Admission::default());
+            let subject = dispatcher
+                .review_subject(tool_name, &args, &first_ctx)
+                .await
+                .unwrap();
+            let first_context = dispatcher
+                .question_context(tool_name, &args, None, &first_ctx)
+                .await;
+            assert!(
+                swage_protocol::client::question::reviewed_change_digest(first_context.as_ref())
+                    .is_some(),
+                "{tool_name} must record reviewed_change_digest in question context"
+            );
+            let _ = crate::question::waiting::leave(
+                &gateway.state,
+                gateway.session_id,
+                &gateway.agent_id,
+                None,
+                ToolQuestion {
+                    subject: subject.clone(),
+                    prompt: "Change tools?".into(),
+                    tool_name: tool_name.into(),
+                    arguments: args.clone(),
+                    context: first_context.clone(),
+                    timeout_secs: None,
+                    timeout_policy: None,
+                    hook_name: None,
+                    under_way: None,
+                    gone: None,
+                },
+            )
+            .await
+            .unwrap();
+            let waiting = gateway
+                .storage
+                .list_pending_by_session(gateway.session_id)
+                .await
+                .unwrap();
+            let asked = waiting
+                .into_iter()
+                .find(|q| q.tool_name.as_deref() == Some(tool_name))
+                .expect("question left waiting");
+
+            // 2. Stored tools change from A to B while the question waits.
+            if is_agent {
+                AgentDefinitionTool
+                    .execute(
+                        json!({
+                            "action": "update",
+                            "id": "finch",
+                            "tool_permissions": {"allow": ["file_list"], "deny": [], "bundles": {}},
+                        }),
+                        &ctx,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                gateway
+                    .storage
+                    .upsert_task_definition(swage_storage::NewTaskDefinition {
+                        id: "audit".into(),
+                        instructions: "Audit B.".into(),
+                        model_id: None,
+                        tool_permissions: Some(json!({
+                            "allow": ["file_list"], "deny": [], "bundles": {}, "require_approval": []
+                        })),
+                        output_schema: None,
+                        output_max_retries: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            // 3. Person approves the delayed A -> C question.
+            crate::approval_scope::decide_approval(
+                &gateway.state,
+                &asked,
+                ApprovalDecision {
+                    decision: ApprovalDecisionValue::Approved,
+                    scope: AnswerScope::Once,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            // 4. Retrying the identical call now inspects B -> C; use_answer MUST
+            //    NOT consume the delayed A -> C yes.
+            let retry_ctx = ctx.clone().with_call_admission(Admission::default());
+            let retry_subject = dispatcher
+                .review_subject(tool_name, &args, &retry_ctx)
+                .await
+                .unwrap();
+            let retry_context = dispatcher
+                .question_context(tool_name, &args, None, &retry_ctx)
+                .await;
+            let retry_digest =
+                swage_protocol::client::question::reviewed_change_digest(retry_context.as_ref());
+            let used = dispatcher
+                .use_answer(
+                    &retry_subject,
+                    Some((tool_name.into(), args.clone())),
+                    &[],
+                    retry_digest,
+                    &retry_ctx,
+                )
+                .await;
+            assert!(
+                used.is_none(),
+                "{tool_name}: delayed yes for A->C must not authorise B->C"
+            );
+
+            // 5. Restoring stored tools back to A lets the original A -> C yes apply.
+            if is_agent {
+                AgentDefinitionTool
+                    .execute(
+                        json!({
+                            "action": "update",
+                            "id": "finch",
+                            "tool_permissions": {"allow": ["file_read"], "deny": [], "bundles": {}},
+                        }),
+                        &ctx,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                gateway
+                    .storage
+                    .upsert_task_definition(swage_storage::NewTaskDefinition {
+                        id: "audit".into(),
+                        instructions: "Audit A.".into(),
+                        model_id: None,
+                        tool_permissions: Some(json!({
+                            "allow": ["file_read"], "deny": [], "bundles": {}, "require_approval": []
+                        })),
+                        output_schema: None,
+                        output_max_retries: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let matching_ctx = ctx.clone().with_call_admission(Admission::default());
+            let matching_subject = dispatcher
+                .review_subject(tool_name, &args, &matching_ctx)
+                .await
+                .unwrap();
+            let matching_context = dispatcher
+                .question_context(tool_name, &args, None, &matching_ctx)
+                .await;
+            let matching_digest =
+                swage_protocol::client::question::reviewed_change_digest(matching_context.as_ref());
+            let used = dispatcher
+                .use_answer(
+                    &matching_subject,
+                    Some((tool_name.into(), args)),
+                    &[],
+                    matching_digest,
+                    &matching_ctx,
+                )
+                .await;
+            assert!(
+                used.is_some(),
+                "{tool_name}: delayed yes for A->C should apply when stored tools match A"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bundle_rename_holding_config_updates_blocks_stale_agent_and_task_saves() {
+        use swage_storage::{AgentDefinitionStore, TaskDefinitionStore};
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        AgentDefinitionTool
+            .execute(
+                json!({
+                    "action": "create",
+                    "id": "wren",
+                    "display_name": "Wren",
+                    "description": "Reads files.",
+                    "instructions": "Read files.",
+                    "tool_permissions": {"allow": ["old-bundle"], "deny": [], "bundles": {}},
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        gateway
+            .storage
+            .upsert_task_definition(swage_storage::NewTaskDefinition {
+                id: "triage".into(),
+                instructions: "Triage.".into(),
+                model_id: None,
+                tool_permissions: Some(json!({
+                    "allow": ["old-bundle"], "deny": [], "bundles": {}, "require_approval": []
+                })),
+                output_schema: None,
+                output_max_retries: None,
+            })
+            .await
+            .unwrap();
+
+        let agent_update = json!({
+            "action": "update",
+            "id": "wren",
+            "tool_permissions": {"allow": ["old-bundle", "web_search"], "deny": [], "bundles": {}},
+        });
+        let agent_reviewed = crate::tool::agent_definition::changed_tools(
+            &gateway.state,
+            gateway.session_id,
+            &agent_update,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut agent_ctx = ctx.clone();
+        agent_ctx.allowed_change = Some(agent_reviewed.as_change());
+
+        let task_upsert = json!({
+            "action": "upsert",
+            "id": "triage",
+            "instructions": "Triage updated.",
+            "tool_permissions": {
+                "allow": ["old-bundle", "web_search"], "deny": [], "bundles": {}, "require_approval": []
+            },
+        });
+        let task_reviewed =
+            crate::tool::task_definition::changed_tools(&gateway.state, &task_upsert)
+                .await
+                .unwrap()
+                .unwrap();
+        let mut task_ctx = ctx.clone();
+        task_ctx.allowed_change = Some(task_reviewed.as_change());
+
+        // Hold config_updates as a bundle rename does while both tool calls wait.
+        let rename_lock = gateway.state.config_updates.lock().await;
+        let agent_handle =
+            tokio::spawn(
+                async move { AgentDefinitionTool.execute(agent_update, &agent_ctx).await },
+            );
+        let task_handle = tokio::spawn(async move {
+            crate::tool::task_definition::TaskDefinitionTool
+                .execute(task_upsert, &task_ctx)
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        // Simulate bundle rename rewriting both stored definitions under config_updates.
+        let stored_agent = gateway
+            .storage
+            .list_agent_definitions(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|def| def.id == "wren")
+            .unwrap();
+        crate::service::replace_agent_tool_permissions(
+            &gateway.state,
+            &stored_agent,
+            json!({"allow": ["renamed-bundle"], "deny": [], "bundles": {}}),
+        )
+        .await
+        .unwrap();
+        let stored_task = gateway
+            .storage
+            .get_task_definition("triage")
+            .await
+            .unwrap()
+            .unwrap();
+        crate::service::replace_task_tool_permissions(
+            &gateway.state,
+            &stored_task,
+            json!({"allow": ["renamed-bundle"], "deny": [], "bundles": {}, "require_approval": []}),
+        )
+        .await
+        .unwrap();
+        drop(rename_lock);
+
+        let agent_err = agent_handle
+            .await
+            .unwrap()
+            .expect_err("agent update waiting behind bundle rename must be refused");
+        assert!(
+            agent_err.to_string().contains("saved meanwhile"),
+            "{agent_err}"
+        );
+        let task_err = task_handle
+            .await
+            .unwrap()
+            .expect_err("task upsert waiting behind bundle rename must be refused");
+        assert!(
+            task_err.to_string().contains("saved meanwhile"),
+            "{task_err}"
+        );
+
+        assert_eq!(
+            gateway
+                .storage
+                .list_agent_definitions(None)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|def| def.id == "wren")
+                .unwrap()
+                .tool_permissions,
+            Some(json!({"allow": ["renamed-bundle"], "deny": [], "bundles": {}}))
+        );
+        assert_eq!(
+            gateway
+                .storage
+                .get_task_definition("triage")
+                .await
+                .unwrap()
+                .unwrap()
+                .tool_permissions,
+            Some(
+                json!({"allow": ["renamed-bundle"], "deny": [], "bundles": {}, "require_approval": []})
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn schedule_update_and_lifecycle_actions_and_workflow_run_reject_work_changes_after_review()
+     {
+        use std::sync::Arc;
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_protocol::client::schedule::{
+            CreateScheduleRequest, ScheduleScript, ScheduleScriptUpdate, ScheduleSpec,
+            ScriptFollowUp, SessionPolicy, UpdateScheduleRequest,
+        };
+        use swage_storage::ScheduleStore;
+        use swage_tool::admission::Admission;
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        let created = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: "Check reports".into(),
+                spec: ScheduleSpec::Interval {
+                    every: "every 1 hours".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: "assistant".into(),
+                },
+                routing: None,
+                gate: None,
+                script: Some(ScheduleScript {
+                    command: "echo script-A".into(),
+                    timeout_secs: None,
+                    then: ScriptFollowUp::WakeAgent,
+                    needs: vec![],
+                }),
+            },
+            swage_storage::ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+        let before = gateway
+            .storage
+            .get_schedule(created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let before_digest = swage_storage::model::schedule_work_digest(&before);
+
+        // 1. update_schedule_change_expecting refuses without retrying if the
+        //    schedule's script changes before the write commits.
+        crate::schedule::update_schedule(
+            &gateway.state,
+            created.id,
+            UpdateScheduleRequest {
+                script: Some(ScheduleScriptUpdate::Set(ScheduleScript {
+                    command: "echo script-B".into(),
+                    timeout_secs: None,
+                    then: ScriptFollowUp::WakeAgent,
+                    needs: vec![],
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let err = crate::schedule::update_schedule_change_expecting(
+            &gateway.state,
+            created.id,
+            UpdateScheduleRequest {
+                message: Some("New instructions".into()),
+                ..Default::default()
+            },
+            "schedule",
+            None,
+            crate::turn::Limits::NONE,
+            Some(before_digest),
+        )
+        .await
+        .expect_err(
+            "stale expected_work_digest must refuse update without saving alongside script B",
+        );
+        let err_msg = swage_core::GatewayError::from(err).to_string();
+        assert!(err_msg.contains("changed while waiting"), "{err_msg}");
+        let stored = gateway
+            .storage
+            .get_schedule(created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.message, "Check reports");
+
+        // 2. ScheduleTool VersionReview covers run_now, pause, resume, remove.
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        reg.register_builtin(Arc::new(crate::tool::schedule::ScheduleTool))
+            .unwrap();
+        reg.register_builtin(Arc::new(crate::tool::workflow_run::WorkflowRunTool))
+            .unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![
+                    swage_tool::permission::RequireApprovalEntry {
+                        tool_name: "schedule".into(),
+                        ..Default::default()
+                    },
+                    swage_tool::permission::RequireApprovalEntry {
+                        tool_name: "workflow_run".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+
+        let schedule_tool = crate::tool::schedule::ScheduleTool;
+        for action in ["run_now", "pause", "resume", "remove"] {
+            let params = json!({"action": action, "schedule_id": created.id.to_string()});
+            let admission = Admission::default();
+            let reviewed_ctx = ctx.clone().with_call_admission(admission.clone());
+            let paused = dispatcher
+                .dispatch("schedule", params.clone(), &reviewed_ctx, &gateway.agent_id)
+                .await
+                .unwrap_err();
+            let swage_core::ToolError::RequiresApproval { call } = paused else {
+                panic!("{action}: expected RequiresApproval");
+            };
+            assert!(
+                matches!(call.subject, QuestionSubject::ToolVersion { .. }),
+                "{action} must bind a ToolVersion subject"
+            );
+            let prompt = dispatcher
+                .approval_prompt("schedule", None, &params, &reviewed_ctx)
+                .await;
+            assert!(prompt.contains("echo script-B"), "{action}: {prompt}");
+
+            // Change the schedule's script after review.
+            let next_cmd = format!("echo changed-before-{action}");
+            crate::schedule::update_schedule(
+                &gateway.state,
+                created.id,
+                UpdateScheduleRequest {
+                    script: Some(ScheduleScriptUpdate::Set(ScheduleScript {
+                        command: next_cmd,
+                        timeout_secs: None,
+                        then: ScriptFollowUp::WakeAgent,
+                        needs: vec![],
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            let err = schedule_tool
+                .execute(params, &reviewed_ctx)
+                .await
+                .expect_err(&format!(
+                    "{action} must refuse after schedule script changed"
+                ));
+            assert!(
+                err.to_string().contains("changed while waiting"),
+                "{action}: {err}"
+            );
+
+            // Restore script-B for the next action check.
+            crate::schedule::update_schedule(
+                &gateway.state,
+                created.id,
+                UpdateScheduleRequest {
+                    script: Some(ScheduleScriptUpdate::Set(ScheduleScript {
+                        command: "echo script-B".into(),
+                        timeout_secs: None,
+                        then: ScriptFollowUp::WakeAgent,
+                        needs: vec![],
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert!(
+            gateway
+                .storage
+                .get_schedule(created.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "refused remove must leave schedule intact"
+        );
+
+        // 3. WorkflowRunTool refuses to launch a named workflow whose script
+        //    changed after review.
+        let save_tool = crate::tool::workflow_save::WorkflowSaveTool;
+        let run_tool = crate::tool::workflow_run::WorkflowRunTool;
+        let script_a = "export const meta = { name: 'nightly-audit', description: 'A' };\nexport default async function() { return 'A'; }\n";
+        let script_b = "export const meta = { name: 'nightly-audit', description: 'B' };\nexport default async function() { return 'B'; }\n";
+        save_tool
+            .execute(
+                json!({"action": "save", "name": "nightly-audit", "source": script_a}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let run_params = json!({"name": "nightly-audit"});
+        let wf_ctx = ctx.clone().with_call_admission(Admission::default());
+        let paused = dispatcher
+            .dispatch(
+                "workflow_run",
+                run_params.clone(),
+                &wf_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let swage_core::ToolError::RequiresApproval { call } = paused else {
+            panic!("workflow_run: expected RequiresApproval");
+        };
+        assert!(matches!(call.subject, QuestionSubject::ToolVersion { .. }));
+        let prompt = dispatcher
+            .approval_prompt("workflow_run", None, &run_params, &wf_ctx)
+            .await;
+        assert!(prompt.contains("return 'A'"), "{prompt}");
+
+        save_tool
+            .execute(
+                json!({"action": "save", "name": "nightly-audit", "source": script_b}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let err = run_tool
+            .execute(run_params, &wf_ctx)
+            .await
+            .expect_err("workflow_run must refuse when named script changed after review");
+        assert!(err.to_string().contains("changed while waiting"), "{err}");
     }
 }

@@ -17,14 +17,14 @@ use crate::{state::AppState, turn::Limits, work_behind::HeldBy};
 pub(super) const CARRIED_WORKFLOW_ID_DOMAIN: &[u8] = b"swage skill carried workflow";
 
 #[derive(Clone)]
-pub(super) struct EffectiveWorkflow {
+pub(crate) struct EffectiveWorkflow {
     pub(super) id: Uuid,
     pub(super) topic_id: Uuid,
     pub(super) name: String,
     pub(super) description: String,
     pub(super) head_version: u32,
-    pub(super) source: String,
-    pub(super) script_version_id: Option<Uuid>,
+    pub(crate) source: String,
+    pub(crate) script_version_id: Option<Uuid>,
     pub(super) delivery_grant: Option<Value>,
     pub(super) captured_sources_grant: bool,
     pub(super) created_at: chrono::DateTime<chrono::Utc>,
@@ -312,7 +312,7 @@ fn authored_workflow(record: WorkflowScriptRecord) -> Result<EffectiveWorkflow, 
     })
 }
 
-pub(super) async fn resolve_workflow_by_name(
+pub(crate) async fn resolve_workflow_by_name(
     state: &AppState,
     topic_id: Uuid,
     name: &str,

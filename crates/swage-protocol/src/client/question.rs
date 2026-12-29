@@ -570,6 +570,37 @@ impl AlsoOpens {
     }
 }
 
+/// Where a limits-change question's context stores the canonical hash of the
+/// inspected before-and-after change, so a delayed yes cannot later authorise
+/// a different stored-to-proposed change.
+pub const REVIEWED_CHANGE_DIGEST_KEY: &str = "reviewed_change_digest";
+
+/// Attach `digest` to `context` under [`REVIEWED_CHANGE_DIGEST_KEY`].
+pub fn keep_reviewed_change_digest(
+    digest: &str,
+    context: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    let mut kept = match context {
+        Some(Value::Object(fields)) => fields,
+        Some(other) => serde_json::Map::from_iter([("context".to_owned(), other)]),
+        None => serde_json::Map::new(),
+    };
+    kept.insert(
+        REVIEWED_CHANGE_DIGEST_KEY.to_owned(),
+        Value::String(digest.to_owned()),
+    );
+    Some(Value::Object(kept))
+}
+
+/// Read the inspected change digest kept in `context`, if any.
+pub fn reviewed_change_digest(context: Option<&serde_json::Value>) -> Option<&str> {
+    context?
+        .get(REVIEWED_CHANGE_DIGEST_KEY)?
+        .as_str()
+        .filter(|value| !value.is_empty())
+}
+
 impl QuestionSubject {
     /// The question whether an agent may use `resource`.
     pub fn for_resource(resource: &Resource) -> Self {

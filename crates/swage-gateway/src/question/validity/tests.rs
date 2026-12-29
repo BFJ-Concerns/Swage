@@ -768,3 +768,143 @@ async fn allowing_first_folder_everywhere_settles_all_four_sibling_questions_and
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopened_schedule_question_shows_full_long_script_and_check_and_keeps_call_identity() {
+    use swage_protocol::client::schedule::{
+        GateConfig, ScheduleGateUpdate, ScheduleScript, ScheduleScriptUpdate, ScriptFollowUp,
+    };
+
+    let gateway = started().await;
+    let schedule = make_schedule(&gateway.state, "Long nightly job").await;
+    let long_tail = "END_OF_2000_CHAR_SCRIPT_MARKER";
+    let long_script = format!("{} && echo {long_tail}", "echo step; ".repeat(180));
+    assert!(long_script.len() > 1_500);
+    let long_criteria = format!("{} MUST_INCLUDE_CRITERIA_TAIL", "Check row. ".repeat(160));
+    assert!(long_criteria.len() > 1_500);
+
+    let place = schedule_place(gateway.session_id, schedule.id);
+    let subject = QuestionSubject::ToolCall {
+        tool: "shell".into(),
+        action: None,
+    };
+    let call_args = json!({"command": "echo run-once"});
+    let refused = gateway
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            subject: subject.clone(),
+            offered: vec![AnswerScope::Once, AnswerScope::Schedule],
+            tool_name: Some("shell".into()),
+            tool_arguments: Some(call_args.clone()),
+            hook_name: None,
+            prompt: "Allow shell?".into(),
+            context: swage_storage::model::with_schedule_work(None, &schedule),
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place.clone()),
+        })
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .decide_session_question(
+            gateway.session_id,
+            refused.id,
+            swage_storage::model::SessionQuestionDecision::Reject { reason: None },
+        )
+        .await
+        .unwrap();
+    let refused = gateway
+        .storage
+        .get_approval(refused.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Edit the schedule to add a >1500-char script and a >1500-char gate check.
+    crate::schedule::update_schedule(
+        &gateway.state,
+        schedule.id,
+        UpdateScheduleRequest {
+            script: Some(ScheduleScriptUpdate::Set(ScheduleScript {
+                command: long_script.clone(),
+                timeout_secs: Some(30),
+                then: ScriptFollowUp::WakeAgent,
+                needs: vec![],
+            })),
+            gate: Some(ScheduleGateUpdate::Set(GateConfig {
+                model: "local:first".into(),
+                criteria: Some(long_criteria.clone()),
+                observations: vec![],
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let currency = check_schedule_currency(&gateway.state, gateway.session_id, &refused, true)
+        .await
+        .unwrap();
+    assert_eq!(currency, ScheduleCurrency::StaleReasked);
+
+    let pending: Vec<_> = gateway
+        .storage
+        .list_all_pending()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|q| q.subject == subject)
+        .collect();
+    assert_eq!(pending.len(), 1);
+    let reopened = &pending[0];
+    assert!(
+        reopened.prompt.contains(long_tail),
+        "reopened schedule question must not truncate long scripts: {}",
+        reopened.prompt
+    );
+    assert!(
+        reopened.prompt.contains("MUST_INCLUDE_CRITERIA_TAIL")
+            && reopened.prompt.contains("local:first"),
+        "reopened schedule question must show the full check: {}",
+        reopened.prompt
+    );
+    assert!(
+        !reopened.prompt.contains("See the Schedules page"),
+        "reopened schedule question must not send reader elsewhere for check: {}",
+        reopened.prompt
+    );
+    assert_eq!(reopened.tool_name.as_deref(), Some("shell"));
+    assert_eq!(reopened.tool_arguments.as_ref(), Some(&call_args));
+
+    // Approving the reopened question Once must actually allow that call via use_answer.
+    crate::approval_scope::decide_approval(
+        &gateway.state,
+        reopened,
+        ApprovalDecision {
+            decision: ApprovalDecisionValue::Approved,
+            scope: AnswerScope::Once,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let used = gateway
+        .storage
+        .use_answer(
+            vec![reopened.session_id.unwrap()],
+            None,
+            Some(schedule.id),
+            subject,
+            Some(("shell".into(), call_args)),
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert!(
+        used.is_some(),
+        "reopened schedule ToolCall question approved Once must be usable by the matching call"
+    );
+}

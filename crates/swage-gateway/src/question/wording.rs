@@ -182,47 +182,20 @@ pub(crate) fn reopened_schedule_question(
     question
 }
 
-/// A question and a notice describe the same work, including the parts of
-/// a script that can change without a single edit to its command.
+/// A question and a notice describe the same work, including the full script
+/// and full check so a person sees everything they are approving.
 fn describe_run(text: &mut String, schedule: &swage_storage::Schedule) {
-    use swage_storage::ScriptFollowUp;
-    if let Some(script) = &schedule.script {
-        text.push_str("\n\nEach run starts with this script.\n\n");
-        text.push_str(&shown_in_full(&script.command, "script"));
-        text.push_str("\n\n");
-        if !script.needs.is_empty() {
-            text.push_str(&format!("The script needs {}. ", script.needs.join(", ")));
-        }
-        if let Some(seconds) = script.timeout_secs {
-            let unit = if seconds == 1 { "second" } else { "seconds" };
-            text.push_str(&format!("It can run for up to {seconds} {unit}. "));
-        }
-        text.push_str(match script.then {
-            ScriptFollowUp::DeliverOutput => "Swage delivers the output directly.",
-            ScriptFollowUp::WakeAgent => "The script can wake the agent with its output.",
-        });
-    }
-    if schedule.gate.is_some() {
-        text.push_str("\n\nA check decides whether to wake the agent. See the Schedules page for the full check.");
-    }
+    describe_run_parts(text, schedule, true);
 }
 
-/// How much of a schedule's script or of its check's instructions a question
-/// or a notice shows, in characters.
-const SHOWN: usize = 1_500;
-
-/// `text`, called `what` where the end of it is left out.
-fn shown_in_full(text: &str, what: &str) -> String {
-    let left_out = text.chars().count().saturating_sub(SHOWN);
-    if left_out == 0 {
-        return text.to_owned();
-    }
-    let shown: String = text.chars().take(SHOWN).collect();
-    format!(
-        "{}\n\n(The {what} goes on for {left_out} more characters. All of it is on the Schedules \
-         page.)",
-        shown.trim_end()
-    )
+fn describe_run_parts(text: &mut String, schedule: &swage_storage::Schedule, include_check: bool) {
+    crate::tool::schedule::append_resolved_work(
+        text,
+        schedule.script.as_ref(),
+        false,
+        include_check.then_some(schedule.gate.as_ref()).flatten(),
+        false,
+    );
 }
 
 /// What differs between the check a schedule had and the one it has.
@@ -247,8 +220,7 @@ fn check_changes(was: Option<&GateConfig>, now: Option<&GateConfig>) -> Option<S
     match now.criteria.as_deref() {
         same if same == had => {}
         Some(criteria) => parts.push(format!(
-            "The check wakes the agent where this is so.\n\n{}",
-            shown_in_full(criteria, "text")
+            "The check wakes the agent where this is so.\n\n{criteria}"
         )),
         None => parts.push(
             "The check now decides from the schedule’s instructions and how its last run went."
@@ -314,11 +286,12 @@ pub(crate) fn schedule_keeps(
             told.push_str("\n\nThe usual time limit for commands now applies.");
         }
     }
-    if let Some(check) = check_changes(before.gate.as_ref(), schedule.gate.as_ref()) {
+    let check_changed = check_changes(before.gate.as_ref(), schedule.gate.as_ref());
+    if let Some(check) = &check_changed {
         told.push_str("\n\n");
-        told.push_str(&check);
+        told.push_str(check);
     }
-    describe_run(&mut told, schedule);
+    describe_run_parts(&mut told, schedule, check_changed.is_none());
     told
 }
 

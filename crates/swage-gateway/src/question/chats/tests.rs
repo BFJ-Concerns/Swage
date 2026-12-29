@@ -983,3 +983,187 @@ async fn which_preserves_requested_scope_and_withdrawn_question_blocks_unqualifi
         ApprovalState::Pending
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relinking_chat_with_schedule_question_does_not_redirect_unqualified_allow() {
+    use swage_protocol::client::delivery::{
+        DeliveryRoutingRequest, DeliveryTarget, ExternalChannelIntegration,
+    };
+    use swage_protocol::client::schedule::{CreateScheduleRequest, ScheduleSpec, SessionPolicy};
+
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    // 1. Conversation question delivered to `own`.
+    let conv_q = put(&gateway).await;
+
+    // 2. Schedule delivering to `own`, with an open question delivered to `own`.
+    let schedule = crate::schedule::create_schedule(
+        &gateway.state,
+        CreateScheduleRequest {
+            message: "Hourly ping".into(),
+            spec: ScheduleSpec::Interval {
+                every: "every 1 hours".into(),
+            },
+            session: SessionPolicy::Fresh {
+                topic_id: None,
+                agent_id: gateway.agent_id.clone(),
+            },
+            routing: Some(DeliveryRoutingRequest {
+                explicit_targets: vec![DeliveryTarget::Channel {
+                    integration: ExternalChannelIntegration::DevDm,
+                    account: "local".into(),
+                    conversation: "own".into(),
+                }],
+                ..DeliveryRoutingRequest::local_only()
+            }),
+            gate: None,
+            script: None,
+        },
+        swage_storage::ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    let schedule_subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Site {
+        host: "example.net".into(),
+    }));
+    let schedule_place = swage_protocol::client::question::QuestionPlace {
+        session_id: gateway.session_id,
+        topic_id: None,
+        schedule_id: Some(schedule.id),
+        task_id: None,
+        agent_id: Some(gateway.agent_id.clone()),
+        turn_id: None,
+    };
+    let schedule_q = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: schedule_subject.offered_scopes(&schedule_place),
+            subject: schedule_subject,
+            tool_name: Some("browser_navigate".into()),
+            tool_arguments: Some(json!({"url": "https://example.net"})),
+            hook_name: None,
+            prompt: "Allow schedule to open example.net?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(schedule_place),
+        })
+        .await
+        .unwrap();
+    crate::question::waiting::put(&gateway.state, &schedule_q).await;
+
+    // 3. Relink `own` to a new conversation before processing unqualified "allow".
+    let general = gateway.storage.general_scope().await.unwrap();
+    let other_session = gateway
+        .storage
+        .create_session(swage_storage::fixtures::new_session(general.id))
+        .await
+        .unwrap();
+    linked(&gateway, "own", Some(other_session.id)).await;
+
+    // Unqualified "allow" must ask which question rather than silently answering
+    // the schedule question alone.
+    let given = answer(&gateway.state, &own, other_session.id, "allow", Utc::now())
+        .await
+        .unwrap()
+        .expect("must return disambiguation notice");
+    match given {
+        Reply::Notice(notice) => {
+            assert!(notice.contains("Which question do you mean?"), "{notice}")
+        }
+        Reply::Answer(_) => {
+            panic!("relinking must not redirect unqualified allow onto the schedule question")
+        }
+    }
+    for id in [conv_q.id, schedule_q.id] {
+        assert_eq!(
+            gateway
+                .state
+                .storage
+                .get_approval(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Pending
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_second_platform_timestamp_without_message_id_cannot_answer() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator));
+    let place = crate::question::question_place(&gateway.state, gateway.session_id)
+        .await
+        .unwrap();
+    let question = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: subject.offered_scopes(&place),
+            subject,
+            tool_name: Some("shell".into()),
+            tool_arguments: Some(json!({"command": "id"})),
+            hook_name: None,
+            prompt: "Run id?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+    let delivered_at = Utc::now();
+    gateway
+        .state
+        .storage
+        .record_chat_delivery_outcome(
+            question.id,
+            "dev_dm",
+            "local",
+            "own",
+            delivered_at,
+            swage_storage::ChatDeliveryStatus::Delivered,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Same second as delivery with no external_message_id must not pass.
+    let same_second = answer_with_origin_meta(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        delivered_at + chrono::Duration::milliseconds(500),
+        Some(delivered_at),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        same_second.is_none(),
+        "same-second platform timestamp without message id must not answer"
+    );
+
+    // Strictly next second passes.
+    let next_second = answer_with_origin_meta(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        delivered_at + chrono::Duration::seconds(2),
+        Some(delivered_at + chrono::Duration::seconds(1)),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(next_second, Some(Reply::Answer(_))));
+}

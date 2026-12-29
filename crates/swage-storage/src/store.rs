@@ -2205,6 +2205,32 @@ pub trait ApprovalStore: Send + Sync {
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<AlsoOpens>,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        self.use_answer_for_change(
+            sessions,
+            turn_id,
+            schedule_id,
+            asked,
+            call,
+            also_opens,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::use_answer`], also requiring the stored question's
+    /// inspected change digest (for definition-tool limits changes) to match
+    /// `expected_change_digest`.
+    #[allow(clippy::too_many_arguments)]
+    async fn use_answer_for_change(
+        &self,
+        sessions: Vec<Uuid>,
+        turn_id: Option<Uuid>,
+        schedule_id: Option<Uuid>,
+        asked: swage_protocol::client::question::QuestionSubject,
+        call: Option<(String, serde_json::Value)>,
+        also_opens: Vec<AlsoOpens>,
+        expected_change_digest: Option<String>,
     ) -> Result<Option<ApprovalRequest>, StorageError>;
 
     /// The short speakable chat code assigned to `id`, if one was recorded.
@@ -2515,6 +2541,25 @@ pub trait ScheduleStore: Send + Sync {
     ) -> Result<Schedule, StorageError>;
 
     async fn delete_schedule(&self, id: Uuid) -> Result<bool, StorageError>;
+
+    /// Delete `id` only if its stored [`crate::model::schedule_work_digest`]
+    /// still equals `expected_work_digest`; otherwise fail with
+    /// [`StorageError::Superseded`].
+    async fn delete_schedule_expecting_work(
+        &self,
+        id: Uuid,
+        expected_work_digest: serde_json::Value,
+    ) -> Result<bool, StorageError> {
+        let Some(current) = self.get_schedule(id).await? else {
+            return Ok(false);
+        };
+        if crate::model::schedule_work_digest(&current) != expected_work_digest {
+            return Err(StorageError::Superseded {
+                entity: "schedule work".into(),
+            });
+        }
+        self.delete_schedule(id).await
+    }
 
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError>;
 
@@ -5075,7 +5120,7 @@ mod tests {
         ) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn use_answer(
+        async fn use_answer_for_change(
             &self,
             _: Vec<Uuid>,
             _: Option<Uuid>,
@@ -5083,6 +5128,7 @@ mod tests {
             _: swage_protocol::client::question::QuestionSubject,
             _: Option<(String, serde_json::Value)>,
             _: Vec<AlsoOpens>,
+            _: Option<String>,
         ) -> Result<Option<ApprovalRequest>, StorageError> {
             unimplemented!()
         }

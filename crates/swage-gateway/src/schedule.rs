@@ -429,6 +429,9 @@ pub(crate) fn validate_schedule_agent_update(has_agent_id: bool) -> Result<(), G
     Ok(())
 }
 
+const SCHEDULE_WORK_CHANGED: &str = "this schedule changed while waiting for your answer, so \
+     nothing was done. Review the schedule again before retrying.";
+
 /// Change what a schedule does. Its runs are then held to `limits`, those of
 /// the agent that changed it, and to what the schedule kept already; a
 /// person's change lifts both.
@@ -439,6 +442,21 @@ pub(crate) async fn update_schedule_change(
     source: &str,
     asked_in: Option<AskedIn>,
     limits: Limits,
+) -> Result<wire::Schedule, ScheduleChangeError> {
+    update_schedule_change_expecting(state, schedule_id, request, source, asked_in, limits, None)
+        .await
+}
+
+/// Like [`update_schedule_change`], refusing the write without retrying if the
+/// stored schedule's work digest no longer equals `expected_work_digest`.
+pub(crate) async fn update_schedule_change_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    request: wire::UpdateScheduleRequest,
+    source: &str,
+    asked_in: Option<AskedIn>,
+    limits: Limits,
+    expected_work_digest: Option<serde_json::Value>,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
     let session_id = asked_in.map(|asked_in| asked_in.session_id);
     validate_schedule_agent_update(request.agent_id.is_some())?;
@@ -453,6 +471,11 @@ pub(crate) async fn update_schedule_change(
         validate_resolved_schedule(state, &intended).await?;
 
         let before = get_schedule(state, schedule_id).await?;
+        if let Some(expected) = &expected_work_digest
+            && &swage_storage::model::schedule_work_digest(&before) != expected
+        {
+            return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()).into());
+        }
         // Sending a schedule back as it is makes nothing in it the person's
         // own. A timing sent again starts it afresh.
         if by_a_person && request.spec.is_none() && does_the_same(&intended, &before) {
@@ -460,9 +483,13 @@ pub(crate) async fn update_schedule_change(
         }
         let prior = schedule_snapshot(state, schedule_id).await?;
         update.beside = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
+        update.expected_work_digest = expected_work_digest.clone();
         let replacing_destinations = update.expected_delivery_routing.is_some();
         match state.storage.update_schedule(schedule_id, update).await {
-            // Another agent changed it since the limits were worked out.
+            Err(StorageError::Superseded { entity }) if entity == "schedule work" => {
+                return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()).into());
+            }
+            // Another agent changed only the handed-on limits since they were worked out.
             Err(StorageError::Superseded { .. }) => {}
             Err(StorageError::ConstraintViolation(_)) if replacing_destinations => {
                 return Err(GatewayError::ValidationError(DESTINATIONS_CHANGED.into()).into());
@@ -582,6 +609,7 @@ async fn resolve_update_schedule(
             .routing
             .as_ref()
             .map(|_| existing.delivery_routing.clone()),
+        expected_work_digest: None,
         gate,
         limits_handed_on: Some(limits),
         script,
@@ -625,6 +653,22 @@ pub(crate) async fn pause_schedule_change(
     source: &str,
     session_id: Option<Uuid>,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
+    pause_schedule_change_expecting(state, schedule_id, source, session_id, None).await
+}
+
+pub(crate) async fn pause_schedule_change_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    source: &str,
+    session_id: Option<Uuid>,
+    expected_work_digest: Option<serde_json::Value>,
+) -> Result<wire::Schedule, ScheduleChangeError> {
+    if let Some(expected) = &expected_work_digest {
+        let existing = get_schedule(state, schedule_id).await?;
+        if &swage_storage::model::schedule_work_digest(&existing) != expected {
+            return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()).into());
+        }
+    }
     let intended = resolve_pause_schedule(state, schedule_id).await?;
     // Shape only: pausing is a recovery action, and a schedule whose
     // environment has drifted (its gate model unregistered, its
@@ -635,7 +679,7 @@ pub(crate) async fn pause_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("paused schedule '{}'", intended.message);
-    apply_schedule_pause(state, &intended).await?;
+    apply_schedule_pause(state, &intended, expected_work_digest).await?;
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
@@ -697,7 +741,24 @@ pub(crate) async fn resume_schedule_change(
     asked_in: Option<AskedIn>,
     limits: Limits,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
+    resume_schedule_change_expecting(state, schedule_id, source, asked_in, limits, None).await
+}
+
+pub(crate) async fn resume_schedule_change_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    source: &str,
+    asked_in: Option<AskedIn>,
+    limits: Limits,
+    expected_work_digest: Option<serde_json::Value>,
+) -> Result<wire::Schedule, ScheduleChangeError> {
     let session_id = asked_in.map(|asked_in| asked_in.session_id);
+    let existing_for_check = get_schedule(state, schedule_id).await?;
+    if let Some(expected) = &expected_work_digest
+        && &swage_storage::model::schedule_work_digest(&existing_for_check) != expected
+    {
+        return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()).into());
+    }
     let intended = resolve_resume_schedule(state, schedule_id).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
@@ -720,9 +781,13 @@ pub(crate) async fn resume_schedule_change(
             next_run_at: Some(intended.next_run_at),
             limits_handed_on: kept,
             beside: crate::work_behind::for_schedule(state, schedule_id, asked_in).await?,
+            expected_work_digest: expected_work_digest.clone(),
             ..Default::default()
         };
         match state.storage.update_schedule(schedule_id, resume).await {
+            Err(StorageError::Superseded { entity }) if entity == "schedule work" => {
+                return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()).into());
+            }
             Err(StorageError::Superseded { .. }) => {}
             result => {
                 result?;
@@ -900,6 +965,7 @@ pub(crate) async fn schedule_snapshot(
 async fn apply_schedule_pause(
     state: &AppState,
     schedule: &NewSchedule,
+    expected_work_digest: Option<serde_json::Value>,
 ) -> Result<Schedule, GatewayError> {
     state
         .storage
@@ -907,11 +973,17 @@ async fn apply_schedule_pause(
             schedule.id,
             UpdateSchedule {
                 status: Some(schedule.status),
+                expected_work_digest,
                 ..Default::default()
             },
         )
         .await
-        .map_err(Into::into)
+        .map_err(|error| match error {
+            StorageError::Superseded { entity } if entity == "schedule work" => {
+                GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into())
+            }
+            other => GatewayError::from(other),
+        })
 }
 
 pub async fn delete_schedule(state: &AppState, schedule_id: Uuid) -> Result<bool, GatewayError> {
@@ -926,13 +998,41 @@ pub(crate) async fn delete_schedule_change(
     source: &str,
     session_id: Option<Uuid>,
 ) -> Result<bool, ScheduleChangeError> {
+    delete_schedule_change_expecting(state, schedule_id, source, session_id, None).await
+}
+
+pub(crate) async fn delete_schedule_change_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    source: &str,
+    session_id: Option<Uuid>,
+    expected_work_digest: Option<serde_json::Value>,
+) -> Result<bool, ScheduleChangeError> {
     let Some(schedule) = state.storage.get_schedule(schedule_id).await? else {
         return Ok(false);
     };
+    if let Some(expected) = &expected_work_digest
+        && &swage_storage::model::schedule_work_digest(&schedule) != expected
+    {
+        return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()).into());
+    }
     let continued = continued_session(&schedule.session_policy);
     let prior = Some(serde_json::to_value(schedule).unwrap_or(serde_json::Value::Null));
 
-    if !state.storage.delete_schedule(schedule_id).await? {
+    let deleted = match expected_work_digest {
+        Some(expected) => state
+            .storage
+            .delete_schedule_expecting_work(schedule_id, expected)
+            .await
+            .map_err(|error| match error {
+                StorageError::Superseded { entity } if entity == "schedule work" => {
+                    GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into())
+                }
+                other => GatewayError::from(other),
+            })?,
+        None => state.storage.delete_schedule(schedule_id).await?,
+    };
+    if !deleted {
         return Ok(false);
     }
     notify_schedules_changed(state);
@@ -1019,7 +1119,21 @@ pub(crate) async fn fire_now(
     schedule_id: Uuid,
     caller: RouteCaller,
 ) -> Result<Firing, GatewayError> {
+    fire_now_expecting(state, schedule_id, caller, None).await
+}
+
+pub(crate) async fn fire_now_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    caller: RouteCaller,
+    expected_work_digest: Option<&serde_json::Value>,
+) -> Result<Firing, GatewayError> {
     let schedule = get_schedule(state, schedule_id).await?;
+    if let Some(expected) = expected_work_digest
+        && &swage_storage::model::schedule_work_digest(&schedule) != expected
+    {
+        return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()));
+    }
     let fired_in = crate::work_behind::of_caller(state, &caller).await?;
     let limits = caller.limits().await;
     let trigger = match caller.agent() {

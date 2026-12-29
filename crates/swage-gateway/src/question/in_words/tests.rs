@@ -463,7 +463,14 @@ async fn retry_of_is_never_intercepted_as_a_spoken_answer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unspaced_mid_line_question_mark_claims_bare_yes_while_urls_do_not() {
-    for reply in ["Continue?I can wait.", "続けてもいいですか？次へ"] {
+    for reply in [
+        "Continue?I can wait.",
+        "続けてもいいですか？次へ",
+        "Continue?👍",
+        "続けますか？①",
+        "Continue?https://example.org",
+        "Continue?https://example.org/?q=1",
+    ] {
         let gateway = started().await;
         let (main, _) = gateway.branched().await;
         let question = left(&gateway, "example.org", None).await;

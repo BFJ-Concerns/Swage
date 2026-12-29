@@ -286,6 +286,7 @@ impl Tool for TaskDefinitionTool {
                 let asked = changed_tools(gateway, &params).await?;
                 tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.task_definition_writes.lock().await;
+                let guard = gateway.config_updates.lock().await;
                 let now = changed_tools(gateway, &params).await?;
                 tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
                 if let Some(reviewed) = ctx.reviewed_version() {
@@ -300,8 +301,9 @@ impl Tool for TaskDefinitionTool {
                 }
                 let notice =
                     tools_question::notice(gateway, ctx, now.is_some(), NAME, &params).await;
-                let change = crate::service::upsert_task_definition(
+                let change = crate::service::upsert_task_definition_locked(
                     gateway,
+                    guard,
                     definition,
                     NAME,
                     ctx.session_id().parse().ok(),
@@ -313,7 +315,12 @@ impl Tool for TaskDefinitionTool {
                 Ok(json!({"id":change.id,"summary":change.summary}))
             }
             "delete" => {
+                let asked = changed_tools(gateway, &params).await?;
+                tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.task_definition_writes.lock().await;
+                let guard = gateway.config_updates.lock().await;
+                let now = changed_tools(gateway, &params).await?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
                 if let Some(reviewed) = ctx.reviewed_version() {
                     let current = version_identity(gateway, &params)
                         .await?
@@ -328,8 +335,9 @@ impl Tool for TaskDefinitionTool {
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| invalid("'id' is required"))?;
-                let deleted = crate::service::delete_task_definition(
+                let deleted = crate::service::delete_task_definition_locked(
                     gateway,
+                    guard,
                     id,
                     NAME,
                     ctx.session_id().parse().ok(),

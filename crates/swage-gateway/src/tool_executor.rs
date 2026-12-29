@@ -919,6 +919,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         subject: &QuestionSubject,
         call: Option<(String, Value)>,
         also_opens: &[AlsoOpens],
+        expected_change_digest: Option<&str>,
         ctx: &dyn ToolContext,
     ) -> Option<swage_tool::question::TakenYes> {
         let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
@@ -928,7 +929,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let schedule_id = self
             .schedule_id_for_context(state, session_id, turn_id)
             .await;
-        crate::question::waiting::use_answer(
+        crate::question::waiting::use_answer_for_change(
             state,
             session_id,
             turn_id,
@@ -936,6 +937,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             subject,
             call,
             also_opens,
+            expected_change_digest,
         )
         .await
         .unwrap_or_else(|error| {
@@ -954,6 +956,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         &self,
         subject: &QuestionSubject,
         call: Option<&(String, Value)>,
+        expected_change_digest: Option<&str>,
         ctx: &dyn ToolContext,
     ) -> bool {
         let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
@@ -962,12 +965,19 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let schedule_id = self
             .schedule_id_for_context(state, session_id, ctx.turn_id())
             .await;
-        crate::question::waiting::is_open(state, session_id, schedule_id, subject, call)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%session_id, %error, "cannot read the questions the person has; they are asked again");
-                false
-            })
+        crate::question::waiting::is_open(
+            state,
+            session_id,
+            schedule_id,
+            subject,
+            call,
+            expected_change_digest,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%session_id, %error, "cannot read the questions the person has; they are asked again");
+            false
+        })
     }
 
     async fn question_in_words(
