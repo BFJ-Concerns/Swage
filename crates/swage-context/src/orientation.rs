@@ -1000,15 +1000,15 @@ mod tests {
         let element = OrientationElement::new(
             bare_environment(),
             vec![AvailableSkill {
-                name: "commission".into(),
-                trigger: "shape project intent".into(),
+                name: "research".into(),
+                trigger: "answer from gathered sources".into(),
             }],
             BTreeSet::new(),
             BTreeMap::new(),
         );
 
         let text = element.content()[0].text_content();
-        assert!(text.contains("commission — shape project intent"));
+        assert!(text.contains("research — answer from gathered sources"));
         assert!(!text.contains("(shipped)"));
     }
 

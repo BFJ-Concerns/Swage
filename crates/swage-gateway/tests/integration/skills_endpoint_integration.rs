@@ -155,24 +155,12 @@ async fn known_topic_fresh_config_root_returns_shipped_catalogue() {
     let skills = body["skills"]
         .as_array()
         .expect("response should have a skills array");
-    assert_eq!(skills.len(), 8, "fresh roots expose all shipped skills");
+    assert_eq!(skills.len(), 3, "fresh roots expose all shipped skills");
     let names = skills
         .iter()
         .map(|skill| skill["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(
-        names,
-        [
-            "assembly",
-            "commission",
-            "email",
-            "maestro",
-            "project-docs",
-            "research",
-            "shakedown",
-            "workflow-authoring"
-        ]
-    );
+    assert_eq!(names, ["email", "research", "workflow-authoring"]);
     assert!(skills.iter().all(|skill| skill["shipped"] == true));
     assert!(skills.iter().all(|skill| skill["id"].as_str().is_some()));
 }
@@ -434,7 +422,7 @@ async fn authored_skill_shadows_same_named_shipped_entry() {
         })
         .await
         .unwrap();
-    create_skill(root, "commission", "Operator commission", &[]);
+    create_skill(root, "email", "Operator email", &[]);
 
     let (status, body) = get(&router, &format!("/api/skills?topic_id={}", topic.id)).await;
 
@@ -443,10 +431,10 @@ async fn authored_skill_shadows_same_named_shipped_entry() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|skill| skill["name"] == "commission")
+        .filter(|skill| skill["name"] == "email")
         .collect::<Vec<_>>();
     assert_eq!(matching.len(), 1);
-    assert_eq!(matching[0]["description"], "Operator commission");
+    assert_eq!(matching[0]["description"], "Operator email");
     assert_eq!(matching[0]["shipped"], false);
     assert!(matching[0]["id"].is_null());
 }

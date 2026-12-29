@@ -103,10 +103,10 @@ mod tests {
         regenerate(data_root.path())
             .await
             .expect("first regeneration");
-        let projected = skill_dir(data_root.path(), "commission").join("scripts/create-annexe.sh");
-        let expected = include_str!("../../../shipped/skills/commission/scripts/create-annexe.sh");
+        let projected = skill_dir(data_root.path(), "email").join("references/setup.md");
+        let expected = include_str!("../../../shipped/skills/email/references/setup.md");
         assert_eq!(
-            std::fs::read(&projected).expect("projected script"),
+            std::fs::read(&projected).expect("projected file"),
             expected.as_bytes()
         );
 
@@ -118,28 +118,43 @@ mod tests {
             .expect("second regeneration");
 
         assert_eq!(
-            std::fs::read(&projected).expect("restored script"),
+            std::fs::read(&projected).expect("restored file"),
             expected.as_bytes()
         );
         assert!(
             !stray.exists(),
             "whole-directory replacement removes strays"
         );
+    }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    #[test]
+    fn a_script_a_skill_carries_can_be_run() {
+        use std::os::unix::fs::PermissionsExt;
 
-            assert_eq!(
-                std::fs::metadata(&projected)
-                    .expect("restored projected script metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o755,
-                "restoring a damaged projection must also restore executable script mode"
-            );
-        }
+        let file = |path| crate::shipped_skills::ShippedFile {
+            path,
+            contents: "",
+            captured_sources_grant: false,
+        };
+        let files = Box::leak(Box::new([
+            file("tidy/SKILL.md"),
+            file("tidy/scripts/tidy.sh"),
+        ]));
+        let skill = ShippedSkill {
+            name: "tidy",
+            source: "",
+            files,
+            on_by_default: false,
+        };
+        let directory = tempfile::tempdir().expect("temporary skill directory");
+        project(&skill, directory.path()).expect("project the skill");
+        let runs = |path: &str| {
+            let metadata = std::fs::metadata(directory.path().join(path)).expect("projected file");
+            metadata.permissions().mode() & 0o111 != 0
+        };
+        assert!(runs("scripts/tidy.sh"));
+        assert!(!runs("SKILL.md"));
     }
 
     #[tokio::test]

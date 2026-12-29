@@ -85,7 +85,7 @@ async fn workflow_composition_resolves_a_shipped_carried_child() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution() {
+async fn a_composed_workflow_runs_its_roles_on_the_models_its_caller_names() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let mut config = swage_config::ResolvedConfig::default();
     config.models.entries.insert(
@@ -107,22 +107,34 @@ async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution
     );
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
-    state.skill_switches.switch_on_unrecorded(&["maestro"]);
-    let (parent, _) = storage
-        .create_workflow_script(NewWorkflowScript {
-            topic_id: topic.id,
-            name: "parent".into(),
-            description: String::new(),
-            source: r#"return await workflow('teardown-audit', {models: {sweep: "audit-alias"}});"#
-                .into(),
-            delivery_grant: None,
-            captured_sources_grant: Default::default(),
-            authoring_session_id: None,
-            limits_handed_on: None,
-            held_by: None,
-        })
-        .await
-        .expect("parent");
+    let save = async |name: &str, source: &str| {
+        storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id: topic.id,
+                name: name.into(),
+                description: String::new(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: Default::default(),
+                authoring_session_id: None,
+                limits_handed_on: None,
+                held_by: None,
+            })
+            .await
+            .expect("saved workflow")
+            .0
+    };
+    save(
+        "audit",
+        r#"export const meta = { modelRoles: {"sweep": {"overrideFrom": "/models/sweep"}} };
+        return null;"#,
+    )
+    .await;
+    let parent = save(
+        "parent",
+        r#"return await workflow('audit', {models: {sweep: "audit-alias"}});"#,
+    )
+    .await;
 
     let Json(started) = start_saved_run(
         State(state.clone()),
@@ -141,14 +153,7 @@ async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution
         .expect("runs")
         .into_iter()
         .find(|run| run.parent_run_id == Some(started.id))
-        .expect("shipped child run");
-    let embedded = crate::shipped_skills::workflow_files("maestro")
-        .find(|file| file.path.ends_with("/teardown-audit.js"))
-        .expect("embedded teardown audit")
-        .contents;
-    assert_eq!(child.carrying_skill.as_deref(), Some("maestro"));
-    assert_eq!(child.source.as_deref(), Some(embedded));
-    assert_eq!(child.source_hash, source_hash(embedded));
+        .expect("child run");
     assert_eq!(child.models.roles["sweep"].as_deref(), Some("audit-worker"));
 }
 

@@ -91,13 +91,13 @@ impl SkillSwitchService {
         )
     }
 
-    /// Switch each of `skills` on without the store, for a test that needs
-    /// skills a fresh install leaves off.
+    /// Switch each of `skills` on or off without the store, for a test that
+    /// needs them other than as a fresh install has them.
     #[cfg(test)]
-    pub(crate) fn switch_on_unrecorded(&self, skills: &[&str]) {
+    pub(crate) fn switch_unrecorded(&self, skills: &[(&str, bool)]) {
         let mut next = (*self.current()).clone();
-        for skill in skills {
-            next.chosen.insert((*skill).to_owned(), true);
+        for (skill, switched_on) in skills {
+            next.chosen.insert((*skill).to_owned(), *switched_on);
         }
         *self.write() = Arc::new(next);
     }

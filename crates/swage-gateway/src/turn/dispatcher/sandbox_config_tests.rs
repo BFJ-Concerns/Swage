@@ -823,7 +823,7 @@ fn the_shipped_skills_are_readable_beneath_the_masked_data_root() {
     let temp_dir = tempfile::tempdir().unwrap();
     let home = temp_dir.path().join("home");
     let data_root = home.join(".swage");
-    let skill = crate::shipped_skill_projection::skill_dir(&data_root, "project-docs");
+    let skill = crate::shipped_skill_projection::skill_dir(&data_root, "email");
     std::fs::create_dir_all(&skill).unwrap();
     let workspace = home.join("project");
     std::fs::create_dir_all(&workspace).unwrap();

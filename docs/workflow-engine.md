@@ -759,27 +759,22 @@ The page shows the whole question, including a structured restatement or
 review. The script checks the answer itself. A supplied note must be text.
 The page shows the answer as sent until the script has read it.
 
-Assembly is a shipped skill, switched off until you switch it on, whose
-build and documentation workflows ask you to decide after review and any
-automatic repairs. Even a clean review waits for your **land** before the
-work can go ahead. For each finding you can choose one of the following.
+A question can also ask what to do about each of several findings. The page
+offers that where the question’s `content` has a `findings` list and its
+options include `land`, `fix` and `park`. For each finding you can choose one
+of the following.
 
-- **Fix** sends it back to be repaired and reviewed again, after which the run
-  asks you afresh.
+- **Fix** asks for it to be repaired.
 - **Accept with a note** leaves it as it is, with your reason on record.
 - **Contract question** says it can't be settled without a decision about what
   was asked for.
 
-Choose **park** to end the run without checking individual choices. This
-is the only option for a contract question. Choose **fix** to send back at
-least one finding for repair. To proceed with **land**, decide every severe
-finding. If you asked for any repairs, even **land** sends the work back
-for another review and a fresh decision.
-
-After five rounds of repairs, including automatic ones, the workflow refuses
-any request for more. If the question comes back, check the run's log for
-the reason. You can accept the remaining severe findings with notes and
-choose **land**, or **park** the work.
+The page then holds back an option that doesn’t fit your choices. **fix**
+needs at least one finding marked **Fix**. **land** needs a note on every
+finding whose `severity` is `severe`, and nothing marked **Fix**. Only
+**park** goes with a contract question. What the run does with your answer is
+up to its script. If the question comes back, check the run’s log for the
+reason.
 
 For events in any other form, post the event yourself or ask an agent.
 
@@ -1216,16 +1211,14 @@ whose header is invalid is left out, and the audit trail says why. Where two
 skills carry a workflow of the same name, the skill that comes first in
 precedence order supplies it.
 
-Of the shipped skills, commission, maestro, assembly and shakedown, which are
-for developing software, carry their pipelines, and research carries its
-sweep. The development-process skills, and the `workflow-authoring` skill for
-writing workflows of your own, ship switched off; a skill switched off
-carries no workflows until it is switched on in Settings → Skills. A session's
+Of the shipped skills, research carries a workflow, `research-sweep`. A skill
+switched off in Settings → Skills carries no workflows until it is switched on
+again. A session's
 workflows are those saved in its topic and those carried by every skill
 available to the session's topic and agent, whether or not the skill has been
 activated; `workflow_list` lists them, and any of them starts by name through
 `workflow_run`. Starting a carried workflow that way activates its skill in
-the conversation that started it. The research skill carries `research-sweep`.
+the conversation that started it.
 
 ### Running a research sweep
 

@@ -66,8 +66,8 @@ function strings(value: unknown): string[] | null {
   return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : null;
 }
 
-/** Only the Assembly triage convention asks for a choice per finding.
- * Keep other scripts' structured questions intact. */
+/** A question with a list of findings, offering to land, fix or park the work,
+ * asks for a choice per finding. Any other structured question is left as it is. */
 export function triageQuestion(decision: RunDecision) {
   const content = record(decision.content);
   if (!content || !Array.isArray(content.findings) ||

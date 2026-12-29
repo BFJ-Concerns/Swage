@@ -952,13 +952,7 @@ fn check_tracked_local_state() -> Result<()> {
 fn check_documentation_indexes() -> Result<()> {
     run_command(
         "Checking documentation indexes are current",
-        command(
-            "bash",
-            [
-                "shipped/skills/project-docs/scripts/doc-indexes.sh",
-                "--check",
-            ],
-        ),
+        command("bash", ["scripts/doc-indexes.sh", "--check"]),
     )
 }
 

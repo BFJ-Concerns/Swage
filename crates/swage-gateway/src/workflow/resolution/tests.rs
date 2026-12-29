@@ -42,28 +42,7 @@ async fn empty_topic_lists_every_shipped_carried_workflow_and_nothing_else() {
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
 
-    // A skill switched off carries no workflow.
-    let Json(fresh) = list_scripts(State(state.clone()), RouteCaller::default(), Path(topic.id))
-        .await
-        .expect("workflow list");
-    assert!(
-        fresh
-            .scripts
-            .iter()
-            .any(|script| script.name == "research-sweep")
-    );
-    assert!(
-        fresh
-            .scripts
-            .iter()
-            .all(|script| script.carrying_skill.as_deref() != Some("assembly")),
-        "a fresh install leaves assembly off, and its workflows with it"
-    );
-
-    state
-        .skill_switches
-        .switch_on_unrecorded(&["assembly", "maestro"]);
-    let Json(list) = list_scripts(State(state), RouteCaller::default(), Path(topic.id))
+    let Json(list) = list_scripts(State(state.clone()), RouteCaller::default(), Path(topic.id))
         .await
         .expect("workflow list");
 
@@ -79,13 +58,22 @@ async fn empty_topic_lists_every_shipped_carried_workflow_and_nothing_else() {
             )
         })
         .collect::<Vec<_>>();
-    assert!(carried.contains(&("research-sweep", "research")));
-    assert!(carried.contains(&("build-verify", "assembly")));
-    assert!(carried.contains(&("teardown-audit", "maestro")));
+    assert_eq!(carried, [("research-sweep", "research")]);
     assert!(
         list.scripts
             .iter()
             .all(|script| script.topic_id == topic.id)
+    );
+
+    state
+        .skill_switches
+        .switch_unrecorded(&[("research", false)]);
+    let Json(list) = list_scripts(State(state), RouteCaller::default(), Path(topic.id))
+        .await
+        .expect("workflow list");
+    assert!(
+        list.scripts.is_empty(),
+        "a skill switched off carries no workflow"
     );
 }
 

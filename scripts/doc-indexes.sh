@@ -22,7 +22,7 @@
 # A target that exists without exactly one well-ordered marker pair is an
 # error, never an overwrite. Marker text is plain ASCII (no "--", which is
 # invalid inside an HTML comment; no characters an editor might normalise).
-MARK_START='<!-- doc-index:start (generated region; do not hand-edit. Regenerate with the project-docs skill: doc-indexes.sh) -->'
+MARK_START='<!-- doc-index:start (generated region; do not hand-edit. Regenerate with scripts/doc-indexes.sh) -->'
 MARK_END='<!-- doc-index:end -->'
 
 set -eu
@@ -197,7 +197,7 @@ if [ -d "$agent_tree" ]; then
   if [ -n "$new" ]; then mv "$new" "$work/llms.txt"; else structure_errors=$((structure_errors+1)); fi
 
   {
-    printf '<!-- generated from agent-docs/ by the project-docs skill (doc-indexes.sh); do not edit -->\n'
+    printf '<!-- generated from agent-docs/ by scripts/doc-indexes.sh; do not edit -->\n'
     while IFS= read -r rel; do
       [ -z "$rel" ] && continue
       printf '\n\n<!-- source: agent-docs/%s -->\n\n' "$rel"

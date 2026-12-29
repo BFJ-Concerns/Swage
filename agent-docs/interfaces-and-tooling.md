@@ -4180,7 +4180,7 @@ and is unlisted unless a skill that is on names it in its frontmatter's
 it, and a run that names it in `needs` is told of it. `workflow_list`,
 `workflow_save`, `workflow_hold`, `workflow_run_account`, `run_event_post`,
 `workflow` and `workflow_question` are such tools, named by
-`workflow-authoring` (`assembly` names some).
+`workflow-authoring`, which ships on.
 
 | Tool | Use |
 |---|---|
