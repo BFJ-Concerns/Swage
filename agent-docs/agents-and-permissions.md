@@ -1694,7 +1694,7 @@ Each is recorded as an `egress_connection` audit event. Where `waits_for_yes`
 applies, only the person can allow a connection to a site on it, even if
 the site is public or matches an entry in `egress_hosts` or `browser_hosts`.
 For other sites, the proxy lets the turn reach hosts it already has and
-refuses the rest unless the request judge (`[judge] model`) allows them.
+refuses the rest unless a plugin selected for the `judge` slot allows them.
 
 With no sandbox setting in the configuration cascade, per-turn sandboxing is
 on (`SandboxConfig::default()` in `swage-protocol/src/client/settings.rs`). A
@@ -1833,20 +1833,19 @@ worker pool cannot start, no turn is offered the tool
 
 ### Requests beyond the grants
 
-A file tool's request for a location outside the session's granted
-locations goes to the request judge (`swage-agent/src/judge.rs`, the
-gateway's `request_judge.rs`) before it runs. Unattended, the judge decides
-alone and anything but a clear yes refuses, the reason told to the agent;
-with no `[judge] model` configured the question is left with the person.
-Attended,
-a confident verdict stands and the rest go to the person. Each judgement is
-a `request_judged` audit event (`tool`, `call_id`, `arguments`, `reach`,
-`justification`, `verdict`, `reason`, `judge`, `confident`; `task` too for a
-network host). A nested Python call's location request never goes to the
-judge. The model is the install's `[judge] model` alone. The judge's instruction is the
-`prompts.request_judge` experiment location, with variants `default` and
-`reach-tiers`; its completion is capped at 4096 tokens so a judge that
-reasons first still answers.
+A file request beyond the grants follows `TurnAccess::reach_place`.
+Where a question is needed it goes to the person, and unattended work
+continues without the call. The install's old `[judge] model` is ignored.
+
+An enabled plugin selected for the `judge` slot can decide a file request
+outside the grants or a connection the proxy would refuse. The person's
+list takes precedence. A nested Python call's location request never goes
+to the plugin. See `swage-agent/src/judge.rs` and the gateway's
+`turn/access/judge.rs`. An attended file request goes to the person unless
+the plugin answers confidently. Unattended calls and connections require
+an explicit allow. A decision covers one request and is recorded before
+use as a `request_judged` audit event with the reach, arguments, reason,
+verdict, confidence and plugin name.
 
 ### Questions and remembered answers
 
@@ -2301,7 +2300,6 @@ The shipped locations:
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
 | `prompts.memory_curator` | The memory curator's instructions | `default` |
 | `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
-| `prompts.request_judge` | The request judge's instruction | `default`, `reach-tiers` |
 | `prompts.model_check` | What a model is told in the requests that [find out what it does](interfaces-and-tooling.md#checks-of-a-model), chosen for each check | `authored` |
 | `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
 | `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
@@ -2323,9 +2321,6 @@ its default. A web action also has the default `built_in`, which serves when
 the location is absent. The same `enabled` and `forced_variant` keys apply. A
 turn-graph branch that shadows succession adds `turn_graph.<branch id>`, with
 variants `live` (the default) and `shadow`.
-
-`prompts.request_judge` is read from the install's settings alone; a topic's
-or an agent's entry for it has no effect.
 
 ### Alternatives
 

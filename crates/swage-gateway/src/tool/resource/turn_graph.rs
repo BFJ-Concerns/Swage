@@ -11,7 +11,7 @@ pub(super) const TURN_GRAPH: ResourceRoutes = ResourceRoutes {
         model's context, summarising history that has grown too long, calling the model, \
         running its tool calls, writing memory, and judging a request the session's grants \
         do not cover. Swage serves each one unless the graph names an installed plugin for \
-        the context, the summarising or the memory, or a saved workflow for the \
+        the context, summarising, memory or judging, or a saved workflow for the \
         summarising. A plugin or a saved workflow can also run before or after any step \
         but the judge. The graph holds hooks too, which are plugins attached at points in \
         a turn, and branches, which run beside a step and are recorded without being \

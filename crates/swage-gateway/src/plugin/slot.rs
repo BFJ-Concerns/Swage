@@ -408,6 +408,10 @@ impl PluginSlot {
         }
     }
 
+    pub(crate) fn revision(&self) -> u32 {
+        self.revision
+    }
+
     /// Give this slot the same provider as the conversation it serves.
     pub(crate) fn use_provider(&mut self, state: &AppState, provider: &Arc<dyn LlmProvider>) {
         self.host = SlotHostSource::Gateway {

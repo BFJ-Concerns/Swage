@@ -44,7 +44,27 @@ function stoppedWithItsTurn(call: ToolCallView): boolean {
 function stopOf(call: ToolCallView, didNotRun: boolean): string | null {
   // A stopped agent is said in its own words beside the call.
   if (childWasStopped(call) || !stoppedWithItsTurn(call)) return null;
-  return didNotRun ? "Stopped before it ran." : "Stopped part-way. It may not have finished.";
+  if (didNotRun) return "Stopped before it ran.";
+  if (displayedTool(call) === "administrator_command") {
+    switch (termination(call)) {
+      case "ended": return "The administrator command ended.";
+      case "ending": return "The administrator command was still ending when Swage replied.";
+      default: return "Stop requested. The administrator command may still be running.";
+    }
+  }
+  return "Stopped part-way. It may not have finished.";
+}
+
+function termination(call: ToolCallView): unknown {
+  let result: unknown = call.result;
+  if (typeof result === "string") {
+    try {
+      result = JSON.parse(result);
+    } catch {
+      return null;
+    }
+  }
+  return result && typeof result === "object" && "termination" in result ? result.termination : null;
 }
 
 function problemOf(call: ToolCallView, didNotRun: boolean): string | null {

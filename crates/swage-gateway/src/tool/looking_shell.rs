@@ -246,14 +246,6 @@ impl Tool for LookingShellTool {
         process
             .current_dir(ctx.working_directory())
             .stdin(std::process::Stdio::null());
-        run_process(
-            process,
-            self.name(),
-            timeout,
-            self.max_output_bytes,
-            ctx,
-            None,
-        )
-        .await
+        run_process(process, self.name(), timeout, self.max_output_bytes, ctx).await
     }
 }

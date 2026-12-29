@@ -106,26 +106,12 @@ impl swage_tool::tool::Tool for WriteFileTool {
 
 struct MockProvider {
     rounds: std::sync::Mutex<Vec<Vec<StreamChunk>>>,
-    /// What a plain completion answers — the judge's verdict in the tests
-    /// that configure a judge; the streaming turns never use it.
-    completion_reply: Option<&'static str>,
-    completion_requests: Arc<std::sync::Mutex<Vec<CompletionRequest>>>,
 }
 
 impl MockProvider {
     fn new(rounds: Vec<Vec<StreamChunk>>) -> Self {
         Self {
             rounds: std::sync::Mutex::new(rounds),
-            completion_reply: None,
-            completion_requests: Arc::default(),
-        }
-    }
-
-    fn with_completion_reply(rounds: Vec<Vec<StreamChunk>>, reply: &'static str) -> Self {
-        Self {
-            rounds: std::sync::Mutex::new(rounds),
-            completion_reply: Some(reply),
-            completion_requests: Arc::default(),
         }
     }
 }
@@ -138,21 +124,9 @@ impl LlmProvider for MockProvider {
 
     async fn complete(
         &self,
-        request: CompletionRequest,
+        _request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        self.completion_requests.lock().unwrap().push(request);
-        let Some(reply) = self.completion_reply else {
-            unimplemented!("not used in streaming tests")
-        };
-        Ok(CompletionResponse {
-            content: reply.to_owned(),
-            usage: Some(swage_core::TokenUsage::new(1, 1)),
-            finish_reason: FinishReason::Stop,
-            provider_stop_reason: None,
-            cost: None,
-            model: None,
-            upstream: None,
-        })
+        panic!("a file request must not cause a model call")
     }
 
     async fn complete_with_tools(
@@ -199,6 +173,15 @@ async fn start_test_server_with_tools(
     config: ResolvedConfig,
     tools: Vec<Arc<dyn swage_tool::tool::Tool>>,
 ) -> (Router, SocketAddr, Arc<SqliteStorage>) {
+    serve_with_judge(provider, config, tools, None).await
+}
+
+async fn serve_with_judge(
+    provider: impl LlmProvider + 'static,
+    config: ResolvedConfig,
+    tools: Vec<Arc<dyn swage_tool::tool::Tool>>,
+    decision: Option<&str>,
+) -> (Router, SocketAddr, Arc<SqliteStorage>) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
@@ -208,6 +191,9 @@ async fn start_test_server_with_tools(
         swage_gateway::tool::ToolDispatcher::allow_all(tools),
         None,
     );
+    if let Some(decision) = decision {
+        swage_gateway::fixtures::install_judge(&state, decision).await;
+    }
     let router = build_router(state);
 
     let (addr, _server) = start_live_server(router.clone()).await;
@@ -325,26 +311,6 @@ fn config_with_approval(tool_name: &str, timeout_secs: u64, policy: &str) -> Res
     config
 }
 
-/// A config whose `[judge]` names a catalogue entry served by the mock
-/// provider, or no judge when `judge_model` is empty.
-fn config_with_judge(judge_model: &str) -> ResolvedConfig {
-    let mut config = ResolvedConfig::default();
-    config.providers.entries.insert(
-        "judge-provider".into(),
-        swage_config::ProviderEndpointConfig::default(),
-    );
-    config.models.entries.insert(
-        "judge-model".into(),
-        swage_config::ModelEndpointConfig {
-            provider_id: "judge-provider".into(),
-            model_id: "small-judge".into(),
-            ..Default::default()
-        },
-    );
-    config.runtime.judge.model = judge_model.to_owned();
-    config
-}
-
 /// Two rounds: the model reads a file outside its grants (with a reason),
 /// then replies with whatever it was told.
 fn outside_read_rounds(plan: &std::path::Path) -> Vec<Vec<StreamChunk>> {
@@ -390,13 +356,14 @@ struct UnattendedRead {
 }
 
 /// Drive an unattended REST turn through the outside read.
-async fn unattended_outside_read(provider: MockProvider, config: ResolvedConfig) -> UnattendedRead {
-    let (_router, address, storage) = start_test_server_with_tools(
+async fn unattended_outside_read(provider: MockProvider, decision: Option<&str>) -> UnattendedRead {
+    let (_router, address, storage) = serve_with_judge(
         provider,
-        config,
+        ResolvedConfig::default(),
         vec![Arc::new(swage_gateway::tool::file_read::FileReadTool {
             max_output_bytes: 64 * 1024,
         }) as Arc<dyn swage_tool::tool::Tool>],
+        decision,
     )
     .await;
     let (status, conversation) =
@@ -466,7 +433,7 @@ async fn unattended_rest_turn_leaves_an_out_of_grant_location_with_the_person_wi
     let (folder, plan) = plan_outside();
     let read = unattended_outside_read(
         MockProvider::new([outside_read_rounds(&plan), outside_read_rounds(&plan)].concat()),
-        config_with_judge(""),
+        None,
     )
     .await;
     assert_eq!(read.status.as_deref(), Some("waiting"));
@@ -528,11 +495,13 @@ async fn unattended_rest_turn_runs_an_out_of_grant_location_the_judge_allowed() 
         storage,
         ..
     } = unattended_outside_read(
-        MockProvider::with_completion_reply(
-            outside_read_rounds(&plan),
-            r#"{"decision": "allow", "reason": "the task names this plan"}"#,
+        MockProvider::new(outside_read_rounds(&plan)),
+        Some(
+            r#"{decision: request.reach.kind === "location" && request.reach.access === "read"
+            && request.task.includes("Read the plan") && request.tool_name === "file_read"
+            && request.arguments.path.endsWith("plan.md") ? "allow" : "refuse",
+            confident: true, reason: "the task names this plan"}"#,
         ),
-        config_with_judge("judge-model"),
     )
     .await;
     assert_eq!(status.as_deref(), Some("success"));
@@ -541,8 +510,21 @@ async fn unattended_rest_turn_runs_an_out_of_grant_location_the_judge_allowed() 
         panic!("one judgement recorded: {judgements:?}");
     };
     assert_eq!(judgement["verdict"], "allowed");
-    assert_eq!(judgement["judge"], "judge-model");
+    assert_eq!(judgement["judge"], "request-review");
     assert_eq!(judgement["reason"], "the task names this plan");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unattended_rest_turn_cannot_use_an_incomplete_plugin_answer() {
+    let _guard = SwageHomeGuard::isolate();
+    let (_folder, plan) = plan_outside();
+    let read = unattended_outside_read(
+        MockProvider::new(outside_read_rounds(&plan)),
+        Some(r#"{decision: "allow", confident: true}"#),
+    )
+    .await;
+    assert_ne!(read.status.as_deref(), Some("success"));
+    assert_eq!(read.judgements[0]["verdict"], "unavailable");
 }
 
 // ---------------------------------------------------------------------------
@@ -2111,23 +2093,22 @@ async fn reaching_tool_justification(name: &str) {
     args["justification"] = json!(7);
     let invalid = native_call("invalid-reason", name, args.clone());
     args["justification"] = json!(reason);
-    let provider = MockProvider::with_completion_reply(
-        vec![
-            invalid,
-            native_done(),
-            native_call("valid-reason", name, args),
-            native_done(),
-        ],
-        r#"{"decision":"allow","reason":"the task needs it","confident":true}"#,
-    );
-    let requests = provider.completion_requests.clone();
-    let mut config = config_with_judge("judge-model");
+    let provider = MockProvider::new(vec![
+        invalid,
+        native_done(),
+        native_call("valid-reason", name, args),
+        native_done(),
+    ]);
+    let mut config = ResolvedConfig::default();
     config.sandbox.enabled = false;
     config.sandbox.allow_degraded_execution = true;
     config.runtime.tools.permissions.require_approval.clear();
     let mut tools = native_file_tools();
     tools.push(Arc::new(swage_gateway::tool::file_edit::FileEditTool));
-    let (router, addr, storage) = start_test_server_with_tools(provider, config, tools).await;
+    let (router, addr, storage) = serve_with_judge(provider, config, tools, Some(
+        r#"{decision: request.justification === "the task names the plan outside this workspace" ? "allow" : "refuse",
+        reason: "the task needs it", confident: true}"#
+    )).await;
     allow_tools_everywhere(&storage, FILE_WRITERS).await;
     let (_, conv) = http(&router, "POST", "/api/conversations").await;
     let id = conv["id"].as_str().unwrap();
@@ -2161,10 +2142,6 @@ async fn reaching_tool_justification(name: &str) {
                 Some("success"),
                 "a non-text justification must fail validation"
             );
-            assert!(
-                requests.lock().unwrap().is_empty(),
-                "invalid reasons never reach the judge"
-            );
         } else {
             assert_eq!(call.status.as_deref(), Some("success"), "{:?}", call.result);
             let result = call.result.as_deref().unwrap();
@@ -2176,15 +2153,6 @@ async fn reaching_tool_justification(name: &str) {
                 "{result}"
             );
         }
-    }
-    {
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        let prompt = requests[0].messages[0].text_content();
-        assert!(
-            prompt.contains(&format!("```text\n{reason}\n```")),
-            "{prompt}"
-        );
     }
     let records = storage
         .list_audit_events_filtered(swage_storage::AuditEventFilter {
@@ -2312,21 +2280,14 @@ async fn attended_repeated_reads(confident: bool) {
             json!({"path": path, "justification":"the task names the plan"}),
         )
     };
-    let provider = MockProvider::with_completion_reply(
-        vec![read(), native_done(), read(), native_done()],
-        if confident {
-            r#"{"decision":"allow","reason":"needed","confident":true}"#
-        } else {
-            r#"{"decision":"allow","reason":"uncertain","confident":false}"#
-        },
-    );
-    let requests = provider.completion_requests.clone();
-    let mut config = config_with_judge("judge-model");
+    let provider = MockProvider::new(vec![read(), native_done(), read(), native_done()]);
+    let decision = format!(r#"{{decision:"allow",reason:"needed",confident:{confident}}}"#);
+    let mut config = ResolvedConfig::default();
     config.sandbox.enabled = false;
     config.sandbox.allow_degraded_execution = true;
     config.runtime.tools.permissions.require_approval.clear();
     let (router, addr, storage) =
-        start_test_server_with_tools(provider, config, native_file_tools()).await;
+        serve_with_judge(provider, config, native_file_tools(), Some(&decision)).await;
     allow_tools_everywhere(&storage, FILE_WRITERS).await;
     let (_, conv) = http(&router, "POST", "/api/conversations").await;
     let id = conv["id"].as_str().unwrap();
@@ -2366,11 +2327,6 @@ async fn attended_repeated_reads(confident: bool) {
         assert!(call.result.unwrap().contains("the plan the task needs"));
     }
     assert_eq!(cards, if confident { 0 } else { 1 });
-    assert_eq!(
-        requests.lock().unwrap().len(),
-        if confident { 2 } else { 1 },
-        "only the person's session approval suppresses later judgements"
-    );
     let records = storage
         .list_audit_events_filtered(swage_storage::AuditEventFilter {
             session_id: Some(id.parse().unwrap()),

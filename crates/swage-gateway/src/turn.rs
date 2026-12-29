@@ -1415,6 +1415,7 @@ async fn coordinate_turn(
             Some(Arc::default()),
         ),
     };
+    let judge = access::JudgeSlot::selected(state, Some(topic_id), &active_graph);
     let conversation_position = crate::plugin::conversation_position::for_turn(
         state.storage.as_ref(),
         &session,
@@ -2048,6 +2049,7 @@ async fn coordinate_turn(
             conversation_position,
             &remembered_answers,
             Some(browser),
+            judge,
         )
     })
     .await;

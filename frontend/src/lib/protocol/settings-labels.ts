@@ -18,7 +18,6 @@ export const settingsLabels = {
   "hitl": "Approval defaults",
   "hitl.timeout": "Approval timeout",
   "hitl.timeout_policy": "Timeout policy",
-  "judge.model": "Judge model",
   "light_model": "Light work model",
   "logins.read_command": "Command that reads a login",
   "logins.remove_command": "Command that removes a login",

@@ -1223,9 +1223,9 @@ pub struct SandboxConfig {
     /// What a sandboxed command can reach on the network.
     pub network: SandboxNetwork,
     /// Under the recorded proxy, the hosts a sandboxed command reaches
-    /// without the judge being asked: an exact host, or `*.suffix` for a
-    /// host and every name beneath it. Any other host goes to the request
-    /// judge and fails closed without its yes. Read only when `network` is
+    /// without asking: an exact host, or `*.suffix` for a
+    /// host and every name beneath it. Other hosts outside the run’s grants
+    /// need a yes from a plugin the person chose. Read only when `network` is
     /// `proxy`.
     pub egress_hosts: Vec<String>,
     /// Names of the gateway's environment variables a command started for
@@ -1256,8 +1256,8 @@ pub enum SandboxNetwork {
     /// No network at all.
     None,
     /// Only through the gateway's recording proxy: every destination is
-    /// recorded, a listed host is reached, and any other host is put to the
-    /// request judge.
+    /// recorded, and a host outside the run’s grants is refused unless a
+    /// plugin the person chose allows it.
     Proxy,
 }
 
@@ -1315,15 +1315,14 @@ super::settings_section::settings_choice! {
 
 pub use super::runtime_settings::{
     ACCEPTED_SCHEME_PATTERN, AttachmentsConfig, CommunicationConfig, ContextConfig,
-    ContextTransferConfig, ContextTransferTargetConfig, HitlConfig, JudgeConfig,
-    MAX_ARCHIVE_AFTER_DAYS, MAX_CURATOR_IDLE_MINUTES, MemoryConfig, ModelPricing,
-    ObservabilityConfig, PartialAttachmentsConfig, PartialCommunicationConfig,
-    PartialContextConfig, PartialContextTransferConfig, PartialContextTransferTargetConfig,
-    PartialHitlConfig, PartialJudgeConfig, PartialMemoryConfig, PartialModelPricing,
-    PartialObservabilityConfig, PartialPricingConfig, PartialQuestionTimerConfig,
-    PartialSessionsConfig, PartialToolConfig, PartialVoiceConfig, PricingConfig,
-    QuestionTimerConfig, RuntimeSettings, RuntimeSettingsUpdate, SessionsConfig, ToolConfig,
-    ToolConfigUpdate, VoiceConfig,
+    ContextTransferConfig, ContextTransferTargetConfig, HitlConfig, MAX_ARCHIVE_AFTER_DAYS,
+    MAX_CURATOR_IDLE_MINUTES, MemoryConfig, ModelPricing, ObservabilityConfig,
+    PartialAttachmentsConfig, PartialCommunicationConfig, PartialContextConfig,
+    PartialContextTransferConfig, PartialContextTransferTargetConfig, PartialHitlConfig,
+    PartialMemoryConfig, PartialModelPricing, PartialObservabilityConfig, PartialPricingConfig,
+    PartialQuestionTimerConfig, PartialSessionsConfig, PartialToolConfig, PartialVoiceConfig,
+    PricingConfig, QuestionTimerConfig, RuntimeSettings, RuntimeSettingsUpdate, SessionsConfig,
+    ToolConfig, ToolConfigUpdate, VoiceConfig,
 };
 pub use super::runtime_settings::{
     BrowserScreenshotPolicy, BrowserToolConfig, MAX_IDENTICAL_FAILURES, PythonExecuteToolConfig,

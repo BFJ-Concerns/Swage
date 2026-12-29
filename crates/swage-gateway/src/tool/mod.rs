@@ -73,6 +73,22 @@ fn program_outcome(
     }
 }
 
+fn attend_program(
+    ctx: &dyn swage_tool::context::ToolContext,
+    name: &str,
+) -> Result<Option<swage_tool::call_stop::AttendedStop>, swage_core::ToolError> {
+    // Attended from before the command starts, so a stop raised while it
+    // starts is answered; one raised already starts nothing.
+    let mut attended = ctx.call_stop().map(|stop| stop.attend());
+    if let Some(stop) = attended.as_mut()
+        && futures::FutureExt::now_or_never(stop.raised()).is_some()
+    {
+        return Err(stop.cut_off(swage_tool::call_stop::CutOff::NotStarted, name));
+    }
+
+    Ok(attended)
+}
+
 /// The stretch a description says of a saved file, for an agent that has the
 /// tool it names.
 const FILE_READ_OPENS_IT: swage_tool::tool::AboutOtherTools = swage_tool::tool::AboutOtherTools {

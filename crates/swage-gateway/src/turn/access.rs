@@ -38,6 +38,7 @@
 //! opens it reads `now()` as the sandbox policy does. A login is such a kind:
 //! `logins` holds what a program of the turn is answered when it asks for one.
 
+mod judge;
 pub(crate) mod listed;
 mod logins;
 
@@ -47,6 +48,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use swage_agent::RequestJudge;
 use swage_core::ToolError;
 use swage_protocol::client::question::{
     AlsoOpens, AnswerScope, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject,
@@ -62,6 +64,7 @@ use swage_tool::run_access::{
 };
 use swage_tool::tool::Tool;
 
+pub(super) use judge::JudgeSlot;
 use logins::{LoginsOfOneCall, StoredLogins, TurnLogins};
 
 use super::dispatcher::{
@@ -99,6 +102,7 @@ pub(crate) struct TurnAccess {
 /// What has come of a turn's calls since it began.
 pub(super) struct SinceItBegan {
     began: Instant,
+    judge: Option<JudgeSlot>,
     /// What the turn took or was allowed.
     resources: Mutex<Vec<Taken>>,
     /// What the record already says the turn has only by how it runs.
@@ -113,8 +117,9 @@ pub(super) struct SinceItBegan {
 
 impl SinceItBegan {
     /// A turn that begins with `unreviewed` let through by an answer.
-    pub(super) fn with_unreviewed(unreviewed: Vec<String>) -> Self {
+    pub(super) fn new(judge: Option<JudgeSlot>, unreviewed: Vec<String>) -> Self {
         Self {
+            judge,
             unreviewed,
             ..Self::default()
         }
@@ -125,6 +130,7 @@ impl Default for SinceItBegan {
     fn default() -> Self {
         Self {
             began: Instant::now(),
+            judge: None,
             resources: Mutex::default(),
             noted: tokio::sync::Mutex::default(),
             unreviewed: Vec::new(),
@@ -273,7 +279,10 @@ impl TurnAccess {
             place: None,
             handed_on: None,
             delegated_session: Default::default(),
-            taken: Default::default(),
+            taken: SinceItBegan::new(
+                JudgeSlot::selected(state, None, &state.turn_graph.active()),
+                vec![],
+            ),
             logins: Default::default(),
         }
     }
@@ -971,8 +980,8 @@ impl TurnAccess {
             // What the person said waits for their own yes is no judge's, and
             // neither is what they have said yes to.
             Standing::MustAsk
-                if self.has_a_judge()
-                    && !access.lists(&resource)
+                if self.is_configured()
+                    && judge::may_decide_folder(&access, &resource)
                     && !self.allowed_with_the_call(&resource, call).await =>
             {
                 return Ok(None);
@@ -1116,13 +1125,6 @@ impl TurnAccess {
         (self.config.runtime.tools.browser.allow_hosts.iter())
             .chain(&self.config.sandbox.egress_hosts)
             .any(|listed| swage_protocol::client::resource::site_host(listed) == host)
-    }
-
-    /// Whether requests go to a model that judges them in the person's
-    /// place.
-    fn has_a_judge(&self) -> bool {
-        use swage_agent::RequestJudge;
-        crate::request_judge::GatewayRequestJudge::new(self.state.clone()).is_configured()
     }
 
     /// Say in `result` what limit of Swage's stopped the command that

@@ -2,6 +2,7 @@
 //! Their login is resolved here, outside the agent's program environment.
 
 pub(crate) mod definition;
+mod execution;
 mod target;
 
 use std::time::Duration;
@@ -20,14 +21,12 @@ use crate::state::AppState;
 use crate::turn::NamingCall;
 
 pub(crate) struct AdministratorTool {
-    timeout: Duration,
     cap: usize,
 }
 
 impl AdministratorTool {
     pub(crate) fn new(config: &swage_config::ToolConfig) -> Self {
         Self {
-            timeout: Duration::from_secs(config.shell_timeout_secs),
             cap: config.max_output_bytes,
         }
     }
@@ -56,6 +55,11 @@ struct Request {
     machine: Option<String>,
     login: Option<String>,
     timeout_secs: Option<u64>,
+}
+
+enum Purpose {
+    Schedule,
+    Execute,
 }
 
 impl Request {
@@ -113,9 +117,9 @@ impl Request {
         Ok(Some(record.clone()))
     }
 
-    async fn resolve(&self, state: &AppState) -> Result<Resource, ToolError> {
+    async fn resolve(&self, state: &AppState, purpose: Purpose) -> Result<Resource, ToolError> {
         let password = self.password(state).await?;
-        let digest = target::script_digest(self).await?;
+        let digest = target::script_digest(self, purpose).await?;
         Ok(Resource::here(ResourceItem::AdministratorCommand {
             call: Box::new(AdministratorCommand {
                 destination: self.machine.clone(),
@@ -133,7 +137,9 @@ impl Request {
 /// Resolve the same identities as a live call without fetching any password
 /// or executing the declared work.
 pub(crate) async fn declaration(state: &AppState, params: &Value) -> Result<Resource, ToolError> {
-    Request::read(params)?.resolve(state).await
+    Request::read(params)?
+        .resolve(state, Purpose::Schedule)
+        .await
 }
 
 #[async_trait]
@@ -160,20 +166,29 @@ impl Tool for AdministratorTool {
         &self,
         result: &Value,
     ) -> swage_protocol::client::conversation::ToolExecution {
-        super::program_outcome(result)
+        use swage_protocol::client::conversation::{ToolCompletion, ToolExecutionStage};
+        let mut outcome = super::program_outcome(result);
+        match result["termination"].as_str() {
+            Some("ending" | "unconfirmed") => {
+                outcome.stage = ToolExecutionStage::Started;
+                outcome.completion = ToolCompletion::Unknown;
+            }
+            Some("ended") => {
+                outcome.stage = ToolExecutionStage::Finished;
+                outcome.completion = ToolCompletion::Confirmed;
+            }
+            _ => {}
+        }
+        outcome
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let request = Request::read(&params)?;
-        let timeout = request
-            .timeout_secs
-            .map(Duration::from_secs)
-            .unwrap_or(self.timeout);
         let outside = "An administrator command needs a live turn.";
         let gateway = super::require_gateway_context(ctx, NAME, outside)?;
         let access = gateway.turn_access().ok_or_else(|| failed(outside))?;
         let state = gateway.app_state().ok_or_else(|| failed(outside))?;
-        let resource = request.resolve(state).await?;
+        let resource = request.resolve(state, Purpose::Execute).await?;
         let call = NamingCall {
             tool: self,
             arguments: &params,
@@ -237,14 +252,7 @@ impl Tool for AdministratorTool {
                 .await
                 .map_err(|_| failed("The use of the password could not be recorded."))?;
         }
-        let mut result =
-            super::shell::run_process(process, NAME, timeout, self.cap, ctx, Some(control)).await?;
-        // SSH uses 255 when the connection fails. The program could also
-        // have returned 255, so do not assume the remote work finished.
-        if request.machine.is_some() && result["exit_code"] == 255 {
-            result["partial"] = json!(true);
-        }
-        Ok(result)
+        execution::run(process, control, &request, self.cap, ctx).await
     }
 }
 

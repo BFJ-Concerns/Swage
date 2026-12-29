@@ -104,8 +104,7 @@ pub struct EffectiveSecurityChecks {
     /// The local sockets a sandboxed command may connect to beyond its own,
     /// each a socket or a folder of them, by absolute path or from `~/`.
     pub local_sockets: Vec<String>,
-    /// The hosts a sandboxed command reaches without the request judge being
-    /// asked, each an exact host or `*.suffix`. Read only while
+    /// The hosts a sandboxed command reaches without asking, each an exact host or `*.suffix`. Read only while
     /// `sandbox_network` is `proxy`.
     pub egress_hosts: Vec<String>,
     /// The sites an agent's browser opens without the person being asked,

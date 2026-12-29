@@ -95,20 +95,20 @@ const saveJourneys = [
 
 for (const journey of saveJourneys) {
   test(`saves the next edit after a pending Settings save (${journey.name})`, async ({ page }) => {
-    const firstModel = `first-judge-${journey.name}`;
-    const latestModel = `latest-judge-${journey.name}`;
+    const firstDays = 31;
+    const latestDays = 32;
     const failAttempt = "failAttempt" in journey ? journey.failAttempt : undefined;
     if (failAttempt === 2) await page.setViewportSize({ width: 800, height: 650 });
     const firstReached = Promise.withResolvers<void>();
     const releaseFirst = Promise.withResolvers<void>();
-    const submitted: string[] = [];
+    const submitted: number[] = [];
     await page.route((url) => url.pathname === "/api/settings", async (route) => {
       const request = route.request();
       if (request.method() !== "PUT") {
         await route.continue();
         return;
       }
-      submitted.push((request.postDataJSON() as SaveSettingsRequest).judge?.model ?? "");
+      submitted.push((request.postDataJSON() as SaveSettingsRequest).sessions?.archive_after_days ?? 0);
       const attempt = submitted.length;
       const fails = attempt === failAttempt;
       const response = fails ? undefined : await route.fetch();
@@ -134,55 +134,53 @@ for (const journey of saveJourneys) {
       await tools.click();
     }
     await openTools();
-    // The field finds a model among the ones offered; a name no listing
-    // holds is taken as typed once Enter says it is finished.
-    const judge = page.getByRole("combobox", { name: "Judge model", exact: true });
-    await judge.fill(firstModel);
-    await judge.press("Enter");
+    const archive = page.getByRole("spinbutton", { name: "Archive sessions after days", exact: true });
+    await archive.fill(String(firstDays));
+    await archive.blur();
     try {
       await firstReached.promise;
       await expect(page.getByRole("status").filter({ hasText: /^Saving…$/ })).toBeVisible();
-      await judge.fill(latestModel);
-      await judge.press("Enter");
+      await archive.fill(String(latestDays));
+      await archive.blur();
       if (journey.departure === "leave") {
         await places.getByRole("button", { name: "Sessions", exact: true }).click();
         await expect(page).toHaveURL("/");
-        await expect(judge).toBeHidden();
+        await expect(archive).toBeHidden();
       } else if (journey.departure === "back") {
         await page.goBack();
         await expect(page).toHaveURL("/settings/providers");
         await page.goBack();
         await expect(page).toHaveURL("/");
-        await expect(judge).toBeHidden();
+        await expect(archive).toBeHidden();
       }
 
-      expect(submitted).toEqual([firstModel]);
+      expect(submitted).toEqual([firstDays]);
       const alert = page.getByRole("alert").filter({ hasText: "Settings temporarily unavailable." });
       const retry = alert.getByRole("button", { name: "Try again", exact: true });
       if (failAttempt === 2) {
         releaseFirst.resolve();
         await expect(alert).toContainText("Your settings changes were not saved.");
         await expect(retry).toBeInViewport({ ratio: 1 });
-        expect(submitted).toEqual([firstModel, latestModel]);
+        expect(submitted).toEqual([firstDays, latestDays]);
 
         await places.getByRole("button", { name: "Settings", exact: true }).click();
         await openTools();
-        await expect(judge).toHaveValue(latestModel);
+        await expect(archive).toHaveValue(String(latestDays));
       }
 
       const latestSaved = page.waitForResponse((response) => {
         const request = response.request();
         return response.ok() && new URL(response.url()).pathname === "/api/settings" && request.method() === "PUT"
-          && (request.postDataJSON() as SaveSettingsRequest).judge?.model === latestModel;
+          && (request.postDataJSON() as SaveSettingsRequest).sessions?.archive_after_days === latestDays;
       });
       if (failAttempt === 2) await retry.click();
       else releaseFirst.resolve();
       await latestSaved;
       await expect(alert).toHaveCount(0);
-      expect(submitted).toEqual(failAttempt === 2 ? [firstModel, latestModel, latestModel] : [firstModel, latestModel]);
+      expect(submitted).toEqual(failAttempt === 2 ? [firstDays, latestDays, latestDays] : [firstDays, latestDays]);
       const persisted = await page.request.get("/api/settings");
       expect(persisted.ok()).toBe(true);
-      expect(((await persisted.json()) as SettingsResponse).judge.model).toBe(latestModel);
+      expect(((await persisted.json()) as SettingsResponse).sessions.archive_after_days).toBe(latestDays);
     } finally {
       releaseFirst.resolve();
     }
