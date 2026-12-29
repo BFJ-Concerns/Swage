@@ -252,6 +252,7 @@ async fn told_of(config: swage_config::ResolvedConfig, skills: &[&str]) -> Vec<S
         None,
         &answers,
         Some(browser),
+        None,
     )
     .await;
     let agent = swage_agent::AgentConfig::new("gateway");
