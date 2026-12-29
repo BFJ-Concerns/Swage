@@ -121,16 +121,17 @@ impl PolicySource {
         let Shut {
             waiting_services,
             not_there,
+            for_good,
         } = shut_what_waits(&mut policy, &access);
         // One that cannot be masked yet must bring the next call back here
         // once it exists, though the person has changed nothing meanwhile.
-        absent.extend(not_there.iter().cloned());
+        absent.extend(not_there);
         // The gateway takes a request from its own machine as the person's.
         policy.refused_ports.extend(state.gateway_port);
         Ok(Derived {
             places: places_told_by(&policy, &folders.read_only_limits),
             absent,
-            waiting_not_there: not_there,
+            shut_for_good: for_good,
             waiting_sockets: sockets_among(&policy, &waiting_services),
             waiting_services,
             reach: policy,
@@ -245,14 +246,24 @@ fn shut_what_waits(
         })
     };
     let mut folders = Vec::new();
+    let mut services = Vec::new();
     for listed in access.listed_services() {
-        if let ResourceItem::LocalService { path } = &listed.item
-            && access.standing(&listed) != Standing::Has
-            && let path = std::path::Path::new(path)
-            && let Some(found) = present(path)
-        {
+        let ResourceItem::LocalService { path } = &listed.item else {
+            continue;
+        };
+        if access.standing(&listed) == Standing::Has {
+            continue;
+        }
+        let path = std::path::Path::new(path);
+        services.push(path.to_path_buf());
+        if let Some(found) = present(path) {
             let shut = if found.is_dir() {
                 folders.push(path.to_path_buf());
+                // A folder in it that the run may write in is open to a
+                // program all the same, with the sockets there.
+                services.extend(
+                    (swage_sandbox::sockets_in(path).into_iter()).filter(|socket| !had(socket)),
+                );
                 sockets_among(policy, &[path.to_path_buf()])
                     .iter()
                     .map(|socket| socket.path().to_path_buf())
@@ -273,9 +284,15 @@ fn shut_what_waits(
             }
         }
     }
+    // By where each would be: a program's sandbox takes no notice of a name
+    // that leads through a link to a place that is not there yet.
+    let for_good = (not_there.iter().chain(&services))
+        .map(|path| led_elsewhere(path).unwrap_or_else(|| path.clone()))
+        .collect();
     Shut {
         waiting_services: folders,
         not_there,
+        for_good,
     }
 }
 
@@ -286,6 +303,12 @@ struct Shut {
     waiting_services: Vec<std::path::PathBuf>,
     /// The listed folders and services that wait and are not there to mask.
     not_there: Vec<std::path::PathBuf>,
+    /// What to hide from a program that is told only once: those, and every
+    /// service that waits, a folder of them whole. One that starts in it
+    /// later is then hidden too, and so is one in it that the run was given,
+    /// since such a program can be shown nothing in a hidden folder but a
+    /// folder to write in.
+    for_good: Vec<std::path::PathBuf>,
 }
 
 /// The sockets in `folders` that commands under `policy` could connect to.
@@ -303,8 +326,8 @@ struct Derived {
     reach: swage_sandbox::SandboxConfig,
     places: Vec<Place>,
     absent: Vec<std::path::PathBuf>,
-    /// Those of them that wait for the person's yes ([`Shut::not_there`]).
-    waiting_not_there: Vec<std::path::PathBuf>,
+    /// What waits for the person's yes, for a program ([`Shut::for_good`]).
+    shut_for_good: Vec<std::path::PathBuf>,
     waiting_services: Vec<std::path::PathBuf>,
     waiting_sockets: Vec<swage_sandbox::ShownSocket>,
 }
@@ -356,16 +379,21 @@ impl GrantedReach for TurnSandbox {
     /// without waiting for a call that is running in it.
     ///
     /// The turn's own sandbox is made again when a listed place that was not
-    /// there appears. A program is told once, as its turn starts, so what it
-    /// is told names those places too.
+    /// there appears, or a service starts in a listed folder. A program is
+    /// told once, as its turn starts, so it is told of all that waits.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
         let Derived {
-            mut reach,
-            waiting_not_there,
+            reach,
+            shut_for_good,
             ..
         } = self.source.derive().await?;
-        reach.masked_paths.extend(waiting_not_there);
-        Ok(program_reach(reach, &self.source.access.now().await))
+        let mut reach = program_reach(reach, &self.source.access.now().await);
+        for path in shut_for_good {
+            if !reach.masked_paths.contains(&path) {
+                reach.masked_paths.push(path);
+            }
+        }
+        Ok(reach)
     }
 
     fn access(&self) -> &TurnAccess {

@@ -963,7 +963,9 @@ opens it as far as you say. To be asked about a tool, put it in
 `require_approval`, which can also set how long its question waits. That too
 holds from then on. Codex cannot be made to ask halfway through a turn, so
 where it could run commands or change files unasked, its turn is stopped and
-the next one asks. A Docker
+the next one asks. A listed folder of services is closed to Codex as a whole,
+even a service in it that you allowed: its sandbox cannot show one thing in a
+hidden folder. A Docker
 or Podman socket you add to **Local sockets** yourself is allowed by that, and
 is not asked about again unless you name that socket on the list.
 

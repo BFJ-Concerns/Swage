@@ -127,22 +127,72 @@ async fn a_program_is_told_of_all_that_is_on_the_list() {
     }
 }
 
+/// A folder listed for its services is shut to a program with the ones that
+/// start in it later, whether or not commands were given the folder. One that
+/// is not there yet is shut by where it would be, since that is all the
+/// program's sandbox goes by.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_is_shut_out_of_a_listed_folder_of_services() {
+    let place = tempfile::tempdir().unwrap();
+    let root = place.path().canonicalize().unwrap();
+    let services = root.join("run");
+    std::fs::create_dir(&services).unwrap();
+    std::os::unix::fs::symlink(&services, root.join("linked")).unwrap();
+    let running = services.join("engine.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&running).unwrap();
+    let later = services.join("later.sock");
+    let folder = format!("{}", services.display());
+    let through_a_link = format!("{}/linked/later.sock", root.display());
+    for preset in [
+        PermissionPreset::UnrestrictedButAsks,
+        PermissionPreset::TakesWhatItNeeds,
+    ] {
+        for (listed, given, shut) in [
+            (&folder, false, vec![&running, &later]),
+            (&folder, true, vec![&running, &later]),
+            (&through_a_link, false, vec![&later]),
+        ] {
+            let adjust = |config: &mut swage_config::ResolvedConfig| {
+                config.waits_for_yes.0 = vec![format!("service:{listed}").parse().unwrap()];
+                if given {
+                    config.sandbox.local_sockets = vec![folder.clone()];
+                }
+            };
+            let Some(turn) = turn_with(preset, None, None, adjust).await else {
+                return;
+            };
+            let reach = turn.reach.as_ref().unwrap().reach().await.unwrap();
+            for service in shut {
+                assert!(
+                    (service.ancestors())
+                        .any(|at| reach.masked_paths.iter().any(|shut| shut == at)),
+                    "{preset:?}, {listed} listed, given {given}: {}",
+                    service.display()
+                );
+            }
+            turn.end().await;
+        }
+    }
+}
+
 /// So is a program that does work handed on, of what its sender would have
 /// waited for, though the conversation it works in was given the service.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_is_told_of_a_service_on_the_list_of_whoever_handed_on_the_work() {
     let place = tempfile::tempdir().unwrap();
-    let service = place.path().canonicalize().unwrap().join("engine.sock");
+    let folder = place.path().canonicalize().unwrap();
+    let service = folder.join("engine.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&service).unwrap();
-    let name = format!("service:{}", service.display());
     let given = |config: &mut swage_config::ResolvedConfig| {
         config.sandbox.local_sockets = vec![service.display().to_string()];
     };
-    for listed in [false, true] {
+    for listed in [None, Some(&service), Some(&folder)] {
         let sender = Limits::of(RunAccess {
             // It has every service but those on its list.
             preset: PermissionPreset::UnrestrictedButAsks,
-            asks: listed.then(|| name.parse().unwrap()).into_iter().collect(),
+            asks: (listed.iter())
+                .map(|path| format!("service:{}", path.display()).parse().unwrap())
+                .collect(),
             ..RunAccess::default()
         });
         let preset = PermissionPreset::TakesWhatItNeeds;
@@ -150,7 +200,8 @@ async fn a_program_is_told_of_a_service_on_the_list_of_whoever_handed_on_the_wor
             return;
         };
         let reach = turn.reach.as_ref().unwrap().reach().await.unwrap();
-        assert_eq!(reach.masked_paths.contains(&service), listed);
+        let shut = reach.masked_paths.iter().any(|at| service.starts_with(at));
+        assert_eq!(shut, listed.is_some(), "{listed:?}");
         turn.end().await;
     }
 }

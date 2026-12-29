@@ -97,7 +97,7 @@ pub(crate) fn named(config: &SandboxConfig) -> Vec<PathBuf> {
 /// this is all that a folder named for its sockets shows of a hidden place.
 /// Swage's own are left out: a sandbox is given those it needs by name, and
 /// they come and go with every sandbox, whatever a person's services do.
-pub(crate) fn sockets_in(folder: &Path) -> Vec<PathBuf> {
+pub fn sockets_in(folder: &Path) -> Vec<PathBuf> {
     let mut found = BTreeSet::new();
     let mut links = BTreeSet::new();
     let mut entries_left = SEARCH_LIMIT;
