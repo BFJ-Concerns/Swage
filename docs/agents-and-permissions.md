@@ -194,11 +194,12 @@ agent gets any non-denied tool by name without asking (unless that tool is on
 **What waits for your yes**, which still waits under **Gets what it needs**
 and **No limits, but asks about the short list**). Once the agent has the
 tool, making the call still waits when the tool is on **What waits for your
-yes** or `require_approval` (in any session that reviews calls), or whenever
-**Ask me before it changes anything** is on. **No limits** and skipping
-questions pass over **What waits for your yes** and `require_approval`, while
-`deny` and **Ask me before it changes anything** still hold under every
-preset. To keep an agent read-only as tools are added, run it under **Only
+yes** or `require_approval` (in any session that reviews calls), or — for a
+call that changes or acts, rather than a read-only observation such as
+`file_read` — whenever **Ask me before it changes anything** is on. **No
+limits** and skipping questions pass over **What waits for your yes** and
+`require_approval`, while `deny` and **Ask me before it changes anything**
+(for calls that change or act) still hold under every preset. To keep an agent read-only as tools are added, run it under **Only
 what you gave it** with questions enabled and/or turn on **Ask me before it
 changes anything**, alongside any specific `deny` rules you want enforced
 everywhere.
@@ -1149,10 +1150,12 @@ agent gets any non-denied tool by name without asking (unless that tool is on
 **What waits for your yes**, which still waits under **Gets what it needs**
 and **No limits, but asks about the short list**). Once the agent has the
 tool, making the call still waits if the tool is on **What waits for your
-yes** or `require_approval` and the session reviews calls, or whenever **Ask
-me before it changes anything** is on. **No limits** and skipping questions
-pass over **What waits for your yes** and `require_approval`, while `deny` and
-**Ask me before it changes anything** still hold under every preset.
+yes** or `require_approval` and the session reviews calls, or — for a call
+that changes or acts, rather than a read-only observation such as `file_read`
+— whenever **Ask me before it changes anything** is on. **No limits** and
+skipping questions pass over **What waits for your yes** and
+`require_approval`, while `deny` and **Ask me before it changes anything**
+(for calls that change or act) still hold under every preset.
 
 To keep a specific tool or bundle from an agent however it runs, add it to the
 agent's `deny` list (or **Settings → Tools → Tool deny rules** for all

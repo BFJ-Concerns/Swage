@@ -161,10 +161,11 @@ under `takes_what_it_needs`, `unrestricted_but_asks`, `unrestricted` or
 without asking (unless it is listed in `waits_for_yes`, which still waits
 under `takes_what_it_needs` and `unrestricted_but_asks`). Making the call then
 still waits if the tool is in `waits_for_yes` or `require_approval` when the
-session reviews calls, or whenever `ask_before_changes` is on. `unrestricted`
+session reviews calls, or — for any non-`Observe` call (not read-only tools
+such as `file_read`) — whenever `ask_before_changes` is on. `unrestricted`
 and `dangerously_skip_permissions` pass over `waits_for_yes` and
-`require_approval`, while `deny` and `ask_before_changes` still apply under
-every preset. To keep an agent read-only as tools are added, run it under
+`require_approval`, while `deny` and `ask_before_changes` (for non-`Observe`
+calls) still apply under every preset. To keep an agent read-only as tools are added, run it under
 `workspace` with questions enabled and/or `ask_before_changes`, alongside any
 specific `deny` entries.
 
@@ -1277,10 +1278,11 @@ non-denied tool outside `allow`, while `takes_what_it_needs`,
 grant it by name without asking (unless it is in `waits_for_yes`, which still
 waits under `takes_what_it_needs` and `unrestricted_but_asks`). Once granted,
 the call still waits if the tool is in `waits_for_yes` or `require_approval`
-and the session reviews calls, or whenever `ask_before_changes` is on.
+and the session reviews calls, or — for any non-`Observe` call (not read-only
+tools such as `file_read`) — whenever `ask_before_changes` is on.
 `unrestricted` and `dangerously_skip_permissions` pass over `waits_for_yes`
-and `require_approval`, whereas `deny` and `ask_before_changes` still hold
-under every preset. A `deny` list withholds only the tools and bundles it
+and `require_approval`, whereas `deny` and `ask_before_changes` (for
+non-`Observe` calls) still hold under every preset. A `deny` list withholds only the tools and bundles it
 names, not tools or plugins added later.
 
 ## Dispatch-bound grant intersection
