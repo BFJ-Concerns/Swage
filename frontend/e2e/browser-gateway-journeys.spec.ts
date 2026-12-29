@@ -685,9 +685,11 @@ test("keeps details opened during reasoning in view through the answer", async (
 
 test("says a change of permissions stopped the reply, including after reload", async ({ page }) => {
   const gate = randomUUID();
-  await send(page, `stream reasoning ${gate}`);
+  await send(page, `stream reasoning ${gate}`, async () => {
+    await page.getByLabel("Permissions").selectOption("takes_what_it_needs");
+  });
   await expect(page.locator(".assistant.streaming .preparation")).toBeVisible();
-  await page.getByLabel("Permission preset").selectOption("read_only");
+  await page.getByLabel("Permissions").selectOption("workspace");
   const explanation = page.getByText("Stopped because this conversation's permissions were changed.", { exact: true });
   await expect(explanation).toBeVisible();
   await page.reload();
@@ -1126,15 +1128,24 @@ swage.provide.hook("message_inbound", (event) =>
   // The provider rejects this prompt with a terminal error, which offers another try.
   const failed = `${original}: failed batch second`;
   await sendRewritten(failed);
+  const failures = page.getByRole("alert");
   const retry = page.getByRole("button", { name: "Try again", exact: true });
+  await expect(failures).toHaveCount(1);
+  await expect(retry).toHaveCount(1);
   await expect(retry).toBeEnabled();
   await retry.click();
-  await expect(retry).toHaveCount(2);
+  await expect(failures).toHaveCount(2);
+  await expect(retry).toHaveCount(1);
+  await expect(retry).toBeEnabled();
   expect(await recordedPrompt(failed)).toEqual([`${failed} [rewritten]`, `${failed} [rewritten]`]);
   await page.reload();
-  await expect(retry).toHaveCount(2);
-  await retry.last().click();
-  await expect(retry).toHaveCount(3);
+  await expect(failures).toHaveCount(2);
+  await expect(retry).toHaveCount(1);
+  await expect(retry).toBeEnabled();
+  await retry.click();
+  await expect(failures).toHaveCount(3);
+  await expect(retry).toHaveCount(1);
+  await expect(retry).toBeEnabled();
   expect(await recordedPrompt(failed)).toEqual(Array(3).fill(`${failed} [rewritten]`));
 });
 
@@ -1908,7 +1919,7 @@ test("tells the person in another session of a message refused where they sent i
   await latestSession(page, "the other conversation").click();
   await expect(page.getByLabel("Your message").getByText("the other conversation", { exact: true })).toBeVisible();
   leave();
-  const notice = page.getByRole("alert").filter({ hasText: "A message you sent in another session was not sent." });
+  const notice = page.getByRole("alert").filter({ hasText: "A message you sent in the session “hold for the batch” was not sent." });
   await expect(notice).toBeVisible();
   await notice.getByRole("button", { name: "Open session", exact: true }).click();
   await expect(composer).toHaveValue(followUp);
@@ -1977,7 +1988,7 @@ for (const ending of ["reply", "failure"] as const) {
         const event = JSON.parse(String(message));
         if (event.type === "message_queued") queuedClientId = event.queued.client_id;
         if (event.type === "queue_drained") runningQueuedTurn = true;
-        if (runningQueuedTurn && !disconnected && (event.type === "turn_complete" || event.type === "error")) {
+        if (runningQueuedTurn && !disconnected && (event.type === "turn_complete" || event.type === "turn_failed")) {
           disconnected = true;
           void socket.close({ code: 4000 });
         } else {
@@ -2253,13 +2264,18 @@ test("retries the complete failed batch before and after reload", async ({ page 
     await expect(page.getByLabel("Queued message").getByText(input, { exact: true })).toBeVisible();
   }
 
+  const failures = page.getByRole("alert");
   const retry = page.getByRole("button", { name: "Try again", exact: true });
+  await expect(failures).toHaveCount(1);
   await expect(retry).toHaveCount(1);
   await page.reload();
+  await expect(failures).toHaveCount(1);
   await expect(retry).toHaveCount(1);
   await retry.click();
   await expect(page.getByLabel("Your message").last()).toHaveText(/failed batch first\s+failed batch second/);
-  await expect(retry).toHaveCount(2);
+  await expect(failures).toHaveCount(2);
+  await expect(retry).toHaveCount(1);
+  await expect(retry).toBeEnabled();
   expect((await providerRequests()).at(-1)?.prompt).toBe(inputs.join("\n\n"));
 });
 
