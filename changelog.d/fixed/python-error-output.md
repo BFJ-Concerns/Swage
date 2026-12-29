@@ -1,3 +1,3 @@
-- What a Python program writes to its error output, and what any program it
-  starts writes there, is in the result the agent reads, with stored secrets
-  hidden. It was left out, and could go to the gateway's log instead.
+- The result an agent reads now includes error output from Python and the
+  programs it runs. That output could go to the gateway’s log instead. Swage
+  masks registered secrets of four characters or more in the result.
