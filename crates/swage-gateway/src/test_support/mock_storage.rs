@@ -642,6 +642,8 @@ pub(crate) struct InMemoryDb {
     pub(crate) turn_openings: HashMap<Uuid, TurnOpeningRecord>,
     pub(crate) sent_tool_definitions: HashMap<String, serde_json::Value>,
     pub(crate) messages: Vec<Message>,
+    // An inherited input awaits the original even through nested branches.
+    branch_input_sources: HashMap<Uuid, Uuid>,
     pub(crate) tool_calls: Vec<ToolCallRecord>,
     /// When each tool call was settled, which the SQLite store keeps in a
     /// column the record does not carry; a branch cut reads it.
@@ -762,6 +764,14 @@ impl InMemoryDb {
             .collect();
         queued.sort_by_key(|queued| queued.seq);
         queued
+    }
+
+    fn finish_branch_inputs(&mut self, source: Uuid, discard: bool) {
+        if discard {
+            self.messages
+                .retain(|message| self.branch_input_sources.get(&message.id) != Some(&source));
+        }
+        self.branch_input_sources.retain(|_, id| *id != source);
     }
 
     /// Copy a turn whose reply or recorded request survives the cut. The
@@ -3209,9 +3219,20 @@ impl ThreadStore for MockStorage {
             messages_to_copy.extend(ending);
         }
         for message in messages_to_copy {
+            let id = Uuid::new_v4();
+            let source = db.branch_input_sources.get(&message.id).copied().or_else(|| {
+                db.turn_input_accounts.iter().find_map(|(_, account)| {
+                    (account.message_id == message.id
+                        && account.outcome == swage_storage::turn_input_account::InputOutcome::AwaitingAdmission)
+                        .then_some(message.id)
+                })
+            });
+            if let Some(source) = source {
+                db.branch_input_sources.insert(id, source);
+            }
             db.messages.push(swage_storage::Message {
                 workflow_run_id: message.workflow_run_id,
-                id: Uuid::new_v4(),
+                id,
                 thread_id: branch.child_thread_id,
                 turn_id: message
                     .turn_id
@@ -4078,13 +4099,21 @@ impl MessageStore for MockStorage {
         match admission {
             swage_storage::QueuedInputAdmission::Admitted(rows) => {
                 for (id, content) in rows {
-                    if let Some(message) = db
+                    if db
                         .messages
-                        .iter_mut()
-                        .find(|message| message.id == id && awaiting(message))
+                        .iter()
+                        .any(|message| message.id == id && awaiting(message))
                     {
-                        message.content = content;
-                        message.history = swage_storage::MessageHistory::Replay;
+                        let db = &mut *db;
+                        for message in &mut db.messages {
+                            if message.id == id
+                                || db.branch_input_sources.get(&message.id) == Some(&id)
+                            {
+                                message.content.clone_from(&content);
+                                message.history = swage_storage::MessageHistory::Replay;
+                            }
+                        }
+                        db.finish_branch_inputs(id, false);
                         if let Some((_, account)) =
                             db.turn_input_accounts.iter_mut().find(|(batch, account)| {
                                 *batch == turn_id
@@ -4097,11 +4126,23 @@ impl MessageStore for MockStorage {
                     }
                 }
             }
-            swage_storage::QueuedInputAdmission::Discarded => {
-                db.messages.retain(|message| !awaiting(message));
+            swage_storage::QueuedInputAdmission::Discarded
+            | swage_storage::QueuedInputAdmission::Refused => {
+                let discard = matches!(admission, swage_storage::QueuedInputAdmission::Discarded);
+                let sources: Vec<_> = db
+                    .messages
+                    .iter()
+                    .filter(|m| awaiting(m))
+                    .map(|m| m.id)
+                    .collect();
+                for source in sources {
+                    db.finish_branch_inputs(source, discard);
+                }
+                if discard {
+                    db.messages.retain(|message| !awaiting(message));
+                }
             }
-            swage_storage::QueuedInputAdmission::Refused
-            | swage_storage::QueuedInputAdmission::Unreached => {}
+            swage_storage::QueuedInputAdmission::Unreached => {}
         }
         if refused {
             for (_, account) in db
@@ -4211,6 +4252,10 @@ impl MessageStore for MockStorage {
                 account.outcome = swage_storage::turn_input_account::InputOutcome::Refused;
                 account.turn_id = refused.id;
             }
+            db.finish_branch_inputs(
+                message_id,
+                refusal == swage_storage::QueuedMessageRefusal::Discarded,
+            );
             match refusal {
                 swage_storage::QueuedMessageRefusal::Kept => {
                     if let Some(row) = db.messages.iter_mut().find(|row| row.id == message_id) {
