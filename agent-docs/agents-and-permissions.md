@@ -1843,7 +1843,7 @@ pre-tool hook's request, which precedes dispatch, takes it from
 `dispatch` narrows it, with the tool's `approval_note` beneath the hook's
 prompt. Only the internal `swage_hook::HookOutcome::RequestApproval`
 can request that review. A plugin's `tool_call` hook can continue, rewrite
-or veto the call (`CallHookDecision` in `plugin/slot.rs`).
+or veto the call (`CallHookDecision` in `swage-tool/src/dispatch.rs`).
 
 The scopes are `once`, `session`, `schedule`, `task`, `topic`, `agent` and
 `everywhere`. `schedule`, `task` and `topic` are offered only where the work
