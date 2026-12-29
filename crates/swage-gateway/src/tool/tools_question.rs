@@ -1014,6 +1014,7 @@ mod tests {
                     decision: ApprovalDecisionValue::Approved,
                     scope: AnswerScope::Once,
                     reason: None,
+                    alternative: None,
                 },
             )
             .await

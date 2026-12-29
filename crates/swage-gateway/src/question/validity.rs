@@ -238,10 +238,24 @@ pub(crate) async fn check_schedule_currency(
                 context =
                     swage_protocol::client::question::keep_reviewed_version_note(note, context);
             }
-            let prompt = AlsoOpens::said_with(
-                &also_opens,
-                wording::reopened_schedule_question(&schedule, subject, reviewed_note),
-            );
+            let stored_call = question
+                .tool_name
+                .clone()
+                .zip(question.tool_arguments.clone());
+            let Some(reopened_words) = Box::pin(wording::reopened_schedule_question(
+                state,
+                target_conversation,
+                &question.agent_id,
+                &schedule,
+                subject,
+                stored_call.as_ref(),
+                reviewed_note,
+            ))
+            .await
+            else {
+                return Ok(ScheduleCurrency::StaleRefused);
+            };
+            let prompt = AlsoOpens::said_with(&also_opens, reopened_words);
             let Some(reopened) = state
                 .storage
                 .reopen_approval_carrying_digest(
@@ -250,6 +264,7 @@ pub(crate) async fn check_schedule_currency(
                         agent_id: question.agent_id.clone(),
                         subject: subject.clone(),
                         offered,
+                        alternatives: question.alternatives.clone(),
                         tool_name: question.tool_name.clone(),
                         tool_arguments: question.tool_arguments.clone(),
                         hook_name: question.hook_name.clone(),

@@ -188,23 +188,107 @@ pub(crate) fn schedule_needs(schedule: &swage_storage::Schedule, needs: &[Resour
     question
 }
 
-/// Re-asking a specific schedule subject after an edit, showing both any
-/// inspected version description (such as a target schedule's inherited script
-/// or a named workflow's source) and the calling schedule's current work
-/// without turning the question into a blanket schedule-wide grant.
-pub(crate) fn reopened_schedule_question(
+/// Whether the stored tool call carries enough arguments for
+/// [`in_words_for_schedule`] to name the actual act (such as the shell
+/// command, file destination, or target schedule and action) rather than
+/// falling back to a generic tool label.
+async fn stored_call_names_act(
+    state: &AppState,
+    session_id: Uuid,
+    tool: &str,
+    arguments: &Value,
+) -> bool {
+    let has_text = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    match tool {
+        "shell" => has_text("command"),
+        "file_write" => has_text("path"),
+        "file_edit" => arguments["changes"]
+            .as_array()
+            .is_some_and(|changes| changes.iter().any(|c| c["path"].as_str().is_some())),
+        "url_fetch" => has_text("url"),
+        "web_search" => has_text("query"),
+        "schedule" => schedule_words(state, arguments).await.is_some(),
+        "workflow_run" => has_text("name") || has_text("source"),
+        "workflow_save" => matches!(
+            arguments.get("action").and_then(Value::as_str),
+            Some("save" | "update")
+        ),
+        "agent_definition" => agent_words(state, session_id, arguments).await.is_some(),
+        "task_definition" => task_words(state, arguments).await.is_some(),
+        "plugin_package" => has_text("action"),
+        _ => arguments.is_object(),
+    }
+}
+
+/// Re-asking a specific schedule subject after an edit, worded by the same
+/// [`in_words_for_schedule`] path as the first asking so every reopenable kind
+/// keeps the exact act (such as run/remove/pause/resume and which schedule,
+/// the shell command, or the file and its destination), plus any inspected
+/// version note and the calling schedule's current work.
+///
+/// Returns `None` when the stored call no longer says enough to name the act
+/// (or a `ToolVersion` lacks its reviewed note), so the caller refuses rather
+/// than reopening a blind question.
+pub(crate) async fn reopened_schedule_question(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
     schedule: &swage_storage::Schedule,
     subject: &QuestionSubject,
+    call: Option<&(String, Value)>,
     reviewed_note: Option<&str>,
-) -> String {
-    let name = schedule_name(&schedule.message);
-    let mut question = format!("Let the schedule {name} {}?", allowed_words(subject));
-    if let Some(note) = reviewed_note.map(str::trim).filter(|n| !n.is_empty()) {
-        question.push_str("\n\n");
-        question.push_str(note);
+) -> Option<String> {
+    let reviewed_note = reviewed_note.map(str::trim).filter(|n| !n.is_empty());
+    match subject {
+        QuestionSubject::ToolVersion { .. } => {
+            let (tool, arguments) = call?;
+            reviewed_note?;
+            if !stored_call_names_act(state, session_id, tool, arguments).await {
+                return None;
+            }
+        }
+        QuestionSubject::ToolCall { tool, .. } => {
+            let (call_tool, arguments) = call?;
+            if call_tool == tool
+                && !stored_call_names_act(state, session_id, call_tool, arguments).await
+            {
+                return None;
+            }
+        }
+        QuestionSubject::Resource { resource } if resource.is_the_limits() => return None,
+        QuestionSubject::ScheduleNeeds { .. }
+        | QuestionSubject::SignIn { .. }
+        | QuestionSubject::Unsandboxed
+        | QuestionSubject::Unrestricted
+        | QuestionSubject::KeepChange { .. } => return None,
+        QuestionSubject::Location { .. }
+        | QuestionSubject::Site { .. }
+        | QuestionSubject::Secret { .. }
+        | QuestionSubject::Skill { .. }
+        | QuestionSubject::Resource { .. } => {}
     }
+
+    let asked = match reviewed_note {
+        Some(note) => format!("Approval required\n\n{note}"),
+        None => String::new(),
+    };
+    let mut question = in_words_for_schedule(
+        state,
+        session_id,
+        agent_id,
+        Some(schedule),
+        subject,
+        call,
+        asked,
+    )
+    .await;
     describe_run(&mut question, schedule);
-    question
+    Some(question)
 }
 
 /// A question and a notice describe the same work, including the full script

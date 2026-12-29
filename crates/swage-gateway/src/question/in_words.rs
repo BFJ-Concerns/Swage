@@ -297,7 +297,9 @@ impl Said {
     /// withdrawn question never drops out and lets words answer a different
     /// question behind it.
     pub(super) fn matches_question_kind(self, question: &ApprovalRequest) -> bool {
-        if self.of_a_change && !matches!(question.subject, QuestionSubject::KeepChange { .. }) {
+        if self.about == About::Change
+            && !matches!(question.subject, QuestionSubject::KeepChange { .. })
+        {
             return false;
         }
         question.subject != QuestionSubject::Unrestricted

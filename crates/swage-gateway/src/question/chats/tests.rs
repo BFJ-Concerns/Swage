@@ -217,6 +217,7 @@ async fn a_chat_asks_which_question_and_accepts_only_the_chosen_one() {
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: first_subject.offered_scopes(&place),
+            alternatives: Vec::new(),
             subject: first_subject,
             tool_name: Some("browser_navigate".into()),
             tool_arguments: Some(json!({"url": "https://example.org"})),
@@ -772,6 +773,7 @@ async fn uncertain_chat_delivery_cannot_be_answered_and_blocks_unqualified_allow
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject.offered_scopes(&place),
+            alternatives: Vec::new(),
             subject,
             tool_name: Some("browser_navigate".into()),
             tool_arguments: Some(json!({"url": "https://example.org"})),
@@ -928,6 +930,7 @@ async fn message_predating_delivery_by_external_id_or_timestamp_cannot_answer() 
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject.offered_scopes(&place),
+            alternatives: Vec::new(),
             subject,
             tool_name: Some("shell".into()),
             tool_arguments: Some(json!({"command": "id"})),
@@ -1114,6 +1117,7 @@ async fn relinking_chat_with_schedule_question_does_not_redirect_unqualified_all
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: schedule_subject.offered_scopes(&schedule_place),
+            alternatives: Vec::new(),
             subject: schedule_subject,
             tool_name: Some("browser_navigate".into()),
             tool_arguments: Some(json!({"url": "https://example.net"})),
@@ -1181,6 +1185,7 @@ async fn same_second_platform_timestamp_without_message_id_cannot_answer() {
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject.offered_scopes(&place),
+            alternatives: Vec::new(),
             subject,
             tool_name: Some("shell".into()),
             tool_arguments: Some(json!({"command": "id"})),
@@ -1261,6 +1266,7 @@ async fn in_flight_and_uncertain_delivery_blocks_unqualified_reply_to_earlier_qu
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject_a.offered_scopes(&place),
+            alternatives: Vec::new(),
             subject: subject_a,
             tool_name: None,
             tool_arguments: None,
@@ -1280,6 +1286,7 @@ async fn in_flight_and_uncertain_delivery_blocks_unqualified_reply_to_earlier_qu
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject_b.offered_scopes(&place),
+            alternatives: Vec::new(),
             subject: subject_b,
             tool_name: None,
             tool_arguments: None,
@@ -1413,6 +1420,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject_a.offered_scopes(&place),
+            alternatives: Vec::new(),
             subject: subject_a,
             tool_name: None,
             tool_arguments: None,
@@ -1432,6 +1440,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject_b.offered_scopes(&place),
+            alternatives: Vec::new(),
             subject: subject_b,
             tool_name: None,
             tool_arguments: None,
@@ -1575,4 +1584,163 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
     .await
     .unwrap();
     assert!(matches!(between_by_time, Some(Reply::Notice(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_provisional_delivery_record_skips_chat_send_and_keeps_question_open() {
+    use axum::{Json, Router, routing::post};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    let mut gateway = started().await;
+    let sent_chat_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_for_handler = Arc::clone(&sent_chat_ids);
+    let next_id = Arc::new(std::sync::atomic::AtomicI64::new(500));
+    let id_for_handler = Arc::clone(&next_id);
+
+    let app = Router::new()
+        .route(
+            "/bottest-token/getMe",
+            post(|| async {
+                Json(json!({
+                    "ok": true,
+                    "result": { "id": 12345, "is_bot": true, "username": "swage_test_bot" }
+                }))
+            }),
+        )
+        .route(
+            "/bottest-token/sendMessage",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sent_for_handler = Arc::clone(&sent_for_handler);
+                let id_for_handler = Arc::clone(&id_for_handler);
+                async move {
+                    if let Some(chat_id) = body["chat_id"].as_str() {
+                        sent_for_handler.lock().unwrap().push(chat_id.to_owned());
+                    }
+                    let msg_id = id_for_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(json!({
+                        "ok": true,
+                        "result": { "message_id": msg_id }
+                    }))
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = Arc::new(
+        crate::telegram::TelegramClient::connect(crate::telegram::TelegramClientConfig {
+            base_url: format!("http://{addr}"),
+            token: "test-token".into(),
+            request_timeout: std::time::Duration::from_secs(5),
+        })
+        .await
+        .unwrap(),
+    );
+    let bot_id = client.bot_id().expect("mock bot_id");
+    gateway.state.telegram = Some(client);
+
+    // Link two Telegram chats to this session: one whose provisional delivery
+    // write will fail, and a second chat that should still receive the card.
+    let general = gateway.storage.general_scope().await.unwrap();
+    for chat_id in ["chat-fail", "chat-ok"] {
+        gateway
+            .storage
+            .upsert_channel_link(NewChannelLink {
+                integration: "telegram".into(),
+                account: bot_id.clone(),
+                conversation: chat_id.into(),
+                topic_id: general.id,
+                agent_id: gateway.agent_id.clone(),
+                session_id: Some(gateway.session_id),
+                home_target: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Force the provisional insert into `approval_chat_deliveries` to fail for
+    // `chat-fail` BEFORE creating/delivering the question.
+    gateway
+        .storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_chat_delivery_insert
+                 BEFORE INSERT ON approval_chat_deliveries
+                 WHEN NEW.conversation = 'chat-fail'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected provisional delivery failure');
+                 END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let place = crate::question::question_place(&gateway.state, gateway.session_id)
+        .await
+        .unwrap();
+    let subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator));
+    let question = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: subject.offered_scopes(&place),
+            alternatives: Vec::new(),
+            subject,
+            tool_name: None,
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow administrator rights?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+
+    tell(&gateway.state, &question).await;
+    server.abort();
+
+    let sent = sent_chat_ids.lock().unwrap().clone();
+    assert!(
+        !sent.iter().any(|id| id == "chat-fail"),
+        "a question whose provisional delivery record failed must not be sent to that chat: {sent:?}"
+    );
+    assert!(
+        sent.iter().any(|id| id == "chat-ok"),
+        "tell must still move on and deliver to the next chat: {sent:?}"
+    );
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .get_approval(question.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending,
+        "the question must remain open in Swage"
+    );
+    let fail_records = gateway
+        .state
+        .storage
+        .chat_delivery_records_for("telegram", &bot_id, "chat-fail")
+        .await
+        .unwrap();
+    assert!(fail_records.is_empty());
+    let ok_records = gateway
+        .state
+        .storage
+        .chat_delivery_records_for("telegram", &bot_id, "chat-ok")
+        .await
+        .unwrap();
+    assert_eq!(ok_records.len(), 1);
 }

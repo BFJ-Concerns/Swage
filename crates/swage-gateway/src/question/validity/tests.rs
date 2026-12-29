@@ -78,6 +78,7 @@ async fn limits_change_on_edited_schedule_never_becomes_schedule_grant_and_refus
             agent_id: gateway.agent_id.clone(),
             subject: limits_subject.clone(),
             offered: limits_subject.offered_scopes(&place),
+            alternatives: Vec::new(),
             tool_name: Some("agent_definition".into()),
             tool_arguments: Some(json!({"action": "update", "id": "worker"})),
             hook_name: None,
@@ -121,6 +122,7 @@ async fn limits_change_on_edited_schedule_never_becomes_schedule_grant_and_refus
         decision: ApprovalDecisionValue::Approved,
         scope: AnswerScope::Once,
         reason: None,
+        alternative: None,
     };
     let err = crate::approval_scope::decide_approval_with_reopen(
         &gateway.state,
@@ -237,6 +239,7 @@ async fn unused_once_answer_cannot_pass_to_edited_schedule() {
             agent_id: gateway.agent_id.clone(),
             subject: subject.clone(),
             offered: vec![AnswerScope::Once, AnswerScope::Schedule],
+            alternatives: Vec::new(),
             tool_name: Some(call.0.clone()),
             tool_arguments: Some(call.1.clone()),
             hook_name: None,
@@ -257,6 +260,7 @@ async fn unused_once_answer_cannot_pass_to_edited_schedule() {
                 scope: AnswerScope::Once,
                 remember: Vec::new(),
                 reason: None,
+                alternative: None,
             },
         )
         .await
@@ -337,6 +341,7 @@ async fn upgraded_masked_once_answer_without_digest_is_not_reused() {
             agent_id: gateway.agent_id.clone(),
             subject: subject.clone(),
             offered: vec![AnswerScope::Once],
+            alternatives: Vec::new(),
             tool_name: Some("shell".into()),
             tool_arguments: Some(json!({"command": format!("curl -H '{secret_a}'")})),
             hook_name: None,
@@ -357,6 +362,7 @@ async fn upgraded_masked_once_answer_without_digest_is_not_reused() {
                 scope: AnswerScope::Once,
                 remember: Vec::new(),
                 reason: None,
+                alternative: None,
             },
         )
         .await
@@ -411,6 +417,7 @@ async fn upgraded_masked_once_answer_without_digest_is_not_reused() {
             agent_id: gateway.agent_id.clone(),
             subject: folder.clone(),
             offered: vec![AnswerScope::Once],
+            alternatives: Vec::new(),
             tool_name: Some("shell".into()),
             tool_arguments: Some(json!({"command": format!("curl -H '{secret_a}'")})),
             hook_name: None,
@@ -431,6 +438,7 @@ async fn upgraded_masked_once_answer_without_digest_is_not_reused() {
                 scope: AnswerScope::Once,
                 remember: Vec::new(),
                 reason: None,
+                alternative: None,
             },
         )
         .await
@@ -487,6 +495,7 @@ async fn editing_schedule_closes_pending_run_question_without_fabricating_schedu
                 AnswerScope::Once,
                 AnswerScope::Everywhere,
             ],
+            alternatives: Vec::new(),
             tool_name: Some("file_read".into()),
             tool_arguments: Some(json!({"path": "/tmp/quality/notes.md"})),
             hook_name: None,
@@ -560,6 +569,7 @@ async fn reopening_refused_schedule_action_skill_and_secret_preserves_subject_wi
                 agent_id: gateway.agent_id.clone(),
                 subject: subject.clone(),
                 offered: subject.offered_scopes(&place),
+                alternatives: Vec::new(),
                 tool_name: Some("browser_act".into()),
                 tool_arguments: Some(json!({"action": "click"})),
                 hook_name: None,
@@ -605,6 +615,7 @@ async fn reopening_refused_schedule_action_skill_and_secret_preserves_subject_wi
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Schedule,
             reason: None,
+            alternative: None,
         };
         let err = crate::approval_scope::decide_approval_with_reopen(
             &gateway.state,
@@ -672,6 +683,7 @@ async fn separate_restriction_on_child_folder_stays_apart_from_parent_grant() {
                 access: LocationAccess::Write,
             },
             offered: vec![AnswerScope::Once, AnswerScope::Everywhere],
+            alternatives: Vec::new(),
             tool_name: None,
             tool_arguments: None,
             hook_name: None,
@@ -694,6 +706,7 @@ async fn separate_restriction_on_child_folder_stays_apart_from_parent_grant() {
                 access: LocationAccess::Read,
             },
             offered: vec![AnswerScope::Once, AnswerScope::Everywhere],
+            alternatives: Vec::new(),
             tool_name: None,
             tool_arguments: None,
             hook_name: None,
@@ -715,6 +728,7 @@ async fn separate_restriction_on_child_folder_stays_apart_from_parent_grant() {
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Everywhere,
             reason: None,
+            alternative: None,
         },
         false,
     )
@@ -784,6 +798,7 @@ async fn allowing_first_folder_everywhere_settles_all_four_sibling_questions_and
                         AnswerScope::Session,
                         AnswerScope::Everywhere,
                     ],
+                    alternatives: Vec::new(),
                     tool_name: Some("file_read".into()),
                     tool_arguments: Some(
                         json!({"path": format!("/tmp/shared-quality/{worker_idx}-{req_idx}.md")}),
@@ -811,6 +826,7 @@ async fn allowing_first_folder_everywhere_settles_all_four_sibling_questions_and
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Everywhere,
             reason: None,
+            alternative: None,
         },
         false,
     )
@@ -866,6 +882,7 @@ async fn reopened_schedule_question_shows_full_long_script_and_check_and_keeps_c
             agent_id: gateway.agent_id.clone(),
             subject: subject.clone(),
             offered: vec![AnswerScope::Once, AnswerScope::Schedule],
+            alternatives: Vec::new(),
             tool_name: Some("shell".into()),
             tool_arguments: Some(call_args.clone()),
             hook_name: None,
@@ -959,6 +976,7 @@ async fn reopened_schedule_question_shows_full_long_script_and_check_and_keeps_c
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Once,
             reason: None,
+            alternative: None,
         },
     )
     .await
@@ -1039,6 +1057,7 @@ async fn reopened_schedule_question_preserves_also_opens_wording_and_masked_call
             agent_id: gateway.agent_id.clone(),
             subject: subject.clone(),
             offered: vec![AnswerScope::Once, AnswerScope::Schedule],
+            alternatives: Vec::new(),
             tool_name: Some("shell".into()),
             tool_arguments: Some(json!({"command": format!("curl -H '{secret_a}'")})),
             hook_name: None,
@@ -1108,6 +1127,7 @@ async fn reopened_schedule_question_preserves_also_opens_wording_and_masked_call
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Once,
             reason: None,
+            alternative: None,
         },
     )
     .await
@@ -1187,6 +1207,7 @@ async fn reopened_tool_version_schedule_question_keeps_inspected_work_descriptio
             agent_id: gateway.agent_id.clone(),
             subject: subject.clone(),
             offered: vec![AnswerScope::Once],
+            alternatives: Vec::new(),
             tool_name: Some("workflow_run".into()),
             tool_arguments: Some(json!({"name": "audit-sync"})),
             hook_name: None,
@@ -1262,6 +1283,7 @@ async fn reopened_tool_version_schedule_question_keeps_inspected_work_descriptio
             agent_id: gateway.agent_id.clone(),
             subject: subject.clone(),
             offered: vec![AnswerScope::Once],
+            alternatives: Vec::new(),
             tool_name: Some("workflow_run".into()),
             tool_arguments: Some(json!({"name": "audit-sync"})),
             hook_name: None,
@@ -1466,4 +1488,382 @@ async fn schedule_wording_and_work_digest_come_from_same_reading() {
             .await
             .unwrap();
     assert_eq!(currency, ScheduleCurrency::StaleWithdrawn);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopened_questions_name_the_same_act_as_first_asking_across_kinds() {
+    use swage_protocol::client::question::LocationAccess;
+    use swage_protocol::client::resource::ResourceItem;
+
+    let gateway = started().await;
+    let calling_before = make_schedule(&gateway.state, "Calling schedule v1").await;
+    let target = make_schedule(&gateway.state, "Target nightly backup").await;
+    let deleted_target_id = Uuid::new_v4();
+
+    // Edit the calling schedule once; every refused question below was asked
+    // against `calling_before` so reconsidering it triggers reopening against
+    // `calling_after`.
+    crate::schedule::update_schedule(
+        &gateway.state,
+        calling_before.id,
+        UpdateScheduleRequest {
+            message: Some("Calling schedule v2".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let calling_after = gateway
+        .storage
+        .get_schedule(calling_before.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let place = schedule_place(gateway.session_id, calling_before.id);
+    let target_note =
+        "Instructions:\n\nTarget nightly backup\n\nRuns this script first:\n\nbackup --all";
+    let workflow_note = "Workflow “nightly-audit”:\n\nreturn 'audit-ok';";
+
+    type ReopenCase<'a> = (
+        &'a str,
+        QuestionSubject,
+        Option<(String, serde_json::Value)>,
+        Option<&'a str>,
+    );
+    let cases: Vec<ReopenCase<'_>> = vec![
+        (
+            "schedule run_now",
+            QuestionSubject::ToolVersion {
+                tool: "schedule".into(),
+                arguments_hash: "h-run".into(),
+                digest: "d-run".into(),
+            },
+            Some((
+                "schedule".into(),
+                json!({"action": "run_now", "schedule_id": target.id}),
+            )),
+            Some(target_note),
+        ),
+        (
+            "schedule remove",
+            QuestionSubject::ToolVersion {
+                tool: "schedule".into(),
+                arguments_hash: "h-rem".into(),
+                digest: "d-rem".into(),
+            },
+            Some((
+                "schedule".into(),
+                json!({"action": "remove", "schedule_id": target.id}),
+            )),
+            Some(target_note),
+        ),
+        (
+            "schedule pause",
+            QuestionSubject::ToolVersion {
+                tool: "schedule".into(),
+                arguments_hash: "h-pause".into(),
+                digest: "d-pause".into(),
+            },
+            Some((
+                "schedule".into(),
+                json!({"action": "pause", "schedule_id": target.id}),
+            )),
+            Some(target_note),
+        ),
+        (
+            "schedule resume",
+            QuestionSubject::ToolVersion {
+                tool: "schedule".into(),
+                arguments_hash: "h-resume".into(),
+                digest: "d-resume".into(),
+            },
+            Some((
+                "schedule".into(),
+                json!({"action": "resume", "schedule_id": target.id}),
+            )),
+            Some(target_note),
+        ),
+        (
+            "schedule update",
+            QuestionSubject::ToolVersion {
+                tool: "schedule".into(),
+                arguments_hash: "h-upd".into(),
+                digest: "d-upd".into(),
+            },
+            Some((
+                "schedule".into(),
+                json!({"action": "update", "schedule_id": target.id, "message": "New target words"}),
+            )),
+            Some(target_note),
+        ),
+        (
+            "workflow_run",
+            QuestionSubject::ToolVersion {
+                tool: "workflow_run".into(),
+                arguments_hash: "h-wf".into(),
+                digest: "d-wf".into(),
+            },
+            Some(("workflow_run".into(), json!({"name": "nightly-audit"}))),
+            Some(workflow_note),
+        ),
+        (
+            "shell command",
+            QuestionSubject::ToolCall {
+                tool: "shell".into(),
+                action: None,
+            },
+            Some(("shell".into(), json!({"command": "echo deploy-42"}))),
+            None,
+        ),
+        (
+            "file_write destination",
+            QuestionSubject::ToolCall {
+                tool: "file_write".into(),
+                action: None,
+            },
+            Some((
+                "file_write".into(),
+                json!({"path": "/tmp/report-out.txt", "content": "hi"}),
+            )),
+            None,
+        ),
+        (
+            "location folder",
+            QuestionSubject::Location {
+                path: "/tmp/shared-docs".into(),
+                access: LocationAccess::Read,
+            },
+            Some(("file_read".into(), json!({"path": "/tmp/shared-docs/a.md"}))),
+            None,
+        ),
+        (
+            "site",
+            QuestionSubject::Site {
+                host: "api.example.org".into(),
+            },
+            Some((
+                "url_fetch".into(),
+                json!({"url": "https://api.example.org"}),
+            )),
+            None,
+        ),
+        (
+            "skill",
+            QuestionSubject::Skill {
+                name: "deploy-helper".into(),
+                directory: "/tmp/skills/deploy-helper".into(),
+                digest: "skill-digest-1".into(),
+            },
+            Some(("skill_activate".into(), json!({"name": "deploy-helper"}))),
+            None,
+        ),
+        (
+            "secret",
+            QuestionSubject::Secret {
+                name: "Prod API".into(),
+                site: "api.example.org".into(),
+                secret_id: Uuid::new_v4(),
+            },
+            None,
+            None,
+        ),
+        (
+            "resource administrator",
+            QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator)),
+            Some(("shell".into(), json!({"command": "sudo id"}))),
+            None,
+        ),
+    ];
+
+    let mut reopened_prompts: std::collections::HashMap<&str, String> = Default::default();
+    for (label, subject, call, reviewed_note) in cases {
+        let mut context = swage_storage::model::with_schedule_work(None, &calling_before);
+        if let Some(note) = reviewed_note {
+            context = swage_protocol::client::question::keep_reviewed_version_note(note, context);
+        }
+        let asked_first = match reviewed_note {
+            Some(note) => format!("Approval required\n\n{note}"),
+            None => String::new(),
+        };
+        let expected_first = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            &gateway.agent_id,
+            Some(&calling_after),
+            &subject,
+            call.as_ref(),
+            asked_first,
+        )
+        .await;
+
+        let refused = gateway
+            .storage
+            .create_approval(NewApprovalRequest {
+                owner: QuestionOwner::Session(gateway.session_id),
+                agent_id: gateway.agent_id.clone(),
+                subject: subject.clone(),
+                offered: subject.offered_scopes(&place),
+                alternatives: Vec::new(),
+                tool_name: call.as_ref().map(|(name, _)| name.clone()),
+                tool_arguments: call.as_ref().map(|(_, args)| args.clone()),
+                hook_name: None,
+                prompt: expected_first.clone(),
+                context,
+                timeout_at: None,
+                timeout_policy: Default::default(),
+                place: Some(place.clone()),
+            })
+            .await
+            .unwrap();
+        gateway
+            .storage
+            .decide_session_question(
+                gateway.session_id,
+                refused.id,
+                SessionQuestionDecision::Reject { reason: None },
+            )
+            .await
+            .unwrap();
+        let refused = gateway
+            .storage
+            .get_approval(refused.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let currency = check_schedule_currency(&gateway.state, gateway.session_id, &refused, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            currency,
+            ScheduleCurrency::StaleReasked,
+            "case {label} should reopen"
+        );
+
+        let reopened = gateway
+            .storage
+            .list_all_pending()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|q| q.subject == subject)
+            .unwrap_or_else(|| panic!("case {label} should create a pending reopened question"));
+        assert!(
+            reopened.prompt.starts_with(&expected_first),
+            "case {label}: reopened prompt must name the exact same act as first asking\n  expected prefix: {expected_first}\n  actual prompt:   {}",
+            reopened.prompt
+        );
+        reopened_prompts.insert(label, reopened.prompt.clone());
+
+        // Clear this pending question before the next case so lookups stay unambiguous.
+        gateway
+            .storage
+            .withdraw_session_question(gateway.session_id, reopened.id, "test cleanup")
+            .await
+            .unwrap();
+    }
+
+    // Distinct schedule actions on the same target schedule must produce
+    // visibly distinct reopened prompts.
+    assert!(reopened_prompts["schedule run_now"].contains("run the schedule"));
+    assert!(reopened_prompts["schedule remove"].contains("delete the schedule"));
+    assert!(reopened_prompts["schedule pause"].contains("pause the schedule"));
+    assert!(reopened_prompts["schedule resume"].contains("resume the schedule"));
+    assert!(reopened_prompts["shell command"].contains("echo deploy-42"));
+    assert!(reopened_prompts["file_write destination"].contains("/tmp/report-out.txt"));
+
+    // Where the stored call no longer says enough to name the act, refuse
+    // instead of reopening a blind question.
+    let incomplete_cases: Vec<ReopenCase<'_>> = vec![
+        (
+            "shell missing command",
+            QuestionSubject::ToolCall {
+                tool: "shell".into(),
+                action: None,
+            },
+            Some(("shell".into(), json!({}))),
+            None,
+        ),
+        (
+            "file_write missing path",
+            QuestionSubject::ToolCall {
+                tool: "file_write".into(),
+                action: None,
+            },
+            Some(("file_write".into(), json!({"content": "hi"}))),
+            None,
+        ),
+        (
+            "schedule ToolVersion missing arguments",
+            QuestionSubject::ToolVersion {
+                tool: "schedule".into(),
+                arguments_hash: "h-none".into(),
+                digest: "d-none".into(),
+            },
+            None,
+            Some(target_note),
+        ),
+        (
+            "schedule ToolVersion targeting deleted schedule",
+            QuestionSubject::ToolVersion {
+                tool: "schedule".into(),
+                arguments_hash: "h-del".into(),
+                digest: "d-del".into(),
+            },
+            Some((
+                "schedule".into(),
+                json!({"action": "remove", "schedule_id": deleted_target_id}),
+            )),
+            Some(target_note),
+        ),
+    ];
+    for (label, subject, call, reviewed_note) in incomplete_cases {
+        let mut context = swage_storage::model::with_schedule_work(None, &calling_before);
+        if let Some(note) = reviewed_note {
+            context = swage_protocol::client::question::keep_reviewed_version_note(note, context);
+        }
+        let refused = gateway
+            .storage
+            .create_approval(NewApprovalRequest {
+                owner: QuestionOwner::Session(gateway.session_id),
+                agent_id: gateway.agent_id.clone(),
+                subject: subject.clone(),
+                offered: subject.offered_scopes(&place),
+                alternatives: Vec::new(),
+                tool_name: call.as_ref().map(|(name, _)| name.clone()),
+                tool_arguments: call.as_ref().map(|(_, args)| args.clone()),
+                hook_name: None,
+                prompt: "Incomplete original".into(),
+                context,
+                timeout_at: None,
+                timeout_policy: Default::default(),
+                place: Some(place.clone()),
+            })
+            .await
+            .unwrap();
+        gateway
+            .storage
+            .decide_session_question(
+                gateway.session_id,
+                refused.id,
+                SessionQuestionDecision::Reject { reason: None },
+            )
+            .await
+            .unwrap();
+        let refused = gateway
+            .storage
+            .get_approval(refused.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let currency = check_schedule_currency(&gateway.state, gateway.session_id, &refused, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            currency,
+            ScheduleCurrency::StaleRefused,
+            "incomplete case {label} must refuse rather than reopen blindly"
+        );
+    }
 }

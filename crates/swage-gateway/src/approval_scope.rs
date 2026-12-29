@@ -500,6 +500,7 @@ pub(crate) async fn settle_covered_waiter(
         decision: ApprovalDecisionValue::Approved,
         scope,
         reason,
+        alternative: None,
     };
     let _ = sender.send(decision);
     Ok(())

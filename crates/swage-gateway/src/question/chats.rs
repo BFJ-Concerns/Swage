@@ -143,7 +143,12 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
             )
             .await
         {
-            tracing::warn!(approval_id = %question.id, %error, "could not record in-flight chat delivery of question");
+            tracing::warn!(
+                approval_id = %question.id,
+                %error,
+                "could not record in-flight chat delivery of question; skipping chat send"
+            );
+            continue;
         }
         let outcome =
             deliver_question_to_chat(state, session_id, attribution, &chat.home_target(), &text)
@@ -531,7 +536,7 @@ fn which(choices: &[(ApprovalRequest, String)], said: Said, full: bool) -> Reply
                     .is_some_and(|scope| !scope.is_once());
             if needs_length {
                 line.push(' ');
-                line.push_str(&ways_to_allow(question));
+                line.push_str(&ways_with_code(question, &format!(" #{reference}")));
             }
             line
         } else {

@@ -958,6 +958,7 @@ async fn reopened_schedule_question_does_not_resume_maker_or_notice_conversation
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: vec![AnswerScope::Schedule],
+            alternatives: Vec::new(),
             subject,
             tool_name: Some("shell".into()),
             tool_arguments: Some(json!({"command": "echo ok"})),
