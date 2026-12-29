@@ -375,28 +375,14 @@ and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-setting
 
 ### Editing provider call wrappers
 
-Use `settings`' `get_provider_wrappers` before `save_provider_wrappers`.
-In `body`, send the original `saved` list in `replaces` and the complete
-desired list in `wrappers`, each in request order. Include only `plugin`,
-`wrapper` and `revision` per entry. Use `offered` for additions and updates.
-Keep a wrapper with its own `problem` unless the person chooses to update
-or remove it. It blocks provider calls while in force.
-
-For a valid empty list send `replaces: []` and omit `replace_unreadable`. A
-top-level `problem` means the file could not be read as a list, even though
-`saved` is also empty. Explain what went wrong and that saving would
-overwrite the file. Only if the person chooses to replace it, copy that
-reading's `unreadable_revision` into `replace_unreadable` alongside
-`replaces: []` and `wrappers`. Without that string replacement is refused.
-
-On conflict, [reconcile with the saved list](interfaces-and-tooling.md#saving-wrappers-with-the-settings-tool)
-before retrying. A `save_unconfirmed` response can follow a successful write.
+Follow [Saving wrappers with the settings tool](interfaces-and-tooling.md#saving-wrappers-with-the-settings-tool)
+for `get_provider_wrappers`, `save_provider_wrappers` and recovery from
+`save_unconfirmed`. Keep a wrapper with its own `problem` unless the person
+chooses to update or remove it. It blocks provider calls while in force.
 
 A save is `Admit`. Changing the list or replacing an unreadable file leaves
 a `configuration_change` against the calling session. An identical list
-leaves no such entry. Check `restart_required` and restart only with the
-person's agreement, since every running turn ends. See [Saving wrappers
-with the settings tool](interfaces-and-tooling.md#saving-wrappers-with-the-settings-tool).
+leaves no such entry.
 
 ### Model settings
 

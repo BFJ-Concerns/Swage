@@ -35,16 +35,23 @@ Exact approval matches SSH destination (or local), login ID and
 digest where present. It excludes the timeout. Use `script` for a checked
 copy, run by its shebang or `/bin/sh`. In `command` mode Swage checks the
 version of a recognised script again before running the original path.
-Do not assume binary contents, files read by inline code or dependencies
-are covered. Only the person can select any command for the same
-destination and login. A command approval grants no separate login access.
+The target checks the executable for a shebang and can identify a script
+operand of `sh`, `bash`, `dash`, `ksh` or `zsh`. Do not assume binary
+contents, files read by inline code or dependencies are covered. Only
+the person can select any command for the same destination and login.
+A command approval grants no separate login access.
 
 For `schedule` actions `create` and `update`, put one such object per
 command and destination in `administrator_commands`. Include the same
 arguments and when to call the tool in `message`. Declaration requests
-permission without running the commands. The schedule’s own `script` cannot
-make these calls. General `administrator` in `runs_need` does not grant
-a concrete command. Leave a pending call undone and respect a refusal.
+permission without running the commands. Inspection can connect over SSH
+before approval. Allow up to 15 seconds per check. A schedule can declare
+a remote `command` without a digest if the connection times out or SSH
+returns 255. That declaration can cover only a binary unless the person
+allows any command. A `script` needs its digest at setup.
+The schedule’s own `script` cannot make these calls. General
+`administrator` in `runs_need` does not grant a concrete command.
+Leave a pending call undone and respect a refusal.
 
 Check `success`, `exit_code` (nullable), `output` (stdout then stderr) and
 `partial`. Output can be incomplete even on success. `stopped` and

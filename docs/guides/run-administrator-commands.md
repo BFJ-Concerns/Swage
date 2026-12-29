@@ -50,16 +50,19 @@ bypass the list. To withhold the tool altogether, add
 For example, “Update the package lists on sam@workshop as administrator.
 Use the Workshop updates login.” Choose work that needs no keyboard input.
 For a script, put it on the target computer first and give its full path.
-The account must be able to read it before using `sudo`.
+The account must be able to read it before using `sudo`. Swage checks the
+program or script before asking you. For a remote command this can mean
+an SSH connection before you answer, even when setting up a schedule.
 
-Check the computer, login and arguments in the question. Choose **How far
-your yes reaches**, then **What to allow** and **Allow**. Choose **Don’t
-allow** to leave the command undone.
+Check the computer, login and arguments in the question. Under **How far
+your yes reaches**, [choose where your answer applies](../agents-and-permissions.md#how-far-an-answer-reaches).
+Under **What to allow**, choose the work it covers. Press **Allow** to
+go ahead or **Don’t allow** to leave the command undone.
 
 | Choice | What can run |
 |---|---|
 | **Just this once** | This call alone, even if the agent asks again in the same turn. |
-| **Only this exact command** | The same program with the same arguments wherever you chose to remember the answer, such as this conversation. |
+| **Only this exact command** | The same path and arguments. If Swage shows a script version too, that must match. |
 | **Only this version of the script** | The script at that path with those contents. Editing it means the old answer no longer covers it. |
 | **Any administrator command** | Other commands and changed scripts on that computer with that login, within the scope you chose. This choice is available only for a remembered answer. |
 
@@ -72,7 +75,8 @@ Even a yes for every agent everywhere keeps the computer and login paired.
 Running without a stored login is a separate choice. Swage remembers the
 SSH destination as written, so check remembered answers before pointing an
 SSH alias at a different computer. An exact answer doesn’t freeze the
-contents of a binary or the files a program reads.
+contents of a binary or the files a program reads. The time limit can
+change without a fresh question.
 
 For regular work, ask the agent to [make a schedule](../agents-and-permissions.md#what-a-schedule-is-allowed)
 and name each computer, command and login. Swage can ask about them together

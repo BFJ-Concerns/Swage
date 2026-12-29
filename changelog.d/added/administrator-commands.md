@@ -2,5 +2,7 @@
   outside Swage’s sandbox. Allow one call, remember an exact command or
   script version, or allow any command for the computer and login shown.
   A schedule can ask about several computers together. There’s no default
-  time limit. After **Stop** the command may still be finishing. Check
-  the call before trying again. Tested on Linux only. macOS is untried.
+  time limit. After **Stop**, a timeout or loss of contact, the command
+  can have up to 15 minutes to finish before forced shutdown begins.
+  Check the call and the computer before trying again. Tested on Linux
+  only. macOS is untried.

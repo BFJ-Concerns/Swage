@@ -748,7 +748,8 @@ ask first (`require_approval`) and the logins you marked wait for your yes in
 the same way.
 
 [Administrator commands](guides/run-administrator-commands.md) always run
-outside the sandbox. These limits on ordinary commands are the sandbox's. Where the sandbox is off, or
+outside the sandbox. The sandbox limits ordinary commands.
+Where the sandbox is off, or
 this machine cannot run it or cannot refuse a command everything it should,
 Swage says so beside each place you choose, and marks the **Permissions**
 menu *Not fully in force*. Turning the sandbox off in Security changes only
@@ -1711,9 +1712,13 @@ schedule's run a yes is for the schedule unless you say otherwise.
 A remembered tool approval covers later calls within the scope you chose.
 For a tool reviewed as a whole, that includes all its actions. For a tool
 reviewed by action, it includes only that action. For example, allowing
-`browser_act` to click does not allow it to type. **Ask me before it
-changes anything** still asks about each change. A site is never allowed
-for one time alone.
+`browser_act` to click does not allow it to type. For a
+[plugin install](interfaces-and-tooling.md#installing-from-a-conversation),
+the arguments, package and effects must all match. For an [administrator
+command](guides/run-administrator-commands.md#ask-for-the-work), you
+choose whether it covers other commands on that computer with that
+login. **Ask me before it changes anything** still asks about each change.
+A site is never allowed for one time alone.
 Where the list applies, each change to how freely agents run or to the
 list is asked about by itself, and a yes to one says nothing about the next.
 Running without the sandbox is answered for the conversation. Running a
@@ -1924,11 +1929,11 @@ setting has no effect. Start a new turn to use a newly selected plugin.
 The plugin sees the request, the task when available and any reason the
 agent gave. Things on your list still wait for you. With **Ask me before
 it changes anything**, file requests that need approval go to you. For an
-attended file request the plugin can decide when confident. Otherwise you are asked. For an
-unattended file request or a proxy connection the plugin has to give a
-clear yes for the request to go through. A yes applies once. Each
-decision is recorded as a `request_judged` event. File calls made inside
-a Python program do not go to the plugin.
+attended file request the plugin can decide when confident. Otherwise you
+are asked. For an unattended file request or a proxy connection the plugin
+has to give a clear yes for the request to go through. A yes applies
+once. Each decision is recorded as a `request_judged` event. File calls
+made inside a Python program do not go to the plugin.
 
 ## Context configuration
 
