@@ -1330,6 +1330,17 @@ impl TurnAccess {
             AlsoOpens::kept_in(&also_opens, None),
             call.ctx.call_id(),
         );
+        let (timeout_secs, timeout_policy) = match &subject {
+            QuestionSubject::ToolCall { tool, .. } => self
+                .tool_rules()
+                .require_approval
+                .into_iter()
+                .find(|entry| entry.tool_name == *tool)
+                .map_or((None, None), |entry| {
+                    (entry.timeout_secs, entry.timeout_policy)
+                }),
+            _ => (None, None),
+        };
         let answer = questions
             .ask_with_marks(ToolQuestion {
                 prompt,
@@ -1337,8 +1348,8 @@ impl TurnAccess {
                 tool_name: call.tool.name().to_owned(),
                 arguments: call.arguments.clone(),
                 context,
-                timeout_secs: None,
-                timeout_policy: None,
+                timeout_secs,
+                timeout_policy,
                 hook_name: None,
                 under_way: None,
                 gone: None,
@@ -1629,7 +1640,7 @@ impl TurnAccess {
     }
 
     fn before_answers(&self, policy: &TrustedWorkspacePolicy) -> RunAccess {
-        use swage_tool::permission::{denies_name, grants, withholds};
+        use swage_tool::permission::{denies_name, permits, withholds};
         let folder = |path: &Path, access| {
             path_text(&sandbox_path(path)).map(|path| Resource::folder(path, access))
         };
@@ -1679,7 +1690,7 @@ impl TurnAccess {
             .state
             .tool_names()
             .into_iter()
-            .filter(|name| grants(&rules.allow, &rules.deny, name, |_, _| false))
+            .filter(|name| permits(&rules.allow, &rules.deny, name, |_, _| false))
             .map(|name| tool_named(&name))
             .partition(|tool| asks.contains(tool));
         let listed_sites = self

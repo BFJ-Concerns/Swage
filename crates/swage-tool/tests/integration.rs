@@ -137,6 +137,7 @@ async fn dispatch_pipeline_end_to_end_with_leak_detection() {
         deny: vec![],
         bundles: HashMap::new(),
         require_approval: vec![],
+        ..Default::default()
     };
 
     let rate_limiter = RateLimiter::new();
@@ -217,6 +218,7 @@ async fn dispatch_pipeline_debug_mode_preserves_raw_output() {
         deny: vec![],
         bundles: HashMap::new(),
         require_approval: vec![],
+        ..Default::default()
     };
 
     let dispatcher = ToolDispatcher::new(
@@ -280,6 +282,7 @@ async fn dispatch_denies_explicitly_denied_tool() {
         deny: vec!["counter".into()],
         bundles: HashMap::new(),
         require_approval: vec![],
+        ..Default::default()
     };
 
     let dispatcher = ToolDispatcher::new(
@@ -327,6 +330,7 @@ async fn dispatch_denies_unlisted_tool() {
         deny: vec![],
         bundles: HashMap::new(),
         require_approval: vec![],
+        ..Default::default()
     };
 
     let dispatcher = ToolDispatcher::new(
@@ -379,6 +383,7 @@ async fn dispatch_rate_limits_after_threshold() {
         deny: vec![],
         bundles: HashMap::new(),
         require_approval: vec![],
+        ..Default::default()
     };
 
     let rate_limiter = Arc::new(RateLimiter::new());
@@ -443,6 +448,7 @@ async fn dispatch_rejects_invalid_parameters() {
         deny: vec![],
         bundles: HashMap::new(),
         require_approval: vec![],
+        ..Default::default()
     };
 
     let dispatcher = ToolDispatcher::new(
@@ -495,6 +501,7 @@ async fn dispatch_returns_not_found_for_unknown_tool() {
         deny: vec![],
         bundles: HashMap::new(),
         require_approval: vec![],
+        ..Default::default()
     };
 
     let dispatcher = ToolDispatcher::new(

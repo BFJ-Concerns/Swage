@@ -46,6 +46,7 @@ fn permissions(allow: &[&str], approval: &[&str]) -> PermissionConfig {
                 timeout_policy: None,
             })
             .collect(),
+        ..Default::default()
     }
 }
 
