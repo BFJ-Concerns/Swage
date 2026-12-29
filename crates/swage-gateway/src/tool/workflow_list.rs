@@ -314,6 +314,7 @@ mod tests {
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
                 limits_handed_on: None,
+                held_by: None,
             })
             .await
             .expect("saved workflow");
@@ -363,6 +364,7 @@ mod tests {
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
                 limits_handed_on: None,
+                held_by: None,
             })
             .await
             .expect("constrained workflow");
@@ -376,6 +378,7 @@ mod tests {
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
                 limits_handed_on: None,
+                held_by: None,
             })
             .await
             .expect("unconstrained workflow");
@@ -431,6 +434,7 @@ mod tests {
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
                 limits_handed_on: None,
+                held_by: None,
             })
             .await
             .expect("saved workflow");

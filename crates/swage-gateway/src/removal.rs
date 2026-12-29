@@ -12,8 +12,10 @@
 //! it, and nothing is admitted later: admission reads the conversation first.
 //!
 //! Whoever asked for the deletion is told what it did besides: whether work
-//! was stopped, which schedules went with it, and what became of the folders
-//! Swage made for the conversations' agents ([`folders`]).
+//! was stopped, which schedules went with it, what became of the folders
+//! Swage made for the conversations' agents ([`folders`]), and which change of
+//! an agent's stays though nobody is left to be asked about it
+//! ([`undo_what_nobody_can_answer`]). None of that can stop the deletion.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -33,6 +35,7 @@ mod folders;
 
 use crate::{
     config_change::{Changed, RouteCaller, record_callers_change},
+    question::keep_change::undo_what_nobody_can_answer,
     service::{ConversationService, TopicService},
     state::AppState,
 };
@@ -67,12 +70,16 @@ pub(crate) async fn delete_conversation(
     )
     .await?;
     let mut stopped_work = stop_work(state, id, "conversation").await?;
-    crate::question::keep_change::undo_unanswered_in(state, &[id]).await?;
     let own_folders = folders::of_session(&state.config_root, &scope, &session);
-    ConversationService::new(state.storage.clone(), state.topic_store.clone())
-        .with_broadcast(state.broadcast.clone())
-        .delete_conversation(id)
-        .await?;
+    let deleting = state.clone();
+    let changes_kept = finished(state, async move {
+        ConversationService::new(deleting.storage.clone(), deleting.topic_store.clone())
+            .with_broadcast(deleting.broadcast.clone())
+            .delete_conversation(id)
+            .await?;
+        Ok(undo_what_nobody_can_answer(&deleting).await)
+    })
+    .await?;
     // A schedule's run working in it ended with it.
     crate::schedule::notify_schedules_changed(state);
     withdraw_questions_about(state, &schedules_deleted).await;
@@ -84,6 +91,7 @@ pub(crate) async fn delete_conversation(
         folders_removed: folders.removed,
         folders_kept: folders.kept,
         schedules_deleted,
+        changes_kept,
     };
     record_callers_change(
         state,
@@ -102,6 +110,7 @@ pub(crate) async fn delete_conversation(
             &deletion.folders_removed,
             &deletion.folders_kept,
             &deletion.schedules_deleted,
+            &deletion.changes_kept,
         ),
         Some(json!({
             "agent_id": session.agent_id,
@@ -122,6 +131,7 @@ pub(crate) fn in_words(
     folders_removed: &[String],
     folders_kept: &[KeptFolder],
     schedules_deleted: &[DeletedSchedule],
+    changes_kept: &[String],
 ) -> String {
     let mut parts = vec![deleted.to_owned()];
     parts.extend(stopped);
@@ -146,6 +156,7 @@ pub(crate) fn in_words(
             schedules.join(", ")
         ));
     }
+    parts.extend(changes_kept.iter().cloned());
     parts.join("; ")
 }
 
@@ -214,7 +225,7 @@ pub(crate) async fn remove_topic(
     // A run goes on in its record until it has wound down, and is the
     // topic's until then. Each pass also stops what began since the last.
     let deadline = Instant::now() + RUNS_END_WITHIN;
-    let (sessions, schedules_deleted) = loop {
+    let (sessions, changes_kept, schedules_deleted) = loop {
         // A run starts conversations of its own, so the runs go first.
         let unstopped = stop_workflow_runs(state, id, caller, &mut workflow_runs_stopped).await?;
         let in_topic = state.storage.list_by_topic(id).await?;
@@ -228,15 +239,25 @@ pub(crate) async fn remove_topic(
             );
         }
         let in_topic: Vec<Uuid> = in_topic.iter().map(|session| session.id).collect();
-        crate::question::keep_change::undo_unanswered_in(state, &in_topic).await?;
         let schedules = schedules_running_in(state, |policy| match policy {
             SessionPolicy::Fresh { topic_id, .. } => *topic_id == Some(id),
             SessionPolicy::Continuation { session_id } => in_topic.contains(session_id),
         })
         .await?;
-        if let Some(sessions) = crate::plugin::installation::delete_topic(state, id).await? {
+        let deleting = state.clone();
+        let deleted = finished(state, async move {
+            let Some(sessions) = crate::plugin::installation::delete_topic(&deleting, id).await?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((
+                sessions,
+                undo_what_nobody_can_answer(&deleting).await,
+            )))
+        });
+        if let Some((sessions, changes_kept)) = deleted.await? {
             crate::schedule::notify_schedules_changed(state);
-            break (sessions, schedules);
+            break (sessions, changes_kept, schedules);
         }
         if Instant::now() >= deadline {
             return Err(GatewayError::TopicConflict(format!(
@@ -272,7 +293,22 @@ pub(crate) async fn remove_topic(
         folders_removed: folders.removed,
         folders_kept: folders.kept,
         schedules_deleted,
+        changes_kept,
     })
+}
+
+/// `work` done whole, though the page that asked for it is closed meanwhile:
+/// a deletion, and the undoing of what an agent changed that nobody is left
+/// to answer for.
+async fn finished<T: Send + 'static>(
+    state: &AppState,
+    work: impl Future<Output = Result<T, GatewayError>> + Send + 'static,
+) -> Result<T, GatewayError> {
+    state
+        .committed_changes
+        .spawn(work)
+        .await
+        .map_err(|error| GatewayError::RuntimeError(format!("Deleting was cut off: {error}")))?
 }
 
 /// Ask every workflow run open in the topic to stop, for `caller`, adding

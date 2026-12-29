@@ -33,4 +33,10 @@ folders_kept: Array<KeptFolder>,
 /**
  * The schedules that ran in the topic and were deleted with it.
  */
-schedules_deleted: Array<DeletedSchedule>, };
+schedules_deleted: Array<DeletedSchedule>,
+/**
+ * What an agent had changed of the models, the voice or a provider and
+ * nobody is left to answer for, where it could not be put back: a
+ * sentence each, saying what stays, why, and where to change it.
+ */
+changes_kept: Array<string>, };

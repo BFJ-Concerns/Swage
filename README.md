@@ -105,22 +105,64 @@ build with the web UI in it in `~/.local/bin`, run `just install`, which needs
 the [just command runner](https://just.systems/); see [Install a
 build](docs/interfaces-and-tooling.md#install-a-build).
 
-Start the gateway; it can run before a provider is configured. To try
-Swage without touching a real installation, start it with `SWAGE_HOME`
-pointing at a throwaway directory instead, as in
-`SWAGE_HOME=/tmp/swage-try ./target/debug/swage gateway start`; if Swage is
-already running, also give it its own port, as in
-[A second, isolated instance](#a-second-isolated-instance).
+Choose one of the following starts. The gateway can run before you set up
+a provider.
+
+**For a trial**, use a fresh data directory and a separate port. Run these
+commands together from the repository root. Open the address Vite prints
+and follow [Choose how agents run](#choose-how-agents-run). When you finish,
+press Ctrl+C to stop the web UI, then stop the trial gateway in the same
+terminal.
+
+```bash
+trial_home=$(mktemp -d) &&
+  SWAGE_HOME="$trial_home" ./target/debug/swage gateway start --port 3100 &&
+  (cd frontend && npm ci && npm run build && SWAGE_GATEWAY_URL=http://127.0.0.1:3100 npm run dev -- --port 5174)
+```
+
+```bash
+SWAGE_HOME="${trial_home:?Use the terminal that started the trial}" ./target/debug/swage gateway stop
+```
+
+The trial keeps its files in `$trial_home`, including any keys you entered.
+This separates Swage's data. Agents can still work on your machine.
+
+**For your usual installation**, start the gateway and web UI from the
+repository root.
 
 ```bash
 ./target/debug/swage gateway start          # listens on 127.0.0.1:3000
-
-# In another terminal, from the repository root:
-# install and build the frontend, then serve the web UI on http://localhost:5173
 (cd frontend && npm ci && npm run build && npm run dev)
 ```
 
-Open `http://localhost:5173`, then **Settings → Providers**:
+### Choose how agents run
+
+Open the address Vite prints, normally `http://localhost:5173` or
+`http://localhost:5174` for the trial. On a new installation with no preset in
+`config.toml`, Swage asks **How should your agents run?** Choose the default
+for new sessions and press **Use this**. Skipping saves **Only what you
+gave it**.
+
+| Choose | When to use it |
+|---|---|
+| **Only what you gave it** | Start here if you want to decide when an agent gets another tool or works outside the folders you gave it. Sandboxed commands can still read much of the machine. |
+| **Gets what it needs** | Let the agent name extra tools, folders, sites and local services as it works. It gets them for the run without asking, except for what you put on the short list. |
+| **No limits, but asks about the short list** | Give it broad access from the start while keeping the short list of things you want to approve. |
+| **No limits** | Use only for work you trust to run as you. Commands run without the sandbox and can change Swage's own files. This skips the short list too. |
+
+The short list starts with administrator rights, running outside the
+sandbox, private keys and Swage's data. You can
+review it in **Settings → Security** and change the default there. For one
+conversation, choose under **Permissions** beside the topic. To approve
+each command or edit, open the button beside that menu and tick **Ask me
+before it changes anything**. Denied tools stay denied. Check any warning beside your
+choice before relying on it. See [Permission
+presets](docs/agents-and-permissions.md#permission-presets) for the limits
+of each choice.
+
+### Connect a model
+
+Open **Settings → Providers**.
 
 1. Choose **Add provider** and the kind for your endpoint: **OpenAI** for
    OpenAI's own models, **OpenAI compatible** for a proxy or local server that
@@ -231,14 +273,15 @@ sign-in is kept.
 
 ### Sandboxing and approvals
 
-Per-turn sandboxing is on by default. Sandbox-eligible tool calls run under
-bubblewrap, with Landlock restrictions on kernels that support it. Tools
-that need live gateway state run in the gateway process for local sessions.
-Sessions targeting a remote device use that device's execution path. If
-sandbox setup fails, an attended turn with any limits asks
-whether to continue without the sandbox. Any other turn fails and reports
-the cause. `sandbox.allow_degraded_execution = true`
-skips that approval.
+The first three [ways of running](#choose-how-agents-run) use the sandbox
+by default. On the gateway, sandboxed tools use bubblewrap and, where the
+kernel supports it, Landlock. Tools that need live gateway state run in the
+gateway process. Remote sessions use the device's execution path.
+
+If the sandbox cannot start, an attended turn asks whether to continue
+without it. Unattended work fails. See [A machine that cannot
+sandbox](docs/agents-and-permissions.md#a-machine-that-cannot-sandbox) for
+the effect of an earlier answer or `sandbox.allow_degraded_execution`.
 
 To run a topic without the sandbox, set this in its `config.toml`; its turns
 then record that the sandbox was switched off, so the audit trail says they
@@ -249,24 +292,13 @@ ran unconfined by choice rather than degraded:
 enabled = false
 ```
 
-You choose how agents run: as a new install is set up, for the install or a
-topic in Settings, and for each session from its **Permissions** menu.
-**Only what you gave it** (the default) works inside the sandbox and asks
-before reaching beyond the folders you gave it. **Gets what it needs** takes
-anything else it names, for that run, and asks only about a short list. **No
-limits, but asks about the short list** can do what you can and asks about the
-same list. **No limits** runs as you and asks nothing. If the agent changes
-how freely agents run or what waits for your yes, Swage tells you afterwards.
-You can select **Ask me before it changes anything** with any of the four.
+When a [tool needs approval](docs/agents-and-permissions.md#default-grants)
+and nobody is there to answer, the agent continues without the call and
+leaves the question with you.
 
-The `require_approval` list starts empty. Tools you add to it wait for your
-yes unless you choose **No limits** or skip questions. Work nobody attends
-leaves its questions with you. If you set up a request judge, it decides
-requests for locations outside the agent's grants in unattended work (see
-[Requests beyond the
-grants](docs/agents-and-permissions.md#requests-beyond-the-grants)).
-[Agents and permissions](docs/agents-and-permissions.md#permission-presets)
-covers the presets, what the sandbox confines, and how approvals work.
+If an agent uses Swage's own tools to change how freely agents run or
+what waits for your yes, Swage tells you afterwards. Changes made by
+editing a file such as `config.toml` don't trigger that notice.
 
 ### Optional capabilities
 
@@ -365,16 +397,10 @@ port, pairing and the sandbox.
 
 ### A second, isolated instance
 
-Give a development gateway its own data root and port, so it never opens
-your real store or collides with the running instance; `SWAGE_HOME` also
-gives it its own metadata file:
-
-```bash
-SWAGE_HOME=/tmp/swage-dev ./target/debug/swage gateway start --port 3100
-
-# Point the dev web UI at it
-(cd frontend && SWAGE_GATEWAY_URL=http://127.0.0.1:3100 npm run dev)
-```
+Use the [trial commands in Quick start](#quick-start). `SWAGE_HOME` gives
+the second gateway its own store and runtime metadata. The gateway's
+`--port` must match the port in `SWAGE_GATEWAY_URL`, which tells the
+development web UI where to send requests.
 
 ## Licence
 

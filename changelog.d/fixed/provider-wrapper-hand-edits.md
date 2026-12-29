@@ -1,4 +1,6 @@
-- Saving a list of provider call wrappers no longer overwrites an
-  unfinished edit to `provider-calls.toml`. You can replace an unreadable
-  file after seeing the warning. Undoing your draft shows the latest
-  saved list for the next start.
+- When saving the list of provider call wrappers, Swage checks
+  `provider-calls.toml` again before writing and after the save. A
+  simultaneous edit in place can still be overwritten or cut short. Avoid
+  saving in Settings while editing the file. If a save fails, check the file
+  before restarting. You can replace an unreadable file after seeing the
+  warning.

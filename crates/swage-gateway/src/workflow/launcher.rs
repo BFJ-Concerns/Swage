@@ -9,7 +9,7 @@ use serde_json::Value;
 use swage_protocol::client::workflow::WorkflowBudget;
 use uuid::Uuid;
 
-use super::resolution::{InlineWorkflowIdentity, resolve_workflow_by_name};
+use super::resolution::{InlineWorkflowIdentity, ScriptHold, resolve_workflow_by_name};
 use super::run_projection::run_wire;
 use super::start::{SessionRunBounds, start_run};
 
@@ -98,8 +98,8 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
         let script = resolve_workflow_by_name(&self.state, session.topic_id, name, &skills)
             .await?
             .ok_or_else(|| format!("workflow script {name:?} was not found"))?;
-        let limits = script
-            .limits(&self.state, session.topic_id)
+        let hold = script
+            .hold(&self.state, session.topic_id, &self.limits)
             .await
             .map_err(|error| error.to_string())?;
         self.start_for_session(
@@ -115,7 +115,7 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
             args,
             budget,
             wait,
-            limits,
+            hold,
         )
         .await
     }
@@ -150,7 +150,7 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
             args,
             budget,
             wait,
-            Limits::NONE,
+            ScriptHold::NONE,
         )
         .await
     }
@@ -202,7 +202,7 @@ impl GatewayWorkflowLauncher {
         args: Value,
         budget: Option<WorkflowBudget>,
         wait: bool,
-        script_limits: Limits,
+        script_hold: ScriptHold,
     ) -> Result<Value, String> {
         let bounds = SessionRunBounds::of(&self.state, &session).await?;
         let models = conversation_run_models(&self.state, &session, None).await?;
@@ -227,7 +227,8 @@ impl GatewayWorkflowLauncher {
             bounds.worker_placement,
             Some(models),
             None,
-            self.limits.clone().within(script_limits),
+            self.limits.clone(),
+            script_hold,
         )
         .await
         .map_err(|error| error.message().to_owned())?;

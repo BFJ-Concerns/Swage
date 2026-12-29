@@ -13,17 +13,20 @@
 
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 use swage_protocol::client::resource::{Resource, ResourceItem, WaitsForYes};
-use swage_protocol::client::security_settings::{SecuritySettingsResponse, SettingsScope};
+use swage_protocol::client::runtime_settings;
+use swage_protocol::client::schedule::{GateConfig, GateObservation};
+use swage_protocol::client::security_settings::{
+    EffectiveSecurityChecks, SecuritySettingsResponse, SettingsScope,
+};
 use swage_protocol::client::settings_labels::{self, SettingLabels};
 use swage_protocol::client::topic::default_workspace_permissions;
 use uuid::Uuid;
 
-use super::keep_change::Changed;
-use crate::conversation_model::Answering;
+use super::keep_change::{Change, PutBack, Way};
 use crate::state::AppState;
 use crate::tool::{agent_definition::changed_tools, tools_question::DefinedTools};
 
@@ -33,6 +36,7 @@ const QUOTED: usize = 80;
 /// The question about `subject`, raised by `call` (a tool's name and its
 /// arguments) of `agent_id` at work in `session_id`. `asked` is the question
 /// as its asker put it.
+#[cfg(test)]
 pub(crate) async fn in_words(
     state: &AppState,
     session_id: Uuid,
@@ -41,7 +45,31 @@ pub(crate) async fn in_words(
     call: Option<&(String, Value)>,
     asked: String,
 ) -> String {
+    in_words_for_place(state, session_id, agent_id, None, subject, call, asked).await
+}
+
+/// As [`in_words`], naming the schedule too where the question comes from a
+/// schedule's run.
+pub(crate) async fn in_words_for_place(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    schedule_id: Option<Uuid>,
+    subject: &QuestionSubject,
+    call: Option<&(String, Value)>,
+    asked: String,
+) -> String {
     let who = agent_name(state, agent_id, session_id).await;
+    let schedule = match schedule_id {
+        Some(id) => state
+            .storage
+            .get_schedule(id)
+            .await
+            .ok()
+            .flatten()
+            .map(|schedule| schedule_name(&schedule.message)),
+        None => None,
+    };
     let act = match subject {
         QuestionSubject::Location { path, access } => folder_words(path, *access),
         QuestionSubject::Site { host } => format!("contact {host}"),
@@ -75,7 +103,10 @@ pub(crate) async fn in_words(
         Some((line, beneath)) => (line, Some(beneath)),
         None => (act.as_str(), None),
     };
-    let mut question = format!("Let {who} {line}?");
+    let mut question = match schedule {
+        Some(schedule) => format!("Let {who} in the schedule {schedule} {line}?"),
+        None => format!("Let {who} {line}?"),
+    };
     if let Some(beneath) = beneath {
         question.push('\n');
         question.push_str(beneath);
@@ -119,7 +150,7 @@ fn describe_run(text: &mut String, schedule: &swage_storage::Schedule) {
     use swage_storage::ScriptFollowUp;
     if let Some(script) = &schedule.script {
         text.push_str("\n\nEach run starts with this script.\n\n");
-        text.push_str(&shown_script(&script.command));
+        text.push_str(&shown_in_full(&script.command, "script"));
         text.push_str("\n\n");
         if !script.needs.is_empty() {
             text.push_str(&format!("The script needs {}. ", script.needs.join(", ")));
@@ -138,20 +169,73 @@ fn describe_run(text: &mut String, schedule: &swage_storage::Schedule) {
     }
 }
 
-/// How much of a schedule's script a question shows, in characters.
-const SCRIPT_SHOWN: usize = 1_500;
+/// How much of a schedule's script or of its check's instructions a question
+/// or a notice shows, in characters.
+const SHOWN: usize = 1_500;
 
-fn shown_script(script: &str) -> String {
-    let left_out = script.chars().count().saturating_sub(SCRIPT_SHOWN);
+/// `text`, called `what` where the end of it is left out.
+fn shown_in_full(text: &str, what: &str) -> String {
+    let left_out = text.chars().count().saturating_sub(SHOWN);
     if left_out == 0 {
-        return script.to_owned();
+        return text.to_owned();
     }
-    let shown: String = script.chars().take(SCRIPT_SHOWN).collect();
+    let shown: String = text.chars().take(SHOWN).collect();
     format!(
-        "{}\n\n(The script goes on for {left_out} more characters. All of it is on the Schedules \
+        "{}\n\n(The {what} goes on for {left_out} more characters. All of it is on the Schedules \
          page.)",
         shown.trim_end()
     )
+}
+
+/// What differs between the check a schedule had and the one it has.
+fn check_changes(was: Option<&GateConfig>, now: Option<&GateConfig>) -> Option<String> {
+    let now = match (was, now) {
+        (was, now) if was == now => return None,
+        (_, None) => return Some("It no longer checks whether the agent needs to wake.".into()),
+        (_, Some(now)) => now,
+    };
+    let mut parts = Vec::new();
+    if was.is_none_or(|was| was.model != now.model) {
+        parts.push(match was {
+            Some(was) => format!(
+                "The check runs on {} in place of {}.",
+                quoted(&now.model),
+                quoted(&was.model)
+            ),
+            None => format!("The check runs on {}.", quoted(&now.model)),
+        });
+    }
+    let had = was.and_then(|was| was.criteria.as_deref());
+    match now.criteria.as_deref() {
+        same if same == had => {}
+        Some(criteria) => parts.push(format!(
+            "The check wakes the agent where this is so.\n\n{}",
+            shown_in_full(criteria, "text")
+        )),
+        None => parts.push(
+            "The check now decides from the schedule’s instructions and how its last run went."
+                .into(),
+        ),
+    }
+    let files = |check: &GateConfig| -> Vec<String> {
+        check
+            .observations
+            .iter()
+            .map(|GateObservation::File { path }| path.clone())
+            .collect()
+    };
+    let (had, has) = (was.map(files).unwrap_or_default(), files(now));
+    if had != has {
+        parts.push(if has.is_empty() {
+            "The check no longer looks at any file.".into()
+        } else {
+            format!(
+                "The check looks at these files.\n\n{}",
+                each_on_a_line(has.into_iter())
+            )
+        });
+    }
+    Some(parts.join("\n\n"))
 }
 
 /// What the person reads when a schedule keeps a yes across a change.
@@ -170,6 +254,10 @@ pub(crate) fn schedule_keeps(
             .is_none_or(|was| was.command != script.command)
     }) {
         format!("The schedule {name} has a new script, and keeps what you allowed it.")
+    } else if schedule.script == before.script && before.gate.is_some() && schedule.gate.is_some() {
+        format!(
+            "The check of the schedule {name} has changed. The schedule keeps what you allowed it."
+        )
     } else {
         format!("The schedule {name} has changed, and keeps what you allowed it.")
     };
@@ -188,91 +276,282 @@ pub(crate) fn schedule_keeps(
             told.push_str("\n\nThe usual time limit for commands now applies.");
         }
     }
-    if before.gate.is_some() && schedule.gate.is_none() {
-        told.push_str("\n\nIt no longer checks whether the agent needs to wake.");
+    if let Some(check) = check_changes(before.gate.as_ref(), schedule.gate.as_ref()) {
+        told.push_str("\n\n");
+        told.push_str(&check);
     }
     describe_run(&mut told, schedule);
     told
 }
 
 /// What was changed, as the person is asked to keep it.
-pub(crate) fn change_words(changed: &Changed) -> String {
-    match changed {
-        Changed::ConversationModel { after, .. } => {
-            format!("{} answering in this conversation", quoted(&after.model))
-        }
-        Changed::Settings { after, .. } => match (after.get("default_model"), after.get("voice")) {
-            (Some(model), None) => format!(
-                "{} answering in new conversations",
-                quoted(model.as_str().unwrap_or_default())
-            ),
-            (None, Some(_)) => "the changed voice".to_owned(),
-            _ => "the changed model and voice".to_owned(),
-        },
+pub(crate) fn change_words(changes: &[Change]) -> String {
+    let has = |wanted: fn(&Way) -> bool| changes.iter().find(|change| wanted(&change.way));
+    if let Some(change) = has(|way| matches!(way, Way::ConversationModel(_))) {
+        return format!(
+            "{} answering in this conversation",
+            quoted(model_of(&change.made))
+        );
+    }
+    let model = has(|way| matches!(way, Way::DefaultModel));
+    let voice = has(|way| matches!(way, Way::Voice(_))).is_some();
+    let behind = has(|way| {
+        matches!(
+            way,
+            Way::Provider(_) | Way::ModelBehind(_) | Way::ModelOffered(_)
+        )
+    })
+    .is_some();
+    match (behind, model, voice) {
+        (true, _, false) => "the changed model settings".to_owned(),
+        (true, _, true) => "the changed model settings and voice".to_owned(),
+        (false, Some(_), true) => "the changed model and voice".to_owned(),
+        (false, Some(change), false) => format!(
+            "{} answering in new conversations",
+            quoted(model_of(&change.made))
+        ),
+        (false, None, _) => "the changed voice".to_owned(),
     }
 }
 
-fn answering_words(answering: &Answering) -> String {
-    let model = quoted(&answering.model);
-    match answering.effort {
+fn model_of(answering: &Value) -> &str {
+    answering["model"].as_str().unwrap_or_default()
+}
+
+fn answering_words(answering: &Value) -> String {
+    let model = quoted(model_of(answering));
+    match answering["effort"].as_str() {
         Some(effort) => format!("{model} at {effort} effort"),
         None => model,
     }
 }
 
-/// The question whether `changed` stays.
-pub(crate) fn keep_change(changed: &Changed, minutes: i64) -> String {
-    let goes_back = match changed {
-        Changed::ConversationModel { before, .. } => {
-            format!("It goes back to {}", answering_words(before))
-        }
-        Changed::Settings { before, after } => {
-            return format!(
-                "Keep {}?\n\nIt is now:\n{}\n\nUnless you say to keep it within {minutes} minutes, \
-                 it goes back to:\n{}",
-                change_words(changed),
-                reach_lines(after),
-                reach_lines(before)
-            );
-        }
+/// The question whether `changes` stay.
+pub(crate) fn keep_change(changes: &[Change], minutes: i64) -> String {
+    let within = if minutes == 1 {
+        "within a minute".to_owned()
+    } else {
+        format!("within {minutes} minutes")
     };
+    if let [
+        Change {
+            way: Way::ConversationModel(_),
+            was,
+            ..
+        },
+    ] = changes
+    {
+        return format!(
+            "Keep {}?\n\nIt goes back to {} unless you say to keep it {within}.",
+            change_words(changes),
+            answering_words(was)
+        );
+    }
     format!(
-        "Keep {}?\n\n{goes_back} unless you say to keep it within {minutes} minutes.",
-        change_words(changed)
+        "Keep {}?\n\nIt is now:\n{}\n\nUnless you say to keep it {within}, it goes back to:\n{}",
+        change_words(changes),
+        value_lines(changes, Side::Made),
+        value_lines(changes, Side::Was)
     )
 }
 
-/// What the person reads once `changed` has been undone.
-pub(crate) fn undone(changed: &Changed) -> String {
-    match changed {
-        Changed::ConversationModel { before, .. } => format!(
-            "This conversation is answered by {} again, since you did not say to keep the change.",
-            answering_words(before)
+/// What the person reads once the changes they did not keep are over: what
+/// went back, and what stays, why, and what they can do. `None` where there
+/// is nothing of either.
+pub(crate) fn not_kept(put_back: &PutBack) -> Option<String> {
+    outcome(put_back, "since you did not say to keep the change")
+}
+
+/// The same of changes the person was never asked about.
+pub(crate) fn never_asked(put_back: &PutBack) -> Option<String> {
+    outcome(
+        put_back,
+        "since Swage could not ask you whether to keep an agent's change",
+    )
+}
+
+fn outcome(put_back: &PutBack, why: &str) -> Option<String> {
+    let mut told = Vec::new();
+    let (here, settings): (Vec<_>, Vec<_>) = put_back
+        .back
+        .iter()
+        .cloned()
+        .partition(|change| matches!(change.way, Way::ConversationModel(_)));
+    told.extend(here.iter().map(|change| {
+        format!(
+            "This conversation is answered by {} again, {why}.",
+            answering_words(&change.made)
+        )
+    }));
+    // Swage chose the default before, and chooses again from what is offered.
+    let (chosen_anew, as_before): (Vec<_>, Vec<_>) = settings.into_iter().partition(|change| {
+        change.way == Way::DefaultModel && model_of(&change.made) != model_of(&change.was)
+    });
+    if !as_before.is_empty() {
+        told.push(format!(
+            "These are as they were again, {why}:\n\n{}",
+            value_lines(&as_before, Side::Was)
+        ));
+    }
+    told.extend(chosen_anew.iter().map(|change| {
+        let now = match model_of(&change.made) {
+            "" => "No model is offered now, so none answers in new conversations. Add one in \
+                   Settings, under Providers"
+                .to_owned(),
+            model => format!("Swage has chosen {} for new conversations", quoted(model)),
+        };
+        match model_of(&change.was) {
+            "" => format!("{now}, {why}."),
+            was => format!("{now}, {why} and {}.", no_longer_offered(was)),
+        }
+    }));
+    told.extend(put_back.stayed.iter().map(stays));
+    (!told.is_empty()).then(|| told.join("\n\n"))
+}
+
+/// Why a model cannot answer again, to stand within a sentence.
+pub(crate) fn no_longer_offered(model: &str) -> String {
+    format!("{} is no longer offered", quoted(model))
+}
+
+/// That a change stays because it could not be put back, with why and what the
+/// person can do.
+pub(crate) fn stays((change, why): &(Change, String)) -> String {
+    let because = match why.trim().trim_end_matches('.') {
+        "" => String::new(),
+        why => format!(", because {why}"),
+    };
+    let model = quoted(model_of(&change.made));
+    match &change.way {
+        Way::ConversationModel(_) => format!(
+            "{model} still answers in this conversation: it could not be changed back{because}. \
+             You can choose another model beneath the message box, or ask for one here."
         ),
-        Changed::Settings { before, .. } => format!(
-            "These are as they were again, since you did not say to keep the change:\n\n{}",
-            reach_lines(before)
+        Way::DefaultModel => format!(
+            "{model} still answers in new conversations: it could not be changed back{because}. \
+             You can choose another default model in Settings, under Providers."
+        ),
+        Way::Voice(_) => format!(
+            "An agent's change to the voice stays: it could not be changed back{because}. You \
+             can change it in Settings, under Voice. It is now:\n{}",
+            value_lines(std::slice::from_ref(change), Side::Made)
+        ),
+        Way::Provider(_) | Way::ModelBehind(_) | Way::ModelOffered(_) => format!(
+            "An agent's change to the settings of a model stays: it could not be changed \
+             back{because}. You can change it in Settings, under Providers. It is now:\n{}",
+            value_lines(std::slice::from_ref(change), Side::Made)
         ),
     }
 }
 
-/// What the person reads where `changed` could not be undone.
-pub(crate) fn not_undone(changed: &Changed, why: &str) -> String {
-    format!(
-        "You did not say to keep {}, and it could not be changed back: {why}",
-        change_words(changed)
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Was,
+    Made,
 }
 
-/// The settings a change of model or voice touched, a line each.
-fn reach_lines(settings: &serde_json::Map<String, Value>) -> String {
-    let mut settings = settings.clone();
-    settings.remove("default_model_automatic");
-    settings.remove("default_provider");
-    setting_lines(
-        &settings_labels::SETTINGS_DOCUMENT,
-        &Value::Object(settings),
-    )
+/// One side of `changes`, a line for each setting that differs between the
+/// two, named as the Settings pages name it. A key is told apart from another
+/// and never shown, and an address is shown by its server alone, since it can
+/// hold a key.
+fn value_lines(changes: &[Change], side: Side) -> String {
+    let labels = &settings_labels::SETTINGS_DOCUMENT;
+    let mut lines = Vec::new();
+    for Change { way, was, made } in changes {
+        let (shown, other) = match side {
+            Side::Was => (was, made),
+            Side::Made => (made, was),
+        };
+        let mut settings = json!({});
+        match way {
+            Way::DefaultModel => {
+                let model = Some(model_of(shown)).filter(|model| !model.is_empty());
+                settings["default_model"] = json!(model);
+            }
+            Way::Voice(field) => {
+                let is_address = runtime_settings::address_fields()
+                    .iter()
+                    .any(|path| path.as_slice() == ["voice", field.as_str()]);
+                settings["voice"][field] = if is_address {
+                    json!(server_of(shown, other, side))
+                } else {
+                    shown.clone()
+                };
+            }
+            Way::ConversationModel(_) => {
+                lines.push(format!(
+                    "- Model of this conversation: {}",
+                    answering_words(shown)
+                ));
+                continue;
+            }
+            Way::ModelBehind(_) if shown.is_null() || other.is_null() => continue,
+            Way::ModelBehind(key) => {
+                for field in ["provider_id", "model_id"] {
+                    if shown[field] != other[field] {
+                        settings["models"][key][field] = shown[field].clone();
+                    }
+                }
+            }
+            Way::ModelOffered(key) if shown.is_null() || other.is_null() => {
+                lines.push(format!("- Model {}: {}", quoted(key), presence(shown)));
+                continue;
+            }
+            Way::ModelOffered(key) => {
+                settings["models"][key]["offered"] = shown["offered"].clone();
+            }
+            Way::Provider(id) if shown.is_null() || other.is_null() => {
+                lines.push(format!("- Provider {}: {}", quoted(id), presence(shown)));
+                continue;
+            }
+            Way::Provider(id) => {
+                for field in ["protocol", "api", "adapter"] {
+                    if shown[field] != other[field] {
+                        settings["providers"][id][field] = shown[field].clone();
+                    }
+                }
+                if shown["base_url"] != other["base_url"] {
+                    settings["providers"][id]["base_url"] =
+                        json!(server_of(&shown["base_url"], &other["base_url"], side));
+                }
+                let key = |row: &Value| {
+                    [
+                        row["api_key_secret_ref"].clone(),
+                        row["api_key_env"].clone(),
+                    ]
+                };
+                if key(shown) != key(other) {
+                    settings["providers"][id]["api_key"] = json!(match side {
+                        _ if key(shown).iter().all(Value::is_null) => "none",
+                        Side::Was => "the one before",
+                        Side::Made => "a new one",
+                    });
+                }
+            }
+        }
+        if settings.as_object().is_some_and(|named| !named.is_empty()) {
+            lines.push(setting_lines(labels, &settings));
+        }
+    }
+    lines.join("\n")
+}
+
+fn presence(row: &Value) -> &'static str {
+    if row.is_null() { "removed" } else { "set up" }
+}
+
+/// The server the address `shown` leads to, told apart from the `other`
+/// address where that is on the same one.
+fn server_of(shown: &Value, other: &Value, side: Side) -> Option<String> {
+    let server = |address: &Value| address.as_str().and_then(crate::settings::told_base_url);
+    let here = server(shown)?;
+    if server(other).as_ref() != Some(&here) {
+        return Some(here);
+    }
+    Some(match side {
+        Side::Was => format!("the address before, at {here}"),
+        Side::Made => format!("another address at {here}"),
+    })
 }
 
 fn each_on_a_line(items: impl Iterator<Item = String>) -> String {
@@ -458,7 +737,7 @@ async fn operation_words(
                 .unwrap_or_else(|_| default_workspace_permissions());
             let writes = permissions.iter().any(|permission| permission == "write");
             format!(
-                "give every conversation in {} the folder {}, to {}",
+                "give every conversation in {} the folder {}, to {} and follow its instructions",
                 in_topic().await,
                 folder(),
                 if writes { "read and change" } else { "read" }
@@ -472,19 +751,38 @@ async fn operation_words(
                 .await
                 .unwrap_or_else(|| "one it has now".to_owned())
         ),
-        "update_topic_workspace_trust" => format!(
-            "{} the instructions in {} of {}",
+        "update_topic_workspace_trust" => {
+            let attachment = match id_of(&path["workspace_id"]) {
+                Some(id) => state
+                    .storage
+                    .get_workspace_attachment(id)
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            let folder_label = attachment
+                .as_ref()
+                .map(|ws| format!("the folder {}", home_as_tilde(&ws.path)))
+                .unwrap_or_else(|| "a folder".to_owned());
+            let writes = attachment.as_ref().is_none_or(|ws| {
+                ws.permissions
+                    .iter()
+                    .any(|permission| permission == "write")
+            });
+            let access = if writes { "read and change" } else { "read" };
             if body["is_trusted"] == false {
-                "stop following"
+                format!(
+                    "stop trusting {folder_label} of {}, stopping its instructions and taking away access to it",
+                    in_topic().await
+                )
             } else {
-                "follow"
-            },
-            attached().await.map_or_else(
-                || "a folder".to_owned(),
-                |path| format!("the folder {path}")
-            ),
-            in_topic().await
-        ),
+                format!(
+                    "trust {folder_label} of {}, following its instructions and letting agents {access} it",
+                    in_topic().await
+                )
+            }
+        }
         "set_default_agent" => {
             let place = match topic(&body["topic_id"]).await {
                 Some(name) => format!("new conversations in the topic {name}"),
@@ -591,7 +889,7 @@ fn preset_words(preset: PermissionPreset) -> String {
         PermissionPreset::Workspace => "it asks you for the rest",
         PermissionPreset::TakesWhatItNeeds => "it asks you only for what is on your list",
         PermissionPreset::UnrestrictedButAsks => {
-            "it runs commands outside the sandbox and asks you only for what is on your list"
+            "it runs commands inside the sandbox and asks you only for what is on your list"
         }
         PermissionPreset::Unrestricted => "it asks nothing and runs commands outside the sandbox",
     };
@@ -609,11 +907,30 @@ async fn security_words(state: &AppState, session_id: Uuid, arguments: &Value) -
         },
         _ => None,
     };
-    describe_security(state, topic, arguments, None).await
+    let place = limited_place(state, topic).await;
+    if arguments["action"] == "read" {
+        return format!("read what limits agents in {place}");
+    }
+    let mut lines = Vec::new();
+    for (key, value) in arguments.as_object().into_iter().flatten() {
+        match key.as_str() {
+            "scope" | "topic_id" | "action" | "list_baseline" => {}
+            "waits_for_yes" => {
+                let read = &arguments["list_baseline"]["waits_for_yes"];
+                lines.extend(list_words(state, topic, value, read).await);
+            }
+            _ => lines.extend(security_lines(key, value)),
+        }
+    }
+    limits_changed(&place, &lines)
 }
 
-/// Describe only the settings that changed, using the two readings from
-/// the save rather than the list the agent saw earlier.
+/// What a save of the security settings changed, using the two readings from
+/// the save rather than the list the agent saw earlier, or `None` where it
+/// changed nothing. A hand edit can leave what is written apart from what is
+/// in force until a restart loads it. A change to what is written is told as
+/// that, with the part of it that waits for the restart, and so is a change
+/// that brought into force what was written already.
 pub(crate) async fn saved_security(
     state: &AppState,
     before: &SecuritySettingsResponse,
@@ -623,81 +940,149 @@ pub(crate) async fn saved_security(
         SettingsScope::Topic { topic_id } => Some(*topic_id),
         _ => None,
     };
-    let prior = serde_json::json!(before);
-    let now = serde_json::json!(saved);
-    let mut edit = serde_json::json!({});
-    if let Some(settings) = now["effective"].as_object() {
-        for (key, value) in settings {
-            if prior["overrides"][key] != now["overrides"][key] {
-                edit[key] = now["overrides"][key].clone();
-            } else if prior["effective"][key] != *value {
-                edit[key] = value.clone();
+    let was_set = serde_json::json!(before.overrides);
+    let is_set = serde_json::json!(saved.overrides);
+    let was_in_force = serde_json::json!(before.effective);
+    let in_force = serde_json::json!(saved.effective);
+    let is_written = serde_json::json!(written(saved));
+    let mut lines = Vec::new();
+    for (key, now) in in_force.as_object().into_iter().flatten() {
+        let rewritten = was_set[key] != is_set[key];
+        let took_effect = was_in_force[key] != *now;
+        if !rewritten && !took_effect {
+            continue;
+        }
+        if key == "waits_for_yes" {
+            lines.extend(saved_list_changes(before, saved));
+            continue;
+        }
+        let value = if rewritten { &is_set[key] } else { now };
+        let waits = rewritten && is_written[key] != *now;
+        let mut told = security_lines(key, value);
+        match &mut told[..] {
+            _ if !waits => {}
+            // A list told a line to an entry waits as a whole.
+            [_, _, ..] => told.push(format!("- all of these apply {AFTER_A_RESTART}")),
+            told => {
+                let how_much = if took_effect { "all of it " } else { "" };
+                for line in told {
+                    line.push_str(&format!(" ({how_much}{AFTER_A_RESTART})"));
+                }
+            }
+        }
+        lines.extend(told);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let place = limited_place(state, topic).await;
+    Some(limits_changed(&place, &lines))
+}
+
+/// What a restart would put in force, which is what is written.
+fn written(reading: &SecuritySettingsResponse) -> &EffectiveSecurityChecks {
+    reading
+        .after_restart
+        .as_ref()
+        .map_or(&reading.effective, |later| &later.checks)
+}
+
+/// When a change that is written and not yet in force comes to apply.
+const AFTER_A_RESTART: &str = "once you restart Swage";
+
+/// What a save moved on and off the list of what waits for the person's yes,
+/// in what is in force and then in what is written alone, which a restart
+/// loads.
+fn saved_list_changes(
+    before: &SecuritySettingsResponse,
+    saved: &SecuritySettingsResponse,
+) -> Vec<String> {
+    let in_force = &saved.effective.waits_for_yes;
+    let moved = [
+        (true, &before.effective.waits_for_yes, in_force),
+        (
+            false,
+            &written(before).waits_for_yes,
+            &written(saved).waits_for_yes,
+        ),
+    ];
+    let mut told: Vec<&WaitsForYes> = Vec::new();
+    let mut lines = Vec::new();
+    for (now, from, to) in moved {
+        let moves = [(false, from, to), (true, to, from)];
+        for (asks, has, lacks) in moves {
+            for entry in has.iter().filter(|entry| !lacks.contains(entry)) {
+                if told.contains(&entry) {
+                    continue;
+                }
+                told.push(entry);
+                lines.push(match (now, asks) {
+                    (true, asks) => list_line(asks, entry),
+                    (false, asks) => format!(
+                        "- {AFTER_A_RESTART}, agents {} you before they {}{}",
+                        if asks { "ask" } else { "do not ask" },
+                        entry_words(entry),
+                        if in_force.contains(entry) == asks {
+                            ", as now"
+                        } else {
+                            ""
+                        }
+                    ),
+                });
             }
         }
     }
-    let from = &before.effective.waits_for_yes;
-    let to = &saved.effective.waits_for_yes;
-    if edit == serde_json::json!({}) {
-        return None;
+    if lines.is_empty() {
+        lines.push(LIST_STAYS.to_owned());
     }
-    Some(describe_security(state, topic, &edit, Some((from, to))).await)
+    lines
 }
 
-async fn describe_security(
-    state: &AppState,
-    topic: Option<Uuid>,
-    arguments: &Value,
-    saved: Option<(&[WaitsForYes], &[WaitsForYes])>,
-) -> String {
-    let place = match topic {
+/// Where a topic's settings hold, or the installation's.
+async fn limited_place(state: &AppState, topic: Option<Uuid>) -> String {
+    match topic {
         Some(id) => topic_name(state, id)
             .await
             .map_or_else(|| "a topic".to_owned(), |name| format!("the topic {name}")),
         None => "everything in Swage".to_owned(),
-    };
-    if arguments["action"] == "read" {
-        return format!("read what limits agents in {place}");
     }
-    let labels = &*settings_labels::SECURITY_SETTINGS;
-    let mut lines = Vec::new();
-    for (key, value) in arguments.as_object().into_iter().flatten() {
-        match key.as_str() {
-            "scope" | "topic_id" | "action" | "list_baseline" => {}
-            "waits_for_yes" => lines.extend(match saved {
-                Some((before, after)) => list_changes(before, after),
-                None => {
-                    list_words(
-                        state,
-                        topic,
-                        value,
-                        &arguments["list_baseline"]["waits_for_yes"],
-                    )
-                    .await
-                }
-            }),
-            "permission_preset" => {
-                let preset = serde_json::from_value::<PermissionPreset>(value.clone())
-                    .map_or_else(|_| "as they would otherwise be".to_owned(), preset_words);
-                lines.push(format!("- new conversations start with {preset}"));
-            }
-            "ask_before_changes" if value.is_boolean() => lines.push(
-                if value == true {
-                    "- new conversations ask you before an agent changes anything"
-                } else {
-                    "- new conversations do not ask you before each change"
-                }
-                .to_owned(),
-            ),
-            "local_sockets" if value.as_array().is_some_and(|given| !given.is_empty()) => {
-                lines.extend(value.as_array().into_iter().flatten().map(socket_words));
-            }
-            _ => lines.push(setting_lines(labels, &serde_json::json!({ key: value }))),
-        }
-    }
+}
+
+fn limits_changed(place: &str, lines: &[String]) -> String {
     format!(
         "change what limits agents in {place}\n\n{}",
         lines.join("\n")
     )
+}
+
+/// What the security setting `key` does once it is `value`. The list of what
+/// waits for a yes is told by what moves on and off it instead.
+fn security_lines(key: &str, value: &Value) -> Vec<String> {
+    match key {
+        "permission_preset" => {
+            let preset = serde_json::from_value::<PermissionPreset>(value.clone())
+                .map_or_else(|_| "as they would otherwise be".to_owned(), preset_words);
+            vec![format!("- new conversations start with {preset}")]
+        }
+        "ask_before_changes" if value.is_boolean() => vec![
+            if value == true {
+                "- new conversations ask you before an agent changes anything"
+            } else {
+                "- new conversations do not ask you before each change"
+            }
+            .to_owned(),
+        ],
+        "local_sockets" if value.as_array().is_some_and(|given| !given.is_empty()) => value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(socket_words)
+            .collect(),
+        _ => vec![setting_lines(
+            &settings_labels::SECURITY_SETTINGS,
+            &serde_json::json!({ key: value }),
+        )],
+    }
 }
 
 /// What a command is let do by `socket` on the list of those it may reach.
@@ -755,23 +1140,33 @@ async fn list_words(
     list_changes(&before, &after)
 }
 
-fn list_changes(before: &[WaitsForYes], after: &[WaitsForYes]) -> Vec<String> {
-    let words = |entry: &WaitsForYes| match entry {
+const LIST_STAYS: &str = "- what waits for your yes stays as it is";
+
+fn entry_words(entry: &WaitsForYes) -> String {
+    match entry {
         WaitsForYes::PrivatePlaces => {
             "open private keys, stored logins or Swage’s own data".to_owned()
         }
         WaitsForYes::Resource(resource) => resource_words(resource),
-    };
-    let moved = |from: &[WaitsForYes], to: &[WaitsForYes], says: &str| {
-        from.iter()
-            .filter(|entry| !to.contains(entry))
-            .map(|entry| format!("- {says} before they {}", words(entry)))
+    }
+}
+
+fn list_line(asks: bool, entry: &WaitsForYes) -> String {
+    let says = if asks { "ask you" } else { "no longer ask you" };
+    format!("- agents {says} before they {}", entry_words(entry))
+}
+
+fn list_changes(before: &[WaitsForYes], after: &[WaitsForYes]) -> Vec<String> {
+    let moved = |asks: bool, has: &[WaitsForYes], lacks: &[WaitsForYes]| {
+        has.iter()
+            .filter(|entry| !lacks.contains(entry))
+            .map(|entry| list_line(asks, entry))
             .collect::<Vec<_>>()
     };
-    let mut lines = moved(before, after, "agents no longer ask you");
-    lines.extend(moved(after, before, "agents ask you"));
+    let mut lines = moved(false, before, after);
+    lines.extend(moved(true, after, before));
     if lines.is_empty() {
-        lines.push("- what waits for your yes stays as it is".to_owned());
+        lines.push(LIST_STAYS.to_owned());
     }
     lines
 }
@@ -858,10 +1253,9 @@ fn tool_lines(tools: DefinedTools, without: &str) -> String {
 async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
     let action = arguments["action"].as_str()?;
     if action == "create" {
-        return Some(format!(
-            "make a schedule\n\n{}",
-            arguments["message"].as_str()?
-        ));
+        let mut text = format!("make a schedule\n\n{}", arguments["message"].as_str()?);
+        describe_schedule_call(&mut text, arguments, None);
+        return Some(text);
     }
     let schedule = state
         .storage
@@ -875,7 +1269,93 @@ async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
         "run_now" => "run",
         action => action,
     };
-    Some(format!("{act} the schedule {}", quoted(&schedule.message)))
+    let mut text = format!("{act} the schedule {}", quoted(&schedule.message));
+    if action == "update" {
+        if let Some(message) = arguments["message"].as_str()
+            && message != schedule.message
+        {
+            text.push_str("\n\nNew instructions:\n\n");
+            text.push_str(message);
+        }
+        describe_schedule_call(&mut text, arguments, Some(&schedule));
+    }
+    Some(text)
+}
+
+/// Append the script and check details a `schedule` create or update call
+/// sets, so a linked chat never allows a script without seeing it.
+fn describe_schedule_call(
+    text: &mut String,
+    arguments: &Value,
+    existing: Option<&swage_storage::Schedule>,
+) {
+    if arguments["remove_script"] == true {
+        text.push_str("\n\nIt will no longer run a script.");
+    } else {
+        let command = arguments["script"].as_str().or_else(|| {
+            existing
+                .and_then(|s| s.script.as_ref())
+                .map(|s| s.command.as_str())
+        });
+        let touches_script = arguments.get("script").is_some()
+            || arguments.get("script_then").is_some()
+            || arguments.get("script_timeout_secs").is_some()
+            || arguments.get("script_needs").is_some();
+        if let Some(command) = command
+            && (existing.is_none() || touches_script)
+        {
+            text.push_str("\n\nEach run starts with this script.\n\n");
+            text.push_str(&shown_in_full(command, "script"));
+            text.push_str("\n\n");
+            let needs: Vec<String> = arguments
+                .get("script_needs")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                .or_else(|| {
+                    existing
+                        .and_then(|s| s.script.as_ref())
+                        .map(|s| s.needs.clone())
+                })
+                .unwrap_or_default();
+            if !needs.is_empty() {
+                text.push_str(&format!("The script needs {}. ", needs.join(", ")));
+            }
+            let timeout_secs = match arguments.get("script_timeout_secs") {
+                Some(Value::Null) => None,
+                Some(v) => v.as_u64(),
+                None => existing
+                    .and_then(|s| s.script.as_ref())
+                    .and_then(|s| s.timeout_secs),
+            };
+            if let Some(seconds) = timeout_secs {
+                let unit = if seconds == 1 { "second" } else { "seconds" };
+                text.push_str(&format!("It can run for up to {seconds} {unit}. "));
+            }
+            let then = arguments["script_then"].as_str().or_else(|| {
+                existing
+                    .and_then(|s| s.script.as_ref())
+                    .map(|s| match s.then {
+                        swage_storage::ScriptFollowUp::DeliverOutput => "deliver_output",
+                        swage_storage::ScriptFollowUp::WakeAgent => "wake_agent",
+                    })
+            });
+            text.push_str(match then {
+                Some("deliver_output") => "Swage delivers the output directly.",
+                _ => "The script can wake the agent with its output.",
+            });
+        }
+    }
+    match arguments["gate_action"].as_str() {
+        Some("clear") => {
+            text.push_str("\n\nIt will no longer check whether the agent needs to wake.");
+        }
+        Some("set") => {
+            text.push_str("\n\nA check decides whether to wake the agent.");
+        }
+        _ if existing.is_none() && arguments["gate_model"].as_str().is_some() => {
+            text.push_str("\n\nA check decides whether to wake the agent.");
+        }
+        _ => {}
+    }
 }
 
 /// `act`, then the things the call's ids and names point at.

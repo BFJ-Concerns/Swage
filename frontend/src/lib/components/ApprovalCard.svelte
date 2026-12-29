@@ -47,7 +47,12 @@
       await decide("allow", async () => onNavigate?.(await takeSessionPage(subject.session_id, subject.site)));
       return;
     }
-    await decide("allow", () => approvePendingAction(approval.approval_id!, "approval card", scope));
+    await decide(
+      "allow",
+      () => refused
+        ? approvePendingAction(approval.approval_id!, "approval card", scope, true)
+        : approvePendingAction(approval.approval_id!, "approval card", scope),
+    );
   }
 
   async function deny(): Promise<void> {
@@ -110,6 +115,7 @@
       <QuestionAnswers
         subject={approval.subject}
         offered={approval.offered}
+        forAction={approval.for_action === true || "reply_action" in approval}
         {busy}
         onAllow={allow}
         onDeny={refused ? undefined : deny}

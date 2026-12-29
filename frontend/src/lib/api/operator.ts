@@ -105,11 +105,13 @@ export async function approvePendingAction(
   approvalId: string,
   reason?: string,
   scope: AnswerScope = "once",
+  allowAfterAll = false,
 ): Promise<void> {
   await request(`/api/approvals/${approvalId}`, "POST", {
     decision: "approved",
     scope,
     reason,
+    ...(allowAfterAll ? { allow_after_all: true } : {}),
   });
 }
 

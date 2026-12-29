@@ -266,7 +266,7 @@ function mockTopicStore(
     createTopic: async () => {},
     deleteTopic: async () => ({
       conversations_deleted: 0, conversations_stopped: [], workflow_runs_stopped: [],
-      folders_removed: [], folders_kept: [], schedules_deleted: [],
+      folders_removed: [], folders_kept: [], changes_kept: [], schedules_deleted: [],
     }),
   };
 }

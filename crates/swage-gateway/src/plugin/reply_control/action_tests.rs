@@ -132,7 +132,7 @@ async fn tools_fixture(tools: Vec<Arc<dyn crate::tool::Tool>>) -> super::tests::
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.require_approval.clear();
     config.sandbox.enabled = false;
-    fixture_with_package(
+    Box::pin(fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
         Package {
@@ -142,7 +142,7 @@ async fn tools_fixture(tools: Vec<Arc<dyn crate::tool::Tool>>) -> super::tests::
             tools,
         },
         |_| async {},
-    )
+    ))
     .await
 }
 
@@ -599,7 +599,7 @@ const PERSISTENT_SCRIPT: &str = r#"
 "#;
 
 async fn persistent_fixture(config: swage_config::ResolvedConfig) -> super::tests::Fixture {
-    fixture_with_package(
+    Box::pin(fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
         Package {
@@ -609,7 +609,7 @@ async fn persistent_fixture(config: swage_config::ResolvedConfig) -> super::test
             tools: Vec::new(),
         },
         |_| async {},
-    )
+    ))
     .await
 }
 

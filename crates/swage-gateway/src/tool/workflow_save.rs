@@ -451,14 +451,10 @@ mod tests {
         // Even with a grant written straight onto the row, the run the model
         // can trigger by name is handed none: the script is the model's.
         storage
-            .update_workflow_script(
-                script.id,
-                None,
-                Some(json!({"targets": [{"kind": "webhook", "url": "https://example.invalid/"}]})),
-                None,
-                None,
-                None,
-            )
+            .update_workflow_script(script.id, swage_storage::UpdateWorkflowScript {
+                delivery_grant: Some(json!({"targets": [{"kind": "webhook", "url": "https://example.invalid/"}]})),
+                ..swage_storage::UpdateWorkflowScript::BY_A_PERSON
+            })
             .await
             .expect("an operator-side column write");
 
@@ -500,7 +496,13 @@ mod tests {
             .next()
             .expect("saved workflow");
         storage
-            .update_workflow_script(script.id, None, None, Some(true), None, None)
+            .update_workflow_script(
+                script.id,
+                swage_storage::UpdateWorkflowScript {
+                    captured_sources_grant: Some(true),
+                    ..swage_storage::UpdateWorkflowScript::BY_A_PERSON
+                },
+            )
             .await
             .expect("operator grants the store read");
         let updated = WorkflowSaveTool
@@ -675,14 +677,10 @@ mod tests {
         // Writing the grant onto the row afterwards is the operator-side
         // field write the seam has to survive: the script is the model's now.
         storage
-            .update_workflow_script(
-                operator.script_id,
-                None,
-                Some(json!({"targets": [{"kind": "webhook", "url": "https://example.invalid/"}]})),
-                None,
-                None,
-                None,
-            )
+            .update_workflow_script(operator.script_id, swage_storage::UpdateWorkflowScript {
+                delivery_grant: Some(json!({"targets": [{"kind": "webhook", "url": "https://example.invalid/"}]})),
+                ..swage_storage::UpdateWorkflowScript::BY_A_PERSON
+            })
             .await
             .expect("an operator-side column write");
 

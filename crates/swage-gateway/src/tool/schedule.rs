@@ -422,7 +422,7 @@ impl Tool for ScheduleTool {
                     "items": { "type": "string" },
                     "description": "What the script uses that the run's agent, or you, were not \
                         given, by these names of `runs_need`: `folder:`, `folder.read:`, `site:`, \
-                        `service:` and `unconfined`. A folder's path can also start with `~/`, and \
+                        `service:`, `login:` and `unconfined`. A folder's path can also start with `~/`, and \
                         the folder has to exist before the run. A service can be named by a folder \
                         of sockets.\n\n\
                         Each run settles them before the script starts. Where one cannot be had, \
@@ -917,7 +917,7 @@ async fn asked_about(
             .get_schedule(schedule.id)
             .await?
             .ok_or_else(|| GatewayError::ValidationError("the schedule is gone".into()))?;
-        crate::question::for_schedule::ask(
+        Box::pin(crate::question::for_schedule::ask(
             state,
             session_id,
             agent_id,
@@ -925,7 +925,7 @@ async fn asked_about(
             &stored,
             needs,
             (SCHEDULE_TOOL.to_owned(), params.clone()),
-        )
+        ))
         .await
     }
     .await

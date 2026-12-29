@@ -117,62 +117,68 @@ pub(super) async fn complete_workflow_call_entry(
                     .and_then(|parent| parent.limits_handed_on.as_ref()),
             )
             .map_err(|error| error.to_string())?;
-            let limits = limits.within(
-                script
-                    .limits(state, topic_id)
-                    .await
-                    .map_err(|error| error.to_string())?,
-            );
+            let held = script
+                .hold(state, topic_id, &limits)
+                .await
+                .map_err(|error| error.to_string())?;
+            let limits = limits.within(held.limits);
+            let kept = crate::work_behind::Dispatch::FROM_NO_SESSION
+                .of_script(held.by)
+                .record();
             let parent_budget = parent
                 .as_ref()
                 .map(|parent| parent.budget.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
             let record = state
                 .storage
-                .create_workflow_run(NewWorkflowRun {
-                    models,
-                    topic_id,
-                    parent_run_id: Some(parent_run_id),
-                    parent_seq: Some(parent_seq),
-                    dispatching_session_id: None,
-                    script_version_id: script.script_version_id,
-                    inline_workflow_id: inline_identity.as_ref().map(|identity| identity.id),
-                    inline_workflow_name: inline_identity
-                        .as_ref()
-                        .map(|identity| identity.name.clone()),
-                    inline_workflow_version: inline_identity.map(|identity| identity.version),
-                    carrying_skill: script.carrying_skill.clone(),
-                    task: script.task.clone(),
-                    source: script
-                        .script_version_id
-                        .is_none()
-                        .then(|| script.source.clone()),
-                    source_hash: source_hash(&script.source),
-                    args: request.args,
-                    // The child inherits the parent's limits rather than
-                    // running unbounded. Coarse — each child gets the full
-                    // allowance again rather than drawing down a shared
-                    // pool — but confinement flows down, which is what the
-                    // budget contract promises.
-                    budget: parent_budget,
-                    engine_version: engine_version(),
-                    // Confinement flows down here too: the child's workers
-                    // stay bounded by whatever context dispatched the parent.
-                    dispatch_bound_agent_ids: parent
-                        .as_ref()
-                        .map(|parent| parent.dispatch_bound_agent_ids.clone())
-                        .unwrap_or_default(),
-                    dispatch_bound_task_definition_ids: parent
-                        .as_ref()
-                        .map(|parent| parent.dispatch_bound_task_definition_ids.clone())
-                        .unwrap_or_default(),
-                    workflow_call_tools: parent
-                        .as_ref()
-                        .and_then(|parent| parent.workflow_call_tools.clone()),
-                    inherited_worker_placement: parent
-                        .and_then(|parent| parent.inherited_worker_placement),
-                    limits_handed_on: limits.stored(),
-                })
+                .record_workflow_run(
+                    NewWorkflowRun {
+                        models,
+                        topic_id,
+                        parent_run_id: Some(parent_run_id),
+                        parent_seq: Some(parent_seq),
+                        dispatching_session_id: None,
+                        script_version_id: script.script_version_id,
+                        inline_workflow_id: inline_identity.as_ref().map(|identity| identity.id),
+                        inline_workflow_name: inline_identity
+                            .as_ref()
+                            .map(|identity| identity.name.clone()),
+                        inline_workflow_version: inline_identity.map(|identity| identity.version),
+                        carrying_skill: script.carrying_skill.clone(),
+                        task: script.task.clone(),
+                        source: script
+                            .script_version_id
+                            .is_none()
+                            .then(|| script.source.clone()),
+                        source_hash: source_hash(&script.source),
+                        args: request.args,
+                        // The child inherits the parent's limits rather than
+                        // running unbounded. Coarse — each child gets the full
+                        // allowance again rather than drawing down a shared
+                        // pool — but confinement flows down, which is what the
+                        // budget contract promises.
+                        budget: parent_budget,
+                        engine_version: engine_version(),
+                        // Confinement flows down here too: the child's workers
+                        // stay bounded by whatever context dispatched the parent.
+                        dispatch_bound_agent_ids: parent
+                            .as_ref()
+                            .map(|parent| parent.dispatch_bound_agent_ids.clone())
+                            .unwrap_or_default(),
+                        dispatch_bound_task_definition_ids: parent
+                            .as_ref()
+                            .map(|parent| parent.dispatch_bound_task_definition_ids.clone())
+                            .unwrap_or_default(),
+                        workflow_call_tools: parent
+                            .as_ref()
+                            .and_then(|parent| parent.workflow_call_tools.clone()),
+                        inherited_worker_placement: parent
+                            .and_then(|parent| parent.inherited_worker_placement),
+                        limits_handed_on: limits.stored(),
+                    },
+                    None,
+                    kept,
+                )
                 .await
                 .map_err(|error| error.to_string())?;
             if let Err(error) = launch_existing_run(

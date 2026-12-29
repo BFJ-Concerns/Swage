@@ -181,6 +181,10 @@
     },
     "ApprovalDecisionRequest": {
       "properties": {
+        "allow_after_all": {
+          "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
+          "type": "boolean"
+        },
         "decision": {
           "$ref": "#/$defs/ApprovalDecisionValue"
         },
@@ -333,6 +337,13 @@
         },
         "tool_arguments": {
           "description": "That call's parsed arguments, shown with the question."
+        },
+        "tool_call_id": {
+          "description": "The tool call (`call_id`) that raised this question, where a call did.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "tool_name": {
           "type": [

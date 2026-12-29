@@ -203,7 +203,7 @@ async fn reach_site(
                 tool_name: tool_name.into(),
                 arguments: json!({ "url": reported_url }),
                 prompt: format!("Allow the browser to open {host}?"),
-                context: None,
+                context: swage_storage::model::with_tool_call_id(None, ctx.call_id()),
                 timeout_secs: None,
                 timeout_policy: None,
                 hook_name: None,
@@ -787,7 +787,10 @@ impl Tool for BrowserHandOverTool {
                 page.site,
                 hand_over_definition::BEFORE_HANDING_BACK
             ),
-            context: Some(json!({"browser_page_id": page.id})),
+            context: swage_storage::model::with_tool_call_id(
+                Some(json!({"browser_page_id": page.id})),
+                ctx.call_id(),
+            ),
             timeout_secs: None,
             timeout_policy: None,
             hook_name: None,

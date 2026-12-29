@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::{
     config_change::{ConfigChange, ConfigChangeCaller, RouteCaller, config_change_event},
     conversation_effort,
+    question::keep_change::{self, ModelChoice},
     state::AppState,
     turn,
 };
@@ -46,6 +47,41 @@ impl Answering {
             follows_default: false,
         }
     }
+
+    /// `before` in place of what `after` made of it, answered by `key`. An
+    /// effort chosen since stays, where the model takes it.
+    fn back_to(
+        self,
+        before: &Self,
+        after: &Self,
+        key: &str,
+        config: &swage_config::ResolvedConfig,
+    ) -> Self {
+        // The model that answered before had this effort already, whether or
+        // not the catalogue says that it takes it.
+        let effort = if self.effort != after.effort {
+            conversation_effort::fitted_to_model(self.effort, config, key)
+        } else if key == before.model {
+            before.effort
+        } else {
+            conversation_effort::fitted_to_model(before.effort, config, key)
+        };
+        Self {
+            model: key.to_owned(),
+            effort,
+            follows_default: before.follows_default && config.models.default == key,
+        }
+    }
+}
+
+/// What came of putting a conversation's model back.
+pub(crate) enum WentBack {
+    /// It went back, to this.
+    Now(Answering),
+    /// It stood as before already.
+    Already(Answering),
+    /// Another model chosen since stays.
+    Not,
 }
 
 /// Make `model` the conversation's model: one that the catalogue its next
@@ -61,80 +97,93 @@ pub(crate) async fn select(
     model: &str,
     caller: RouteCaller,
 ) -> Result<(Answering, Answering), GatewayError> {
-    let writer = state.config_updates.clone().lock_owned().await;
+    let writer = keep_change::writer(state).await;
     let (_, config) = next_admission(state, session_id).await?;
     let key = turn::resolve_requested_turn_model(&config, model)?;
     let turn = state.effort_changes.take_turn(session_id).await;
     // Once the choice may be written, stopping the tool must leave its
     // question and deadline in place too.
-    let state = state.clone();
-    tokio::spawn(async move {
-        let (before, session) = change(
+    let task_state = state.clone();
+    let chosen = state.committed_changes.spawn(async move {
+        let state = task_state;
+        let mut choice = ModelChoice::by(&state, session_id, caller.agent()).await?;
+        let session = state
+            .storage
+            .get_session(session_id)
+            .await?
+            .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+        let now = Answering::of(&session, &config);
+        let next = match choice.unsettled(session_id) {
+            // An agent that goes back to what answered before its change is
+            // undoing it, and leaves the conversation as it had been.
+            Some((was, made)) if was.model == key => {
+                now.clone().back_to(&was, &made, &key, &config)
+            }
+            _ => now.clone().choosing(&key, &config),
+        };
+        choice.begin(&state, session_id, &now, &next).await?;
+        let changed = change(
             &state,
             session_id,
             turn,
             &config,
             caller.config_change(),
-            |now| Some(now.choosing(&key, &config)),
+            |_| Some(next),
         )
-        .await?;
-        let after = Answering::of(&session, &config);
-        if let Some(agent) = caller.agent()
-            && before.model != after.model
-        {
-            let changed = crate::question::keep_change::Changed::ConversationModel {
-                session_id,
-                before: before.clone(),
-                after: after.clone(),
-            };
-            crate::question::keep_change::ask(&state, agent, changed, writer).await?;
-        }
-        Ok((before, after))
-    })
-    .await
-    .map_err(|error| {
+        .await;
+        let (before, session) = match changed {
+            Ok(changed) => changed,
+            Err(error) => {
+                choice.abandon(&state).await;
+                return Err(error);
+            }
+        };
+        choice.finish(&state, writer).await?;
+        Ok((before, Answering::of(&session, &config)))
+    });
+    chosen.await.map_err(|error| {
         GatewayError::RuntimeError(format!("Choosing the conversation model failed: {error}"))
     })?
 }
 
 /// Put `before` back where the conversation still has what `after` made of
-/// it. An effort chosen since stays, where the model takes it. Returns what
-/// answers now, or `None` where another model chosen since stays too.
+/// it. An effort chosen since stays, where the model takes it. The caller
+/// holds the settings writer lock.
 pub(crate) async fn put_back(
     state: &AppState,
+    _settings: &keep_change::Writer,
     session_id: Uuid,
     before: &Answering,
     after: &Answering,
-    caller: ConfigChangeCaller<'_>,
-) -> Result<Option<Answering>, GatewayError> {
-    let _settings = state.config_updates.lock().await;
+) -> Result<WentBack, GatewayError> {
     let (_, config) = next_admission(state, session_id).await?;
-    let model = if before.follows_default {
-        config.models.default.clone()
+    let turn = state.effort_changes.take_turn(session_id).await;
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await?
+        .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    let now = Answering::of(&session, &config);
+    if now.follows_default == before.follows_default
+        && (before.follows_default || now.model == before.model)
+    {
+        return Ok(WentBack::Already(now));
+    }
+    if now.model != after.model {
+        return Ok(WentBack::Not);
+    }
+    let default = &config.models.default;
+    let model = if before.follows_default && !default.is_empty() {
+        default.clone()
     } else {
         turn::resolve_requested_turn_model(&config, &before.model)?
     };
-    let mut stood = false;
-    let turn = state.effort_changes.take_turn(session_id).await;
+    let caller = ConfigChangeCaller::NOT_KEPT;
     let (_, session) = change(state, session_id, turn, &config, caller, |now| {
-        stood = now.model == after.model;
-        // The model that answered before had this effort already, whether or
-        // not the catalogue says that it takes it.
-        let effort = if now.effort != after.effort {
-            conversation_effort::fitted_to_model(now.effort, &config, &model)
-        } else if model == before.model {
-            before.effort
-        } else {
-            conversation_effort::fitted_to_model(before.effort, &config, &model)
-        };
-        stood.then_some(Answering {
-            model,
-            effort,
-            follows_default: before.follows_default,
-        })
+        Some(now.back_to(before, after, &model, &config))
     })
     .await?;
-    Ok(stood.then(|| Answering::of(&session, &config)))
+    Ok(WentBack::Now(Answering::of(&session, &config)))
 }
 
 /// Make the model a waiting message was sent for, an offered key, the
@@ -201,6 +250,7 @@ pub(crate) async fn make_own(
         Some(now.choosing(key, config))
     })
     .await?;
+    keep_change::chosen_with_a_message(state, session.id).await?;
     Ok(session)
 }
 

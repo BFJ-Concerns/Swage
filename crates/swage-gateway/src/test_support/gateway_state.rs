@@ -65,9 +65,11 @@ pub(crate) async fn make_state_with_storage(
     make_state_with_storage_and_root(provider_chunks, storage, None).await
 }
 
-pub(crate) async fn make_state_with_storage_and_root(
+pub(crate) async fn make_state_with_storage_and_root<
+    S: swage_storage::store::Storage + swage_storage::store::TopicStore + 'static,
+>(
     provider_chunks: Vec<StreamChunk>,
-    storage: Arc<MockStorage>,
+    storage: Arc<S>,
     config_root: Option<std::path::PathBuf>,
 ) -> (AppState, Uuid) {
     make_state_with_provider_and_root(
@@ -78,9 +80,11 @@ pub(crate) async fn make_state_with_storage_and_root(
     .await
 }
 
-pub(crate) async fn make_state_with_provider_and_root(
+pub(crate) async fn make_state_with_provider_and_root<
+    S: swage_storage::store::Storage + swage_storage::store::TopicStore + 'static,
+>(
     provider: Arc<dyn LlmProvider>,
-    storage: Arc<MockStorage>,
+    storage: Arc<S>,
     config_root: Option<std::path::PathBuf>,
 ) -> (AppState, Uuid) {
     // The general scope is the seeded scope every topicless session uses.

@@ -1,5 +1,5 @@
-- If you moved Claude Code's files with `CLAUDE_CONFIG_DIR` and start Swage
-  with it set, your next message in each conversation Claude Code was answering
-  sends it the whole conversation again. This happens once, takes more tokens
-  than usual, and loses nothing. Swage 0.3.0 and 0.4.0 did not pass the setting on, so
-  Claude Code kept its side of those conversations in the usual folder.
+- **Check the environment that starts Swage for `CLAUDE_CONFIG_DIR`.** If you
+  set it, Swage now passes it to Claude Code. Check that the folder holds the
+  sign-in and settings you want. Conversations kept in the usual folder under
+  0.4.0 may have to start afresh in Claude Code. Sending the history again
+  can cost extra tokens.

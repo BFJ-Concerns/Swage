@@ -1020,6 +1020,7 @@ impl GatewayClient {
             decision,
             scope,
             reason: reason.map(str::to_owned),
+            allow_after_all: false,
         };
 
         let response = self

@@ -57,10 +57,17 @@ export class RefusedQuestions {
   }
 
   /** The question `call` met in `turnId`. The same call refused in another
-   *  turn has a question of its own, which a yes here is not for. */
+   *  turn has a question of its own, which a yes here is not for. Where the
+   *  question recorded which call raised it (`tool_call_id`), match by that so
+   *  rewritten arguments and repeated identical calls in one turn each open
+   *  their own question. */
   of(call: ToolCallView, turnId: string | undefined): ApprovalSummary | undefined {
+    const byId = this.#questions.find(
+      (question) => question.asked_in_turn === turnId && question.tool_call_id === call.call_id,
+    );
+    if (byId) return byId;
     return this.#questions.find((question) =>
-      question.asked_in_turn === turnId && (
+      question.asked_in_turn === turnId && question.tool_call_id == null && (
         sameCall(question, call.tool, call.arguments) ||
         (call.admitted_as != null && sameCall(question, call.admitted_as.tool, call.admitted_as.arguments))));
   }

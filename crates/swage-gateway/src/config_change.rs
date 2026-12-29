@@ -236,6 +236,12 @@ impl AgentCaller {
         }
     }
 
+    /// How freely the calling turn may run by the limits its work came with,
+    /// where it came with any.
+    pub(crate) fn came_with(&self) -> Option<swage_protocol::client::permission::PermissionChoice> {
+        self.access.as_ref().and_then(|access| access.came_with())
+    }
+
     /// What in the session made the call.
     pub(crate) fn asker(&self) -> Option<crate::work_behind::Asker> {
         use crate::work_behind::Asker;

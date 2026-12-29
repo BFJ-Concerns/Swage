@@ -42,6 +42,7 @@ use super::{SettingsEdit, SettingsEntity, change_catalogue_on_publish, provider_
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
 use crate::provider_keys::ProviderKeys;
+use crate::question::keep_change::SaveKind;
 use crate::state::AppState;
 
 /// How often every provider's listing is read again.
@@ -202,7 +203,7 @@ pub(crate) async fn follow_listing_for(
         keys,
         caller,
         SettingsEntity::ModelProvider(provider_id),
-        &[],
+        SaveKind::Following,
         |document, listings, _| {
             let saved = document
                 .providers

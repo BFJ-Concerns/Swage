@@ -293,6 +293,7 @@ async fn run_external_delegate(
         &state,
         target_resolved.permission_choice(),
         &work.behind,
+        work.limits.choice(),
     )
     .await?;
     target_resolved.set_permission_choice(session_preset);
@@ -380,7 +381,7 @@ async fn run_external_delegate(
             place: Some(&place),
             admission: None,
             tool_surface: None,
-            browser: Some(Arc::new(browser)),
+            browser: Some(Arc::new(browser.listing_the_sites_of(&target_resolved))),
             config: &effective_target_resolved,
             agent_config: &target_agent_config,
             session_metadata: None,

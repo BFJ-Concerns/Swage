@@ -85,6 +85,9 @@ pub struct ApprovalSummary {
     pub asked_in_turn: Option<Uuid>,
     /// The schedule whose work asks.
     pub schedule_id: Option<Uuid>,
+    /// The tool call (`call_id`) that raised this question, where a call did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -114,6 +117,11 @@ pub struct ApprovalDecisionRequest {
     #[ts(optional, as = "Option<_>")]
     pub scope: question::AnswerScope,
     pub reason: Option<String>,
+    /// Whether the person explicitly chose to allow a question that was
+    /// already refused or expired.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub allow_after_all: bool,
 }
 
 /// The answer a question was settled with.

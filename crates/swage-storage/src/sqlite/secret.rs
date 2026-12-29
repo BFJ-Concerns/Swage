@@ -1611,7 +1611,14 @@ mod tests {
         let mut taken = Vec::new();
         for (_, subject) in asked {
             let answer = storage
-                .use_answer(vec![session], None, subject, Some(call.clone()), Vec::new())
+                .use_answer(
+                    vec![session],
+                    None,
+                    None,
+                    subject,
+                    Some(call.clone()),
+                    Vec::new(),
+                )
                 .await
                 .unwrap();
             taken.push(answer.is_some());

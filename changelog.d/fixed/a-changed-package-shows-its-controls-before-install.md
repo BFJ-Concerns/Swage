@@ -1,5 +1,4 @@
-- Settings → Plugins no longer installs a package that would change hands
-  differently from what it showed you. If the package changed after you
-  chose its directory, so that it offers other controls or would now serve
-  one it was not shown serving, nothing is installed and the page shows
-  what the install would change now, for you to install again.
+- **Settings → Plugins** now refuses an install if the copied package gives a
+  different plugin name or control preview from the one you saw. Keep the
+  folder unchanged while installing. Different code can offer the same
+  controls.

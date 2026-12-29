@@ -23,26 +23,27 @@ which each count the start of a request.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,198 | 2,154 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,192 | 2,155 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 54 tools, or 61, each below | 37,907 | 41,232 |
-| **everything** | | 39,784 | 44,065 |
+| tool definitions | 54 tools, or 61, each below | 38,268 | 41,593 |
+| **everything** | | 40,139 | 44,427 |
 
 ## The tools
 
 | Tool | Fresh install | Everything on |
 |---|---:|---:|
-| `schedule` | 3,031 | 3,031 |
+| `schedule` | 3,035 | 3,035 |
 | `security_settings` | 2,406 | 2,406 |
 | `model_provider` | 2,257 | 2,257 |
 | `conversation` | 1,745 | 1,745 |
 | `topic` | 1,446 | 1,446 |
 | `agent_definition` | 1,375 | 1,375 |
 | `surface` | 1,243 | 1,243 |
+| `pending_question` | 1,147 | 1,147 |
 | `secret` | 1,067 | 1,067 |
 | `shell` | 1,050 | 1,050 |
 | `plugin_package` | 1,038 | 1,038 |
@@ -54,7 +55,6 @@ which each count the start of a request.
 | `delegate` | 849 | 849 |
 | `conversation_turn` | 844 | 844 |
 | `file_edit` | 833 | 833 |
-| `pending_question` | 790 | 790 |
 | `workflow` | — | 783 |
 | `workflow_save` | — | 744 |
 | `workflow_run_status` | 743 | 743 |
