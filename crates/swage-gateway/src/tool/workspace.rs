@@ -3146,17 +3146,29 @@ mod regression_tests {
             })
             .await
             .unwrap();
-        let write = json!({ "path": format!("~/{folder}/notes.md"), "content": "x" });
-        let here = require_native_file_write_access("file_write", &write, &ctx, false)
+        let kept = json!({ "path": format!("~/{folder}/notes.md"), "content": "x" });
+        let refused = require_native_file_write_access("file_write", &kept, &ctx, false)
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(here.contains("workspace 'Kept'"), "{here}");
-        let on_a_device = require_native_file_write_access("file_write", &write, &ctx, true)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(on_a_device.contains("give the whole path"), "{on_a_device}");
+            .unwrap_err();
+        assert!(refused.to_string().contains("Kept"), "{refused}");
+
+        // On a device the same file is refused by its short name, whether or
+        // not a workspace here seems to hold it, and left to the device by its
+        // whole path.
+        let elsewhere = format!("{folder}-elsewhere/notes.md");
+        for (path, is_left_to_the_device) in [
+            (format!("~/{folder}/notes.md"), false),
+            (format!("~/{elsewhere}"), false),
+            (home.join(&elsewhere).display().to_string(), true),
+        ] {
+            let write = json!({ "path": path, "content": "x" });
+            let checked = require_native_file_write_access("file_write", &write, &ctx, true).await;
+            assert_eq!(
+                checked.is_ok(),
+                is_left_to_the_device,
+                "{path}: {checked:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
