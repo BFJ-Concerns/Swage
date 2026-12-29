@@ -141,6 +141,25 @@ async fn exact_command_approval_follows_the_script_contents_and_arguments() {
         json!([link, "install", "two words"]),
         json!(["/bin/sh", path, "two words"]),
         json!(["/bin/sh", "-e", "--", path, "two words"]),
+        json!(["/bin/bash", "--noprofile", path, "two words"]),
+        json!([
+            "/bin/bash",
+            "--norc",
+            "--posix",
+            "-eo",
+            "pipefail",
+            "--",
+            path
+        ]),
+        json!(["/bin/bash", "--rcfile", "/dev/null", "+e", path]),
+        json!([
+            "/bin/bash",
+            "--init-file",
+            "/dev/null",
+            "-O",
+            "extglob",
+            path
+        ]),
     ] {
         std::fs::write(&path, "#!/bin/sh\necho first").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -286,6 +305,18 @@ async fn administrator_script_commands_run_with_the_approved_arguments() {
         assert!(execute(&args).await.contains("adduser"));
         args["command"] = json!(["/bin/sh", program, "--check", literal]);
         assert_eq!(execute(&args).await, expected);
+        args["command"] = json!([
+            "/bin/bash",
+            "--noprofile",
+            "--norc",
+            "-e",
+            program,
+            "--check",
+            literal
+        ]);
+        assert_eq!(execute(&args).await, expected);
+        args["command"] = json!(["/bin/bash", "--noprofile", "-c", "id -u"]);
+        assert_eq!(execute(&args).await, "0");
         assert_eq!(person.questions.lock().unwrap().len(), 2);
     }
 }

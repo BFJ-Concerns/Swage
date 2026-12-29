@@ -64,36 +64,45 @@ fn helper(destination: Option<&str>, arguments: &[&str]) -> Result<Command, Tool
 
 /// A shell can read its program from a file instead of the executable
 /// itself. Leave inline commands and stdin alone. The helper runs from /.
-fn shell_operand(command: &[String]) -> &str {
+fn shell_operand(command: &[String]) -> Result<&str, ToolError> {
     let name = command[0].rsplit('/').next().unwrap_or_default();
     if !matches!(name, "sh" | "bash" | "dash" | "ksh" | "zsh") {
-        return "";
+        return Ok("");
     }
     let mut args = command[1..].iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--" => return args.next().map_or("", String::as_str),
-            "-" => break,
-            "-o" | "+o" | "-O" | "+O" => {
+            "--" | "-" => return Ok(args.next().map_or("", String::as_str)),
+            "--rcfile" | "--init-file" => {
                 args.next();
             }
-            option if option.starts_with("--") => break,
-            option if option.starts_with('-') => {
-                if option.contains(['c', 's']) {
+            "--debug" | "--debugger" | "--dump-po-strings" | "--dump-strings" | "--help"
+            | "--login" | "--noediting" | "--noprofile" | "--norc" | "--posix"
+            | "--pretty-print" | "--restricted" | "--verbose" | "--version" => {}
+            option if option.starts_with("--") => {
+                return Err(invalid(
+                    "Cannot identify the script after this shell option.",
+                ));
+            }
+            option if option.starts_with(['-', '+']) => {
+                if option.starts_with('-') && option.contains(['c', 's']) {
                     break;
                 }
+                if option.ends_with(['o', 'O']) {
+                    args.next();
+                }
             }
-            path => return path,
+            path => return Ok(path),
         }
     }
-    ""
+    Ok("")
 }
 
 /// A script stays on its machine. A command's exact permission includes
 /// the script version as well as the original executable and arguments.
 pub(super) async fn script_digest(request: &Request) -> Result<Option<String>, ToolError> {
     let arguments = match (&request.command, &request.script) {
-        (Some(command), None) => vec!["inspect", &command[0], shell_operand(command)],
+        (Some(command), None) => vec!["inspect", &command[0], shell_operand(command)?],
         (None, Some(path)) => vec!["digest", path.as_str()],
         _ => return Err(invalid("Expected one command or script.")),
     };
@@ -133,7 +142,7 @@ pub(super) fn command(request: &Request, digest: Option<&str>) -> Result<Command
             args.extend([
                 "command",
                 version.unwrap_or("binary"),
-                shell_operand(command),
+                shell_operand(command)?,
             ]);
             args.extend(command.iter().map(String::as_str));
         }
