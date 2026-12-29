@@ -14,6 +14,7 @@ pub mod dispatch;
 pub mod effort;
 pub mod error;
 pub mod journal_hash;
+pub mod json;
 pub mod message;
 pub mod message_rendering;
 pub mod messaging;

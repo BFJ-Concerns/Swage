@@ -62,6 +62,21 @@
         ],
         "type": "object"
       },
+      "ActivateTurnGraphRequest": {
+        "description": "Make a recorded revision the one that serves.",
+        "properties": {
+          "replaces": {
+            "description": "The number of the revision this takes out of service, not of the one\nit puts back: `active`, as the turn graph gave it when it was read to\ndecide on this. If another revision serves by the time the request\narrives, the request is refused as a conflict and nothing changes,\nbecause accepting it would undo a change the sender had not seen.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "replaces"
+        ],
+        "type": "object"
+      },
       "AllowStoredLoginRequest": {
         "description": "Let the agent that asked for a login use one the person already has.",
         "properties": {
@@ -9290,10 +9305,17 @@
         "properties": {
           "graph": {
             "$ref": "#/components/schemas/TurnGraph"
+          },
+          "replaces": {
+            "description": "The number of the revision `graph` was made from: `active`, as the\nturn graph gave it when that graph was read. If another revision\nserves by the time the proposal arrives, the proposal is refused as a\nconflict and nothing is recorded, because accepting it would undo a\nchange the sender had not seen.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
-          "graph"
+          "graph",
+          "replaces"
         ],
         "type": "object"
       },
@@ -27472,7 +27494,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Propose a revision of the turn graph: validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving."
+        "summary": "Propose a revision of the turn graph: refused unrecorded if `replaces` is not the revision serving, otherwise validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving."
       }
     },
     "/api/turn-graph/revisions/{revision}": {
@@ -27519,6 +27541,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActivateTurnGraphRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {

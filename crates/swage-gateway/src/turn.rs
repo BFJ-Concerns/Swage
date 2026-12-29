@@ -2537,7 +2537,9 @@ async fn coordinate_turn(
                 }
             }
         }
-        Ok(Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut))) => {
+        Ok(Err(
+            error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut { .. }),
+        )) => {
             let message = error.to_string();
             if let Some(reason) = projection::record_failure_explanation(
                 state,

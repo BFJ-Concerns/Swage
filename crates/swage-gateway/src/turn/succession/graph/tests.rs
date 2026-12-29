@@ -110,13 +110,25 @@ async fn request(
     result
 }
 
+async fn active_revision(router: &Router) -> Value {
+    request(
+        router,
+        "GET",
+        "/api/turn-graph",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await["active"]
+        .clone()
+}
+
 async fn propose(router: &Router, graph: &TurnGraph) -> TurnGraphRevision {
     serde_json::from_value(
         request(
             router,
             "POST",
             "/api/turn-graph/revisions",
-            json!({"graph": graph}),
+            json!({"graph": graph, "replaces": active_revision(router).await}),
             StatusCode::OK,
         )
         .await,
@@ -414,7 +426,7 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
         &router,
         "POST",
         &format!("/api/turn-graph/revisions/{}/activate", edited.revision),
-        Value::Null,
+        json!({"replaces": removed.revision}),
         StatusCode::OK,
     )
     .await;

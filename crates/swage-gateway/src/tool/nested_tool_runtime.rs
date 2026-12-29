@@ -99,11 +99,6 @@ impl NestedToolRuntime {
         }
     }
 
-    /// `text` with what the turn's leak detector finds in it redacted.
-    pub(crate) fn scan_output_text(&self, text: &str) -> String {
-        self.dispatcher.scan_output_text(text)
-    }
-
     /// Ask the nested calls' questions through the running call's gate.
     #[cfg(test)]
     pub fn with_questions(mut self, questions: Option<Arc<dyn AskQuestion>>) -> Self {
@@ -240,6 +235,7 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         };
         let agent_id = ctx.agent_id().to_owned();
         cut_short.record_id = record.id;
+        cut_short.progress.recorded_as(record.id);
         let cut_short = cut_short.arm();
 
         // The nested call is raised under its own ID, so it has an admission
@@ -467,6 +463,14 @@ impl NestedRecords {
             duration_ms,
             admitted_as,
         } = answer;
+        // A call that answered a stop with what it had done was cut short
+        // too, so its reports still tell its caller how far it got.
+        let cancelled = match &dispatched {
+            Ok(output) => output.execution,
+            Err(error) => error.execution(),
+        }
+        .outcome
+            == swage_protocol::client::conversation::ToolOutcome::Cancelled;
         let answered = match dispatched {
             Ok(output) => {
                 let status = self.call_status(&output.execution).await;
@@ -530,7 +534,10 @@ impl NestedRecords {
         };
         // Settled with its own outcome, or refused for the record that could
         // not be written; the registration is held until here.
-        let _settled = cut_short.disarm();
+        let settled = cut_short.disarm();
+        if !cancelled {
+            settled.finished();
+        }
         answered
     }
 }
@@ -1116,6 +1123,7 @@ impl Drop for ArmedNestedCall {
         let Some(call) = self.0.take() else {
             return;
         };
+        // The turn's ending settles it, from what this registration tells.
         if call.progress.progress().nested_settles_with_turn() {
             return;
         }
@@ -2362,6 +2370,72 @@ mod tests {
             parent.cut_short_account().as_deref(),
             Some("browser_act clicked link \"Review destination\""),
             "the parent's own account names what its nested call had done"
+        );
+    }
+
+    /// A nested call that finished has its result on its own record. What it
+    /// reported on the way is not what its caller was doing when a Stop cut
+    /// the caller short.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_nested_call_leaves_its_reports_out_of_its_callers_account() {
+        struct Reads;
+
+        #[async_trait]
+        impl Tool for Reads {
+            fn name(&self) -> &str {
+                "read_pages"
+            }
+            fn description(&self) -> &str {
+                "reports part of its work, then finishes or fails (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(
+                &self,
+                params: Value,
+                ctx: &dyn ToolContext,
+            ) -> Result<Value, ToolError> {
+                ctx.call_progress()
+                    .expect("a nested call reports its progress")
+                    .report("read 20 of 40 pages");
+                if params["fail"] == true {
+                    return Err(ToolError::ExecutionFailed {
+                        name: "read_pages".into(),
+                        message: "page 21 is missing".into(),
+                    });
+                }
+                Ok(json!("all 40 pages"))
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let parent = swage_tool::context::CallProgress::default();
+        let runtime = NestedToolRuntime::new(
+            Arc::new(crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(Reads) as Arc<dyn Tool>,
+            ])),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "plugin_parent".into(),
+            serialise_tool_context(&parent_context(turn_id)),
+        )
+        .with_call_progress(Some(parent.clone()));
+        parent.report("sorting the pages");
+        runtime
+            .dispatch_tool("read_pages", json!({}))
+            .await
+            .unwrap();
+        runtime
+            .dispatch_tool("read_pages", json!({ "fail": true }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            parent.cut_short_account().as_deref(),
+            Some("sorting the pages")
         );
     }
 

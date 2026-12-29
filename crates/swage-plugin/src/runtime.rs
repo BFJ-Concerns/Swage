@@ -1170,6 +1170,9 @@ pub(crate) async fn answer_host_call(
     name: &str,
     payload: &str,
 ) -> String {
+    if let Some(reply) = answer_at_once(host, name, payload) {
+        return reply;
+    }
     match name {
         "callTool" if grants.contains(&HostGrant::Tools) => {
             let request: CallToolRequest = match serde_json::from_str(payload) {
@@ -1215,22 +1218,27 @@ pub(crate) async fn answer_host_call(
                 Err(refusal) => failure(&refusal.name, refusal.message),
             }
         }
-        "log" => {
-            let message: String =
-                serde_json::from_str(payload).unwrap_or_else(|_| payload.to_owned());
-            host.log(&message);
-            ok(Value::Null)
-        }
-        "progress" => {
-            let message: String =
-                serde_json::from_str(payload).unwrap_or_else(|_| payload.to_owned());
-            match host.progress(&message) {
-                Ok(()) => ok(Value::Null),
-                Err(refusal) => failure(&refusal.name, refusal.message),
-            }
-        }
         other => ungranted(other),
     }
+}
+
+/// Answer a host call that waits on nothing: `log` and `progress`. `None`
+/// for any other. A caller that takes calls in as they arrive answers these
+/// before it takes the next, since the latest progress stands and the log is
+/// read in order.
+pub(crate) fn answer_at_once(host: &dyn PluginHost, name: &str, payload: &str) -> Option<String> {
+    if !matches!(name, "log" | "progress") {
+        return None;
+    }
+    let message: String = serde_json::from_str(payload).unwrap_or_else(|_| payload.to_owned());
+    if name == "log" {
+        host.log(&message);
+        return Some(ok(Value::Null));
+    }
+    Some(match host.progress(&message) {
+        Ok(()) => ok(Value::Null),
+        Err(refusal) => failure(&refusal.name, refusal.message),
+    })
 }
 
 #[async_trait]

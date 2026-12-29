@@ -3744,9 +3744,9 @@ source repository (`$defs.ProposeTurnGraphRequest`).
 | Request | Response and behaviour |
 |---|---|
 | `GET /api/turn-graph` | `TurnGraphResponse` with the active revision number, all recorded revisions, `placements` (each `DeclaredPlacement`: `source`, `placement`, `outcome`, `since`) and `composed`, the active revision with the placements added. |
-| `POST /api/turn-graph/revisions` | Send `ProposeTurnGraphRequest` (`{graph}`). The gateway validates and records the candidate. A valid candidate becomes active. An invalid candidate returns a `TurnGraphRevision` with `activation: "failed"` and `failure`. |
+| `POST /api/turn-graph/revisions` | Send `ProposeTurnGraphRequest` (`{graph, replaces}`). `replaces` is the active revision the graph was made from; 409 and no record where another is active by now. The gateway validates and records the candidate. A valid candidate becomes active. An invalid candidate returns a `TurnGraphRevision` with `activation: "failed"` and `failure`. |
 | `GET /api/turn-graph/revisions/{revision}` | Read one `TurnGraphRevision`. |
-| `POST /api/turn-graph/revisions/{revision}/activate` | Revalidate and activate a recorded revision. If validation fails, return a new failed revision and keep the active revision. |
+| `POST /api/turn-graph/revisions/{revision}/activate` | Send `ActivateTurnGraphRequest` (`{replaces}`, the active revision as read; 409 where another is active by now). Revalidate and activate a recorded revision. If validation fails, return a new failed revision and keep the active revision. |
 | `GET /api/turn-graph/diff/{from}/{to}` | Return a `TurnGraphDiff` of steps, hook attachments, branches and declined placements. |
 
 Revision numbers are unsigned 32-bit integers. A malformed revision number
@@ -4627,7 +4627,9 @@ stands. While the call runs, `CallProgress::each_report` hands each to
 `race_tool_dispatch` (`swage-agent`) or `NestedToolRuntime`, at most one each
 500 ms (`REPORT_INTERVAL`), which mask and scan it and send a `tool_progress`
 frame. A replayed turn sends the latest for each running call. A call cut
-short is settled with it (`cut_short_result`). A plugin's message is trimmed,
+short, by a Stop, a shutdown or its own question timing out, is settled with it
+and with those of the calls it ran that had not finished (`cut_short_result`,
+`CallProgress::cut_short_account`). A plugin's message is trimmed,
 masked and scanned whole, and then cut at 300 characters
 (`MAX_PROGRESS_CHARS`); an empty one is ignored. Reports are not stored otherwise.
 
@@ -4665,6 +4667,7 @@ invocation that asked.
 | `context` | as `swage.context` | `context` |
 | `model` | `null`, present: a `call` without `payload` ends the process | none |
 | `log` | string | none |
+| `progress` | string: how far the tool call has got; the last one sent stands | none |
 
 Any other name, or one without its grant, answers `HostCapabilityError`. A
 `call` whose invocation has ended answers `HostUnavailableError`. `readSecret`

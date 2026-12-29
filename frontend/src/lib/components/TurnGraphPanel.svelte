@@ -9,6 +9,7 @@
 <script lang="ts">
   import "./settings/catalogue.css";
   import { activateTurnGraphRevision, diffTurnGraph, getTurnGraph, proposeTurnGraph } from "../api/turnGraph";
+  import { ApiError } from "../api/error";
   import { listPlugins } from "../api/plugins";
   import type { DeclaredPlacement } from "../protocol/DeclaredPlacement";
   import type { HookAttachment } from "../protocol/HookAttachment";
@@ -31,7 +32,10 @@
   let loadGeneration = 0;
   let plugins = $state<PluginSummary[]>([]);
   let filling = $state<TurnSlot | null>(null);
-  let filled = $state<string | null>(null);
+  let done = $state<string | null>(null);
+  // What the person chose for a step that was not saved, because somebody
+  // else had changed the steps meanwhile.
+  let kept = $state<Partial<Record<TurnSlot, StepFiller>>>({});
 
   // The steps a plugin can do in place of Swage's own.
   const fillable: { slot: TurnSlot; label: string }[] = [
@@ -68,38 +72,70 @@
     return filler.kind === "builtin" ? "builtin" : `${filler.kind}:${filler.name}`;
   }
 
-  async function fill(slot: TurnSlot, select: HTMLSelectElement) {
-    const value = select.value;
-    const filler: StepFiller = value === "builtin"
-      ? { kind: "builtin" } : { kind: "plugin", name: value.slice("plugin:".length) };
+  function chosenFiller(value: string): StepFiller {
+    return value === "builtin" ? { kind: "builtin" } : { kind: "plugin", name: value.slice("plugin:".length) };
+  }
+
+  const reason = (err: unknown, otherwise: string) => err instanceof Error ? err.message : otherwise;
+
+  // What a change left recorded, shown whether or not the page can be read
+  // again after it.
+  function take(changed: TurnGraphRevision) {
+    const serves = changed.activation === "active";
+    revisions = [
+      ...revisions.filter((revision) => revision.revision !== changed.revision).map((revision) =>
+        serves && revision.activation === "active" ? { ...revision, activation: "superseded" as const } : revision),
+      changed,
+    ].sort((one, other) => one.revision - other.revision);
+    if (serves) {
+      active = changed.revision;
+      composed = null;
+    }
+  }
+
+  // A change is made from the revision this page shows, and says so: the
+  // gateway refuses it where another serves by now.
+  async function fill(slot: TurnSlot, filler: StepFiller) {
     filling = slot;
     error = null;
-    filled = null;
+    done = null;
+    delete kept[slot];
     try {
-      // Changed against what serves now, which may be newer than this page.
-      const now = await getTurnGraph();
-      const graph = now.revisions.find((revision) => revision.revision === now.active)?.graph;
-      const step = bodyStep(graph ?? null, slot);
-      if (!graph || !step) throw new Error("The turn graph has changed and no longer has this step.");
+      const step = bodyStep(activeGraph, slot);
+      if (active === null || !activeGraph || !step) throw new Error("The turn graph has changed and no longer has this step.");
       const proposed = await proposeTurnGraph({
-        graph: { ...graph, steps: graph.steps.map((other) => other.id === step.id ? { ...other, filler } : other) },
+        graph: { ...activeGraph, steps: activeGraph.steps.map((other) => other.id === step.id ? { ...other, filler } : other) },
+        replaces: active,
       });
-      await load();
+      take(proposed);
       selected = proposed.revision;
       if (proposed.activation === "failed") {
+        await load();
         error = `Nothing was changed: ${proposed.failure ?? "the new revision did not validate"}`;
       } else {
-        filled = `Saved as revision ${proposed.revision}. It serves from the next turn.`;
+        done = `Saved as revision ${proposed.revision}. It serves from the next turn.`;
+        await reloadAfterChange();
       }
     } catch (err: unknown) {
-      await load();
-      error = err instanceof Error ? err.message : "Could not change this step.";
+      const moved = err instanceof ApiError && err.is("conflict");
+      if (moved) kept[slot] = filler;
+      const read = await load();
+      if (!moved) error = reason(err, "Could not change this step.");
+      else if (!read) error = `Nothing was saved, because the steps were changed somewhere else. They could not be read again: ${error}`;
     } finally {
       filling = null;
-      // A choice that was refused gives way to what still serves.
-      const serving = bodyStep(activeGraph, slot);
-      if (serving) select.value = fillerValue(serving.filler);
     }
+  }
+
+  async function choose(slot: TurnSlot, select: HTMLSelectElement) {
+    await fill(slot, chosenFiller(select.value));
+    // A choice that was refused gives way to what still serves.
+    const serving = bodyStep(activeGraph, slot);
+    if (serving) select.value = fillerValue(serving.filler);
+  }
+
+  async function reloadAfterChange() {
+    if (!(await load())) error = `The change was made, but this page could not be read again: ${error}`;
   }
 
   const selectedRevision = $derived(revisions.find((revision) => revision.revision === selected) ?? null);
@@ -108,13 +144,14 @@
     selectedRevision && selectedRevision.revision === active && composed ? composed : selectedRevision?.graph ?? null,
   );
 
-  async function load() {
+  /** Read the graph again, and say whether that worked. */
+  async function load(): Promise<boolean> {
     const generation = ++loadGeneration;
     loading = true;
     error = null;
     try {
       const response = await getTurnGraph();
-      if (generation !== loadGeneration) return;
+      if (generation !== loadGeneration) return true;
       active = response.active;
       revisions = response.revisions;
       placements = response.placements;
@@ -127,11 +164,13 @@
         if (revision.revision === 0) continue;
         changes[revision.revision] = await diffTurnGraph(revision.revision - 1, revision.revision);
       }
-      if (generation !== loadGeneration) return;
+      if (generation !== loadGeneration) return true;
       diffs = changes;
+      return true;
     } catch (err: unknown) {
-      if (generation !== loadGeneration) return;
-      error = err instanceof Error ? err.message : "Could not load the turn graph.";
+      if (generation !== loadGeneration) return true;
+      error = reason(err, "Could not load the turn graph.");
+      return false;
     } finally {
       if (generation === loadGeneration) loading = false;
     }
@@ -140,18 +179,32 @@
   $effect(() => {
     void load();
     listPlugins().then((installed) => { plugins = installed; }).catch((err: unknown) => {
-      error = err instanceof Error ? err.message : "Could not load the installed plugins.";
+      error = reason(err, "Could not load the installed plugins.");
     });
   });
 
   async function activate(revision: number) {
+    if (active === null) return;
     activating = revision;
     error = null;
+    done = null;
     try {
-      await activateTurnGraphRevision(revision);
-      await load();
+      const answer = await activateTurnGraphRevision(revision, { replaces: active });
+      take(answer);
+      if (answer.activation === "failed") {
+        await load();
+        error = `Nothing was changed: ${answer.failure ?? "the revision did not validate"}`;
+      } else {
+        done = `Revision ${revision} serves from the next turn.`;
+        await reloadAfterChange();
+      }
     } catch (err: unknown) {
-      error = err instanceof Error ? err.message : "Could not activate this revision.";
+      if (err instanceof ApiError && err.is("conflict")) {
+        const read = await load();
+        error = read
+          ? `Nothing was changed. The steps were changed somewhere else, and revision ${active} serves now. Choose revision ${revision} again if you still want it.`
+          : `Nothing was changed, because the steps were changed somewhere else. They could not be read again: ${error}`;
+      } else error = reason(err, "Could not activate this revision.");
     } finally {
       activating = null;
     }
@@ -167,6 +220,9 @@
         return `workflow ${filler.name}`;
     }
   }
+
+  // Who does a step, as the choices beside it name them.
+  const fillerName = (filler: StepFiller) => filler.kind === "builtin" ? "Swage" : fillerLabel(filler);
 
   function hookLabel(hook: HookAttachment): string {
     return hook.function ? `${hook.function} (default ${hook.plugin})` : hook.plugin;
@@ -240,7 +296,7 @@
                   class="input"
                   disabled={filling !== null}
                   value={fillerValue(filler)}
-                  onchange={(event) => void fill(slot, event.currentTarget)}
+                  onchange={(event) => void choose(slot, event.currentTarget)}
                 >
                   <option value="builtin">Swage</option>
                   {#if filler.kind !== "builtin" && !(filler.kind === "plugin" && able.some((plugin) => plugin.name === filler.name))}
@@ -252,6 +308,19 @@
                   {/each}
                 </select>
               </label>
+              {#if kept[slot]}
+                {@const choice = kept[slot]}
+                <div class="notice warning kept" role="alert">
+                  {#if fillerValue(choice) === fillerValue(filler)}
+                    <span>The steps were changed somewhere else, and {fillerName(choice)} already does this one. There is nothing left to save.</span>
+                    <button type="button" class="btn small" onclick={() => { delete kept[slot]; }}>Close</button>
+                  {:else}
+                    <span>Your choice was not saved, because the steps were changed somewhere else. You chose {fillerName(choice)} here, and {fillerName(filler)} does it now.</span>
+                    <button type="button" class="btn small" disabled={filling !== null} onclick={() => void fill(slot, choice)}>Use {fillerName(choice)}</button>
+                    <button type="button" class="btn small" onclick={() => { delete kept[slot]; }}>Leave {fillerName(filler)}</button>
+                  {/if}
+                </div>
+              {/if}
             </li>
           {/each}
         </ul>
@@ -259,7 +328,7 @@
           <p class="settings-group-lead">A plugin that is switched off can be chosen once it is enabled under <strong>Plugins</strong>.</p>
         {/if}
       {/if}
-      {#if filled}<p class="settings-group-lead" role="status">{filled}</p>{/if}
+      {#if done}<p class="settings-group-lead" role="status">{done}</p>{/if}
     </section>
     <section class="settings-group" aria-label="Placed by plugins">
       <div class="settings-group-head"><h2>Placed by plugins</h2></div>
@@ -394,6 +463,11 @@
   .fill .input {
     width: auto;
     max-width: 100%;
+  }
+
+  .kept {
+    flex-wrap: wrap;
+    margin-top: 0.35rem;
   }
 
   code {

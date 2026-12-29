@@ -3992,12 +3992,12 @@ swage.progress("Read 20 of 40 pages");
 The conversation shows the message against the running call, and each message
 takes the place of the last. Report as often as suits the tool: messages
 closer together than half a second are shown as the latest of them, and one
-longer than 300 characters is cut, after any stored secret in it is masked. The
-model is not told of them, unless the
-call is stopped before it returns: the call's record, and the model, are then
-told the last thing it said. Progress needs no grant, and only a tool's
-handler can report it. A process plugin reports it by sending a `call` named
-`progress`, with the message as its payload.
+longer than 300 characters is cut, after any stored secret in it is masked.
+The model is not told of them, unless the call is stopped, or a question it
+asked runs out of time, before it returns: the call's record, and the model,
+are then told the last thing it said. Progress needs no grant, and only a
+tool's handler can report it. A process plugin reports it by sending a `call`
+named `progress`, with the message as its payload.
 
 Install a package by its path on the gateway host under **Settings →
 Plugins**, through `POST /api/plugins`, or by asking an agent in a conversation
@@ -4342,6 +4342,7 @@ the gateway's functions, under the same grants as in a script:
 | `context` | What `swage.context` takes | `context` |
 | `model` | `null`, which has to be there: a `call` without `payload` ends the process | None needed |
 | `log` | A string | None needed |
+| `progress` | A string: how far the tool call has got | None needed |
 
 A process cannot read the plugin's declared secrets: only a script can. The
 messages are also published as the `plugin-process` schema under
@@ -5252,21 +5253,24 @@ The hooks and branches in a revision follow these rules:
 above them the steps and hooks installed plugins place themselves, with what
 became of each. **Use this revision** puts an earlier revision back into
 service. **Who does each step** at the top hands a step to an installed plugin
-that provides it, or back to Swage: assembling the context, summarising earlier
-messages, or tidying memories. The change is saved as a new revision and serves
-from the next turn. A choice that does not validate changes nothing, and the
-page says why. A plugin that is switched off or not running is listed as such
-and cannot be chosen, and one that is on or off in some topics says in how many:
-where it is off, Swage does the step itself, or for memories leaves them
-untidied. The API offers these operations:
+that provides it, or back to Swage: assembling the context, summarising
+earlier messages, or tidying memories. The change is saved as a new revision
+and serves from the next turn. A choice that does not validate changes
+nothing, and the page says why. Nor does one made while somebody else changed
+the steps, in another tab or through an agent: the page then shows what serves
+now, with your choice beside the step to use or leave. A plugin that is
+switched off or not running is listed as such and cannot be chosen, and one
+that is on or off in some topics says in how many: where it is off, Swage does
+the step itself, or for memories leaves them untidied. The API offers these
+operations:
 
 | Request | Operation |
 |---|---|
 | `GET /api/turn-graph` | List the active revision, the revision history, the placements serving plugins declare (`placements`) and the graph they compose with the active revision (`composed`). |
 | `GET /api/turn-graph/revisions/{n}` | Read one revision. |
-| `POST /api/turn-graph/revisions` | Propose a revision. A valid revision becomes active. A failed proposal is recorded with its reason. |
+| `POST /api/turn-graph/revisions` | Propose a revision: the `graph`, and in `replaces` the number of the revision it was made from. Where another serves by now, the answer is 409 and nothing is recorded. A valid revision becomes active. A failed proposal is recorded with its reason. |
 | `GET /api/turn-graph/diff/{from}/{to}` | Compare revisions, including step and hook order. |
-| `POST /api/turn-graph/revisions/{n}/activate` | Revalidate a recorded revision before making it active. A refusal creates a failed revision and leaves the current revision active. |
+| `POST /api/turn-graph/revisions/{n}/activate` | Revalidate a recorded revision before making it active. `replaces` gives the number of the revision serving when you chose, and is held to as in a proposal. A failed validation creates a failed revision and leaves the current revision active. |
 
 Around the succession body, a revision may declare steps with
 `position: "before"` or `position: "after"`. Each side runs in declaration

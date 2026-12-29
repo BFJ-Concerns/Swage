@@ -5,7 +5,8 @@ use axum::extract::State;
 
 use swage_core::GatewayError;
 use swage_protocol::client::turn_graph::{
-    ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse, TurnGraphRevision,
+    ActivateTurnGraphRequest, ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse,
+    TurnGraphRevision,
 };
 
 use crate::{
@@ -30,7 +31,8 @@ pub async fn get_turn_graph(
 /// `POST /api/turn-graph/revisions` — propose a revision: validated against
 /// what is installed, recorded either way, and activated if it validates.
 /// The record comes back in both cases; a failed one carries why, and the
-/// revision that served before keeps serving.
+/// revision that served before keeps serving. A graph made from another
+/// revision than the one serving is refused and leaves no record.
 pub async fn propose_turn_graph(
     State(state): State<AppState>,
     caller: RouteCaller,
@@ -38,7 +40,7 @@ pub async fn propose_turn_graph(
 ) -> Result<Json<TurnGraphRevision>, ApiError> {
     let revision = state
         .turn_graph
-        .propose(request.graph, caller.session_id())
+        .propose_replacing(request.graph, request.replaces, caller.session_id())
         .await
         .map_err(turn_graph_error)?;
     Ok(Json(revision))
@@ -59,15 +61,17 @@ pub async fn get_turn_graph_revision(
 
 /// `POST /api/turn-graph/revisions/{revision}/activate` — make a recorded
 /// revision the one that serves, re-validated against what is installed now.
+/// Refused where another revision serves than the one it says it replaces.
 pub async fn activate_turn_graph_revision(
     State(state): State<AppState>,
     caller: RouteCaller,
     Path(revision): Path<String>,
+    Json(request): Json<ActivateTurnGraphRequest>,
 ) -> Result<Json<TurnGraphRevision>, ApiError> {
     let number = parse_revision(&revision)?;
     let revision = state
         .turn_graph
-        .activate(number, caller.session_id())
+        .activate(number, request.replaces, caller.session_id())
         .await
         .map_err(turn_graph_error)?;
     Ok(Json(revision))
@@ -95,6 +99,10 @@ fn turn_graph_error(error: crate::turn_graph::TurnGraphError) -> ApiError {
     use crate::turn_graph::TurnGraphError;
     match error {
         TurnGraphError::Refused(message) => ApiError::validation(message),
+        moved @ TurnGraphError::Moved { .. } => ApiError::new(
+            swage_protocol::client::error::ErrorCode::Conflict,
+            moved.to_string(),
+        ),
         TurnGraphError::NotFound(revision) => {
             ApiError::not_found_str("turn graph revision", &revision.to_string())
         }

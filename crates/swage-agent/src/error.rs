@@ -69,7 +69,10 @@ pub enum AgentError {
 
     /// A question from inside a running tool expired under the interrupt policy.
     #[error("approval timed out during tool execution; turn interrupted")]
-    ToolQuestionTimedOut,
+    ToolQuestionTimedOut {
+        /// What the tool had reported doing by then, with secrets masked.
+        account: Option<String>,
+    },
 
     /// The turn was cancelled by the caller via the cancellation token.
     #[error("turn cancelled")]
@@ -130,7 +133,7 @@ impl AgentError {
             | AgentError::AccessWithdrawn
             | AgentError::ProviderRefused
             | AgentError::ApprovalTimedOut
-            | AgentError::ToolQuestionTimedOut => false,
+            | AgentError::ToolQuestionTimedOut { .. } => false,
         }
     }
 }
