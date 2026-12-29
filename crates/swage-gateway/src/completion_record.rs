@@ -87,11 +87,45 @@ use crate::settings::model_check::PendingChecks;
 /// Wraps a provider so that every completion made through it is recorded.
 pub struct RecordingProvider {
     provider_id: Option<String>,
-    checks: Option<PendingChecks>,
-    standing: Option<ProviderStanding>,
+    feedback: Feedback,
     inner: Arc<dyn LlmProvider>,
     recorder: CompletionRecorder,
     refused_reasoning: Option<RefusedReasoning>,
+}
+
+/// One adapter's view of the account it sends with. Give the caller,
+/// the other participants and Settings the same judgement of a reply.
+#[derive(Clone, Default)]
+struct Feedback {
+    checks: Option<PendingChecks>,
+    standing: Option<ProviderStanding>,
+}
+
+impl Feedback {
+    fn failed(
+        &self,
+        work: &LiveWork,
+        error: &mut ProviderError,
+        request: Option<&CompletionAccount>,
+    ) {
+        if let Some(standing) = &self.standing {
+            standing.failed(error, request.is_some());
+        }
+        if let Some(request) = request {
+            request.identify_refusal(error);
+        }
+        if let Some(checks) = &self.checks {
+            checks.failed(work, error);
+        } else {
+            work.refused(error);
+        }
+    }
+
+    fn answered(&self) {
+        if let Some(standing) = &self.standing {
+            standing.answered();
+        }
+    }
 }
 
 /// The model behind a provider that does not accept supplied reasoning, by
@@ -112,6 +146,7 @@ struct LeftOutReasoning {
 impl RecordingProvider {
     fn work(&self) -> Result<LiveWork, ProviderError> {
         let work = self
+            .feedback
             .checks
             .as_ref()
             .map(PendingChecks::work)
@@ -129,8 +164,7 @@ impl RecordingProvider {
     ) -> Self {
         Self {
             provider_id: None,
-            checks: None,
-            standing: None,
+            feedback: Feedback::default(),
             inner,
             recorder: CompletionRecorder {
                 storage,
@@ -142,31 +176,15 @@ impl RecordingProvider {
 
     #[must_use]
     pub(crate) fn with_pending_checks(mut self, checks: PendingChecks) -> Self {
-        self.checks = Some(checks);
+        self.feedback.checks = Some(checks);
         self
     }
 
     /// Tell `standing` whether the provider answers.
     #[must_use]
     pub(crate) fn with_standing(mut self, standing: ProviderStanding) -> Self {
-        self.standing = Some(standing);
+        self.feedback.standing = Some(standing);
         self
-    }
-
-    fn failed(&self, work: &LiveWork, error: &ProviderError) {
-        work.refused(error);
-        if let Some(checks) = &self.checks {
-            checks.failed(error);
-        }
-        if let Some(standing) = &self.standing {
-            standing.failed(error);
-        }
-    }
-
-    fn answered(&self) {
-        if let Some(standing) = &self.standing {
-            standing.answered();
-        }
     }
 
     #[must_use]
@@ -981,9 +999,8 @@ fn shows_a_reply(chunk: &StreamChunk) -> bool {
 /// A provider stream that records its completion when it ends.
 struct RecordingStream {
     work: LiveWork,
-    checks: Option<PendingChecks>,
-    /// Taken once the stream has said whether the provider answers.
-    standing: Option<ProviderStanding>,
+    feedback: Feedback,
+    answered: bool,
     inner: Pin<Box<dyn Stream<Item = StreamChunk> + Send>>,
     /// Withdraws what the stream has yet to send.
     withdrawal: tokio_util::sync::CancellationToken,
@@ -997,6 +1014,27 @@ struct RecordingStream {
 const UNREAD_TAKEN: usize = 256;
 
 impl RecordingStream {
+    /// A reply already waiting when the reader stops says as much about
+    /// the key as one the reader took.
+    fn observe(&mut self, chunk: &mut StreamChunk) {
+        match chunk {
+            StreamChunk::ProviderFailure(error) => {
+                self.feedback
+                    .failed(&self.work, error, self.pending.account().as_deref());
+            }
+            StreamChunk::Delta { .. }
+            | StreamChunk::Reasoning { .. }
+            | StreamChunk::ToolUse { .. }
+            | StreamChunk::Done { .. }
+                if !self.answered =>
+            {
+                self.feedback.answered();
+                self.answered = true;
+            }
+            _ => {}
+        }
+    }
+
     /// Settle what a stream given up part way did. Nothing it has yet to
     /// send leaves from here on, and what it had already told, though its
     /// reader stopped first, says what left and what that used.
@@ -1008,7 +1046,11 @@ impl RecordingStream {
             }
             use futures::{FutureExt, StreamExt};
             let unread = tokio::task::unconstrained(self.inner.next()).now_or_never();
-            let (Some(Some(chunk)), Some(account)) = (unread, self.pending.account()) else {
+            let Some(Some(mut chunk)) = unread else {
+                break;
+            };
+            self.observe(&mut chunk);
+            let Some(account) = self.pending.account() else {
                 break;
             };
             account.take_facts(&chunk);
@@ -1043,31 +1085,7 @@ impl Stream for RecordingStream {
         let mut polled = this.inner.as_mut().poll_next(cx);
         match &mut polled {
             Poll::Ready(Some(chunk)) => {
-                if let StreamChunk::ProviderFailure(error) = chunk {
-                    if let Some(account) = this.pending.account() {
-                        account.identify_refusal(error);
-                    }
-                    this.work.refused(error);
-                    if let Some(checks) = &this.checks {
-                        checks.failed(error);
-                    }
-                }
-                match chunk {
-                    StreamChunk::ProviderFailure(error) => {
-                        if let Some(standing) = this.standing.take() {
-                            standing.failed(error);
-                        }
-                    }
-                    StreamChunk::Delta { .. }
-                    | StreamChunk::Reasoning { .. }
-                    | StreamChunk::ToolUse { .. }
-                    | StreamChunk::Done { .. } => {
-                        if let Some(standing) = this.standing.take() {
-                            standing.answered();
-                        }
-                    }
-                    _ => {}
-                }
+                this.observe(chunk);
                 if let Some(account) = this.pending.account() {
                     account.take_chunk(chunk);
                     match chunk {
@@ -1140,7 +1158,7 @@ impl LlmProvider for RecordingProvider {
                         .unwrap_or_else(|| self.model_id().to_owned())
                 });
             }
-            self.failed(&work, error);
+            self.feedback.failed(&work, error, None);
         }
         result
     }
@@ -1179,7 +1197,7 @@ impl LlmProvider for RecordingProvider {
             .clone()
             .within(self.inner.complete_reporting(request, &report))
             .await
-            .inspect(|_| self.answered());
+            .inspect(|_| self.feedback.answered());
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
             match &mut result {
@@ -1188,8 +1206,7 @@ impl LlmProvider for RecordingProvider {
                     response.model.get_or_insert_with(|| account.model.clone());
                 }
                 Err(error) => {
-                    account.identify_refusal(error);
-                    self.failed(&work, error);
+                    self.feedback.failed(&work, error, Some(account));
                     account.take_unsent(error);
                     if matches!(
                         error,
@@ -1246,7 +1263,7 @@ impl LlmProvider for RecordingProvider {
             .clone()
             .within(self.inner.complete_with_tools_reporting(request, &report))
             .await
-            .inspect(|_| self.answered());
+            .inspect(|_| self.feedback.answered());
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
             match &mut result {
@@ -1255,8 +1272,7 @@ impl LlmProvider for RecordingProvider {
                     response.model.get_or_insert_with(|| account.model.clone());
                 }
                 Err(error) => {
-                    account.identify_refusal(error);
-                    self.failed(&work, error);
+                    self.feedback.failed(&work, error, Some(account));
                     account.take_unsent(error);
                     if matches!(
                         error,
@@ -1322,8 +1338,8 @@ impl LlmProvider for RecordingProvider {
         });
         Box::pin(RecordingStream {
             work,
-            checks: self.checks.clone(),
-            standing: self.standing.clone(),
+            feedback: self.feedback.clone(),
+            answered: false,
             inner,
             withdrawal,
             read: false,
@@ -2259,6 +2275,38 @@ mod tests {
         let events = completions(&storage, 1).await;
         assert_eq!(events[0].metadata["outcome"], "interrupted");
         assert_eq!(events[0].metadata["content"], "half an ");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_already_in_a_stopped_stream_prevents_another_request() {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap()) as Arc<dyn Storage>;
+        let provider = RecordingProvider::new(
+            Arc::new(crate::test_support::MockProvider::new(vec![
+                StreamChunk::ProviderRequestSent {
+                    destination: None,
+                    request: json!({"body":{"model":"sent"}}),
+                },
+                StreamChunk::ProviderFailure(ProviderError::Auth {
+                    provider: "local".into(),
+                    model: None,
+                }),
+            ])),
+            Arc::clone(&storage),
+            SecretManager::new(storage),
+        )
+        .with_pending_checks(PendingChecks::new(
+            &Arc::default(),
+            swage_config::ProviderAccount::of(&Default::default(), None),
+        ));
+        LiveWork::default().within(async {
+            let mut stream = provider.stream(request(None));
+            stream.next().await.unwrap();
+            drop(stream);
+            assert!(matches!(provider.complete(request(None)).await,
+                Err(ProviderError::KeyRefusedBefore { model: Some(model), .. }) if model == "sent"
+            ));
+        }).await;
+        provider.complete(request(None)).await.unwrap();
     }
 
     /// Reply text a stream is holding back when its reader stops is the
