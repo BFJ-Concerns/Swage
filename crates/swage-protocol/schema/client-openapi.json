@@ -2123,7 +2123,7 @@
             "type": "array"
           },
           "egress_hosts": {
-            "description": "The hosts a sandboxed command reaches without the request judge being\nasked, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
+            "description": "The hosts a sandboxed command reaches without asking, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
             "items": {
               "type": "string"
             },
@@ -4770,7 +4770,7 @@
             "type": "array"
           },
           "egress_hosts": {
-            "description": "The hosts a sandboxed command reaches without the request judge being\nasked, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
+            "description": "The hosts a sandboxed command reaches without asking, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
             "items": {
               "type": "string"
             },
@@ -6011,29 +6011,6 @@
           "revision"
         ],
         "type": "object"
-      },
-      "JudgeConfig": {
-        "additionalProperties": false,
-        "description": "The judging model: who answers for a request a session's grants do\nnot cover — alone in an unattended turn, and first in an attended one,\nwhere the person takes the cases it is not sure of.",
-        "properties": {
-          "model": {
-            "default": "",
-            "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests wait for your answer.",
-            "title": "Judge model",
-            "type": "string",
-            "x-input-label": "Judge model",
-            "x-settings-levels": [
-              "Global"
-            ],
-            "x-settings-offers": "offered_model"
-          }
-        },
-        "required": [
-          "model"
-        ],
-        "type": "object",
-        "x-settings-panel": "automation",
-        "x-settings-save-route": "general"
       },
       "KeptFolder": {
         "description": "A folder Swage made for a conversation's agent to keep files in, left on\nthe disk when the conversation was deleted.",
@@ -11873,17 +11850,6 @@
             ],
             "default": null
           },
-          "judge": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/JudgeConfig"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
           "logins": {
             "anyOf": [
               {
@@ -11971,7 +11937,7 @@
             "type": "boolean"
           },
           "egress_hosts": {
-            "description": "Under the recorded proxy, the hosts a sandboxed command reaches\nwithout the judge being asked: an exact host, or `*.suffix` for a\nhost and every name beneath it. Any other host goes to the request\njudge and fails closed without its yes. Read only when `network` is\n`proxy`.",
+            "description": "Under the recorded proxy, the hosts a sandboxed command reaches\nwithout asking: an exact host, or `*.suffix` for a\nhost and every name beneath it. Other hosts outside the run’s grants\nneed a yes from a plugin the person chose. Read only when `network` is\n`proxy`.",
             "items": {
               "type": "string"
             },
@@ -12024,7 +11990,7 @@
           },
           {
             "const": "proxy",
-            "description": "Only through the gateway's recording proxy: every destination is\nrecorded, a listed host is reached, and any other host is put to the\nrequest judge.",
+            "description": "Only through the gateway's recording proxy: every destination is\nrecorded, and a host outside the run’s grants is refused unless a\nplugin the person chose allows it.",
             "type": "string"
           }
         ]
@@ -12393,17 +12359,6 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/HitlConfig"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "judge": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/JudgeConfig"
               },
               {
                 "type": "null"
@@ -15900,9 +15855,6 @@
           "hitl": {
             "$ref": "#/components/schemas/HitlConfig"
           },
-          "judge": {
-            "$ref": "#/components/schemas/JudgeConfig"
-          },
           "light_model": {
             "default": "",
             "description": "The installation's Light work model, by catalogue key: what work\nmarked light runs on. Empty where none is chosen, and light work\nthen runs on the model the same work would run on unmarked.",
@@ -16000,7 +15952,6 @@
           "default_model_automatic",
           "generation_presets",
           "sandbox",
-          "judge",
           "memory",
           "attachments",
           "logins",

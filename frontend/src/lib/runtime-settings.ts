@@ -94,7 +94,6 @@ export function choiceWords(path: string, choice: string | null): string {
 // What an empty field means, for a setting chosen from what the installation
 // offers. One with no words here is shown as not set.
 const EMPTY_WORDS: Record<string, string> = {
-  "judge.model": "No judge",
   "voice.provider": "The one provider that serves audio",
   "voice.transcription_model": "Off",
   "voice.speech_model": "Off",

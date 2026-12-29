@@ -305,7 +305,6 @@ export function openInstallation(): void {
     display: payload.display ?? held.display,
     sessions: payload.sessions ?? held.sessions,
     memory: payload.memory ?? held.memory,
-    judge: payload.judge ?? held.judge,
     logins: payload.logins ?? held.logins,
     attachments: payload.attachments ?? held.attachments,
     voice: payload.voice ?? held.voice,

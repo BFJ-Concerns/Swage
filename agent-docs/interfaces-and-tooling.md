@@ -3543,9 +3543,11 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   and `judge` once each. It may include `succession` and `curator` once. A graph without
   `curator` runs no idle curation pass, as `memory.curator = false` does;
   a sweep already under way starts no further pass. All slots take built-in
-  fillers. Only `context_program`, `succession` and `curator` take plugins, and only
+  fillers. Only `context_program`, `succession`, `curator` and `judge` take plugins. Only
   `succession` takes a saved general-scope workflow. A plugin must serve
-  the named slot.
+  the named slot. The built-in `judge` applies the person's rules. An isolate
+  plugin serving it receives `JudgeRequest` and returns `JudgeReply`, both
+  in `plugin-isolate.json`.
 - A step may carry `position: "before"` or `"after"` around a slot's body,
   filled by a plugin (registering the step's ID with
   `swage.provide.slot`) or a saved workflow. Every slot but `judge` takes

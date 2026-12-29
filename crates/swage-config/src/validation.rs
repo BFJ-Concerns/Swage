@@ -1223,6 +1223,18 @@ fn validate_toml_at_level(
             continue;
         }
 
+        // Releases wrote [judge] even with no model selected. Accept
+        // that table on upgrade. No running setting reads or writes it.
+        if section_name == "judge"
+            && *level == HierarchyLevel::Global
+            && section_value.as_table().is_some_and(|table| {
+                table
+                    .iter()
+                    .all(|(key, value)| key == "model" && value.is_str())
+            })
+        {
+            continue;
+        }
         let declared = declared_section(section_name);
         if declared.is_none() && !KNOWN_SECTIONS.contains(&section_name.as_str()) {
             problems.push(make_problem(
@@ -2429,9 +2441,25 @@ allowed_fields = ["user"]
     }
 
     #[test]
+    fn a_retired_judge_model_loads_without_restoring_the_setting() {
+        let config = parse_and_validate(
+            "[judge]\nmodel = \"local/old-model\"\n[sessions]\narchive_after_days = 42",
+            &path("config.toml"),
+        )
+        .unwrap();
+        let saved = toml::to_string(&config).unwrap();
+        let table = saved.parse::<Table>().unwrap();
+        assert!(!table.contains_key("judge"));
+        assert_eq!(
+            table["sessions"]["archive_after_days"].as_integer(),
+            Some(42)
+        );
+    }
+
+    #[test]
     fn a_layer_sets_only_what_the_running_consumer_reads_at_its_level() {
         // The delegation bound and context assembly are read from a
-        // session's own scope layers; the archive delay, the judge and model
+        // session's own scope layers; the archive delay and model
         // pricing are read from the running gateway.
         for level in [HierarchyLevel::Topic, HierarchyLevel::Agent] {
             for body in [
@@ -2445,7 +2473,6 @@ allowed_fields = ["user"]
                     "[sessions]\narchive_after_days = 3\n",
                     "sessions.archive_after_days",
                 ),
-                ("[judge]\nmodel = \"haiku\"\n", "judge.model"),
                 (
                     "[pricing.models.fast]\ninput_price_per_mtok = 1\n",
                     "pricing.models",

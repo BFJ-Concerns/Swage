@@ -150,9 +150,7 @@ impl SessionEgressPolicy {
 
     fn unjudged() -> EgressVerdict {
         EgressVerdict::Refused {
-            reason: "the host is on no standing list of reachable hosts and no judge can \
-                     answer for this connection"
-                .into(),
+            reason: "the run does not have permission to reach this host".into(),
         }
     }
 
@@ -163,6 +161,9 @@ impl SessionEgressPolicy {
         else {
             return Self::unjudged();
         };
+        if !judge.is_configured() {
+            return Self::unjudged();
+        }
         // A network request carries no justification of its own; the judge
         // is given the task the turn is doing, as the person stated it, and
         // weighs the host against that.
@@ -217,7 +218,7 @@ impl SessionEgressPolicy {
                 metadata: serde_json::json!({
                     "tool": EGRESS_TOOL_NAME,
                     "arguments": arguments,
-                    "reach": reach.record(),
+                    "reach": reach,
                     "justification": serde_json::Value::Null,
                     "task": task,
                     "verdict": judgement.verdict.as_str(),
@@ -361,10 +362,8 @@ impl EgressRecorder for AuditEgressRecorder {
 }
 
 /// The policy and recorder for one turn's sandbox.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn turn_egress_setup(
     allowed_hosts: &[String],
-    judge: Option<SharedRequestJudge>,
     storage: Arc<dyn Storage>,
     session_id: Option<Uuid>,
     turn_id: Option<Uuid>,
@@ -374,7 +373,7 @@ pub(crate) fn turn_egress_setup(
 ) -> EgressSetup {
     let policy = SessionEgressPolicy::new(
         allowed_hosts,
-        judge,
+        Some(access.clone()),
         storage.clone(),
         session_id,
         turn_id,
@@ -532,6 +531,49 @@ mod tests {
         assert_eq!(judged[0].metadata["reach"]["kind"], "network_host");
         assert_eq!(judged[0].metadata["verdict"], "allowed");
         assert_eq!(judged[0].metadata["confident"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_chosen_and_enabled_plugin_can_allow_an_extra_site() {
+        use swage_protocol::client::permission::PermissionPreset;
+        let (state, session) = crate::test_support::sqlite_state_with_session().await;
+        let policy = || {
+            let access =
+                crate::turn::TurnAccess::for_tests(&state, session, PermissionPreset::Workspace);
+            turn_egress_setup(
+                &[],
+                state.storage.clone(),
+                Some(session),
+                Some(Uuid::new_v4()),
+                "agent",
+                None,
+                Arc::new(access),
+            )
+            .policy
+        };
+        let before = policy();
+        let site = request("news.example.org");
+        assert!(!before.decide(&site).await.is_allowed());
+        crate::fixtures::install_judge(&state, r#"{
+            decision: request.reach.kind === "network_host" && request.reach.host === "news.example.org"
+                && request.reach.port === 443 ? "allow" : "refuse",
+            confident: true, reason: "news only"
+        }"#).await;
+        assert!(!before.decide(&site).await.is_allowed());
+        let active = policy();
+        assert!(active.decide(&site).await.is_allowed());
+        assert!(
+            !active
+                .decide(&request("other.example.org"))
+                .await
+                .is_allowed()
+        );
+        state
+            .plugins
+            .set_enablement("request-review", None, false, None)
+            .await
+            .unwrap();
+        assert!(!active.decide(&site).await.is_allowed());
     }
 
     #[tokio::test(flavor = "multi_thread")]

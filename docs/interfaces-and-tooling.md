@@ -409,8 +409,7 @@ the list for that session. Where the session had a schedule made, the calls
 its runs caused are listed too. Each call shows whose work it was, a
 workflow's worker by the name its workflow gave the work and the run it is
 part of with what that run was given, what it was
-for (an agent's turn, a summary of earlier conversation, the judge answering
-for a request, a schedule's or a workflow run's check, and so on), its model,
+for (an agent's turn, a summary of earlier conversation, a schedule's or a workflow run's check, and so on), its model,
 its tokens, what the provider's prompt cache served and wrote, its cost and
 how it ended; **View record** opens the call's whole record. With the session
 field left empty the list is of the calls that belong to no session. A call
@@ -5273,8 +5272,18 @@ The live path must use unique step IDs and include each required slot once.
 |---|---|---|
 | `context_program` | Yes | Built-in or plugin |
 | `succession` | No | Built-in, plugin or saved workflow |
-| `model_call`, `tool_dispatch`, `judge` | Yes | Built-in |
+| `model_call`, `tool_dispatch` | Yes | Built-in |
+| `judge` | Yes | Your rules and answers or a plugin |
 | `curator` | No | Built-in or plugin |
+
+An isolate plugin can register `swage.provide.slot("judge", handler)`.
+Its input (`JudgeRequest`) includes the task, tool name, arguments,
+justification and `reach`. A `location` has a path and access mode.
+A `network_host` has a host and port. The handler returns a `JudgeReply`
+such as `{"decision":"refuse","confident":true,"reason":"Unrelated site"}`.
+The two decisions are `allow` and `refuse`. Both require a non-empty reason
+and a boolean `confident`. A handler that reads a stored secret cannot
+decide a request. See [Requests beyond the grants](agents-and-permissions.md#requests-beyond-the-grants).
 
 A named plugin must be serving and provide the slot. A named workflow must
 be saved in the general scope. Omitting `succession` removes that graph step.

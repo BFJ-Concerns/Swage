@@ -2303,9 +2303,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             hook_registry: self.state.hook_registry.clone(),
             leak_detector: None,
             approval_registrar: Some(signalling_approval_registrar(self.state.clone())),
-            request_judge: Some(Arc::new(crate::request_judge::GatewayRequestJudge::new(
-                self.state.clone(),
-            ))),
+            request_judge: Some(target_dispatcher_build.access.clone()),
             delegation_handler: Some(Arc::new(Self {
                 cause: cause.clone(),
                 state: self.state.clone(),
