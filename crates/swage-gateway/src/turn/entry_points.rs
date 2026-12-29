@@ -189,19 +189,24 @@ fn persons_attribution(input: &TurnInput) -> swage_storage::model::TurnAttributi
 /// The pending turn a person's message runs as, on the thread it names or
 /// the session's current one: attended, and carrying the submission's
 /// client id. A turn a person starts by other means — a reply control's
-/// fresh reply — is made here too, so it is recorded as theirs.
+/// fresh reply — is made here too, so it is recorded as theirs. An agent that
+/// runs the control in the person's place gives the turn its `limits`.
 pub(crate) async fn create_person_turn(
     state: &AppState,
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: &TurnInput,
+    limits: super::Limits,
 ) -> Result<swage_storage::Turn, GatewayError> {
     create_message_turn(
         state,
         session_id,
         target_thread_id,
         input,
-        persons_attribution(input),
+        swage_storage::model::TurnAttribution {
+            limits_handed_on: limits.stored(),
+            ..persons_attribution(input)
+        },
     )
     .await
 }

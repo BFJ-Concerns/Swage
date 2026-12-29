@@ -6,17 +6,19 @@
 
   A request waits until it is answered, here or on the Logins page of
   Settings, so the box can be put away meanwhile. What was typed in
-  it is there when it is opened again.
+  it is there when it is opened again (`login-drafts`).
 -->
 <script lang="ts">
   import { untrack } from "svelte";
   import * as generated from "../protocol/client";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import { addSeparateLogin, answer, draftBeside, draftFor, emptyDraft, loginSchedules, type LoginAgent, type LoginDraft } from "../logins";
+  import { followLoginRequests, keepLoginDraft, loginDrafts, replacementFor } from "../login-drafts.svelte";
   import type { Schedule } from "../protocol/Schedule";
   import type { SecretResponse } from "../protocol/SecretResponse";
   import type { WaitingLoginRequest } from "../protocol/WaitingLoginRequest";
   import LoginForm from "./LoginForm.svelte";
+  import LoginRequestNotes from "./LoginRequestNotes.svelte";
   import StoredLoginOffer from "./StoredLoginOffer.svelte";
 
   interface Props {
@@ -35,6 +37,9 @@
   }: Props = $props();
 
   let waiting = $state<WaitingLoginRequest[]>([]);
+  /** Whether the last reading of them failed, so that an agent may be waiting unseen. */
+  let unread = $state(false);
+  let rereading = $state(false);
   // The requests the person put away for now, by id.
   let putAway = $state<string[]>([]);
   let adding = $state(false);
@@ -51,25 +56,15 @@
     else delete edited[id];
   }
   const typing = $derived(Object.keys(edited).length > 0);
-  // What is typed in a form that is put away, or left for another
-  // conversation, waits here for it to be opened again: by the request's id,
-  // or by the conversation's for a login nobody asked for.
-  let drafts = $state<Record<string, LoginDraft>>({});
-  function keepDraft(key: string, draft: LoginDraft | null): void {
-    if (draft) drafts[key] = draft;
-    else delete drafts[key];
-  }
   // The request settled some other way while its login was being typed here.
   let settledSince = $state<string | null>(null);
-  /** Why an agent could not be let use the login the person has, for the request it was about. */
-  let allowError = $state<{ request: string; words: string } | null>(null);
 
   const request = $derived(waiting.find((asked) => !putAway.includes(asked.id)));
   const more = $derived(waiting.filter((asked) => !putAway.includes(asked.id)).length - 1);
 
   const visible = $derived(adding || request !== undefined);
   $effect(() => {
-    showing = visible;
+    showing = visible || unread;
     deferred = !visible && waiting.length > 0;
   });
 
@@ -101,18 +96,26 @@
   let asked = 0;
   async function reread(id: string): Promise<void> {
     const turn = ++asked;
+    rereading = true;
     try {
       const { requests } = await generated.listLoginRequests(id);
       if (turn !== asked) return;
-      // What is being typed stays, though its request has been settled.
-      const overtaken = typing && request && !requests.some(({ id }) => id === request.id) ? request : undefined;
+      // What is being typed stays, though its request has been settled. Where
+      // the agent has asked anew, it goes with the new request.
+      const gone = typing && request && !requests.some(({ id }) => id === request.id) ? request : undefined;
+      const now = gone && replacementFor(gone, requests);
+      const overtaken = now ? undefined : gone;
+      if (now && another === gone.id) another = now.id;
       settledSince = overtaken?.id ?? null;
-      for (const { id: gone } of waiting) {
-        if (gone !== overtaken?.id && !requests.some((request) => request.id === gone)) delete drafts[gone];
-      }
-      waiting = overtaken ? [overtaken, ...requests] : requests;
+      followLoginRequests(requests, id, overtaken ? [overtaken.id] : []);
+      waiting = overtaken ? [overtaken, ...requests] : now ? [now, ...requests.filter((other) => other !== now)] : requests;
+      unread = false;
     } catch (err) {
+      if (turn !== asked) return;
       console.warn("Could not read the logins this session is waiting for:", err);
+      unread = true;
+    } finally {
+      if (turn === asked) rereading = false;
     }
   }
 
@@ -124,13 +127,13 @@
     const id = session;
     waiting = [];
     putAway = [];
-    adding = untrack(() => id in drafts);
+    adding = untrack(() => id in loginDrafts);
     settledSince = null;
-    allowError = null;
+    unread = false;
     void reread(id);
     const channel = openChannel();
     channel.onSignal((event) => {
-      if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") void reread(id);
+      if ((event.type === "session_updated" && event.session_id === id) || event.type === "logins_changed" || event.type === "lagged") void reread(id);
       if (event.type === "schedules_changed" || event.type === "lagged") schedulesRevision++;
     });
     channel.onReconnect(() => {
@@ -144,7 +147,7 @@
   });
 
   function settled(id: string): void {
-    delete drafts[id];
+    delete loginDrafts[id];
     waiting = waiting.filter((other) => other.id !== id);
   }
 
@@ -159,15 +162,6 @@
     settled(asked.id);
   }
 
-  async function allowInstead(asked: WaitingLoginRequest, login: SecretResponse): Promise<void> {
-    allowError = null;
-    try {
-      await allow(asked, login);
-    } catch (err) {
-      allowError = { request: asked.id, words: err instanceof Error ? err.message : "That did not reach Swage. Try again." };
-    }
-  }
-
   async function decline(asked: WaitingLoginRequest): Promise<void> {
     if (settledSince !== asked.id) await generated.declineLoginRequest(asked.id);
     settled(asked.id);
@@ -176,12 +170,12 @@
   async function add(draft: LoginDraft): Promise<void> {
     const id = sessionId;
     await addSeparateLogin(draft);
-    delete drafts[id];
+    delete loginDrafts[id];
     if (id === sessionId) adding = false;
   }
 
   function stopAdding(): void {
-    delete drafts[sessionId];
+    delete loginDrafts[sessionId];
     adding = false;
   }
 
@@ -198,6 +192,14 @@
   </p>
 {/snippet}
 
+{#if unread}
+  <div class="login-card float">
+    <p class="notice error" role="alert">
+      <span>Could not check whether an agent is waiting for a login.</span>
+      <button type="button" class="btn small" disabled={rereading} onclick={() => reread(sessionId)}>Try again</button>
+    </p>
+  </div>
+{/if}
 {#if visible && scheduleError}
   <p class="notice error" role="alert">Could not read schedules. <button type="button" class="btn small" onclick={() => schedulesRevision++}>Try again</button></p>
 {/if}
@@ -209,7 +211,7 @@
       <LoginForm
         start={emptyDraft({ sessionId, anyAgent: false, agents: [agentId] })} {agents} {schedules} compact
         saveLabel="Store login" save={add} leave={stopAdding}
-        resumed={drafts[sessionId]} onDraft={(draft) => keepDraft(sessionId, draft)}
+        resumed={loginDrafts[sessionId]?.draft} onDraft={(draft) => keepLoginDraft(sessionId, null, draft)}
       />
     {/key}
   </div>
@@ -222,26 +224,20 @@
         <button type="button" class="btn small quiet" title="Put this away. It stays in Settings, under Logins, until you answer it." onclick={() => (putAway = [...putAway, request.id])}>Later</button>
       </header>
       <p class="purpose">{request.purpose}</p>
-      {#if request.already_stored && another !== request.id && !typing && !(request.id in drafts)}
+      {#if request.already_stored && request.already_stored_fits && another !== request.id && !typing && !(request.id in loginDrafts)}
         {@const login = request.already_stored}
         <StoredLoginOffer
           {login} agent={nameOf(request.agent_id)} {agents} allow={() => allow(request, login)}
           another={() => { another = request.id; }} decline={() => decline(request)}
         />
       {:else}
-        {#if settledSince === request.id}
-          <p class="notice" role="status">This request has been answered since. What you typed here has not been stored. You can store it as a login of its own.</p>
-        {:else if request.already_stored && another !== request.id}
-          {@const login = request.already_stored}
-          <p class="notice" role="status">
-            <span>You now have a login called {login.name}, which {nameOf(request.agent_id)} may not use. To store this one too, give it another name.</span>
-            <button type="button" class="btn small" onclick={() => allowInstead(request, login)}>Let {nameOf(request.agent_id)} use {login.name}</button>
-          </p>
-        {/if}
-        {#if allowError?.request === request.id}<p class="notice error" role="alert">{allowError.words}</p>{/if}
+        <LoginRequestNotes
+          {request} agent={nameOf(request.agent_id)} settledSince={settledSince === request.id}
+          offerDeclined={another === request.id} allow={(login) => allow(request, login)}
+        />
         {@render privacy()}
         <LoginForm
-          {onEdited} resumed={drafts[request.id]} onDraft={(draft) => keepDraft(request.id, draft)}
+          {onEdited} resumed={loginDrafts[request.id]?.draft} onDraft={(draft) => keepLoginDraft(request.id, request, draft)}
           start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} {schedules} askedBy={request.agent_id} compact
           saveLabel="Store login" save={(draft) => store(request, draft)}
           leaveLabel={settledSince === request.id ? "Close" : "Don’t store it"} leave={() => decline(request)}

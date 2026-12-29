@@ -82,9 +82,18 @@ impl Tool for LoginTool {
          says where that is, and they may not be looking at it, so tell them. The request waits \
          until they answer, so it can be made with nobody there. A later message in this \
          conversation, or in the one that handed you this work, says that the login is stored, \
-         and under what name, or that they chose not to give it to you. Meanwhile do other work, \
-         or end your turn: asking or listing again brings the answer no sooner. A `name` that a \
-         login you may use already has is refused."
+         and under what name, or that they chose not to give it to you. A login they store \
+         in Settings or open to you answers the request too, if it has the `name` and `kind` you \
+         gave and can be used on the `site` you gave, or by a program where you gave none. \
+         Meanwhile do other work, or end your turn: repeating the request or listing again \
+         brings the answer no sooner.\n\n\
+         Where a request still waiting has the wrong `site`, `kind` or `username`, put it right: \
+         `ask` again under the same `name`, and what the person is asked for changes to match, \
+         keeping what they have typed. Give `kind` and `site` even where they were right, \
+         because one left out is read as it is in a first request. A `username` left out stays \
+         as it was, and a reworded `purpose` alone changes nothing. A different `name` makes a \
+         second request, and the first goes on waiting. A `name` that a login you may use \
+         already has is refused."
     }
 
     fn about_other_tools(&self) -> &[AboutOtherTools] {
@@ -106,7 +115,7 @@ impl Tool for LoginTool {
                 },
                 "name": {
                     "type": "string",
-                    "description": "For `ask`: a short name that tells the person which account this is. They read it, can change it, and see the login under it in their list. Programs fetch the login by it."
+                    "description": "For `ask`: a short name that tells the person which account this is. They read it, can change it, and see the login under it in their list. Programs fetch the login by it. No two logins share a name, so one for another website, or a one-time code beside a password, needs a name of its own."
                 },
                 "purpose": {
                     "type": "string",

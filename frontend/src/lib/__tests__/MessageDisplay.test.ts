@@ -543,6 +543,44 @@ describe("turn context inspector trigger", () => {
     expect(buttons).not.toContain("Send again");
   });
 
+  describe("Try again after another attempt", () => {
+    const at = (second: number) => `2026-10-05T12:00:0${second}Z`;
+    const failed = (turn: string, second: number, content = "Summarise the document."): MessageView =>
+      ({ role: "user", origin: "user", content, timestamp: at(second), turn_id: turn, turn_state: "failed", failure_message: "Provider disconnected" });
+    const answered = (turn: string, second: number, content = "Summarise the document."): MessageView[] => [
+      { role: "user", origin: "user", content, timestamp: at(second), turn_id: turn, turn_state: "completed" },
+      { role: "assistant", origin: "assistant", content: "Here it is.", timestamp: at(second + 1), turn_id: turn, turn_state: "completed" },
+    ];
+    function offers(messages: MessageView[]) {
+      const streaming = makeStreamingStore();
+      streaming.startTurn = vi.fn();
+      component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore(messages), streamingStore: streaming } });
+      flushSync();
+      const tryAgain = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).filter((button) => button.textContent === "Try again");
+      return { tryAgain, streaming };
+    }
+
+    it("is no longer offered by a failure once the same request has been answered", () => {
+      expect(offers([failed("first", 0), ...answered("second", 1)]).tryAgain).toHaveLength(0);
+    });
+
+    it("is offered by the latest failure alone when the next attempt failed too", () => {
+      const { tryAgain, streaming } = offers([failed("first", 0), failed("second", 1)]);
+      expect(tryAgain).toHaveLength(1);
+      tryAgain[0].click();
+      expect(streaming.startTurn).toHaveBeenCalledExactlyOnceWith({ content: "Summarise the document.", retry_of: "second" });
+    });
+
+    it("is still offered by a failure after the person has asked for something else", () => {
+      expect(offers([failed("first", 0), ...answered("second", 1, "Never mind. List the files.")]).tryAgain).toHaveLength(1);
+    });
+
+    it("is still offered by a failure whose next attempt was stopped", () => {
+      const stopped: MessageView = { role: "user", origin: "user", content: "Summarise the document.", timestamp: at(1), turn_id: "second", turn_state: "cancelled" };
+      expect(offers([failed("first", 0), stopped]).tryAgain).toHaveLength(1);
+    });
+  });
+
   it("retries every person input in a drained refused turn in recorded order", async () => {
     const messages: MessageView[] = [
       { role: "user", origin: "user", content: "Unrelated request", timestamp: "2026-10-04T19:00:00Z", turn_id: "older-turn" },
@@ -1098,7 +1136,7 @@ describe("turns that ended without a reply, as loaded", () => {
 
   it("shows a running call stopped live as cancelled before any reload", async () => {
     const api = await import("../api/conversations");
-    vi.spyOn(api, "createConversation").mockResolvedValue({ permission_preset: "workspace",
+    vi.spyOn(api, "createConversation").mockResolvedValue({ permission_preset: "workspace", ask_before_changes: false,
       id: "conv-live",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1188,6 +1226,60 @@ describe("turns that ended without a reply, as loaded", () => {
     expect(note).toBeDefined();
     // A Stop is somebody's choice, so it is not drawn as an error.
     expect(note?.classList.contains("stopped")).toBe(turnState === "cancelled");
+  });
+
+  describe("a helper's page opened while it works", () => {
+    // What the record gives of a turn still running: every call so far is
+    // on the brief, the one in hand not yet settled.
+    const read = makeToolCall({ call_id: "read", tool: "read_file" });
+    const inHand = makeToolCall({ call_id: "shell", tool: "shell", status: undefined, result: undefined, duration_ms: undefined });
+    const brief = () => makeRequest({
+      origin: "delegation", content: "Find the failing test.", turn_id: "helper-turn", turn_state: "processing",
+      parts: [{ type: "text", text: "Find the failing test." }, { type: "tool_call", call: read }, { type: "tool_call", call: inHand }],
+    });
+    const runs = () => [...document.querySelectorAll(".tool-run")];
+
+    it("draws the calls once, as running, and calls none of them a problem", () => {
+      component = mount(MessageDisplay, {
+        target: document.body,
+        props: { store: makeConversationStore([brief()]), streamingStore: makeStreamingStore([read, inHand], true) },
+      });
+
+      expect(runs()).toHaveLength(1);
+      expect(runs()[0].getAttribute("data-state")).toBe("running");
+      expect(document.body.textContent).not.toMatch(/problem/i);
+      expect(document.body.textContent).toContain("Find the failing test.");
+    });
+
+    it("leaves nothing of them on the brief once the reply has come", () => {
+      const settled = { ...inHand, status: "success" as const, result: "ok", duration_ms: 20 };
+      component = mount(MessageDisplay, {
+        target: document.body,
+        props: {
+          // The page read the brief while the turn ran, and has had its reply since.
+          store: makeConversationStore([brief(), makeAssistantMessage("It is test_parse.", [read, settled], null, "completed", "helper-turn")]),
+          streamingStore: makeStreamingStore(),
+        },
+      });
+
+      expect(runs()).toHaveLength(1);
+      expect(runs()[0].closest("article")!.getAttribute("aria-label")).toBe("Assistant message");
+      expect(runs()[0].getAttribute("data-state")).toBe("done");
+      expect(document.body.textContent).not.toMatch(/problem/i);
+    });
+
+    it("still shows on the brief the calls of a turn that ended with no reply", () => {
+      component = mount(MessageDisplay, {
+        target: document.body,
+        props: {
+          store: makeConversationStore([{ ...brief(), turn_state: "interrupted" }]),
+          streamingStore: makeStreamingStore(),
+        },
+      });
+
+      expect(runs()).toHaveLength(1);
+      expect(runs()[0].textContent).toContain("shell");
+    });
   });
 
   it("says that a turn Swage began itself was stopped before a reply, and leaves an account of another's alone", () => {

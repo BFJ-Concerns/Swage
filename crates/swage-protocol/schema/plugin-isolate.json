@@ -656,7 +656,7 @@
       "description": "The expanded tool settings in force for this turn.",
       "properties": {
         "allow": {
-          "description": "What the rules allow: `*` for every tool a wildcard grants, or tools\nby name. A tool `deny` withholds is not listed, nor is `*` where\n`deny` withholds every tool it stands for.",
+          "description": "Starting grants by name or `*` for all tools, subject to `deny`.\nA run can obtain other tools by name unless denied.",
           "items": {
             "type": "string"
           },
@@ -692,7 +692,7 @@
           "type": "array"
         },
         "without_effect": {
-          "description": "The tools the agent's definition names that its turns are not sent,\neach with why.",
+          "description": "Names in the agent's definition that give it no tools at the start\nof the turn, each with why.",
           "items": {
             "$ref": "#/$defs/ToolWithoutEffect"
           },
@@ -2849,7 +2849,7 @@
       "oneOf": [
         {
           "const": "not_allowed",
-          "description": "The installation's allow rules do not grant the tool. Some tools a\n`*` rule leaves out, so a rule has to name them.",
+          "description": "The installation's allow rules leave the tool out of the starting\ngrants. Only a deny rule keeps it from the agent however it runs.",
           "type": "string"
         },
         {

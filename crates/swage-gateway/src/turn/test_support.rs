@@ -62,7 +62,7 @@ pub(super) fn answers_at(
     subject: QuestionSubject,
     remembered_for: RememberedFor,
 ) -> crate::question::SessionAnswers {
-    crate::question::SessionAnswers::applying(
+    crate::question::SessionAnswers::applying_now(
         [RememberedAnswer {
             subject,
             remembered_for,
@@ -121,4 +121,32 @@ impl crate::tool::Tool for SecretEchoTool {
             "resolved": arguments["secret"].as_str().unwrap_or_default()
         }))
     }
+}
+
+/// Start a saved workflow as the person and wait for it to settle.
+pub(super) async fn run_saved(state: &AppState, id: Uuid) -> swage_storage::WorkflowRunRecord {
+    use std::time::Duration;
+
+    let started = crate::workflow::start_saved_run(
+        axum::extract::State(state.clone()),
+        crate::error::Path(id),
+        crate::error::Json(swage_protocol::client::workflow::StartWorkflowRunRequest {
+            args: serde_json::Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("the run starts");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let run = state.storage.get_workflow_run(started.0.id).await;
+            let run = run.unwrap().unwrap();
+            if run.state != "running" {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run ends")
 }

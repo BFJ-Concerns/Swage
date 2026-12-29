@@ -219,11 +219,7 @@ impl Agent {
                             Ok(question) => question,
                             Err(refusal) => return tool_dispatch_result(Err(refusal)),
                         };
-                        if approval_scope.passes_review(&subject) {
-                            // The person already allowed this
-                            // tool, or the turn is unattended and
-                            // runs its granted calls without
-                            // review.
+                        if approval_scope.passes_hook_review(&subject) {
                             self.dispatch_tool_call_in_turn(
                                 call,
                                 execution,
@@ -240,13 +236,26 @@ impl Agent {
                             // Hook-driven approval gate.
                             use crate::approval::ApprovalGateOutcome;
                             let timer = self.question_timer(subject.kind(), timeout, None);
+                            let context = match &self.tool_dispatcher {
+                                Some(dispatcher) => {
+                                    dispatcher
+                                        .question_context(
+                                            &call.name,
+                                            &call.arguments,
+                                            context,
+                                            &ctx,
+                                        )
+                                        .await
+                                }
+                                None => context,
+                            };
                             match self
-                                .handle_approval_gate(
+                                .ask_about_call(
                                     execution,
+                                    Some(&call.call_id),
                                     subject,
-                                    Some(call.name.clone()),
-                                    Some(call.arguments.clone()),
-                                    None,
+                                    &call.name,
+                                    &call.arguments,
                                     prompt,
                                     context,
                                     timer,
@@ -280,6 +289,12 @@ impl Agent {
                                 }
                                 ApprovalGateOutcome::Expired { feedback } => {
                                     (feedback, true, "expired".to_string()).into()
+                                }
+                                ApprovalGateOutcome::Waiting { feedback } => {
+                                    (feedback, true, "waiting".to_string()).into()
+                                }
+                                ApprovalGateOutcome::NobodyToAsk { feedback } => {
+                                    (feedback, true, "refused".to_string()).into()
                                 }
                                 ApprovalGateOutcome::TimedOut => {
                                     return Err(AgentError::ApprovalTimedOut);

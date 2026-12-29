@@ -241,19 +241,49 @@ async fn execute_external_delegate_message(
             .map_err(|error| ApiError::internal(error.to_string()))?;
         (target_resolved, browser, settled)
     };
-    let work = match &sender_session {
-        Some(sender) => {
-            let asker = sender_turn_id.map(crate::work_behind::Asker::Turn);
-            crate::work_behind::of_request(&state, sender.id, asker).await?
-        }
-        None => crate::work_behind::Behind::NOTHING,
+    // The person sends this message, and it asks for the work of the turn it
+    // names, so the limits that turn's work came with hold here too, and its
+    // conversation holds the work as it does the turn.
+    let sender_turn = match sender_turn_id {
+        Some(turn_id) => state
+            .storage
+            .get_turn(turn_id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?,
+        None => None,
     };
-    target_resolved.permission_preset = crate::permission_preset::for_session_opened_by(
+    let work = crate::turn::HandedWork {
+        limits: crate::turn::Limits::from_stored(
+            sender_turn
+                .as_ref()
+                .and_then(|turn| turn.attribution.limits_handed_on.as_ref()),
+        )
+        .map_err(ApiError::from)?,
+        behind: match &sender_session {
+            Some(sender) => {
+                let asker = sender_turn_id.map(crate::work_behind::Asker::Turn);
+                // Naming an earlier turn keeps its bounds. The person
+                // sending this message starts the new work themselves.
+                let mut request = crate::work_behind::of_request(&state, sender.id, asker).await?;
+                request.schedule_id = None;
+                request
+            }
+            None => crate::work_behind::Behind::NOTHING,
+        },
+    };
+    let session_preset = crate::permission_preset::for_session_opened_by(
         &state,
-        target_resolved.permission_preset,
-        &work,
+        target_resolved.permission_choice(),
+        &work.behind,
     )
     .await?;
+    target_resolved.set_permission_choice(session_preset);
+    let held_to = crate::permission_preset::limit_of(&state, &work.behind).await?;
+    let handed_on = work.take_up(&state, None, &mut target_resolved).await?;
+    let crate::turn::HandedWork {
+        limits,
+        behind: work,
+    } = work;
     let bounds = match sender_turn_id {
         Some(turn_id) => crate::turn::dispatch_bounds_for_turn(&state, turn_id)
             .await
@@ -284,12 +314,11 @@ async fn execute_external_delegate_message(
         bounds.tools.as_deref(),
         &state.tool_names(),
     );
-    let delegation_handler = crate::turn::GatewayDelegationHandler::new(state.clone());
-    let cause = delegation_handler.cause.clone();
-
+    let cause = crate::session_authority::AuthorityStop::default();
     let active_workspace_attachment_id = sender_session
         .as_ref()
         .and_then(|session| session.active_workspace_attachment_id);
+
     let mut session_metadata = serde_json::json!({});
     if let Some(sender) = &sender_session {
         crate::session_lineage::keep_what_opens(&state, sender.id, &work, &mut session_metadata)
@@ -297,6 +326,12 @@ async fn execute_external_delegate_message(
     }
     session_metadata[crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
         serde_json::Value::String(crate::turn::delegated_tool_output_name(delegate_msg.id));
+    let place = crate::question::place_without_session(
+        work.schedule_id,
+        &topic,
+        &delegate_msg.recipient_agent_id,
+        bounds.task_definition_id.clone(),
+    );
     let (mut target_agent_config, tool_root) = crate::turn::build_agent_config_for_topic_workspace(
         &state,
         delegate_msg.recipient_agent_id.clone(),
@@ -305,8 +340,11 @@ async fn execute_external_delegate_message(
         &topic,
         delegate_msg.id,
         active_workspace_attachment_id,
+        &crate::question::SessionAnswers::load_at(&state, &place).await,
+        handed_on.as_ref(),
     )
     .await;
+    target_agent_config.question_place = place.clone();
     target_agent_config.approval_prompts_enabled = false;
     let target_context_transfer_config = target_resolved
         .runtime
@@ -321,6 +359,7 @@ async fn execute_external_delegate_message(
     let dispatcher_build = crate::turn::build_gateway_dispatcher_for_unattended_execution(
         &state,
         crate::turn::GatewayDispatcherRequest {
+            place: Some(&place),
             admission: None,
             tool_surface: None,
             browser: Some(Arc::new(browser)),
@@ -334,6 +373,7 @@ async fn execute_external_delegate_message(
             turn_id: sender_turn_id,
             call_hook: None,
             conversation_position: None,
+            handed_on: handed_on.clone(),
         },
         "external delegated turn",
         // The child executes without a session; its build's audit belongs to
@@ -383,6 +423,7 @@ async fn execute_external_delegate_message(
         admission: Some(crate::turn::admit_delegation(
             state.clone(),
             work.clone(),
+            held_to,
             cause.clone(),
         )),
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
@@ -396,7 +437,10 @@ async fn execute_external_delegate_message(
         request_judge: Some(Arc::new(crate::request_judge::GatewayRequestJudge::new(
             state.clone(),
         ))),
-        delegation_handler: Some(Arc::new(delegation_handler)),
+        delegation_handler: Some(Arc::new(
+            crate::turn::GatewayDelegationHandler::new(state.clone(), dispatcher_build.access)
+                .with_stop(cause.clone()),
+        )),
         router: router.clone(),
         active_delegations: swage_agent::active_delegations(),
         context_assembler: crate::turn::delegated_context_assembler(
@@ -414,6 +458,7 @@ async fn execute_external_delegate_message(
             dispatcher_build.delegated_tools,
             output_limit,
             work,
+            handed_on,
         ),
         snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
             state.clone(),
@@ -423,6 +468,8 @@ async fn execute_external_delegate_message(
         stopped: Some(stopped.clone()),
         // The sender is told by the completion delivered below.
         result_written: None,
+        session_preset,
+        limits_handed_on: limits.stored(),
     };
 
     let cancel = tokio_util::sync::CancellationToken::new();

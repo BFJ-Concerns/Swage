@@ -475,6 +475,7 @@ async fn a_requeued_request_shows_only_the_rewrites_of_its_current_admission() {
     let db = &state.storage;
     let request = db
         .enqueue_turn_input(NewQueuedTurnInput {
+            limits_handed_on: None,
             own_turn: true,
             requested_model: None,
             turn_options: None,

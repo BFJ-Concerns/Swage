@@ -93,7 +93,7 @@ parent_call_id?: string | null, } | { "type": "lagged", dropped: number, } | { "
 /**
  * The module written; absent for surface-level changes (creation).
  */
-module_id?: string | null, } | { "type": "library_updated", entry_id: string, } | { "type": "workflow_run_updated", run_id: string, } | { "type": "schedules_changed" } | { "type": "session_updated", session_id: string, } | { "type": "session_materials_changed", session_id: string, } | { "type": "agent_definitions_changed" } | { "type": "settings_changed" } | { "type": "message_appended", session_id: string, message: MessageView, } | { "type": "message_queued", session_id: string, queued: QueuedMessageView, } | { "type": "queued_message_sent", session_id: string, queued_id: string, message: MessageView, } | { "type": "request_recorded", session_id: string, message: MessageView, } | { "type": "messages_removed", session_id: string, message_ids: Array<string>, } | { "type": "turn_started", turn_id: string, thread_id: string,
+module_id?: string | null, } | { "type": "library_updated", entry_id: string, } | { "type": "workflow_run_updated", run_id: string, } | { "type": "schedules_changed" } | { "type": "logins_changed" } | { "type": "session_updated", session_id: string, } | { "type": "session_materials_changed", session_id: string, } | { "type": "agent_definitions_changed" } | { "type": "settings_changed" } | { "type": "message_appended", session_id: string, message: MessageView, } | { "type": "message_queued", session_id: string, queued: QueuedMessageView, } | { "type": "queued_message_sent", session_id: string, queued_id: string, message: MessageView, } | { "type": "request_recorded", session_id: string, message: MessageView, } | { "type": "messages_removed", session_id: string, message_ids: Array<string>, } | { "type": "turn_started", turn_id: string, thread_id: string,
 /**
  * Correlates a WebSocket submission with its local request.
  */
@@ -149,7 +149,23 @@ incomplete_reason?: string | null, parent_turn_id: string, child_turn_id?: strin
 /**
  * The client id the message was sent with, when it carried one.
  */
-client_id?: string | null, code: string, message: string, } | { "type": "turn_failed", provider_failure?: ProviderFailure | null, turn_id: string, code: string, message: string, } | { "type": "turn_interrupted", turn_id: string, code: string, message: string, } | { "type": "cancelled", turn_id: string, } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
+client_id?: string | null, code: string, message: string, } | { "type": "message_answered",
+/**
+ * The client id the message was sent with, when it carried one.
+ */
+client_id?: string | null,
+/**
+ * The question it answered.
+ */
+approval_id: string,
+/**
+ * Whether the answer allows what was asked.
+ */
+allowed: boolean,
+/**
+ * How far a yes reaches.
+ */
+scope: AnswerScope, } | { "type": "turn_failed", provider_failure?: ProviderFailure | null, turn_id: string, code: string, message: string, } | { "type": "turn_interrupted", turn_id: string, code: string, message: string, } | { "type": "cancelled", turn_id: string, } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
 /**
  * Token budget consumed by this skill's instructions in the context window.
  */

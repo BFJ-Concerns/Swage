@@ -140,6 +140,7 @@ pub(crate) async fn post_external_run_event(
             source: WorkflowRunEventSource {
                 surface: record.source_surface,
                 agent_id: record.source_agent_id,
+                agent_display_name: None,
                 session_id: record.source_session_id,
                 turn_id: record.source_turn_id,
             },

@@ -33,6 +33,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   viewBrowserPage: vi.fn(),
   closeBrowserPage: vi.fn(),
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
+  listLoginRequests: async () => ({ requests: [] }),
 }));
 
 vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
@@ -1032,7 +1033,7 @@ describe("AppLayout shell navigation", () => {
     });
     flushSync();
 
-    expect(document.querySelector('[role="dialog"][aria-label="Approval required"]')).not.toBeNull();
+    expect(document.querySelector('[role="dialog"][aria-label="Your answer is needed"]')).not.toBeNull();
     expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
     expect(buttonNamed("Stop")).toBeInstanceOf(HTMLButtonElement);
   });

@@ -75,6 +75,12 @@ const summaries = [
   },
 ];
 
+/** Whether a notice says that a message sent in a session out of view did not go. */
+function saysNotSentElsewhere(): boolean {
+  return Array.from(document.querySelectorAll(".toast"))
+    .some((notice) => /^A message you sent in (another|the) session\b.* was not sent\b/.test(notice.textContent?.trim() ?? ""));
+}
+
 function indexEntry(
   summary: (typeof summaries)[number],
   overrides: Partial<RecentSession> = {},
@@ -133,7 +139,8 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   // The gateway names nothing for this browser to keep writing under.
   accessStatus: vi.fn(async () => ({ gated: false, mode: "token", admitted: true })),
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
-  getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace" })),
+  getSetup: vi.fn(async () => ({ waiting: false, offered_first: "workspace" })),
+  getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace", ask_before_changes: false })),
   selectWebActions: vi.fn(async () => ({ modules: {} })),
   listReplyControls: vi.fn(async () => ({ controls: [] })),
   listLoginRequests: vi.fn(async () => ({ requests: [] })),
@@ -1113,6 +1120,59 @@ describe("ambient channel control path", () => {
     expect(document.body.textContent).not.toContain("Provider settings");
   });
 
+  it("gives a message a plugin refused back to the box, and says in the conversation why it was refused", async () => {
+    const signal = mockSessionSignal();
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    setStatus("connected");
+    await sendDraft();
+    const clientId = wsClient.send.mock.lastCall![0].client_id;
+    const diagnostic = "config error: a plugin hook vetoed the inbound message: message_inbound: not this one";
+    // The conversation keeps an account of the refusal, and none of the message.
+    const words = "Your message was refused before it reached the agent, and it was not kept in this conversation.";
+    const account = {
+      id: "account-1", position: 1, thread_id: "root-1", turn_id: "turn-1", role: "user" as const, origin: "platform" as const,
+      content: words, parts: [{ type: "text" as const, text: words }],
+      timestamp: "2026-08-29T10:00:02Z", turn_state: "failed" as const,
+      failure_message: diagnostic, refused_because: "not this one",
+    };
+    vi.mocked(getConversation).mockImplementation(async (id: string) => id !== "conv-1" ? detail(id) : {
+      ...detail(id), messages: [...detail(id).messages, account],
+    });
+    onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+
+    // In the order the gateway tells it: the account, the message given back, the turn's end.
+    receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId });
+    receive({ type: "message_appended", session_id: "conv-1", message: account });
+    receive({
+      type: "message_refused", client_id: clientId, code: "request_failed",
+      message: "A plugin refused your message, so it did not reach the agent. The conversation says why.",
+    });
+    receive({ type: "turn_failed", turn_id: "turn-1", code: "request_failed", message: diagnostic });
+    signal();
+
+    await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("First message"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("not kept in this conversation"));
+    await new Promise((resolve) => setTimeout(resolve));
+    flushSync();
+    // The message is in the box, and nowhere in the conversation as one on its way.
+    expect(document.querySelector('[aria-label="Waiting message"]')).toBeNull();
+    expect(document.querySelectorAll('[aria-label="Your message"]')).toHaveLength(1);
+    expect(document.body.textContent).toContain("A plugin refused your message");
+    // The conversation gives the plugin's reason, and sends nobody to the providers.
+    const notices = Array.from(document.querySelectorAll(".turn-error p"), (notice) => notice.textContent);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("not this one");
+    expect(document.body.textContent).not.toContain("Request failed");
+    expect(document.body.textContent).not.toContain("Provider settings");
+
+    // Nothing was left unsent there for another session to speak of.
+    selectSession("Ledger migration");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
+    expect(document.body.textContent).not.toContain("was not sent");
+  });
+
   it.each(["connected", "error"] as const)("checks again after the first read fails with socket status %s", async (status) => {
     await mountAppOnConversation();
     const setStatus = wsClient.onStatusChange.mock.lastCall![0];
@@ -1619,7 +1679,7 @@ describe("ambient channel control path", () => {
       expect(unsent()!.textContent).toContain("Written, and no word since");
       // The one the record holds is no longer kept, and nothing is said of it.
       await vi.waitFor(() => expect(shelf.kept.has("sent:arrived")).toBe(false));
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
     });
 
     it("says so where one that may have gone did not arrive in a session not in view", async () => {
@@ -1628,7 +1688,7 @@ describe("ambient channel control path", () => {
         "sent:lost": { ...sent, client_id: "lost", conversation_id: "conv-2", content: "Lost in the other session", state: "written" },
       });
 
-      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(true));
       flushSync(() => button("Open session")!.click());
       await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
       const unsent = () => document.querySelector('[aria-label="Waiting message"]');
@@ -1901,11 +1961,16 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain(kept.content));
       expect(button("Send again")).toBeUndefined();
       read.mockResolvedValue({ ...detail("conv-1"), view: "sender" });
-      shelf.changeElsewhere("sent:late", { ...kept, state: "returned", reason: "A plugin refused it." });
-      await vi.waitFor(() => expect(document.body.textContent).toContain("a plugin refused it"));
+      // The page with the connection heard why, and saved it with the message.
+      const reason = "A plugin refused your message, so it did not reach the agent. The conversation says why.";
+      shelf.changeElsewhere("sent:late", { ...kept, state: "returned", reason });
+      // This page finds the message gone from the record, and gives it back
+      // for the reason Swage gave, not one of its own guessing.
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe(kept.content));
+      expect(document.body.textContent).toContain(reason);
       expect(document.querySelector('[aria-label="Queued message"]')).toBeNull();
-      expect(button("Send again")).toBeDefined();
-      expect(document.querySelector('[aria-label="Waiting message"] img')?.getAttribute("src")).toBe(kept.attachments[0].url);
+      expect(document.querySelector('[aria-label="Waiting message"]')).toBeNull();
+      expect(shelf.kept.get("draft-pictures:conv-1")).toHaveLength(1);
     });
 
     it("checks a storage change that overtakes a read begun on takeover", async () => {
@@ -2135,14 +2200,30 @@ describe("ambient channel control path", () => {
         },
       });
 
+      // The session is named as the list of sessions names it.
       await vi.waitFor(() => expect(document.body.textContent).toContain(
-        "A message you sent in another session was not sent. It is saved there so you can send it again.",
+        "A message you sent in the session “Ledger migration” was not sent. It is saved there so you can send it again.",
       ));
       flushSync(() => button("Open session")!.click());
       await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
       await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Refused in the other session"));
       expect(document.body.textContent).toContain("The chosen model is switched off in Settings.");
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
+    });
+
+    it("names the message itself where the session it did not go in has no name yet", async () => {
+      await mountWith({
+        "sent:first": {
+          ...sent, client_id: "first", conversation_id: "conv-unnamed", content: "Start on the **parser**",
+          state: "returned", reason: "The chosen model is switched off in Settings.",
+        },
+      });
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain(
+        "A message you sent in another session was not sent: “Start on the parser”. It is saved there so you can send it again.",
+      ));
+      flushSync(() => button("Open session")!.click());
+      await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-unnamed"));
     });
  
     it("offers nothing back for a session that has been deleted since", async () => {
@@ -2161,7 +2242,7 @@ describe("ambient channel control path", () => {
 
       // The session still there has its message back; the deleted one says nothing.
       await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Never left the page"));
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
       expect(shelf.kept.has("sent:gone")).toBe(false);
     });
 
@@ -2187,7 +2268,7 @@ describe("ambient channel control path", () => {
       await confirmSessionDeletion();
 
       await vi.waitFor(() => expect(shelf.kept.has("sent:written")).toBe(false));
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
     });
 
     it.each(["session", "missing session", "topic"])(
@@ -2266,7 +2347,7 @@ describe("ambient channel control path", () => {
       expect(document.querySelector<HTMLTextAreaElement>(composer)).not.toBeNull();
 
       slow.resolve(detail("conv-slow"));
-      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(true));
     });
 
     it("checks a saved waiting message again when its branch is processing without a row yet", async () => {
@@ -2360,12 +2441,12 @@ describe("ambient channel control path", () => {
 
       // While conv-2 is still processing, the message cannot yet be called missing.
       await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
 
       // Turn finishes on the gateway -> session_updated arrives -> App re-checks conv-2 without opening it.
       working = false;
       signal({ type: "session_updated", session_id: "conv-2" });
-      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(true));
     });
 
     it("rescues a message just given back when the open session is deleted in another window", async () => {
@@ -2408,7 +2489,7 @@ describe("ambient channel control path", () => {
           reason: "Model switched off.",
         },
       });
-      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(true));
 
       // An agent or another window deletes conv-2 while conv-1 is open here.
       vi.mocked(getConversation).mockImplementation(async (id: string) => {
@@ -2421,7 +2502,7 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(document.body.textContent).toContain(
         "A message kept for a deleted session was moved to a new conversation draft.",
       ));
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
       expect(shelf.kept.has("sent:offscreen-returned")).toBe(false);
 
       flushSync(() => button("Open new conversation")!.click());
@@ -2563,7 +2644,7 @@ describe("ambient channel control path", () => {
       await slow.promise;
       await new Promise((resolve) => setTimeout(resolve, 0));
       await tick();
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
     });
 
     it("rescues the send inherited after a deleted session’s draft exactly once", async () => {
@@ -2670,11 +2751,11 @@ describe("ambient channel control path", () => {
           reason: "Model switched off.",
         },
       });
-      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(true));
 
       // Tab 1 opened conv-2, restored and sent/cleared the message, removing its sent: key.
       shelf.changeElsewhere("sent:handled-in-tab-1", undefined);
-      await vi.waitFor(() => expect(document.body.textContent).not.toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(false));
 
       // Opening conv-2 in this tab must not restore the already-handled message.
       selectSession("Ledger migration");
@@ -2788,7 +2869,7 @@ describe("ambient channel control path", () => {
       expect(button("Surfaces", sessionRegion)?.getAttribute("aria-pressed")).toBe("true");
     });
 
-    vi.mocked(createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+    vi.mocked(createConversation).mockResolvedValueOnce({ permission_preset: "workspace", ask_before_changes: false,
       id: "conv-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -2812,7 +2893,7 @@ describe("ambient channel control path", () => {
     await vi.waitFor(() => {
       expect(window.location.pathname).toBe("/conversations/conv-new");
     });
-    expect(createConversation).toHaveBeenCalledWith(topic.id, choice, null, null);
+    expect(createConversation).toHaveBeenCalledWith(topic.id, choice, null, null, null);
     expect(wsClient.connect).toHaveBeenLastCalledWith("conv-new");
     expect(document.querySelector(surfacesPane)).not.toBeNull();
     expect(document.body.textContent).not.toContain("History of conv-1");
@@ -2869,7 +2950,7 @@ describe("ambient channel control path", () => {
     vi.mocked(createConversation).mockResolvedValueOnce({
       ...detail("conv-research"),
       topic_id: research.id,
-      permission_preset: "workspace",
+      permission_preset: "workspace", ask_before_changes: false,
     });
     await sendDraft();
 
@@ -2877,8 +2958,54 @@ describe("ambient channel control path", () => {
       expect(window.location.pathname).toBe("/conversations/conv-research");
       expect(button("Research", sessionRegion)).toBeDefined();
     });
-    expect(createConversation).toHaveBeenCalledExactlyOnceWith(research.id, null, null, null);
+    expect(createConversation).toHaveBeenCalledExactlyOnceWith(research.id, null, null, null, null);
     expect(wsClient.connect).toHaveBeenLastCalledWith("conv-research");
+  });
+
+  it("starts a session under the topic's permissions until the person picks one, which a change of topic keeps", async () => {
+    const research = { ...topic, id: "topic-research", name: "Research", slug: "research" };
+    vi.mocked(listTopics).mockResolvedValue([topic, research]);
+    vi.mocked(listEffectiveAgentDefinitions).mockImplementation(async (topicId) => [
+      makeAgentDefinition("assistant", "built_in", {
+        is_default: true,
+        session_start: {
+          permission_preset: topicId === research.id ? "takes_what_it_needs" : "workspace",
+          ask_before_changes: false,
+          sandbox_enabled: true,
+        },
+      }),
+    ]);
+    await mountAppOnConversation();
+    button("New session", sessionIndex)!.click();
+
+    const draftTopic = () => document.querySelector<HTMLSelectElement>("select#draft-topic")!;
+    const permissions = () => document.querySelector<HTMLSelectElement>(`${sessionRegion} select[aria-label="Permissions"]`)!;
+    await vi.waitFor(() => expect(permissions().value).toBe("workspace"));
+    changeSelection(draftTopic(), research.id);
+    await vi.waitFor(() => expect(permissions().value).toBe("takes_what_it_needs"));
+
+    changeSelection(permissions(), "unrestricted_but_asks");
+    await vi.waitFor(() => expect(permissions().value).toBe("unrestricted_but_asks"));
+    changeSelection(draftTopic(), topic.id);
+    await vi.waitFor(() => expect(draftTopic().value).toBe(topic.id));
+    expect(permissions().value).toBe("unrestricted_but_asks");
+
+    vi.mocked(createConversation).mockResolvedValueOnce({
+      ...detail("conv-picked"),
+      topic_id: topic.id,
+      permission_preset: "unrestricted_but_asks",
+      ask_before_changes: false,
+    });
+    await sendDraft();
+    await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-picked"));
+    expect(createConversation).toHaveBeenCalledExactlyOnceWith(
+      topic.id, null, null, null,
+      { preset: "unrestricted_but_asks", ask_before_changes: false, confirmed: false },
+    );
+
+    // The next session starts from its topic again.
+    button("New session", sessionIndex)!.click();
+    await vi.waitFor(() => expect(permissions().value).toBe("workspace"));
   });
 
   it("does not install a delayed creation after selecting a session in another topic", async () => {
@@ -2897,13 +3024,12 @@ describe("ambient channel control path", () => {
     vi.mocked(getConversation).mockResolvedValueOnce({ ...detail("conv-2"), agent_id: "gateway", agent_display_name: "Swage default", topic_id: other.id });
     selectSession("Ledger migration");
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ permission_preset: "workspace",  id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
+    release({ permission_preset: "workspace", ask_before_changes: false,  id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
     expect(button("Other", sessionRegion)).toBeDefined();
     expect(sessionRow("Ledger migration")?.getAttribute("aria-current")).toBe("true");
-    expect(wsClient.connect).not.toHaveBeenCalledWith("late");
   });
 
   it("does not install a delayed creation after selecting another session in the same topic", async () => {
@@ -2915,12 +3041,85 @@ describe("ambient channel control path", () => {
     await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
     selectSession("Ledger migration");
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", ask_before_changes: false, created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
     expect(sessionRow("Ledger migration")?.getAttribute("aria-current")).toBe("true");
-    expect(wsClient.connect).not.toHaveBeenCalledWith("late");
+  });
+
+  it("sends a new session's first message to that session when New session is pressed straight after Send", async () => {
+    await mountAppOnConversation();
+    let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
+    vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    button("New session", sessionIndex)!.click();
+    await sendDraft();
+    await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
+    // The session is still being made when the person starts the next one.
+    button("New session", sessionIndex)!.click();
+    await tick();
+    wsClient.send.mockClear();
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", ask_before_changes: false, created_at: "", last_activity: "" });
+
+    // The message goes to the session it was sent in, over that session's connection.
+    await vi.waitFor(() => expect(wsClient.send).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "send_message", content: "First message" }),
+    ));
+    expect(wsClient.connect).toHaveBeenCalledWith("late");
+    // The person is still where they went, and the box there is theirs to write in.
+    expect(window.location.pathname).toBe("/");
+    await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe(""));
+    expect(createConversation).toHaveBeenCalledOnce();
+  });
+
+  it("gives a first message back in its own session, and says so, where it could not be sent after the person moved on", async () => {
+    await mountAppOnConversation();
+    let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
+    vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    button("New session", sessionIndex)!.click();
+    await sendDraft();
+    await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
+    button("New session", sessionIndex)!.click();
+    await tick();
+    wsClient.send.mockClear();
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", ask_before_changes: false, created_at: "", last_activity: "" });
+    await vi.waitFor(() => expect(wsClient.send).toHaveBeenCalledWith(expect.objectContaining({ type: "send_message" })));
+    const sentAs = wsClient.send.mock.lastCall![0].client_id;
+
+    // The gateway will not take it.
+    wsClient.onEvent.mock.lastCall![0]({
+      type: "message_refused", client_id: sentAs, code: "request_failed",
+      message: "The chosen model is switched off in Settings.",
+    });
+
+    // The person is told where they are, by the message's own words: the session has no name yet.
+    await vi.waitFor(() => expect(document.body.textContent).toContain(
+      "A message you sent in another session was not sent: “First message”.",
+    ));
+    expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
+    flushSync(() => button("Open session")!.click());
+    await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/late"));
+    await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("First message"));
+    expect(document.body.textContent).toContain("The chosen model is switched off in Settings.");
+  });
+
+  it("says that a first message was not sent where its session could not be made after the person moved on", async () => {
+    await mountAppOnConversation();
+    let fail!: (reason: unknown) => void;
+    vi.mocked(createConversation).mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+    button("New session", sessionIndex)!.click();
+    await sendDraft();
+    await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
+    button("New session", sessionIndex)!.click();
+    await tick();
+    fail(new ApiError(422, "validation_error", "Choose an available agent"));
+
+    // One notice says why no session was made, that the message did not go, and where it is.
+    await vi.waitFor(() => expect(document.querySelector('.toast[role="alert"]')?.textContent).toContain(
+      "Could not create session: Choose an available agent. Your message was not sent. It is still in the message box of a new session.",
+    ));
+    expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("First message");
+    expect(wsClient.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: "send_message" }));
   });
 
   it("does not install a session created for a chosen file after the person has moved on", async () => {
@@ -2935,7 +3134,7 @@ describe("ambient channel control path", () => {
     await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
     selectSession("Ledger migration");
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", ask_before_changes: false, created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");

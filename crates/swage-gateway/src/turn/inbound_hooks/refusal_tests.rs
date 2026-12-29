@@ -223,6 +223,53 @@ fn given_back(events: &[ServerEvent]) -> Vec<Uuid> {
         .collect()
 }
 
+/// A message a plugin refuses as it is sent to an idle conversation is given
+/// back to the view that sent it, as a queued one is, and the views are shown
+/// the account the conversation keeps in its place, with the plugin's reason
+/// apart from the diagnostic.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_direct_message_is_given_back_and_its_account_shown() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, _, session) = state_with_refusing_plugin(root.path()).await;
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session.id, listener).await;
+    let client_id = Uuid::new_v4();
+
+    process_person_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::text("the refused text").with_client_id(Some(client_id)),
+    )
+    .await
+    .expect_err("the plugin refuses the message");
+
+    let events: Vec<ServerEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(
+        given_back(&events),
+        [client_id],
+        "the view that sent it gives it back: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ServerEvent::RequestRecorded { .. })),
+        "nothing of the refused message is shown as recorded"
+    );
+    let accounts: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::MessageAppended { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    let [account] = accounts.as_slice() else {
+        panic!("one account of the refusal is shown: {events:?}");
+    };
+    assert_eq!(account.origin, swage_storage::MessageOrigin::Platform);
+    assert_eq!(account.refused_because.as_deref(), Some("not this one"));
+}
+
 /// A queued message a plugin refuses was already shown to the open views
 /// as sent; it is not kept, so they are told to drop it, the view that sent
 /// it is told to give it back, and the conversation reads as a refused direct
@@ -437,6 +484,7 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -485,6 +533,7 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
             crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
             Vec::new(),
             None,
+            crate::turn::Limits::NONE,
         )
         .await
         .expect("queued");

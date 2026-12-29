@@ -91,7 +91,9 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         "validate_secret",
         "remove_secret",
     ],
-    admits: &[],
+    // Either can change whose account a service is used on.
+    admits: &["restore_secret", "rotate_secret"],
+    limits: |_, _| false,
 };
 
 #[cfg(test)]

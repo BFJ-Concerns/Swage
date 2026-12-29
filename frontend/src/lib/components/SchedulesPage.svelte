@@ -7,6 +7,7 @@
   import RenderedMarkdown from "./RenderedMarkdown.svelte";
   import { onMount, tick } from "svelte";
   import "./settings/controls.css";
+  import AllowAfterAll from "./AllowAfterAll.svelte";
   import Icon from "./Icon.svelte";
   import StatusBadge from "./StatusBadge.svelte";
   import { createSchedule } from "../api/workflows";
@@ -28,6 +29,7 @@
   import { LINKED_BY_CODE } from "../channel-names";
   import { watchGatewaySignals } from "../gateway-signal-updates";
   import { messagePreview } from "../message-preview";
+  import { allowedWords } from "../question-words";
   import { originLabel, workedRun } from "../session-origin-label";
   import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
   import { conversationPath } from "../router";
@@ -65,6 +67,8 @@
     whenWords,
     type IntervalUnit,
   } from "../schedule-words";
+  import { listPendingQuestions } from "../protocol/client";
+  import type { ApprovalSummary } from "../protocol/ApprovalSummary";
   import type { DeliveryRoutingRequest } from "../protocol/DeliveryRoutingRequest";
   import type { DeliveryTarget } from "../protocol/DeliveryTarget";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
@@ -110,6 +114,22 @@
     return err instanceof Error ? err.message.replace(/^validation error: /, "") : fallback;
   }
 
+  // What each schedule asked for and was not allowed.
+  let refusedById = $state<Record<string, ApprovalSummary[]>>({});
+
+  async function readRefused(): Promise<void> {
+    try {
+      const { approvals } = await listPendingQuestions(null, null, true);
+      const byId: Record<string, ApprovalSummary[]> = {};
+      for (const question of approvals) {
+        if (question.schedule_id) (byId[question.schedule_id] ??= []).push(question);
+      }
+      refusedById = byId;
+    } catch (err) {
+      console.warn("Could not read what was refused to the schedules:", err);
+    }
+  }
+
   let listGeneration = 0;
   const runGenerations = new Map<string, number>();
   let runErrors = $state<Record<string, string | undefined>>({});
@@ -136,7 +156,7 @@
   async function loadSchedules(): Promise<void> {
     const generation = ++listGeneration;
     try {
-      const result = await listSchedules();
+      const [result] = await Promise.all([listSchedules(), readRefused()]);
       if (generation !== listGeneration) return;
       schedules = result.schedules;
       listError = null;
@@ -330,6 +350,8 @@
   let scriptThen = $state<ScriptFollowUp>("wake_agent");
   // Empty for the time the agent's own commands have.
   let scriptLimit = $state<number | null>(null);
+  // One name to a line, as the script's needs are listed.
+  let scriptNeeds = $state("");
   // With a script that is the whole job there is no agent to wake, so
   // nothing to check first either.
   const wakesAgent = $derived(!scriptEnabled || scriptThen === "wake_agent");
@@ -456,6 +478,7 @@
     scriptCommand = script?.command ?? "";
     scriptThen = script?.then ?? "wake_agent";
     scriptLimit = script?.timeout_secs ?? null;
+    scriptNeeds = (script?.needs ?? []).join("\n");
   }
 
   function fillDestinations(schedule: Schedule | null): void {
@@ -488,8 +511,12 @@
     return gateEnabled && wakesAgent ? JSON.stringify([gateModel, gateCriteria, gateFiles]) : "";
   }
 
+  function namedNeeds(): string[] {
+    return scriptNeeds.split("\n").map((name) => name.trim()).filter(Boolean);
+  }
+
   function scriptFields(): string {
-    return scriptEnabled ? JSON.stringify([scriptCommand, scriptThen, scriptLimit ?? null]) : "";
+    return scriptEnabled ? JSON.stringify([scriptCommand, scriptThen, scriptLimit ?? null, namedNeeds()]) : "";
   }
 
   let initialTiming = "";
@@ -588,7 +615,7 @@
     if (limit !== null && (!Number.isInteger(limit) || limit < 1)) {
       throw new Error("Enter a whole number of seconds, or leave it blank.");
     }
-    return { command: scriptCommand, then: scriptThen, timeout_secs: limit };
+    return { command: scriptCommand, then: scriptThen, timeout_secs: limit, needs: namedNeeds() };
   }
 
   function routingFromForm(latest?: Schedule): DeliveryRoutingRequest | null {
@@ -850,6 +877,15 @@
               <textarea class="input script" rows="6" bind:value={scriptCommand} placeholder="./check-inbox.sh" spellcheck="false"></textarea>
               <small>It runs as a command of the agent, and can do only what the agent may do without asking.</small>
             </label>
+            <label class="under">
+              <span>What it needs</span>
+              <textarea class="input script" rows="2" bind:value={scriptNeeds} placeholder="folder:~/notes" spellcheck="false"></textarea>
+              <small>
+                What the script uses that its agent was not given, one to a line: a folder to write in as
+                <code>folder:~/notes</code>, a site as <code>site:example.org</code>. If the agent may not have one of
+                them, the script does not run and the failure says which.
+              </small>
+            </label>
             <div class="segmented" role="group" aria-label="After the script">
               <button type="button" aria-pressed={scriptThen === "wake_agent"} onclick={() => (scriptThen = "wake_agent")}>Wake the agent</button>
               <button type="button" aria-pressed={scriptThen === "deliver_output"} onclick={() => (scriptThen = "deliver_output")}>Send what it wrote</button>
@@ -1032,6 +1068,27 @@
               <button type="button" class="btn small" onclick={() => reviewDestinations(schedule)}>Review destinations</button>
             </p>
           {/if}
+          {#if schedule.allowed?.length}
+            <div class="allowed">
+              <p>You have allowed every run of it to:</p>
+              <ul>
+                {#each schedule.allowed as subject, index (index)}<li>{allowedWords(subject)}</li>{/each}
+              </ul>
+            </div>
+          {/if}
+          {#if refusedById[schedule.id]?.length}
+            <div class="allowed">
+              <p>It asked to do this, and you have not allowed it:</p>
+              <ul class="refused">
+                {#each refusedById[schedule.id] as question (question.id)}
+                  <li>
+                    {allowedWords(question.subject)}
+                    <AllowAfterAll {question} onAllowed={() => void loadSchedules()} />
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          {/if}
           {#if trouble}
             <p class="notice error" role="note"><span>The script failed. {trouble}</span></p>
           {/if}
@@ -1040,6 +1097,9 @@
               <details>
                 <summary>View script</summary>
                 <pre>{schedule.script.command}</pre>
+                {#if schedule.script.needs?.length}
+                  <p>It needs {#each schedule.script.needs as need, at}{at ? ", " : ""}<code>{need}</code>{/each}.</p>
+                {/if}
               </details>
               {#if lastScript && scriptWrote(lastScript)}
                 <details open={trouble !== null}>
@@ -1171,6 +1231,22 @@
 </div>
 
 <style>
+  .allowed {
+    margin-top: var(--space-3);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  .allowed ul {
+    margin: var(--space-1) 0 0;
+    padding-left: 1.2rem;
+    overflow-wrap: anywhere;
+  }
+
+  .refused li + li {
+    margin-top: var(--space-2);
+  }
+
   .schedule-form {
     padding-bottom: var(--space-6);
     border-bottom: var(--border);

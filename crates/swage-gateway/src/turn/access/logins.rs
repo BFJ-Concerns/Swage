@@ -1,25 +1,29 @@
 //! The logins among what a turn may use, and a program of the turn fetching
 //! one (`crate::login`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use swage_core::secret_masking::HeldSecretValue;
 use swage_core::{GatewayError, SandboxError, ToolError};
-use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::question::{QuestionOwner, QuestionSubject};
 use swage_protocol::client::resource::{
     LackedResource, RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing,
 };
 use swage_protocol::hosting::{LoginFetchRequest, LoginPart};
-use swage_storage::SecretRecord;
+use swage_storage::{DecidedFor, Decision, SecretRecord};
 use swage_tool::context::ToolContext;
-use swage_tool::run_access::{NEEDS, REFUSED, RunAccess, names_needs};
+use swage_tool::run_access::{
+    ABOUT_REFUSED, NEEDS, REFUSED, RunAccess, about_refused, names_needs,
+};
 use swage_tool::tool::Tool;
 use tokio_util::sync::CancellationToken;
 
-use super::{Decision, NamedBy, NamingCall, Taken, TurnAccess, lacked};
-use crate::login::{CALL_ENV, LoginServer, PROGRAM, add_to, name_asked_for, named, resource};
+use super::{NamingCall, RecordedCall, Taken, TurnAccess, lacked};
+use crate::login::{
+    CALL_ENV, LoginServer, PROGRAM, add_to, hold_to, name_asked_for, named, resource,
+};
 use crate::secret::{GLOBAL_SCOPE, Given, SITE_SCOPE, SecretManager, is_login};
 use crate::turn::Uuid;
 
@@ -62,6 +66,14 @@ impl StoredLogins {
             return None;
         };
         self.list().iter().find(|login| login.id == *id)
+    }
+
+    /// How often each has been marked, by its id.
+    pub(super) fn marks(&self) -> BTreeMap<Uuid, u32> {
+        self.list()
+            .iter()
+            .map(|login| (login.id, login.times_marked))
+            .collect()
     }
 
     pub(super) fn times_marked(&self, resource: &Resource) -> Option<u32> {
@@ -200,6 +212,8 @@ impl Drop for LoginsOfOneCall<'_> {
 struct RunningIn {
     session_id: Option<Uuid>,
     turn_id: Option<Uuid>,
+    /// Whose record a decision about its programs belongs to.
+    owner: Option<DecidedFor>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -260,6 +274,7 @@ impl TurnAccess {
         *lock(&self.logins.run) = Some(RunningIn {
             session_id: ctx.session_id().parse().ok(),
             turn_id: ctx.turn_id(),
+            owner: Some(RecordedCall::new(PROGRAM, ctx).owner),
         });
         if known.is_none() && self.answer_session().is_some() {
             self.state.sandbox_grants.changed();
@@ -313,10 +328,18 @@ impl TurnAccess {
     /// Add to `access` what the person decided about each of `logins`, and
     /// those the turn has that no mark has ended its hold on. Where the list
     /// could not be read nobody knows what they decided, so none is had.
-    pub(super) fn add_logins(&self, access: &mut RunAccess, logins: &StoredLogins) {
+    pub(super) fn add_logins(
+        &self,
+        access: &mut RunAccess,
+        logins: &StoredLogins,
+        taken: &[Taken],
+    ) {
         access.logins_unread = logins.0.is_err();
         add_to(access, logins.list(), &self.agent_config.agent_id);
-        access.own.extend(still_had(&self.taken(), logins));
+        access.own.extend(still_had(taken, logins));
+        if let Some(handed_on) = &mut access.handed_on {
+            hold_to(handed_on, logins.list());
+        }
     }
 
     /// The logins the turn may use or ask to, with how it stands with each, or
@@ -359,7 +382,7 @@ impl TurnAccess {
     ) -> Result<AdmittedFetch, String> {
         let run = lock(&self.logins.run).unwrap_or(RunningIn {
             session_id: self.session_id,
-            turn_id: None,
+            ..RunningIn::default()
         });
         let (login, call_ended) = self.check_fetch(asked, run, None).await?;
         let used = json!({
@@ -470,14 +493,20 @@ impl TurnAccess {
             ));
         }
         match standing {
-            Standing::Has => {}
+            // A login allowed to this call or taken is on the record already.
+            Standing::Has => self
+                .note_had(&access, &wanted, &run.asking())
+                .await
+                .map_err(|error| error.to_string())?,
             Standing::CanTake => {
-                self.record_named(&wanted, standing, &Decision::Taken, run.asking())
+                self.write_record(Some(&wanted), standing, &Decision::Taken, &run.asking())
                     .await?;
-                self.take(Taken {
-                    resource: wanted,
-                    times_marked: Some(login.times_marked),
-                });
+                self.take(Taken::new(
+                    wanted,
+                    &Decision::Taken,
+                    Some(login.times_marked),
+                ))
+                .await;
             }
             Standing::MustAsk | Standing::CannotHave => {
                 self.refuse_a_fetch(&wanted, standing, None, run, asked.call)
@@ -518,8 +547,13 @@ impl TurnAccess {
         if standing != Standing::CannotHave {
             return Ok(());
         }
-        self.record(&wanted, standing, &Decision::Refused(None), call)
-            .await?;
+        self.record(
+            &wanted,
+            standing,
+            &Decision::Refused(None),
+            &call.recorded(),
+        )
+        .await?;
         let lacks = vec![lacked(&wanted, standing, None)];
         Err(self.refused(call, lacks, &access).await)
     }
@@ -541,28 +575,28 @@ impl TurnAccess {
             .call_admission()
             .and_then(|admission| admission.allowed_login())
             .filter(|(allowed, _)| allowed.covers(entry));
-        let decision = match (standing, reviewed) {
-            (Standing::CannotHave, _) => Decision::Refused(None),
+        let (decision, marks) = match (standing, reviewed) {
+            (Standing::CannotHave, _) => (Decision::Refused(None), None),
             (_, Some((_, marks))) => {
                 if Some(marks) == logins.times_marked(&wanted) {
                     return Ok(Some(marks));
                 }
-                Decision::Refused(None)
+                (Decision::Refused(None), None)
             }
             (Standing::MustAsk, None) if !self.remembered_entry(entry, call).await => {
+                self.record(&wanted, standing, &Decision::Asked, &call.recorded())
+                    .await?;
                 self.ask(entry.clone(), prompt, call).await
             }
             _ => return Ok(None),
         };
-        self.record(&wanted, standing, &decision, call).await?;
-        let marks = match decision {
-            Decision::Refused(because) => {
-                let lacks = vec![lacked(&wanted, standing, because)];
-                return Err(self.refused(call, lacks, &access).await);
-            }
-            Decision::Allowed(_, Some(marks)) => marks,
-            _ => login.times_marked,
-        };
+        self.record(&wanted, standing, &decision, &call.recorded())
+            .await?;
+        if let Decision::Refused(because) = decision {
+            let lacks = vec![lacked(&wanted, standing, because)];
+            return Err(self.refused(call, lacks, &access).await);
+        }
+        let marks = marks.unwrap_or(login.times_marked);
         if self.marked_now(&wanted).await != Some(marks) {
             let lacks = vec![lacked(&wanted, standing, None)];
             return Err(self.refused(call, lacks, &access).await);
@@ -601,8 +635,13 @@ impl TurnAccess {
             Some(_) if current || standing == Standing::MustAsk => standing,
             _ => Standing::CannotHave,
         };
-        self.record(&wanted, standing, &Decision::Refused(None), call)
-            .await?;
+        self.record(
+            &wanted,
+            standing,
+            &Decision::Refused(None),
+            &call.recorded(),
+        )
+        .await?;
         let lacks = vec![lacked(&wanted, standing, None)];
         Err(self.refused(call, lacks, &access).await)
     }
@@ -614,11 +653,29 @@ impl TurnAccess {
             .or_else(|| lock(&self.logins.run).as_ref()?.session_id)
     }
 
+    /// Where the turn's work is asked about, with the session it has turned
+    /// out to run in where it was handed on before it had one.
+    pub(crate) fn answer_place(
+        &self,
+        session_id: Option<Uuid>,
+    ) -> Option<swage_protocol::client::question::QuestionPlace> {
+        let mut place = self.place.clone()?;
+        if let (true, Some(session_id)) = (place.session_id.is_nil(), session_id) {
+            place.session_id = session_id;
+        }
+        Some(place)
+    }
+
     async fn remembered_entry(&self, entry: &QuestionSubject, call: NamingCall<'_>) -> bool {
         let session_id = call.ctx.session_id().parse().ok().or(self.session_id);
-        crate::question::SessionAnswers::load(&self.state, session_id, self.topic_id)
-            .await
-            .cover(entry)
+        crate::question::SessionAnswers::load_for(
+            &self.state,
+            session_id,
+            self.answer_place(session_id).as_ref(),
+        )
+        .await
+        .within(self.handed_on())
+        .cover(entry)
     }
 
     /// Record a refused fetch and keep it for the result of the command whose
@@ -631,7 +688,8 @@ impl TurnAccess {
         run: RunningIn,
         call: Option<Uuid>,
     ) -> Result<(), String> {
-        self.record_named(login, standing, &Decision::Refused(because), run.asking())
+        let refused = Decision::Refused(because);
+        self.write_record(Some(login), standing, &refused, &run.asking())
             .await?;
         lock(&self.logins.refused).push(RefusedFetch {
             call,
@@ -668,9 +726,9 @@ impl TurnAccess {
         refusal.lacks.extend(lacks);
         self.name_open_logins(&mut refusal).await;
         refusal.name_in = names_needs(tool).then(|| NEEDS.to_owned());
-        if let (Some(result), Ok(refusal)) = (result.as_object_mut(), serde_json::to_value(refusal))
-        {
-            result.insert(REFUSED.into(), refusal);
+        if let Some(result) = result.as_object_mut() {
+            result.insert(ABOUT_REFUSED.into(), about_refused(&refusal, true).into());
+            result.insert(REFUSED.into(), json!(refusal));
         }
     }
 
@@ -681,20 +739,27 @@ impl TurnAccess {
         if !refusal.lacks.iter().any(is_login) {
             return;
         }
-        if refusal.lacks.iter().all(is_login) {
-            refusal.open.clear();
-        }
+        let folders_too = refusal.lacks.iter().any(|lacked| !is_login(lacked));
+        refusal
+            .open
+            .retain(|open| folders_too && !open.starts_with("login:"));
         refusal.open.extend(self.open_logins().await);
     }
 }
 
 impl RunningIn {
     /// A program of the run, asking for a login.
-    fn asking(self) -> NamedBy<'static> {
-        NamedBy {
-            session_id: self.session_id,
-            turn_id: self.turn_id,
-            asker: PROGRAM,
+    fn asking(self) -> RecordedCall {
+        let session_id = self.session_id.unwrap_or_default();
+        let of_the_turn = self.turn_id.map(QuestionOwner::Turn);
+        RecordedCall {
+            tool: PROGRAM.to_owned(),
+            session_id: session_id.to_string(),
+            owner: self.owner.unwrap_or_else(|| {
+                of_the_turn
+                    .unwrap_or(QuestionOwner::Session(session_id))
+                    .into()
+            }),
             call_id: None,
         }
     }
@@ -745,6 +810,7 @@ mod tests {
             .await
             .unwrap();
         let turn = TurnAccess {
+            place: None,
             delegated_session: Default::default(),
             state,
             config: swage_config::ResolvedConfig {
@@ -863,10 +929,11 @@ mod tests {
             let (turn, login) = turn_with_login(store.path(), once).await;
             let mut grant = LoginsOfOneCall::begin(&turn);
             if once {
-                grant.add(Taken {
-                    resource: resource(&login),
-                    times_marked: Some(login.times_marked),
-                });
+                grant.add(Taken::new(
+                    resource(&login),
+                    &Decision::Allowed(swage_protocol::client::question::AnswerScope::Once),
+                    Some(login.times_marked),
+                ));
             }
             let call = Some(grant.id());
             let (program, mut unlock) = waiting(&turn, &listener, call).await;

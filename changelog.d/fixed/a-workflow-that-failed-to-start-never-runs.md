@@ -1,0 +1,1 @@
+- A workflow whose start reported an error no longer runs later by itself.

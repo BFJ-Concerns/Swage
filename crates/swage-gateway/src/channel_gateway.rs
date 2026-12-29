@@ -215,6 +215,13 @@ async fn handle_inbound(
     let session_id =
         ensure_session_for_origin(state, &origin, SessionResolutionPolicy::AllowDefaultTopic)
             .await?;
+    if let Some(response) = answer_question(state, &origin, session_id, &text, None).await? {
+        return Ok(ChannelInboundResponse {
+            delivered_to: vec![origin.home_target()],
+            response,
+            ..empty_response(session_id)
+        });
+    }
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     let targets = resolve_delivery_targets(
         Some(&origin),
@@ -260,8 +267,10 @@ async fn handle_inbound(
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 reply_to,
                 found_holding,
+                crate::turn::Limits::NONE,
             )
             .await?;
+            crate::question::waiting::let_go(state, session_id).await?;
             Ok(ChannelInboundResponse {
                 queued: Some(queued),
                 ..empty_response(session_id)
@@ -464,6 +473,9 @@ pub async fn drain_channel_queue(state: AppState) {
 }
 
 pub async fn drain_channel_queue_checked(state: &AppState) -> Result<(), GatewayError> {
+    // One at a time: a message that two drains read could answer two
+    // questions, or answer one and go to the agent as well.
+    let _drain = state.channel_drains.lock().await;
     drain_channel_queue_resolving(state, |state, row| {
         Box::pin(resolve_channel_destination(state, row))
     })
@@ -518,6 +530,68 @@ async fn drain_channel_queue_resolving(
     }
 }
 
+/// The chat `link` joins to Swage.
+pub(crate) fn origin_of_link(
+    link: &swage_storage::model::ChannelLink,
+) -> Result<ChannelOrigin, GatewayError> {
+    channel_origin(&PendingChannelOrigin {
+        integration: link.integration.clone(),
+        account: link.account.clone(),
+        conversation: link.conversation.clone(),
+    })
+}
+
+/// Take a message from `origin` as the person's answer to a question put in
+/// that chat, and say in the chat how it was taken. `None` is a message for
+/// the agent.
+///
+/// `kept` is the message's place in the inbox. It leaves the inbox before the
+/// answer is given, so that a gateway stopped between the two gives it to no
+/// other question as it comes back: the question then still waits.
+async fn answer_question(
+    state: &AppState,
+    origin: &ChannelOrigin,
+    session_id: Uuid,
+    text: &str,
+    kept: Option<Uuid>,
+) -> Result<Option<String>, GatewayError> {
+    let Some(answer) = crate::question::chats::answer(state, origin, session_id, text).await?
+    else {
+        return Ok(None);
+    };
+    if let Some(message_id) = kept {
+        state
+            .storage
+            .discard_channel_messages(vec![message_id], "answered_question")
+            .await?;
+    }
+    let mut taken = match answer.give(state).await {
+        Ok(text) => text,
+        Err(error) if kept.is_some() => {
+            tracing::warn!(%session_id, %error, "an answer from a chat could not be taken");
+            "Something went wrong while your answer was being taken. Open Swage to see whether \
+             the question is still waiting."
+                .to_owned()
+        }
+        Err(error) => return Err(error),
+    };
+    // Direct inbound callers receive this text too, even if delivery fails.
+    state.storage.registered_secret_values().mask(&mut taken);
+    // The answer stands whether or not the chat hears that it does.
+    if let Err(error) = deliver_to_targets(
+        state,
+        session_id,
+        DeliveryAttribution::default(),
+        &[origin.home_target()],
+        &taken,
+    )
+    .await
+    {
+        tracing::warn!(%session_id, %error, "a chat could not be told how its answer was taken");
+    }
+    Ok(Some(taken))
+}
+
 fn channel_origin(pending: &PendingChannelOrigin) -> Result<ChannelOrigin, GatewayError> {
     let integration = pending
         .integration
@@ -558,6 +632,12 @@ async fn resolve_channel_destination(
         }
         Err(error) => return Err(error),
     };
+    if answer_question(state, &origin, session_id, &row.content, Some(row.id))
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     Ok(Some((session_id, thread.id)))
 }
@@ -585,6 +665,7 @@ async fn queue_channel_rows(
             attachments: Vec::new(),
             schedule_run_id: None,
             channel_message_ids: vec![row.id],
+            limits_handed_on: None,
         })
         .collect();
     let found_holding = state.turn_ownership.session(session_id).holder().await;
@@ -609,7 +690,9 @@ async fn queue_channel_rows(
         }
         Err(error) => return Err(error),
     }
-    Ok(())
+    // A turn that waits for an answer goes on, now that they said something
+    // else.
+    crate::question::waiting::let_go(state, session_id).await
 }
 
 /// Where the reply to a message goes, as kept with the message.
@@ -1228,15 +1311,19 @@ pub(crate) async fn deliver_to_target(
                     "Telegram is not set up on this gateway, which has no bot token".into(),
                 )
             })?;
+            // A question or notice can predate a value being registered.
+            // Mask the whole message before Telegram splits it into parts.
+            let mut text = content.to_owned();
+            state.storage.registered_secret_values().mask(&mut text);
             // A schedule or a home address written by hand can name the bot
             // any way its writer liked. Only a chat of a bot Swage has met is
             // known to be out of another's reach.
             let sent = if names_a_known_bot(state, account).await? {
                 telegram
-                    .send_message_for_bot(account, conversation, content)
+                    .send_message_for_bot(account, conversation, &text)
                     .await
             } else {
-                telegram.send_message(conversation, content).await
+                telegram.send_message(conversation, &text).await
             };
             sent.map_err(|error| DeliveryFailure {
                 unanswered: error.unanswered,
@@ -2377,6 +2464,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();

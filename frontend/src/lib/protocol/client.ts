@@ -5,6 +5,7 @@
 import type { AccessStatusResponse } from "./AccessStatusResponse";
 import type { ActivateTurnGraphRequest } from "./ActivateTurnGraphRequest";
 import type { AllowStoredLoginRequest } from "./AllowStoredLoginRequest";
+import type { AnswerSetupRequest } from "./AnswerSetupRequest";
 import type { AnswerWorkflowRunHoldRequest } from "./AnswerWorkflowRunHoldRequest";
 import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldResponse";
 import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
@@ -113,6 +114,7 @@ import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsChangeRequest } from "./SettingsChangeRequest";
 import type { SettingsChoicesResponse } from "./SettingsChoicesResponse";
 import type { SettingsResponse } from "./SettingsResponse";
+import type { SetupResponse } from "./SetupResponse";
 import type { SkillListResponse } from "./SkillListResponse";
 import type { SkillSwitchRequest } from "./SkillSwitchRequest";
 import type { SkillSwitchResponse } from "./SkillSwitchResponse";
@@ -850,6 +852,16 @@ export async function hostSandbox(): Promise<HostSandboxResponse> {
   return request<HostSandboxResponse>("GET", `/api/host/sandbox`);
 }
 
+/** Whether a new install still waits for the person to say how its agents run, and which way is offered first. */
+export async function getSetup(): Promise<SetupResponse> {
+  return request<SetupResponse>("GET", `/api/setup`);
+}
+
+/** Write how a new install's agents run into its configuration, as the person chose or as offered where they skipped the question. Refused once it has been answered. */
+export async function answerSetup(body: AnswerSetupRequest): Promise<SetupResponse> {
+  return request<SetupResponse>("POST", `/api/setup`, body);
+}
+
 /** Issue a one-time pairing code; from the gateway's own machine only, over loopback or from its bound address. */
 export async function issuePairingCode(): Promise<PairingCodeResponse> {
   return request<PairingCodeResponse>("POST", `/api/pair/codes`);
@@ -929,9 +941,11 @@ export async function closeBrowserPage(id: string, body: CloseBrowserPageRequest
 }
 
 /** List the questions sessions are waiting on the person to answer, optionally those one agent asked. */
-export async function listPendingQuestions(agentId?: string | null): Promise<ApprovalListResponse> {
+export async function listPendingQuestions(agentId?: string | null, refusedIn?: string | null, refusedToSchedules?: boolean | null): Promise<ApprovalListResponse> {
   const query = new URLSearchParams();
   if (agentId != null) query.set("agent_id", agentId);
+  if (refusedIn != null) query.set("refused_in", refusedIn);
+  if (refusedToSchedules != null) query.set("refused_to_schedules", String(refusedToSchedules));
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<ApprovalListResponse>("GET", `/api/approvals${suffix}`);
 }

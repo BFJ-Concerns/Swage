@@ -526,6 +526,9 @@ pub struct GatewayState {
     /// The sender is claimed under the map lock; an empty slot means another
     /// request owns the decision, rather than that the gate was abandoned.
     pub approval_channels: Arc<Mutex<HashMap<Uuid, ApprovalWaiter>>>,
+    /// The settled questions whose answers are being followed now
+    /// (`crate::question::waiting::follow_up`), so that each is once.
+    pub(crate) questions_being_followed: Arc<Mutex<HashSet<Uuid>>>,
     /// Optional lifecycle hooks honoured by gateway-owned execution paths.
     pub hook_registry: Option<Arc<HookRegistry>>,
     pub(crate) plugin_invocations: crate::plugin::invocation::PluginInvocations,
@@ -550,6 +553,9 @@ pub struct GatewayState {
     /// Whatever changes a grant in the record calls `changed()` on it, and
     /// every running turn's sandbox follows (turn/sandbox_policy.rs).
     pub(crate) sandbox_grants: crate::turn::SandboxGrants,
+    /// What the person put on the list of what waits for their yes, for the
+    /// turns that were running (turn/access/listed.rs).
+    pub(crate) listed_meanwhile: crate::turn::access::listed::ListedMeanwhile,
     /// Session routing map for external channels.
     pub channel_routes: Arc<AsyncMutex<HashMap<ChannelOrigin, Uuid>>>,
     /// Runtime presence for recent clients and registered devices.
@@ -558,6 +564,8 @@ pub struct GatewayState {
     pub devices: Arc<AsyncMutex<DeviceRuntime>>,
     /// Serialises agent definition snapshots, writes and their audit records.
     pub(crate) agent_definition_writes: Arc<AsyncMutex<()>>,
+    /// Held while the messages in the chats' inbox are taken out of it.
+    pub(crate) channel_drains: Arc<AsyncMutex<()>>,
     /// One-time device pairing codes awaiting redemption by a remote device.
     pub pairing_codes: Arc<AsyncMutex<HashMap<String, PairingCodeRecord>>>,
     /// Canonical secret-management and resolution surface.
@@ -848,6 +856,7 @@ impl AppState {
             sends: tokio_util::task::TaskTracker::new(),
             committed_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
+            questions_being_followed: Default::default(),
             hook_registry,
             plugin_invocations: Default::default(),
             plugins,
@@ -857,10 +866,12 @@ impl AppState {
             turn_graph,
             skill_switches,
             sandbox_grants: crate::turn::SandboxGrants::default(),
+            listed_meanwhile: Default::default(),
             channel_routes: Arc::new(AsyncMutex::new(HashMap::new())),
             presence: Arc::new(AsyncMutex::new(PresenceRuntime::default())),
             devices: Arc::new(AsyncMutex::new(DeviceRuntime::default())),
             agent_definition_writes: Arc::new(AsyncMutex::new(())),
+            channel_drains: Arc::new(AsyncMutex::new(())),
             pairing_codes: Arc::new(AsyncMutex::new(HashMap::new())),
             secret_manager: Arc::new(SecretManager::new(storage.clone())),
             installed_programs,

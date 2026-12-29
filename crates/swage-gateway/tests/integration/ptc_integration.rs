@@ -793,10 +793,7 @@ async fn ptc_nested_shell_obeys_the_calling_turns_denial() {
         "nested shell bypassed the calling turn's denial: {nested}"
     );
     assert!(
-        nested["result"]
-            .to_string()
-            .to_lowercase()
-            .contains("denied"),
+        nested["result"].to_string().contains("did not run"),
         "{nested}"
     );
 }

@@ -5,8 +5,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount, type ComponentProps } from "svelte";
+import { fromStore, get, writable } from "svelte/store";
 
 import ConversationChannel from "../components/ConversationChannel.svelte";
+import { listRememberedAnswers } from "../protocol/client";
+import type { PermissionPreset } from "../protocol/PermissionPreset";
 import { conversationPath, modelCallsPath } from "../router";
 import type { ConnectionStore } from "../stores/connection";
 import type { ConversationStore } from "../stores/conversations";
@@ -29,8 +32,10 @@ type ChannelOptions = Partial<Omit<
 vi.mock("../protocol/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../protocol/client")>(),
   selectWebActions: vi.fn(async () => ({ modules: {} })),
-  getPermissionPreset: async () => ({ status: "current", preset: "workspace" }),
+  getPermissionPreset: async () => ({ status: "current", preset: "workspace", ask_before_changes: false }),
   listReplyControls: async () => ({ controls: [] }),
+  listRememberedAnswers: vi.fn(async () => ({ answers: [] })),
+  hostSandbox: async () => ({ sandbox_enabled: true, allow_degraded_execution: false }),
   listLoginRequests: async () => ({ requests: [] }),
   openBrowserPage: async ({ session_id }: { session_id: string }) => ({ id: `page-of-${session_id}` }),
 }));
@@ -528,7 +533,7 @@ describe("ConversationChannel thread controls", () => {
     });
     component = mountChannel(conversationStore, streamingStore);
 
-    expect(document.querySelector('[role="dialog"][aria-label="Approval required"]')?.textContent)
+    expect(document.querySelector('[role="dialog"][aria-label="Your answer is needed"]')?.textContent)
       .toContain("Plugin reply-notes asks to run tool: file_write");
     expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();
   });
@@ -571,7 +576,7 @@ describe("ConversationChannel pending approval", () => {
 
     const conversationId = conversationStore.activeConversation!.id;
     expect(streamingStore.streamFor?.(conversationId)?.isStreaming).toBe(true);
-    expect(document.querySelector('[role="dialog"][aria-label="Approval required"]')?.textContent)
+    expect(document.querySelector('[role="dialog"][aria-label="Your answer is needed"]')?.textContent)
       .toContain("Allow file_write?");
     expect(document.querySelector('[aria-label="Conversation messages"] [aria-live="polite"]')?.textContent)
       .toBe("Waiting for your answer");
@@ -738,6 +743,43 @@ describe("ConversationChannel session header controls", () => {
     expect(document.querySelector(".menu-question")!.textContent).toContain("The work running in it now will be stopped.");
   });
 
+  it("keeps the delete question open while a reply running in the session adds to it", async () => {
+    const detail = writable(makeConversationDetail({ root_thread_id: "root-1" }));
+    const inView = fromStore(detail);
+    const store = {
+      ...makeConversationStore([], null),
+      get activeConversation() {
+        return inView.current;
+      },
+    };
+    const streaming = createStreamingStore();
+    streaming.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1" }, get(detail).id);
+    component = mountChannel(store, streaming);
+
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Delete session…")!.click());
+    await vi.waitFor(() => expect(buttonWithText("Delete session")!.disabled).toBe(false));
+
+    // The reply goes on: a step of it is recorded in the session being asked about.
+    flushSync(() => detail.update((session) => ({
+      ...session,
+      last_activity: "2026-04-07T12:00:02Z",
+      messages: [...session.messages, {
+        id: "step-1",
+        role: "assistant" as const,
+        content: "Reading the file.",
+        timestamp: "2026-04-07T12:00:02Z",
+      }],
+    })));
+
+    expect(document.querySelector(".menu-question")?.textContent).toContain("Delete this session and its messages?");
+    expect(buttonWithText("Delete session")!.disabled).toBe(false);
+
+    // Another session coming into view is not the one the question was about.
+    flushSync(() => detail.set(makeConversationDetail({ id: "another-session", root_thread_id: "root-2" })));
+    expect(document.querySelector(".menu-question")).toBeNull();
+  });
+
   it("names in the delete question the schedules that run in the session, and asks for no yes before it knows them", async () => {
     const read = Promise.withResolvers<{ schedules: ReturnType<typeof makeSchedule>[] }>();
     vi.mocked(listSchedules).mockReturnValue(read.promise);
@@ -882,5 +924,81 @@ describe("ConversationChannel session agent identity", () => {
     );
 
     expect(document.querySelector('[aria-label="Session agent"]')?.textContent).toBe(expected);
+  });
+});
+
+describe("ConversationChannel draft permissions", () => {
+  let component: MountedComponent | undefined;
+
+  afterEach(() => {
+    if (component) unmount(component);
+    component = undefined;
+    document.body.replaceChildren();
+  });
+
+  function mountDraft(given: PermissionPreset, options: ChannelOptions = {}) {
+    const onChooseDraftPermissions = vi.fn();
+    const store = makeConversationStore([], null);
+    Object.defineProperty(store, "activeConversation", { get: () => null });
+    component = mountChannel(store, undefined, {
+      agentDefinitions: [makeAgentDefinition("assistant", "built_in", {
+        is_default: true,
+        session_start: { permission_preset: given, ask_before_changes: false, sandbox_enabled: true },
+      })],
+      onChooseDraftPermissions,
+      ...options,
+    });
+    return onChooseDraftPermissions;
+  }
+
+  const menu = () => document.querySelector<HTMLSelectElement>('select[aria-label="Permissions"]')!;
+  const confirmation = () => document.querySelector('[role="alertdialog"]');
+  function choose(preset: PermissionPreset): void {
+    menu().value = preset;
+    flushSync(() => menu().dispatchEvent(new Event("change", { bubbles: true })));
+  }
+
+  it("shows what the topic gives, and then what the person chose", () => {
+    mountDraft("takes_what_it_needs");
+    expect(menu().value).toBe("takes_what_it_needs");
+    unmount(component!);
+    mountDraft("takes_what_it_needs", { draftPermissions: { preset: "workspace", ask_before_changes: false, confirmed: false } });
+    expect(menu().value).toBe("workspace");
+  });
+
+  it("hands on a way that needs no confirming at once", async () => {
+    const chosen = mountDraft("workspace");
+    choose("unrestricted_but_asks");
+    await vi.waitFor(() => expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted_but_asks", ask_before_changes: false, confirmed: false }));
+    expect(confirmation()).toBeNull();
+  });
+
+  it("confirms no limits before the session takes it", async () => {
+    const chosen = mountDraft("workspace");
+    choose("unrestricted");
+    await vi.waitFor(() => expect(confirmation()).not.toBeNull());
+    expect(chosen).not.toHaveBeenCalled();
+    expect(menu().value).toBe("workspace");
+
+    flushSync(() => buttonWithText("Cancel")!.click());
+    expect(confirmation()).toBeNull();
+    expect(chosen).not.toHaveBeenCalled();
+    // Someone at a keyboard goes on from the menu they chose in.
+    expect(document.activeElement).toBe(menu());
+
+    choose("unrestricted");
+    await vi.waitFor(() => expect(confirmation()).not.toBeNull());
+    flushSync(() => buttonWithText("Start with no limits")!.click());
+    expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted", ask_before_changes: false, confirmed: true });
+  });
+
+  it("does not confirm no limits again once told never to ask, and leaves the gateway to agree", async () => {
+    vi.mocked(listRememberedAnswers).mockResolvedValueOnce({ answers: [{
+      id: "a1", subject: { kind: "unrestricted" }, remembered_for: { scope: "everywhere" }, remembered_at: "2026-01-01T00:00:00Z",
+    }] });
+    const chosen = mountDraft("workspace");
+    choose("unrestricted");
+    await vi.waitFor(() => expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted", ask_before_changes: false, confirmed: false }));
+    expect(confirmation()).toBeNull();
   });
 });

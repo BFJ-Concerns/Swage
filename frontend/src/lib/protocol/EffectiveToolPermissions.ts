@@ -12,8 +12,8 @@ export type EffectiveToolPermissions = {
  */
 sent?: Array<string> | null,
 /**
- * The tools the agent's definition names that its turns are not sent,
- * each with why.
+ * Names in the agent's definition that give it no tools at the start
+ * of the turn, each with why.
  */
 without_effect?: Array<ToolWithoutEffect>,
 /**
@@ -21,8 +21,7 @@ without_effect?: Array<ToolWithoutEffect>,
  */
 unmatched_denials?: Array<string>,
 /**
- * What the rules allow: `*` for every tool a wildcard grants, or tools
- * by name. A tool `deny` withholds is not listed, nor is `*` where
- * `deny` withholds every tool it stands for.
+ * Starting grants by name or `*` for all tools, subject to `deny`.
+ * A run can obtain other tools by name unless denied.
  */
 allow: Array<string>, deny: Array<string>, require_approval: Array<RequireApprovalEntry>, };

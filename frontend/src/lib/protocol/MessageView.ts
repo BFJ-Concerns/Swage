@@ -52,6 +52,12 @@ parts: Array<MessagePart>,
  */
 failure_message?: string | null, provider_failure?: ProviderFailure | null,
 /**
+ * Why the turn's message was refused before it reached the agent, in
+ * the words of the hook or plugin that refused it, where that is how
+ * the turn failed. The full diagnostic remains in the failure message.
+ */
+refused_because?: string | null,
+/**
  * The reasons of failed steps whose caller asked for them to be
  * reported. Each site falls back as it does for any failure; where that
  * fallback is to fail, the turn fails too.

@@ -104,6 +104,8 @@ pub enum IpcMessage {
 pub struct SandboxSurface {
     /// One message on the NDJSON socket.
     ipc_message: IpcMessage,
+    /// Fields the `output` of a tool call's result can hold.
+    tool_output: crate::text_cuts::TextAroundCuts,
     /// Value decoded from the launch environment.
     launch_policy: SandboxPolicy,
 }

@@ -152,7 +152,7 @@ impl Matcher<'_> {
 
     // A possible match may start before an unfinished escape, or be
     // visible only after decoding. Return a byte boundary in the source.
-    fn prefix_start(&self, text: &str, depth: usize) -> usize {
+    pub(super) fn prefix_start(&self, text: &str, depth: usize) -> usize {
         let mut held = recognise::unfinished_literal(text, &self.forms);
         if held == 0 || depth > MAX_LAYERS {
             return held;

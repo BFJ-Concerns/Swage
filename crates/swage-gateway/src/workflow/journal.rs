@@ -352,6 +352,14 @@ pub(crate) async fn resolve_agent_call_attempt(
         .await
 }
 
+/// What a provider round nothing can answer any more came to.
+pub(super) fn interrupted_round() -> Value {
+    serde_json::to_value(
+        swage_protocol::client::workflow::WorkflowProviderRoundOutcome::Interrupted,
+    )
+    .expect("a round's outcome serialises")
+}
+
 /// End every round still outstanding on these turns as interrupted.
 ///
 /// A round the interruption catches ends at the moment nothing can answer it
@@ -363,10 +371,7 @@ pub(super) async fn interrupt_outstanding_rounds(
     storage: &dyn Storage,
     turns: impl IntoIterator<Item = Uuid>,
 ) -> Result<(), swage_core::StorageError> {
-    let interrupted = serde_json::to_value(
-        swage_protocol::client::workflow::WorkflowProviderRoundOutcome::Interrupted,
-    )
-    .map_err(|error| swage_core::StorageError::QueryFailed(error.to_string()))?;
+    let interrupted = interrupted_round();
     for turn_id in turns {
         storage
             .interrupt_outstanding_provider_rounds(turn_id, interrupted.clone())

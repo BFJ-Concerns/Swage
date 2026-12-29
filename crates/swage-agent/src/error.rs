@@ -27,9 +27,10 @@ pub enum AgentError {
     RequiredStepFailed(String),
 
     /// The turn's model runs in a program that cannot be held to less than it
-    /// started with, and the session's access was cut back meanwhile.
+    /// started with, and what the session may do unasked was cut back
+    /// meanwhile.
     #[error(
-        "Access to a location this turn was working with was withdrawn, so the turn was stopped. The next one keeps to the access as it stands."
+        "Something this turn could use was taken back, or now waits for a yes, so the turn was stopped. The next one keeps to what is allowed now."
     )]
     AccessWithdrawn,
 

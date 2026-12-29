@@ -4,25 +4,33 @@
 //! Nothing here decides what the command may do. The configuration, the
 //! folder, the sandbox, the hooks and the permissions are resolved where a
 //! turn of the same agent resolves them, and the command goes to the
-//! dispatcher as that agent's own `shell` call. Nobody is there to answer a
-//! question, so a command that would need a person's yes does not run.
+//! dispatcher as that agent's own `shell` call. What the person allowed the
+//! schedule's runs is allowed its script. The command has no conversation to
+//! put a question in and no agent to repeat a call, so one that needs a yes
+//! nobody has given does not run, and says what to ask for.
 
 use serde_json::{Value, json};
 use swage_core::{PermissionDeniedReason, ToolError};
-use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::permission::PermissionChoice;
+use swage_protocol::client::question::QuestionPlace;
+use swage_protocol::client::resource::{LackedResource, RefusedBecause, Resource, Standing};
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
 use swage_tool::call_stop::CallStop;
+use swage_tool::run_access::NEEDS;
 
-use super::configuration::worker_placement_path;
+use super::access::tool_named;
+use super::configuration::resolve_turn_tool_root;
+use super::workspace::{WaitingFolders, worker_placement_within};
 use super::{
     AgentConfig, AppState, Arc, BuildAuditOwner, BuildAuditSubject, CancellationToken,
-    GatewayDispatcherRequest, GatewayError, Uuid, build_agent_config_for_topic_workspace,
-    build_gateway_dispatcher_for_unattended_execution, load_active_skills_for_agent,
-    load_agent_config, mpsc, reauthorise_worker_placement_for_turn, resolve_swage_root,
-    resolve_turn_admission_config, shutdown_sandbox_guard,
+    GatewayDispatcherRequest, GatewayError, HandedOn, HandedWork, TrustedWorkspacePolicy, Uuid,
+    build_agent_config_for_topic_workspace, build_gateway_dispatcher_for_unattended_execution,
+    load_active_skills_for_agent, load_agent_config, mpsc, reauthorise_worker_placement_for_turn,
+    resolve_swage_root, resolve_turn_config_within, shutdown_sandbox_guard,
+    worker_placement_metadata_present,
 };
+use crate::question::SessionAnswers;
 use crate::tool_executor::GatewayToolContext;
-use crate::work_behind::Behind;
 
 /// Where a command runs, and whose it is.
 pub(crate) enum CommandPlace {
@@ -44,12 +52,26 @@ pub(crate) struct UnattendedCommand<'a> {
     pub(crate) command: &'a str,
     /// How long it may run; the agent's own shell limit where absent.
     pub(crate) timeout_secs: Option<u64>,
-    /// What the audit trail names as having asked for it.
-    pub(crate) asked_for_by: BuildAuditSubject,
-    /// The work it is part of, whose permission presets hold it.
-    pub(crate) behind: &'a Behind,
+    /// What it needs that its agent does not have, by name.
+    pub(crate) needs: &'a [String],
+    /// The schedule whose script it is, for what the person allowed it.
+    pub(crate) schedule_id: Uuid,
+    /// The run of it the command is part of, for the audit trail.
+    pub(crate) schedule_run: Uuid,
+    /// The work it is part of, whose limits hold it.
+    pub(crate) work: &'a HandedWork,
     /// What it is, as the audit trail says it.
     pub(crate) called: &'static str,
+}
+
+impl UnattendedCommand<'_> {
+    /// Whose record what is done for the command belongs to.
+    fn audited_to(&self, session_id: Option<Uuid>) -> BuildAuditOwner {
+        BuildAuditOwner {
+            session_id,
+            subject: BuildAuditSubject::ScheduleRun(self.schedule_run),
+        }
+    }
 }
 
 /// How a command came to its end.
@@ -72,6 +94,9 @@ struct Resolved {
     folder: Uuid,
     config: swage_config::ResolvedConfig,
     agent_config: AgentConfig,
+    /// Whose answers the command has.
+    place: QuestionPlace,
+    handed_on: Option<HandedOn>,
 }
 
 /// Run `command` at `place` until it ends or `stop` is cancelled. An error
@@ -99,23 +124,24 @@ pub(crate) async fn run_unattended_command(
         folder,
         config,
         mut agent_config,
+        place,
+        handed_on,
     } = resolve(state, place, &command).await?;
     let session_id = session.as_ref().map(|session| session.id);
-    // An unattended turn lets through the calls its agent would otherwise ask
-    // about. A command does not run on that leave: it is reviewed as an
-    // attended call is, and one that needs a person's yes comes back as the
-    // question instead of running.
+    // Reviewed as a call the person attends is, so that one waiting for a yes
+    // comes back as the question instead of running.
     agent_config.approval_prompts_enabled = true;
 
     // Nothing listens: the command's record is its caller's to keep.
     let (ws_tx, _) = mpsc::unbounded_channel();
-    let build = crate::model_calls::checking_for(
+    let build = Box::pin(crate::model_calls::checking_for(
         session_id
             .into_iter()
-            .chain(command.behind.requested().iter().copied()),
+            .chain(command.work.behind.requested().iter().copied()),
         Box::pin(build_gateway_dispatcher_for_unattended_execution(
             state,
             GatewayDispatcherRequest {
+                place: Some(&place),
                 admission: admission.clone(),
                 tool_surface: None,
                 browser: None,
@@ -133,14 +159,12 @@ pub(crate) async fn run_unattended_command(
                 turn_id: None,
                 call_hook: None,
                 conversation_position: None,
+                handed_on,
             },
             command.called,
-            BuildAuditOwner {
-                session_id,
-                subject: command.asked_for_by,
-            },
+            command.audited_to(session_id),
         )),
-    )
+    ))
     .await?;
 
     let ending: Result<CommandEnding, GatewayError> = async {
@@ -165,6 +189,9 @@ pub(crate) async fn run_unattended_command(
         if let Some(seconds) = command.timeout_secs {
             arguments["timeout_secs"] = json!(seconds);
         }
+        if !command.needs.is_empty() {
+            arguments[NEEDS] = json!(command.needs);
+        }
         let call_stop = CallStop::default();
         let context = GatewayToolContext::new(
             &SerializableToolContext {
@@ -185,6 +212,7 @@ pub(crate) async fn run_unattended_command(
             Arc::clone(&state.storage),
         )
         .with_app_state(Some(state.clone()))
+        .for_schedule_run(command.schedule_run)
         .with_call_id(Uuid::new_v4().to_string())
         .with_call_stop(call_stop.clone());
 
@@ -219,11 +247,37 @@ pub(crate) async fn run_unattended_command(
     ending
 }
 
-async fn resolve(
+/// The limits that `work` puts on what is done for an agent at `place` before
+/// it is woken, and how freely the place then runs. `None` where nobody
+/// handed on the work.
+pub(crate) async fn handed_on_at(
     state: &AppState,
     place: CommandPlace,
-    command: &UnattendedCommand<'_>,
-) -> Result<Resolved, GatewayError> {
+    work: &HandedWork,
+) -> Result<Option<(HandedOn, PermissionChoice)>, GatewayError> {
+    let at = configure(state, place, work).await?;
+    let permission = at.config.permission_choice();
+    Ok(at.handed_on.map(|handed_on| (handed_on, permission)))
+}
+
+/// How an agent runs at a place, held to the limits of its work.
+struct Configured {
+    topic: swage_storage::model::Topic,
+    session: Option<swage_storage::Session>,
+    agent_id: String,
+    folder: Uuid,
+    /// How freely the place runs of itself; none for a session that has not
+    /// settled it yet.
+    own: Option<PermissionChoice>,
+    config: swage_config::ResolvedConfig,
+    handed_on: Option<HandedOn>,
+}
+
+async fn configure(
+    state: &AppState,
+    place: CommandPlace,
+    work: &HandedWork,
+) -> Result<Configured, GatewayError> {
     match place {
         CommandPlace::Session(session_id) => {
             let mut session = state
@@ -233,37 +287,17 @@ async fn resolve(
                 .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
             reauthorise_worker_placement_for_turn(state, &mut session).await?;
             let topic = topic(state, session.topic_id).await?;
-            let (config, _) = resolve_turn_admission_config(
-                state,
-                &topic.location(),
-                &session,
-                None,
-                command.behind,
-            )
-            .await?;
-            // As for a turn, the first use of a session settles its preset.
-            if let Some(own) = session.permission_preset {
-                record_if_held(state, Some(session.id), command, own, &config).await?;
-            }
-            let (mut agent_config, _) = build_agent_config_for_topic_workspace(
-                state,
-                session.agent_id.clone(),
-                &config,
-                session.metadata.as_ref(),
-                &topic,
-                session.id,
-                session.active_workspace_attachment_id,
-            )
-            .await;
-            if let Some(path) = worker_placement_path(session.metadata.as_ref()) {
-                (agent_config, _) = super::configuration::place_worker(agent_config, path);
-            }
-            Ok(Resolved {
+            let (config, _, handed_on) =
+                resolve_turn_config_within(state, &topic.location(), &session, None, work).await?;
+            Ok(Configured {
                 topic,
+                agent_id: session.agent_id.clone(),
                 folder: session.id,
+                // As for a turn, the first use of a session settles its preset.
+                own: session.permission_choice(),
                 session: Some(session),
                 config,
-                agent_config,
+                handed_on,
             })
         }
         CommandPlace::Topic {
@@ -274,41 +308,99 @@ async fn resolve(
             let topic = topic(state, topic_id).await?;
             let mut config =
                 load_agent_config(state, &topic.location(), &agent_id, topic_id, None).await?;
-            let own = config.permission_preset;
-            config.permission_preset =
-                crate::permission_preset::for_session_opened_by(state, own, command.behind).await?;
-            record_if_held(state, None, command, own, &config).await?;
-            let (agent_config, _) = build_agent_config_for_topic_workspace(
-                state, agent_id, &config, None, &topic, folder, None,
-            )
-            .await;
-            Ok(Resolved {
+            let own = Some(config.permission_choice());
+            let handed_on = work.take_up(state, None, &mut config).await?;
+            Ok(Configured {
                 topic,
                 session: None,
+                agent_id,
                 folder,
+                own,
                 config,
-                agent_config,
+                handed_on,
             })
         }
     }
 }
 
-/// Record that `command` runs under a narrower preset than its place's own.
-async fn record_if_held(
+async fn resolve(
     state: &AppState,
-    session_id: Option<Uuid>,
+    place: CommandPlace,
     command: &UnattendedCommand<'_>,
-    own: PermissionPreset,
+) -> Result<Resolved, GatewayError> {
+    let Configured {
+        topic,
+        mut session,
+        agent_id,
+        folder,
+        own,
+        config,
+        handed_on,
+    } = configure(state, place, command.work).await?;
+    let schedule = Some(command.schedule_id);
+    let place = match &session {
+        Some(session) => crate::question::session_question_place(session, &topic, schedule),
+        None => crate::question::place_without_session(schedule, &topic, &agent_id, None),
+    };
+    if let Some(own) = own {
+        let audited_to = command.audited_to(session.as_ref().map(|session| session.id));
+        record_held(state, audited_to, own, &config).await?;
+    }
+    let (mut agent_config, _) = build_agent_config_for_topic_workspace(
+        state,
+        agent_id,
+        &config,
+        session
+            .as_ref()
+            .and_then(|session| session.metadata.as_ref()),
+        &topic,
+        folder,
+        session
+            .as_ref()
+            .and_then(|session| session.active_workspace_attachment_id),
+        &SessionAnswers::load_at(state, &place).await,
+        handed_on.as_ref(),
+    )
+    .await;
+    if let Some(session) = &mut session
+        && worker_placement_metadata_present(session.metadata.as_ref())
+    {
+        // Its directory, or its own folder where the work may not have
+        // that, and never a folder of the topic's.
+        let placement = worker_placement_within(
+            session.metadata.as_mut(),
+            handed_on.as_ref(),
+            // A placed worker takes no folder from a yes.
+            &WaitingFolders::of(&config, []),
+        );
+        let (root, _) = resolve_turn_tool_root(
+            &state.config_root,
+            &TrustedWorkspacePolicy::default(),
+            &topic.location(),
+            session,
+            placement,
+        );
+        agent_config = super::configuration::place_worker(agent_config, &root);
+    }
+    Ok(Resolved {
+        topic,
+        session,
+        folder,
+        config,
+        agent_config,
+        place,
+        handed_on,
+    })
+}
+
+/// Record that a command runs under less than its place does, where it does.
+async fn record_held(
+    state: &AppState,
+    owner: BuildAuditOwner,
+    own: PermissionChoice,
     config: &swage_config::ResolvedConfig,
 ) -> Result<(), GatewayError> {
-    if own == config.permission_preset {
-        return Ok(());
-    }
-    let owner = BuildAuditOwner {
-        session_id,
-        subject: command.asked_for_by,
-    };
-    crate::permission_preset::record_held(state, owner, own, config.permission_preset).await
+    crate::permission_preset::record_held(state, owner, own, config.permission_choice()).await
 }
 
 async fn topic(
@@ -322,35 +414,70 @@ async fn topic(
         .ok_or(GatewayError::TopicNotFound { id: topic_id })
 }
 
+/// Why a script did not run that waits for a yes to `act`, which is asked for
+/// by `name`.
+fn needs_a_yes(act: &str, name: &str) -> String {
+    format!(
+        "Its agent has to ask you before it may {act}, and you have not allowed this schedule \
+         that. Ask an agent to say that the schedule's runs need `{name}`, then say yes to the \
+         question Swage puts to you."
+    )
+}
+
+fn has_to_ask_to_run() -> String {
+    needs_a_yes("run a command", &tool_named("shell").to_string())
+}
+
+const NOT_ALLOWED: &str = "Its agent is not allowed to run commands.";
 /// Why a command did not run, for the person whose command it was.
 fn refusal_words(error: &ToolError) -> String {
     match error {
         ToolError::ExecutionUncertain { source }
         | ToolError::BeforeExecution { source }
         | ToolError::AfterExecution { source } => refusal_words(source),
-        ToolError::RequiresApproval { .. } => {
-            "Its agent has to ask before it runs a command, and nobody is there to answer when a \
-             schedule runs one."
-                .into()
+        ToolError::RequiresApproval { .. } => has_to_ask_to_run(),
+        ToolError::RequiresLocationApproval { request } => {
+            let place = Resource::folder(request.path.clone(), request.access);
+            needs_a_yes(&format!("reach {}", request.path), &place.to_string())
         }
-        ToolError::RequiresLocationApproval { request } => format!(
-            "Its agent has to ask before it reaches {}, and nobody is there to answer when a \
-             schedule runs a command.",
-            request.path
-        ),
-        ToolError::PermissionDenied { reason, .. } => match reason {
-            PermissionDeniedReason::ReadOnlySession => {
-                "Its agent may only read here, and a command can change things.".into()
+        ToolError::PermissionDenied {
+            reason: PermissionDeniedReason::NotAllowed | PermissionDeniedReason::ExplicitlyDenied,
+            ..
+        } => NOT_ALLOWED.into(),
+        ToolError::ResourceRefused { refusal, .. } => {
+            let shell = tool_named("shell").to_string();
+            match refusal.lacks.iter().find(|lacked| lacked.name == shell) {
+                Some(lacked) if lacked.standing == Standing::MustAsk => has_to_ask_to_run(),
+                Some(_) => NOT_ALLOWED.into(),
+                None => refusal
+                    .lacks
+                    .iter()
+                    .map(need_words)
+                    .collect::<Vec<_>>()
+                    .join(" "),
             }
-            PermissionDeniedReason::NotAllowed | PermissionDeniedReason::ExplicitlyDenied => {
-                "Its agent is not allowed to run commands.".into()
-            }
-        },
+        }
         ToolError::NotFound { .. } => "Its agent has no shell to run it in.".into(),
         ToolError::Refused { reason, .. } => match reason {
             Some(reason) => format!("It was refused before it ran: {reason}"),
             None => "It was refused before it ran.".into(),
         },
         other => format!("It could not be run: {other}"),
+    }
+}
+
+/// Why what a command named among its needs could not be had, so that none of
+/// the command ran.
+fn need_words(lacked: &LackedResource) -> String {
+    let name = &lacked.name;
+    match (lacked.because, lacked.standing) {
+        (Some(RefusedBecause::NotFound), _) => {
+            format!("It needs {name}, and there is nothing here by that name.")
+        }
+        (Some(RefusedBecause::NotOffered), _) => {
+            format!("It needs {name}, which cannot be had by naming it.")
+        }
+        (_, Standing::MustAsk) => needs_a_yes(&format!("have {name}"), name),
+        _ => format!("It needs {name}, which its agent is not allowed."),
     }
 }

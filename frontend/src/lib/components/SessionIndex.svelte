@@ -312,6 +312,9 @@
               <span class="row-text">
                 <span class="preview">{sourceLabel(entry)}</span>
                 {#if session}{@render partOf(session)}{/if}
+                {#if entry.source.kind === "workflow_run" && entry.source.given}
+                  <span class="part-of" title={entry.source.given}>{entry.source.given}</span>
+                {/if}
                 <span class="meta">
                   {#if session}
                     <span class="topic-label" title={session.topic_name}>{session.topic_name}</span>

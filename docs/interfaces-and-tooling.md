@@ -194,10 +194,10 @@ voice named by `--voice` and the format named by `--audio-format` (default
 
 A skill name such as `/research` anywhere in the prompt activates that skill,
 as it does in the chat ([Commands and skills](#commands-and-skills)).
-The run is unattended, so tool review passes without asking, as it does for
-any turn nobody attends (see [Agents and
-permissions](agents-and-permissions.md)). Where the turn still raises a
-question for a person, the command prints the question and the address of
+The run is unattended: a call that waits for your yes does not run, and its
+question is left with you in the conversation (see [Agents and
+permissions](agents-and-permissions.md#a-question-that-waits)). Where the turn
+itself stops for a question, the command prints the question and the address of
 the conversation (`<gateway>/conversations/<id>`), and exits non-zero; open
 that address in the web UI to review and answer it. If the provider cuts a reply short, the command
 keeps the partial reply on stdout and reports the incomplete turn on stderr.
@@ -406,7 +406,9 @@ context** are the record's other views.
 those of the agents it delegated to, the workflow runs it started and the
 memory passes that read it. **Model calls** in a session's actions menu opens
 the list for that session. Where the session had a schedule made, the calls
-its runs caused are listed too. Each call shows whose work it was, what it was
+its runs caused are listed too. Each call shows whose work it was, a
+workflow's worker by the name its workflow gave the work and the run it is
+part of with what that run was given, what it was
 for (an agent's turn, a summary of earlier conversation, the judge answering
 for a request, a schedule's or a workflow run's check, and so on), its model,
 its tokens, what the provider's prompt cache served and wrote, its cost and
@@ -559,9 +561,9 @@ tool's own size.
 **Tool settings** is always shown: whether the turn's commands ran
 sandboxed, off by configuration or without the sandbox and why, and, where
 recorded, the tools the model was sent, the turn's tool permissions and its
-workspace root. Tools the agent's definition names that the turn did not give
-it are listed there too, each with why (see [Tools a definition names but does
-not get](agents-and-permissions.md#tools-a-definition-names-but-does-not-get)).
+workspace root. It also explains why the turn started without some tools
+named in the agent's definition (see [Tools it does not start
+with](agents-and-permissions.md#tools-it-does-not-start-with)).
 Around them, these sections appear when there is something to show:
 
 - **Changed by plugins** — each change a plugin or saved workflow made to an
@@ -612,7 +614,9 @@ session is named by the first message a person sent in it. Automated sessions
 are grouped by their source conversation, schedule or workflow run, and show
 their latest message. A workflow's worker is shown by the name its workflow
 gave the work, where it gave one, and says which run it is part of and what
-that run was given.
+that run was given. A run that no conversation started heads a group of its
+own, with what it was given beneath its name. A topic's own list of sessions,
+on its settings page, names a worker and its run in the same way.
 
 The list is the **Sessions** place, at the top of the bar on the left; it
 stays beside the open session. Narrow it to one topic with the **All topics**
@@ -763,7 +767,8 @@ agent has it:
   by itself.
 - A message that comes back returns to the message box with the reason
   beneath it. Where you have typed something else since, it is shown by
-  the box with **Add to draft**.
+  the box with **Add to draft**. A message a plugin refuses comes back this
+  way, and the conversation says why in the plugin's own words.
 - **not sent** beside a message means it was written to a connection that
   was lost (including during a gateway shutdown), or that its turn was
   stopped or failed before Swage had stored it, and Swage has no record of
@@ -782,11 +787,22 @@ agent has it:
   the queue got a reply.
 - Where this happens in a session or branch you have since left, a notice
   says that a message there did not go, and **Open session** or **Open
-  branch** takes you to it. Each given-back message has its own notice,
-  so dismissing one does not hide another.
+  branch** takes you to it. The notice names the session as the list of
+  sessions does, by the words that opened it. Where the session has no
+  messages yet, it gives the opening words of the message instead. Each
+  given-back message has its own notice, so dismissing one does not hide
+  another.
 - Where the session itself has been deleted, in another window or by an
   agent, a message that did not go there and anything you had written in its
   message box move to the message box of a new session, and a notice says so.
+
+The first message of a new session goes to that session, whatever you open
+next. If you choose **New session** or another session before the new one has
+been made, the message still starts it, and the session appears in the list
+of sessions; nothing of it is shown where you have gone. **Stop**, pressed
+before the session has been made, keeps the message in the message box. If
+the session could not be made, a notice says so, and the message is still in
+the message box of the new session that has not started.
 
 After a reload or a lost connection, **checking delivery** means Swage is
 looking for your message in the session. This includes a message that was
@@ -838,9 +854,9 @@ and run its scripts without asking for separate access to the folder. The
 folder is read-only.
 
 In a sandboxed turn, where loading a skill or running one of its scripts
-needs review, Swage asks about the skill. **Allow once** covers that call. Choose **Trust** to allow
-that version of the skill and its scripts for the session, in the topic
-or everywhere. Changing any file in the skill requires fresh approval.
+needs review, Swage asks about the skill. Your yes covers that call, or, where
+you say it is for the conversation, the topic, the agent or every agent, the
+skill and its scripts from then on, also after its files change.
 You can forget the answer in Settings. A turn that runs without the
 sandbox offers no skill trust: it asks about the call as it would about any
 other tool call, and a skill you trusted does not answer it.
@@ -1748,49 +1764,59 @@ conversation and the session's tools. The session's permissions cover both:
   from commands. It sees less than they do in one way: a file or folder they
   may only read inside a hidden place, such as `~/.ssh/config` or the files of
   the skills Swage ships, is hidden from Codex's own commands. It can read one
-  with the session's `shell` tool, which it is offered beside its own. Its
-  commands have no network and get the same few of Swage's environment
-  variables as the session's sandboxed commands, those you list in
-  `sandbox.environment_passthrough` included. When it asks to run a command
-  outside that sandbox, an approval card is raised and the turn goes on by
-  your answer. No card is raised where the session asks nothing, because its
-  preset is unrestricted or its questions are skipped. Nor is one raised where
-  its sandbox is turned off, unless `shell` is on its `require_approval` list.
+  with the session's `shell` tool, which it is offered beside its own.
+- Codex's commands get the same few of Swage's environment variables as the
+  session's sandboxed commands, those you list in
+  `sandbox.environment_passthrough` included. They have no network unless the
+  session runs with **No limits**.
+- When Codex needs a folder outside the session's own, it names that folder
+  and has it for the rest of the turn, or you are asked, just as for the
+  session's own `shell`. It gets the one folder and nothing more. A folder
+  with something in it that stays closed, such as your home folder with the
+  folders you keep your own things in, it can have for the rest of the turn
+  and not for one command alone, for which you are not asked.
+- When it asks to run a command outside its sandbox, or with the network, an
+  approval card is raised for that command, even if you have allowed `shell`
+  for the whole session. A session that asks nothing raises none: it runs with
+  **No limits** or its questions are skipped. Nor is one raised where the
+  session's sandbox is turned off, unless `shell` is on its `require_approval`
+  list.
+- A private folder stays closed to Codex's own commands until its next turn,
+  even once you have allowed it. The session's `shell` can use it at once.
 - Codex's commands need the `shell` tool, its edits to existing files
   `file_edit`, and its creating, deleting or moving a file `file_write`. Each
   is granted for itself. Without `shell`, Codex has no commands. With `shell`
   but not both of the others, a file change is made only where its own tool is
   granted, and the sandbox is read-only unless each command is checked with
-  you first (see the next point), so a command that has to write asks to leave
-  it. Codex makes a change to several files whole or not at all, so one that
-  edits a file and also creates, deletes or moves one needs both tools, and
-  may raise a card for each.
+  you first (see the next point), so a command that has to write names the
+  folder it writes in. Codex makes a change to several files whole or not at
+  all, so one that edits a file and also creates, deletes or moves one needs
+  both tools, and may raise a card for each.
 - With `shell`, `file_write` or `file_edit` on the session's
   `require_approval` list, every command and file change Codex wants to make
   is checked against the list first, and one that needs a review raises a
-  card. While any of the three is listed and the session's sandbox is on, each
-  command raises one too, because Codex may run a command it was allowed
-  outside its sandbox. With the sandbox off, a command raises one only where
-  `shell` itself is listed. A session that asks nothing raises no card for any
-  of these.
+  card. A session that asks nothing raises no card for any of these.
 - An answer you chose to have remembered covers later requests, and Codex's
   requests are put to you one at a time.
 - A plugin or hook that checks the session's tool calls also checks what
   Codex asks to do, and one that would change a request declines it. It does
   not see the commands and edits Codex makes inside its sandbox without
   asking.
-- A file change that reaches outside the workspace, or into a folder attached
-  for reading only, is declined without asking, and so is a request to run a
-  command in a folder outside the workspace, for network access or for a wider
-  sandbox.
+- A file change outside the workspace is settled like a command that names the
+  folder. One into a folder attached for reading only is declined without
+  asking, and so is a request to have the network, or everything, for the rest
+  of the turn.
 - A single file you allowed to be written, rather than its folder, can only be
   read by Codex's commands, or is hidden from them where it lies inside a
   hidden place. Codex asks before it changes one.
-- Under the read-only preset, Codex runs no commands and changes no files.
+- When a command or a request of Codex's is stopped by a limit, its model is
+  told what was missing and what is open, and the turn's record says so.
+- In a session that asks before changes, Codex asks you about each command and
+  each file change. Its commands can write nowhere until they name a folder.
 - A turn with nobody to ask, such as a scheduled one, runs commands and edits
   inside Codex's sandbox as its grants allow. A request to run a command
-  outside that sandbox is declined unless the session's preset is
-  unrestricted, its questions are skipped, or its sandbox is turned off.
+  outside that sandbox is declined unless the session runs with
+  **No limits**, its questions are skipped, or its sandbox is turned off.
 - Codex's own web search, and the apps and plugins of its account, are
   switched off. It searches with the session's `web_search` where that is
   granted.
@@ -1804,11 +1830,11 @@ those agents had put to you. A command that Codex does not say it stopped, as
 when Swage itself is shut down, is shown with **Call completion unconfirmed**,
 since it may still be running. If you take
 away access that Codex's commands could use while it is working, its turn is
-stopped, and the next one works within the access that is left. Access you add reaches Codex's sandbox at its
-next turn; a file change it asks to make is checked against the grants as they
-stand at that moment, so one in a folder you have just added goes ahead. If
-Swage says the installed Codex did not take the session's permissions, update
-Codex.
+stopped, and the next one works within the access that is left. Access you add
+is Codex's as soon as it names the folder, and without naming it from its next
+turn. A file change it asks to make is checked against the grants as they stand
+at that moment, so one in a folder you have just added goes ahead. If Swage
+says the installed Codex did not take the session's permissions, update Codex.
 
 The provider's row says what Codex's turns are billed to: your ChatGPT plan,
 or an API key or cloud account where Codex is signed in with one of those.
@@ -1883,19 +1909,26 @@ while the turn runs.
   session's, and asks before using one. A command is checked as `shell`, a
   read as `file_read`, a new or rewritten file as `file_write` and a change to
   one as `file_edit`: what the session's permissions allow goes ahead, what
-  they ask about raises an approval card, and the rest is declined. A command
-  that asks to leave Antigravity's sandbox, or that this sandbox would let
-  reach further than the session may, is asked about too, or declined where
-  nobody can be asked, such as in a scheduled turn. It goes ahead unasked
-  where the session asks nothing, or where its sandbox is turned off and
-  `shell` is not on its `require_approval` list. A file outside the workspace,
-  or in a part of it the session may not touch, is declined without asking,
-  and so is anything no tool of the session does, such as Antigravity's own
-  web access. In a session whose commands run on another device, all of
+  they ask about raises an approval card, and the rest is declined. A file
+  outside the workspace is had or asked about as it would be for those tools.
+  A command that asks to leave Antigravity's sandbox, or that its sandbox
+  would let reach further than the session may, waits for your yes each time,
+  and is declined where nobody can be asked, such as in a scheduled turn. It
+  goes ahead unasked where a command Codex wants to run outside its sandbox
+  does.
+  A file in a folder attached for reading only is declined without asking, and
+  so is anything no tool of the session does, such as Antigravity's own web
+  access. In a session whose commands run on another device, all of
   Antigravity's own actions are declined and it works through the session's
   tools. The one exception, in any session, is the program's own files on
   Swage's computer: its notes on the conversation, and the descriptions it
   keeps of the session's tools.
+- Swage tells Antigravity's sandbox which folders its commands may change, and
+  no more than that. Whether those commands can read your private files or use
+  the network is up to Antigravity, not to Swage, and the conversation's
+  **Permissions** menu says so when you point at it. Without a way to name one
+  more folder, its own commands cannot be given one; the session's `shell`
+  can.
 - Antigravity loads the skills, rules and tool servers you have set up for it,
   as it does in a terminal. Its calls to those servers are declined.
 
@@ -1911,8 +1944,9 @@ program is set up with**. Its turns then run on whatever Claude Code is set up
 with, and are billed there. The provider's row names it as Claude Code does,
 and so does each turn's record. Claude Code does not say which address a
 gateway's token is sent to, so neither can Swage. While the setting is off,
-turns run on your Claude subscription or not at all. Only you can change it;
-an agent cannot.
+turns run on your Claude subscription or not at all. An agent can change it
+only when you say yes to a question that tells you what the turns would be
+billed to.
 
 Swage starts Claude Code itself, without your shell. It therefore finds an
 address or key kept in Claude Code's own user settings
@@ -2217,13 +2251,13 @@ conversation. For each you can say:
 - **One website**, where it is to be typed on that site and nowhere else.
   With none, any site or program an agent signs in to can have it.
 - **Who may use it**: any agent as far as its own permissions let it, or only
-  the agents you choose. Under the default **Workspace** preset an agent asks
-  you before it uses a login that names no agents, and is refused it in a
-  schedule's run, where nobody can answer. Choose the agent by name, and it has
-  the login without that question. You can also have an agent ask you before it
-  uses the login. That ends whatever you had allowed about it before, for good
-  or in a turn already under way, and what you allow from then on counts. A
-  conversation you switched to unrestricted asks nothing, this included.
+  the agents you choose. Under **Only what you gave it**, the way agents run
+  unless you choose another, an agent asks you before it uses a login that
+  names no agents. Choose the agent by name, and it has the login without that
+  question. You can also have an agent ask you before it uses the login. That
+  ends whatever you had allowed about it before, for good or in a turn already
+  under way, and what you allow from then on counts. A conversation with **No
+  limits** asks nothing, this included.
 - **How long it is kept**: until you remove it, to the end of a day, until
   the conversation is archived or deleted, or until a schedule has made its
   last run. A login that has reached its end cannot be used from that moment,
@@ -2252,7 +2286,14 @@ went on from your answer stops too. A workflow you left running when you
 stopped the reply that started it still gets the logins it asks for. **Don't
 store it** tells the agent no. **Later** puts the box away with what you have
 typed in it, and the request waits under Settings → Logins too. What you typed
-is there when you open the box again, until you reload the page.
+is there when you open the box again, and after you have looked at another
+conversation or at Settings, until you reload the page.
+
+A login you store in some other way answers the request too, where it has the
+name and kind the agent asked for and can be used where the agent needs it. One
+kept for another website doesn't. If the agent puts its request right, with
+another website, kind or user name, the box changes to match and keeps the
+password you typed. It tells you, so that you can check before you store it.
 
 Asking takes the `login` tool. An agent you allow only some tools has it where
 its list holds that name or the `logins` bundle.
@@ -2260,7 +2301,9 @@ its list holds that name or the `logins` bundle.
 You may already have a login of the name the agent asked for that it may not
 use. The box then shows you that login. **Let … use it** opens it to the agent
 that asked. **Enter a different login** stores another under a name of its
-own.
+own. A login of that name for another website, or of another kind, isn't what
+the agent asked for. The box then says so, and the one you enter needs a name
+of its own.
 
 If you talk to the agent by voice or from a linked chat app such as Telegram,
 open Swage to enter the login. A password you say or send as a message reaches
@@ -2342,6 +2385,9 @@ logins by the id, pass it `"$SWAGE_LOGIN_ID"` in each command.
 Commands that file a login under its name cannot replace one, since the new
 login would be written over the one in use. Swage goes on reading and removing
 it. Change it in your password manager itself, and Swage reads the new value.
+If you rename such a login in Swage, its entry keeps the name it was saved
+under, and Swage goes on finding it there. Give it a new value then, and the
+value is saved under the new name and the old entry is removed.
 Swage keeps the read command each login was saved with, so if you have the
 commands go by `SWAGE_LOGIN_ID` later, those you have already stored stay
 readable.
@@ -2477,11 +2523,13 @@ You can't take back a page once Swage has begun to hand it over.
 
 Handing a page back also lets that session's agent open the website it is on
 without asking you, whatever the session's permissions, and no other website.
-A website on the gateway's own network is the exception: the agent is refused
-it, handed back or not, unless you have listed it among the browser's allowed
-hosts (`allow_hosts` under `[tools.browser]`). The leave lasts until the
-gateway restarts, a change to the browser's own settings starts it again, or
-you forget an answer about that website.
+That holds for a website on the gateway's own network too. The leave lasts
+until the gateway restarts, a change to the browser's own settings starts it
+again, or you forget an answer about that website. It is for your own work in
+the session: work [another agent hands
+on](agents-and-permissions.md#work-an-agent-hands-on) to it has the website
+only where that agent was allowed it, or where you handed the page back during
+that work.
 
 A page you leave open closes after thirty minutes without your looking at it.
 Until then you can go back to it, from another device too, under **Pages you
@@ -2863,8 +2911,9 @@ A script that ends with an exit status other than 0, runs out of time or
 cannot be run fails its run, and no agent is woken. It is never taken for
 nothing to do. The schedule's card shows the failure and what the script
 wrote, the **Activity** page names the schedule, and a message goes where
-the schedule delivers. While the script goes on failing no further message
-is sent until it has worked again.
+the schedule delivers. Where the sandbox kept the script from writing in a
+folder, the failure names the folder and says how to allow it. While the
+script goes on failing no further message is sent until it has worked again.
 
 **Stop script** ends a script that is running. It stands beside the
 script on the schedule's card, beside the run in **Show runs** and on the
@@ -2881,16 +2930,27 @@ Swage would blank the value out and leave a script that can only fail. Have
 the script read the value as it runs, for instance from a file its agent can
 read.
 
+List what the script uses that its agent was not given under **What it
+needs**, one to a line: `folder:~/notes` for a folder to write in,
+`site:example.org` for a website, `service:` and the path of a local service's
+socket, or `unconfined` where it has to run outside the sandbox. An agent that
+writes the script lists them for it. Each run gets them as the agent itself
+would, before the script starts. Nobody is there to give a yes, so where one
+of them waits for yours, or the agent may not have it, none of the script runs
+and the run fails, naming it.
+
 The script runs with `sh` as a command of the schedule's own agent: in the
 same workspace, under the same permissions and in the same sandbox. Where an
-agent made, changed or resumed the schedule, its script is held to the same
-permission preset as the rest of the run. Nobody is there to answer a
-question, so an agent that has to ask before it runs a command cannot run a
-script, and the run fails saying so. A schedule that starts a new session each
-time and has no workspace gives its script a folder of its own, which it keeps
-from one run to the next. The agent it wakes works in another folder, so have
-the script write out what a file holds and not only its name. The time limit
-is the one the agent's commands have unless you set another, up to an hour.
+agent made, changed or resumed the schedule, its script is held to that agent's
+limits as the rest of the run is. It has what you have [allowed the
+schedule](agents-and-permissions.md#what-a-schedule-is-allowed), also after you
+change it. Nobody is there to answer a question while it runs, so one that needs
+a yes you have not given fails its run, which says what to ask an agent for. A
+schedule that starts a new session each time and has no workspace gives its
+script a folder of its own, which it keeps from one run to the next. The agent it
+wakes works in another folder, so have the script write out what a file
+holds and not only its name. The time limit is the one the agent's commands
+have unless you set another, up to an hour.
 
 A **Check first** model runs after the script and is shown the opening of what
 it wrote. A script that is the whole job has no agent to wake, so it takes no
@@ -3237,6 +3297,9 @@ about at the end are:
   depends on. A failed turn keeps its explanation and any tool calls it
   made, visible in the conversation after a reload. **Try again** resends
   the original request on the same thread. Each attempt stays visible.
+  Once the request has been sent again and answered, the failure stops
+  offering **Try again**. If it failed again, only the latest failure
+  offers it.
   If the earlier attempt produced no reply or tool call, the model sees
   the request once. A partial reply or tool call keeps the request that
   prompted it in the model's history.
@@ -3363,12 +3426,12 @@ agent granted `recovery_export` can capture and list them but never read one.
 
 An export holds your topics and their attached folders, your sessions, stored
 secrets, linked chats, devices and schedules. A topic is carried by its name,
-without its own `config.toml` or instructions, and a session with its agent
-and its topic but without its messages, model or permission preset. Nothing
-else is in it: not your agents, skills, plugins or workflows, memory, the
-knowledge base, surfaces, reference material, remembered answers,
-`config.toml` or the audit trail. To move all of Swage, copy the [data
-root](../README.md#where-things-live) instead.
+without its own `config.toml` or instructions, and a session with its agent,
+its topic and its permissions but without its messages or model. A schedule an
+agent left keeps that agent's limits. Nothing else is in it: not your agents,
+skills, plugins or workflows, memory, the knowledge base, surfaces, reference
+material, remembered answers, `config.toml` or the audit trail. To move all of
+Swage, copy the [data root](../README.md#where-things-live) instead.
 
 > [!WARNING]
 > The file holds the value of every secret Swage stores itself, unencrypted.
@@ -3715,7 +3778,10 @@ stopped.
 
 **External** — `url_fetch` and `web_search`. Set `page` to ask the search
 service for a later page. `max_results` limits the number shown from that
-page and defaults to ten.
+page and defaults to ten. `url_fetch` opens a page on this machine or a private
+network where the conversation may have that site (see
+[When an agent lacks something](agents-and-permissions.md#when-an-agent-lacks-something)),
+and never Swage's own address.
 
 **Documentation** — `docs_read` lists or reads the gateway's hosted
 documentation (see [Hosted documentation](#hosted-documentation)).
@@ -3730,9 +3796,14 @@ or set `shell_timeout_secs` under `[tools]` in a topic's or an agent's
 shorten or extend one command by passing `timeout_secs` in whole seconds
 from 1 to 3,600.
 
-Open a failed call to see how the command ended and what it printed. Check for
-changes on disk before repeating the command. Stopping a command does not undo
-work it already did.
+A command that needs something outside the conversation's own, such as another
+folder to write in, names it, as Python programs and the tools that write files
+do: see
+[When an agent lacks something](agents-and-permissions.md#when-an-agent-lacks-something).
+
+Open a failed call to see how the command ended and what it printed.
+Check for changes on disk before repeating the
+command. Stopping a command does not undo work it already did.
 
 ### Time and output limits
 
@@ -4165,20 +4236,22 @@ checks and leave the same audit events: `plugin_installed`, `plugin_enabled`,
 `plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked`.
 Those events name the calling session. `list` is an observation. `install` and
 `enable` can bring in a script, which runs outside the sandbox, and
-`grant_secret` lets one read a credential, so in a session that reviews
-actions the person is asked before each one runs, even in a sandboxed turn;
-`disable`, `remove` and `revoke_secret` are reviewed like any other action. An
-unattended turn, or a session that skips questions, asks nothing. The question
-for an install or enablement names what the call would bring in, read from the
-package or the installed plugin at that moment: the plugin's name, version and
-description, whether it is new or replaces a serving revision, how it runs,
-its grants, tools and hooks, the steps and hooks it places in the turn, the
-browser controls it can replace and the setting for each in that scope, the
-secrets it asks for, and the scope it would be enabled for. A disable question
-names the scope, and says so where topics that enable the plugin themselves
-keep it. A question about a grant names the plugin and the secret. A person
-who rejects the call leaves nothing changed. The tool is outside the
-`configuration` bundle, so an agent granted that bundle does not receive it.
+`grant_secret` lets one read a credential, so in a session that reviews actions the person
+is asked before each one runs, even in a sandboxed turn; `disable`, `remove`
+and `revoke_secret` are reviewed like any other action. A turn nobody attends
+leaves the question with you. **No limits** and skipping questions bypass
+this review. **Ask me before it changes anything** still applies if selected.
+The question for an install or
+enablement names what the call would bring in, read from the package or the
+installed plugin at that moment: the plugin's name, version and description,
+whether it is new or replaces a serving revision, how it runs, its grants,
+tools and hooks, the steps and hooks it places in the turn, the browser
+controls it can replace and the setting for each in that scope, the secrets
+it asks for, and the scope it would be enabled for. A disable question names the
+scope, and says so where topics that enable the plugin themselves keep it. A
+question about a grant names the plugin and the secret. A person who rejects
+the call leaves nothing changed. The tool is outside the `configuration`
+bundle, so an agent granted that bundle does not receive it.
 
 Some of the gateway's own parts are plugins it ships: a package compiled
 into the binary (`shipped/plugins/<name>/`) that the gateway installs at
@@ -4972,8 +5045,8 @@ for the action, and pressing the control answers no question. A
 **When a call needs your answer.** A call that needs approval, such as
 `file_write` where `require_approval` lists it, or that reaches a location outside
 what the session may reach, is asked about in the reply's conversation as the
-action's own question: the tool first, then the location. You answer it as you
-answer a turn's question, with the same remembered scopes. It waits beside any
+action's own question. Where it is both, the one question asks for both. You
+answer it as you answer a turn's question, with the same remembered scopes. It waits beside any
 turn of the conversation without holding it, and is offered again whenever the
 conversation reconnects. An `approval_required` event names the action
 (`reply_action`, with its `invocation_id` and `message_id`) where a turn's names

@@ -3,7 +3,6 @@
 // shows.
 import { createSeparateLogin, fetchScheduleRuns, listSchedules } from "./api/operator";
 import { runUnsettled } from "./one-shot-runs";
-import { listLoginRequests } from "./protocol/client";
 import type { ChangeSecretRequest } from "./protocol/ChangeSecretRequest";
 import type { CreateSecretRequest } from "./protocol/CreateSecretRequest";
 import type { KeptUntil } from "./protocol/KeptUntil";
@@ -201,16 +200,9 @@ export async function loginSchedules(): Promise<Schedule[]> {
   return schedules.filter((_, index) => eligible[index]);
 }
 
-/** A matching name can settle a waiting request even on the ordinary Add
- * route. Check across conversations, including requests made since opening. */
+/** Store a login nobody asked for. The gateway refuses one that would answer an agent's request. */
 export async function addSeparateLogin(draft: LoginDraft): Promise<void> {
-  const login = creation(draft);
-  const { requests } = await listLoginRequests();
-  if (requests.some((request) => request.name.trim().toLowerCase() === login.name.toLowerCase()
-    && (draft.anyAgent || draft.agents.includes(request.agent_id)))) {
-    throw new Error("An agent is waiting for a login with that name. Give this login a different name or answer the request.");
-  }
-  await createSeparateLogin(login);
+  await createSeparateLogin(creation(draft));
 }
 
 /** The request that stores a login the person entered unasked. */

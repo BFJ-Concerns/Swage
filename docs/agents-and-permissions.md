@@ -14,8 +14,8 @@ their commands run in.
   `AGENTS.md`](#operator-guidance-agentsmd), [web
   search](#search-configuration).
 - **Deciding what they may do:** [permission presets](#permission-presets),
-  [tool permissions](#tool-permission-model), [tools a wildcard leaves
-  out](#tools-a-wildcard-leaves-out), [limits on delegated
+  [tool permissions](#tool-permission-model), [what waits for your
+  yes](#what-waits-for-your-yes), [limits on delegated
   work](#dispatch-bound-grant-intersection).
 - **Confining commands and answering questions:** [the
   sandbox](#sandbox-isolation), [a machine that cannot
@@ -62,14 +62,13 @@ The overlay:
 
 - **Instructions** are appended after the configuration's own instructions
   (the merged `instructions/` content), extending them.
-- **Tool permissions** can only narrow the config's grants. A wildcard
-  allow list defers to the other list, except for the
-  [tools a wildcard leaves out](#tools-a-wildcard-leaves-out), which both
-  lists have to name. Otherwise Swage expands each list's
-  bundles into the tools they hold and keeps the tools both lists then
-  name. For example, `browsing` on one list and `browser_navigate` on the
+- **Tool permissions** can narrow the tools an agent starts with. A
+  wildcard allow list defers to the other list. Otherwise Swage expands
+  each list's bundles and keeps the tools both lists then name.
+  For example, `browsing` on one list and `browser_navigate` on the
   other keep `browser_navigate`, since the `browsing` bundle holds it.
-  Denies from either side stand.
+  Denies from either side stand. The agent can still [name other
+  tools](#what-happens-when-an-agent-restricts-its-allow-list).
 - **Skills** are set directly from the definition. **Output schema** and
   **output retry limit** replace the configuration's only when the
   definition sets them; left empty, the configuration's stand.
@@ -134,7 +133,7 @@ Approval requirements belong in configuration files, not in a definition.
 
 Open **Settings → Agents** to read the definition's instructions, model
 preference, tool permissions, skills and output contract, and any [tools it
-names but does not get](#tools-a-definition-names-but-does-not-get). Its name
+does not start with](#tools-it-does-not-start-with). Its name
 is also available under **Agent** in the new-session picker for the scope
 where it is visible. Creating a definition does not switch the conversation
 you are in to that agent. If the page was already open when an agent made the
@@ -190,28 +189,30 @@ also be granted one by one in **Settings → Tools**. Whatever an agent changes
 with one of them is checked and applied as the same change made on the
 Settings page is, and recorded (see [What is recorded](#what-is-recorded)).
 
-The default `*` does not grant `security_settings`, `settings`, `channel` or
-`turn_graph`. To give an agent one of them, read [Tools a wildcard leaves
-out](#tools-a-wildcard-leaves-out).
+An agent with the default grants has all of them, so anything you can change
+in Swage you can also change by asking an agent. Swage asks you before
+changing how freely agents run or [what waits for your yes](#what-waits-for-your-yes)
+unless you have chosen **No limits** or [skipped questions](#skipping-questions).
 
 | Tool | What it reads or changes |
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic, and choose the agent new conversations there start as. |
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images, whether it takes tools, whether it can make several tool calls in one reply, and which reasoning control it has. For each value in force it says where it comes from: the model's own setting, the provider's settings, the provider's model listing, what Swage found by asking the model, or the protocol's default. It says so where asking the model settled nothing. It refuses replay changes for Codex, Antigravity, Claude subscription and plugin providers, and a new or changed default effort that no request to the model would carry. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
-| `security_settings` | The installation or topic security settings, including the preset for new sessions. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
-| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
+| `security_settings` | The installation or topic security settings, including the preset for new sessions, the sandbox and the list of what waits for your yes. It can change those settings and clear overrides so they inherit again, and a session that asks about limits asks about each change. It reads the permission preset of the session it runs in; `conversation` changes that. The gateway token check is installation-wide. |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait, to the model that judges requests or to whether Claude Code may run turns on whatever it is set up with follows the same rules as a change to security settings. A change to the default model or the voice is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
-| `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used and where each leads, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. A wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
-| `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service; either is refused where the graph has changed since the agent read it. A wildcard grant excludes it, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
+| `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used and where each leads, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. In a session that reviews actions you are asked before it issues one, because a code lets a messaging account talk to an agent as you do. |
+| `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service; either is refused where the graph has changed since the agent read it. In a session that reviews actions you are asked before either, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
 
 Some of these changes widen what later work can reach, so a session that
 reviews actions asks you before each, even in a sandboxed turn: attaching,
 trusting or relinking a folder, choosing the starting agent, listing the
 machine's folders, and changing which plugins stand around provider calls,
 whose code runs outside the sandbox. It does not ask where an answer you had
-remembered already covers the call, nor in a turn nobody attends: a helper's,
-a schedule's, or one started from a linked chat.
+remembered already covers the call. A turn nobody attends (a helper's, a
+schedule's, or one started from a linked chat) [leaves the question with
+you](#a-question-that-waits) and goes on without the change.
 
 ### What `settings` leaves to you
 
@@ -225,11 +226,11 @@ one. It cannot:
   variable in `config.toml`;
 - change where or how a provider that holds a key sends it: its address, its
   protocol, or whether the key may travel unencrypted;
-- sign a provider in or out, such as Codex, or choose whether Claude Code may
-  run turns on whatever it is set up with;
+- sign a provider in or out, such as Codex;
 - choose or clear a program the gateway runs on its own machine, such as the
-  Python interpreter or the browser, or change the hosts the browser may reach
-  beyond its defaults. You set these in `config.toml`;
+  Python interpreter or the browser. You set these in `config.toml`;
+- change the sites the browser opens without asking, which `security_settings`
+  changes;
 - point a provider or web search at a private, link-local or metadata address,
   such as those a home or office network uses, or at any address this machine
   holds. The exception is an address whose scheme (`http` or `https`), host
@@ -253,45 +254,37 @@ the default too.
 or in the general scope, branches one from a message, sets a branch aside,
 stops a running conversation as Stop does, deletes one, switches one to
 another model or another effort, and attaches reference material to one or
-removes it. It changes no conversation's agent or permissions, and sends no
-message. An agent cannot stop or delete the conversation it is running in.
-It can also search every conversation, archived ones and branches included, by
-what was said in it or what a tool returned, and open one at the message
-found.
+removes it. It switches a conversation, its own included, to another
+[permission preset](#permission-presets), following the rules for changing
+limits. It changes no conversation's agent and sends no message. An agent
+cannot stop or delete the conversation it is running in. It can also search
+every conversation, archived ones and branches included, by what was said in
+it or what a tool returned, and open one at the message found.
 
-Three tools let an agent act in your place in another conversation or in a
+Two tools let an agent act in your place in another conversation or in a
 workflow run, where what it does runs with that conversation's or run's agent
-and tools rather than its own. No shipped bundle holds any of them and a
-wildcard never grants them: see [Tools a wildcard leaves
-out](#tools-a-wildcard-leaves-out). Each change is asked about first in the
-turns that [the changes above](#configuration-in-conversation) are.
+and tools rather than its own. Each change is asked about first in the
+sessions that [the changes above](#configuration-in-conversation) are.
 
 - `conversation_turn` sends a message to another conversation. With
   `conversation`'s branching it does there what **Edit message**, **Ask
   again** and **Try again** do in the web UI. It also runs a control a plugin
-  offers on a reply. The turn it starts counts as unattended: nobody is asked
-  about its calls, and a folder or site beyond the conversation's grants is
-  refused unless something already allows it. It runs under the conversation's
-  permission preset or the agent's, whichever allows less.
-- `pending_question` lists the questions conversations are waiting on you to
-  answer, as Activity shows them, and answers one, with any scope the question
-  offers. An answer it remembers never applies to the agent's own work, so the
-  agent's own later questions are still put to you; the remembered answers in
-  Settings say whose work each such answer leaves out. It cannot allow a
-  conversation's switch to unrestricted, or answer for you a request to use a
-  browser page yourself: those wait for you.
+  offers on a reply. The turn it starts counts as unattended: it [leaves its
+  questions with you](#a-question-that-waits) and goes on without the answers.
+  It runs within the conversation's limits and [the agent's
+  own](#work-an-agent-hands-on), whichever allow less.
 - `workflow_question` answers a question a workflow run is waiting on, in any
   topic: a [decision hold](workflow-engine.md#decision-holds), with one of its
   verdicts, or an event the script is waiting for. An agent refused because
   the work it is doing came from that run can answer once that turn is over.
   The agent reads what the run asks with `workflow`, so grant it both.
 
-None changes anything in the agent's own work: the conversation it is
+Neither changes anything in the agent's own work: the conversation it is
 running in, one that started it, one it started, one started by the same
-work, or a workflow run any of those started. The agent can still read the turns,
-controls and waiting questions there. A conversation the agent opened with
+work, or a workflow run any of those started. The agent can still read the turns
+and controls there. A conversation the agent opened with
 `conversation` is its own work too, so it cannot answer that conversation's
-questions or its workflow runs, though it can send messages there. A run
+workflow runs, though it can send messages there. A run
 also counts as the agent's own when a reply control the agent ran in
 another conversation started it, or when it began in a turn that the
 agent's message or reply control started there, or that a schedule the
@@ -300,8 +293,11 @@ recorded as the run starts, so deleting the conversation or schedule on
 the way does not change it. Where the record is missing, no agent can
 answer. Everything they do is recorded as the agent's, not yours, in the
 record of the conversation acted in. The record of an answer to a workflow
-run, or of an answer remembered for a topic or everywhere, is kept even when
-the conversation it came from is deleted.
+run is kept even when the conversation it came from is deleted.
+
+`pending_question` lists the questions waiting on you, as Activity shows
+them, so an agent can tell you what is waiting. It can refuse one where you
+tell it to. No agent can allow one: only you can.
 
 `surface` lists and reads any conversation's surfaces and the surface library,
 and makes the changes the surface panel and the library make: create and
@@ -322,8 +318,7 @@ revision before it goes on serving. No revision is edited or removed. See [The t
 
 `plugin_settings` lists, reads and saves the settings sections installed
 plugins declare. For a section that varies by model, it can read or change the
-defaults or one model's override. A read-only session with this grant can list
-and read sections. Saving requires a session that allows changes. See [Reply
+defaults or one model's override. See [Reply
 controls and settings
 sections](interfaces-and-tooling.md#reply-controls-and-settings-sections).
 
@@ -357,14 +352,14 @@ stores are managed ones whose value it gives or has generated, owned by
 the agent a value, one it had generated included, and nobody is shown a value
 an agent had generated, so it is used only through the secret: by a plugin
 granted it, by a tool given its `secret://` reference, or by a program that
-[fetches it by name](interfaces-and-tooling.md#logins-in-programs). Registering
-a secret read from the gateway's environment, a file on its host or a command,
-or changing where one is read from, stays yours. It can rotate a managed secret
-you stored by giving its new value, so it can put a new key you give it in
-place. A secret an agent stored becomes yours once you give it a new value, and
-any plugin an agent had granted it to loses the grant. A wildcard grant
-excludes this tool, because a rotated or restored secret changes whose account
-a service is used on.
+[fetches it by name](interfaces-and-tooling.md#logins-in-programs).
+Registering a secret read from the gateway's environment, a file on its host
+or a command, or changing where one is read from, stays yours. It can rotate a managed secret you
+stored by giving its new value, so it can put a new key you give it in place.
+A secret an agent stored becomes yours once you give it a new value, and any
+plugin an agent had granted it to loses the grant. In a
+session that reviews actions you are asked before a rotation or a
+restoration, which can change whose account a service is used on.
 
 `remembered_answer` lists the answers the installation remembers, as Settings
 → Security shows them, and forgets one, so that what it allowed is asked about
@@ -377,11 +372,6 @@ Settings → Recovery does, each by what it counts. An export carries the value 
 every secret Swage stores itself, so no agent reads one: you download it from
 Settings → Recovery. A login that a command reads, one in your own password
 store included, is in it without its value.
-
-None of these tools changes the permission preset of a conversation, the
-agent's own or any other. You switch it from the **Permissions** menu in
-the conversation. An agent granted `security_settings` can read the preset it
-runs under, and one asked to change it tells you where to.
 
 ### What is recorded
 
@@ -699,71 +689,197 @@ apply to new turns.
 
 ### Permission presets
 
-Every session runs under one of three presets. The grants still decide which
-tools a session may call; a preset decides how those granted calls are
-reviewed and confined.
+Every session runs in one of four ways, narrowest first, and may [ask before
+every change](#asking-before-changes) as well. The allow list says which tools
+a session starts with. The way it runs decides whether it can have another,
+what its tools may reach and what you are asked about. A tool you deny stays
+denied however it runs. The name in brackets is the value `permission_preset`
+takes in a configuration file.
 
-- **Workspace** (the default) runs commands inside the per-turn sandbox and
-  asks before the agent reaches a location outside its workspace or opens a
-  site the browser has not been allowed, including one a page redirects to or
-  a form submits to. The page's request proceeds once you allow it. If you
-  stop the turn while the question waits, or the question runs out of time,
-  the page stays on what it had loaded, and the agent's next browser step
-  starts at once. The agent is told what happened with the next page a browser
-  step reads back. Turning the sandbox off in Security changes only the
-  sandbox: commands then run unconfined, and nothing more asks than with it
-  on. A turn meant to run sandboxed that runs without it — the sandbox could
-  not start — asks before each call that can change something. With the
-  sandbox or without, it asks before a call that widens what later work can
-  reach, such as installing a plugin (see [Configuration in
-  conversation](#configuration-in-conversation)).
-- **Read-only** refuses every call that would change something — file edits,
-  commands, browser actions — and any location outside the workspace or new
-  site, except a site whose page
-  [you handed back yourself](interfaces-and-tooling.md#using-a-website-yourself).
-  Calls that only read, browsing allowed sites included, still run.
-- **Unrestricted** asks for no permission and runs commands without the sandbox. A
-  location or site it reaches without asking is still recorded in the audit
-  trail.
+- **Only what you gave it** (`workspace`, the default). A file tool asks
+  before it uses a file outside the folders you gave the agent. A command
+  can write only in those folders, and can read the rest of the machine
+  except private places: keys, stored logins and Swage's own data. The
+  browser asks before it opens a site it has not been allowed, including one
+  a page redirects to or a form submits to. The page's request proceeds once
+  you allow it. If you stop the turn while the question waits, or the
+  question runs out of time, the page stays on what it had loaded, and the
+  agent's next browser step starts at once. The agent is told what happened
+  with the next page a browser step reads back.
+- **Gets what it needs** (`takes_what_it_needs`). The agent has its own
+  folders and can read the machine except those private places. Any other
+  folder, local service or site it gets by naming it, for that run only,
+  with nobody asked. It asks you about what [waits for your
+  yes](#what-waits-for-your-yes).
+- **No limits, but asks about the short list** (`unrestricted_but_asks`). It
+  can do anything you can do on the machine, and asks you only about the short
+  list of [what waits for your yes](#what-waits-for-your-yes).
+- **No limits** (`unrestricted`). It runs as you: it can change anything you
+  can, Swage's own files included. It asks nothing. Swage tells you when
+  it changes how freely agents run or what waits for your yes. **Ask me
+  before it changes anything** still applies if you tick it.
 
-A new session takes its scope's default: `permission_preset` in a topic's
-configuration over the install's, which can also be set under **Settings →
-Security**. The session keeps that preset when the default later changes.
-Switch a session from the **Permissions** menu in the conversation's session
-bar. A switch to unrestricted waits on a question, shown by the same card as
-every other question and to every client the conversation is open in, until
-you answer it; "don't ask again" is remembered like any other answer. Each
-switch, and each refusal, is recorded in the audit trail. A switch to
-read-only, or away from unrestricted, stops the turn the conversation is
-running, and the conversation says that the change stopped it. After a switch,
-a browser page the session left open is held to the new preset: a site it
-opened under the old one is decided again, unless the browser's allowed sites
-or a remembered answer cover it, or you handed its page back to the agent
-yourself. A process a plugin kept for the session stops, and starts under the
-new preset when it is next needed.
+The short list starts as administrator rights, running anything outside
+Swage's limits, and private keys and Swage's own data, and you can put a
+folder, a website or a local service of your own on it. The tools you marked to
+ask first (`require_approval`) and the logins you marked wait for your yes in
+the same way.
 
-What an agent starts is held to the preset of the session the agent is
-working in, as that preset stands when the work starts:
+These limits on commands are the sandbox's. Where the sandbox is off, or
+this machine cannot run it or cannot refuse a command everything it should,
+Swage says so beside each place you choose, and marks the **Permissions**
+menu *Not fully in force*. Turning the sandbox off in Security changes only
+the sandbox: commands then run unconfined, and nothing more asks than with
+it on. A turn meant to run sandboxed that runs without it, because the
+sandbox could not start, asks before each call that can change something.
+With the sandbox or without, a session under **Only what you gave it** asks
+before a call that widens what later work can reach, such as installing a
+plugin (see [Configuration in conversation](#configuration-in-conversation)).
 
-- **A helper, or a conversation an agent opens,** starts under its scope's
-  default or the agent's preset, whichever allows less. So does any helper
-  that one starts in turn.
-- **A workflow's workers** run under the preset of the session that started
-  the workflow, read again for each piece of work.
-- **A message an agent sends to another conversation, or a helper it
-  continues,** is worked on under that conversation's preset or the agent's,
-  whichever allows less. The conversation keeps its own preset for what you
-  send it.
-- **A schedule an agent made, changed or resumed** follows the session it did
-  that in each time it runs, and so does the script it runs first. Once that
-  session is deleted, the schedule keeps to the preset the session had when
-  the agent did it. Editing the schedule yourself does not lift the limit:
-  make the schedule again to have one without it.
+You choose how agents run in these places:
 
-Switch a helper's own session yourself and your choice stands for that helper.
-A switch that stops the conversation's turn stops the helpers that turn
-started too. Other work already under way finishes under the preset it began
-with; to end it sooner, stop it.
+- **As Swage is set up.** The first time you open a new install, it asks how
+  your agents should run and saves your answer as the install's own setting.
+  Skipping the question saves the way offered first. An install that was
+  already in use, or whose `config.toml` names a `permission_preset`, is not
+  asked.
+- **For the install or a topic**, under **Settings → Security** and in a
+  topic's security settings: *How agents run in new sessions*. A topic's
+  choice stands over the install's.
+- **For a session you are about to start**, from the **Permissions** menu
+  beside its topic. The menu shows what the topic gives and follows it if you
+  choose another topic, until you pick a way yourself.
+- **For a session already open**, from the same menu in its header. The
+  session keeps its way of running when a default later changes.
+
+No limits is confirmed before a session has it, as it starts or later. For an
+open session the question is shown by the same card as every other question
+and to every client the conversation is open in, until you answer it; "don't
+ask again" is remembered like any other answer, and covers a session you are
+about to start too. Each switch, each refusal, and each start under a way
+chosen for that session is recorded in the audit trail. A switch to a way
+that allows less stops the turn the conversation is running, and the
+conversation says that the change stopped it. After a switch, a browser page
+the session left open is held to the new choice: a site it opened under the
+old one is decided again, unless the browser's allowed sites or a remembered
+answer cover it, or you handed its page back to the agent yourself. A process a plugin kept for the session stops, and starts
+under the new choice when it is next needed.
+
+An agent cannot raise its own level without you. One that starts a
+conversation for you can name a way of running for it no freer than its own.
+One you ask to switch a conversation that is already open, its own included,
+normally has Swage put the question to you. Under **No limits** it can
+make the switch without asking, and Swage tells you afterwards.
+
+### Sites the browser opens without asking
+
+**Settings → Security** and a topic's security settings list the sites an
+agent's browser opens without asking you (`tools.browser.allow_hosts`), one
+to a line, including ones on this machine or your own network. An entry is
+one whole host, such as `wiki.example.org`, `192.168.1.20` or `[::1]`, with
+no scheme, port, path or `*`. A topic's own list stands in place of the
+install's. Swage's own address is refused whatever the list says. A listed
+site is also open to `url_fetch` and, where the sandbox's network is `proxy`,
+to commands. A whole host listed under `sandbox.egress_hosts` opens in the
+browser in the same way. An agent you grant `security_settings` can change
+the list for you.
+
+### Asking before changes
+
+A session that asks before changes puts each call that would change
+something to you first: a file edit, a command, a browser action, a changed
+setting. Calls that only read run as they would without it. You say yes to one
+call at a time, so an answer you gave earlier, or gave for the whole session,
+does not cover the next one, and `dangerously_skip_permissions` does not
+answer in your place. A turn nobody attends, such as a scheduled one, [leaves
+the question with you](#a-question-that-waits) and goes on without the change.
+
+A command you allow under **No limits** runs outside the sandbox. It can
+write to the workspace and anywhere else you can write. A sandboxed command
+can write to the session's own working folder and the folders you allow by
+name with that command. A file tool you allow makes its change where it says.
+
+It goes with any of the four ways, and is chosen wherever they are: tick **Ask
+me before it changes anything**, which the button beside the **Permissions**
+menu opens in a conversation, and which stands under *How agents run in new
+sessions* in the security settings of the install or a topic. In a
+configuration file it is a line beside the way:
+
+```toml
+permission_preset = "workspace"
+ask_before_changes = true
+```
+
+A topic that says nothing of its own about how its agents run asks as the
+install does. One that sets a `permission_preset` asks only where it says so
+itself.
+
+Releases up to 0.4.0 had a **Read-only** preset, which refused changes
+without asking. A conversation, topic or install that used it now runs with **Only
+what you gave it**, asking before changes, and `permission_preset = "read_only"` in a configuration file
+is read as those two lines.
+
+### Work an agent hands on
+
+Work an agent hands to another agent, a schedule, a workflow or another
+conversation keeps the limits of the agent that handed it on, however freely
+the one that does the work runs. An agent under **Only what you gave it** that
+delegates to one with **No limits** gets no more done by it than it could have
+done itself: the same folders are open, and the same things ask or are refused.
+The one that does the work keeps the folder Swage makes for it, and any limits
+of its own that are narrower still. So does whatever that one hands on in
+turn. Where the conversation works in a folder that the agent handing on the
+work was not given to read, the work is done in the folder Swage makes instead.
+
+What you gave the conversation that does the work is for your own work in it,
+a website whose [page you handed
+back](interfaces-and-tooling.md#using-a-website-yourself) included. Where it was given a tool, a folder, a website or a login that the agent
+handing it work was not, it has that thing as the other agent would have had to: with
+nobody asked, or by asking you. You are asked
+once for a piece of work, and can let your yes stand for the topic or
+everywhere. Where the other agent has to ask about a tool on its
+`require_approval` list, each call needs that review before it runs,
+whether or not anybody attends. The commands of the one that does the work are held
+to whichever of the two has less: the sandbox, the network and the local
+services they may use.
+
+- **Helpers.** A helper, or a conversation an agent opens, starts as its topic
+  says or as the agent runs, whichever allows less. A helper the agent
+  continues later is held to the agent's limits as they are then.
+- **Messages.** A message an agent sends to another conversation is answered
+  within the sender's limits. If that conversation is busy, the message waits
+  and is answered on its own afterwards. What you write in the same
+  conversation is answered as the conversation itself runs.
+- **Schedules.** Every run of a schedule an agent made keeps the limits that
+  agent had when it made it, and so does the script a run starts with. If
+  another agent changes, resumes or runs it, the narrower of the two holds,
+  though the schedule keeps [what you allowed it](#what-a-schedule-is-allowed).
+  A check before a run looks at no file that the agent could not have read.
+  Change what the schedule does yourself and it is yours: its runs have no
+  limits but those of the conversation they run in.
+- **Workflows.** A workflow an agent saves or starts holds every agent it
+  calls the same way, workflows it starts in turn included. One an agent saved
+  is held to that agent's limits even when you start it, until you save a
+  change to it yourself.
+
+A schedule or saved workflow keeps what the agent had without asking you.
+Each time it starts, Swage checks which of your remembered answers still
+apply there. Allowing something once or handing the agent a web page gives
+no permission to future runs.
+
+Tighten the way a conversation runs and whatever its agent handed on is held
+to that too, from the next turn, helper or scheduled run to start. A change
+that stops the conversation's turn stops the helpers that turn started too. **Forget**
+also takes an answer away from future runs. Any other run already under way, even
+one waiting to resume, finishes as it began. To end it sooner, stop it. Loosening
+the way a conversation runs, and a folder you attach later, does not reach work
+already handed on. A yes you give later does, where it is for that work, its
+agent, its topic or every agent.
+
+Switch a helper's own conversation yourself, from its **Permissions** menu,
+and it runs as you chose, whatever started it runs under. What you denied the
+agent that started it stays denied for that agent's work. Another agent that
+sends work there still has it done within its own limits.
 
 ### Skipping questions
 
@@ -781,72 +897,104 @@ there, from their next turn. A topic cannot turn it off while the install has
 it on. Settings has no control for it, but **Settings → Security** says
 **Questions: skipped** where it is on.
 
-The grants still apply: the agent's allow list, bundles and explicit denies
-hold, and a read-only session still refuses changes.
+What you ruled out still holds: a tool you deny stays denied. An agent can
+have any other tool by calling it, on its allow list or not. A session that
+asks before changes still asks. A change an agent makes to a model or a voice
+then stays without your saying so.
 
 ### Default grants
 
-A fresh configuration allows all tools (`allow: ["*"]`) but the eight [a
-wildcard leaves out](#tools-a-wildcard-leaves-out). It denies none and
+A fresh configuration allows all tools (`allow: ["*"]`). It denies none and
 requires approval for none: inside the workspace, the sandbox and the preset
-decide what runs. A `require_approval` list adds a review to a granted tool —
-an attended session pauses each call until you approve or reject it. A Python
-program's own calls through the `swage` module meet the same review: a call
-that needs one asks its own question, apart from the answer given for the
-`python_execute` call. A turn nobody attends, or one that skips questions,
-reviews neither. A [schedule's
-script](interfaces-and-tooling.md#scripts-in-schedules) that would meet a
-review does not run at all. A `require_approval` list in a global, topic or
-agent config file replaces it rather than adding to it. An agent definition's
-permission overlay narrows grants only; an explicit `require_approval` field
-is refused before saving.
+decide what runs. A tool on the `require_approval` list waits for your yes,
+even if the agent gets it by naming it during the run. **No limits** and
+[skipping questions](#skipping-questions) bypass this list.
 
-### Tools a wildcard leaves out
+An attended session pauses for your answer. Work nobody attends, such as a
+schedule's run, [leaves the question with you](#a-question-that-waits) and
+goes on without the call. A Python program's own calls through the `swage`
+module meet the same review. Each call that needs one asks its own
+question, apart from the answer given for the `python_execute` call.
+A [schedule's script](interfaces-and-tooling.md#scripts-in-schedules)
+that would meet a review
+runs only where you have [allowed the schedule](#what-a-schedule-is-allowed)
+its `shell` tool. A
+`require_approval` list in a global, topic or agent config file replaces it
+rather than adding to it. An agent definition's permission overlay narrows
+grants only; an explicit `require_approval` field is refused before saving.
 
-Eight tools can loosen what holds an agent back, act in your place or change
-the credentials your services use. `*` never grants one of them:
+### What waits for your yes
 
-- `security_settings`, `settings`, `channel` and `turn_graph`, which the
-  shipped `configuration` bundle lists;
-- `secret`, `conversation_turn`, `pending_question` and `workflow_question`,
-  which no shipped bundle lists.
+The short list says what an agent needs your permission for. **No limits**
+and [skipping questions](#skipping-questions) pass over the whole list.
+These are the initial entries.
 
-An allow list grants one by its own name, or by the name of a bundle that
-lists it. Two allow lists can apply to an agent, and it has the tool only
-where both of them grant it:
+- administrator rights, which include the sockets of Docker, Podman, containerd
+  and CRI-O that give them;
+- private keys, stored logins and Swage's own stored data;
+- running something outside Swage's limits;
+- a change to how freely an agent runs, to the tools that an agent or a task
+  you already have may use, or to this list. This entry stays on the list.
 
-1. The installation's, **Tool allow rules** under **Settings → Tools**. An
-   `allow` list under `[tools]` in a topic's or an agent's own `config.toml`
-   takes the place of this one there.
-2. The agent definition's, where the definition sets tool permissions.
-   A `*` in it does not count as naming the tool, and neither does a
-   definition that only denies tools.
+Move anything on or off by asking an agent, as in "you need not ask about
+administrator rights any more". Where the list applies, Swage asks you
+before making the change. You can also change the list under **Settings →
+Security → What waits for your yes**, for the installation or for one topic. In `config.toml` it is `waits_for_yes`, a list of names:
 
-For example, to give an agent called Steward every tool `*` grants, and
-`settings` as well, put `*` and `settings` in **Tool allow rules**, and give
-Steward's definition `"allow": ["*", "settings"]`. With `settings` missing
-from either list, Steward is not offered the tool at all.
+```toml
+waits_for_yes = ["administrator", "unconfined", "private"]
+```
 
-A name in **Tool allow rules** also gives the tool to every agent whose
-definition sets no tool permissions of its own, the shipped **Assistant**
-among them. To give it to one agent alone, put the `allow` list in that
-agent's own `config.toml` instead (see [How the overlay
-works](#how-the-overlay-works) for where it is) and name the tool in its
-definition as well.
+You can also put a folder, a website or a service on this machine on it. Its
+name is what it is, a colon and which one: `folder:/home/you/accounts`,
+`site:bank.example.org` or `service:/run/example.sock`. A folder is listed with
+everything inside it. Give a website's host without a port. It covers all
+ports, including when another address redirects there, and the same host
+written another way, such as with a dot at its end. The list applies to
+the browser, page fetches and commands using Swage's network proxy. Only
+you can allow a listed site there, even if another setting allows it or
+a judge would approve it. **With open networking or without a sandbox,
+commands can reach listed sites without asking.**
+
+Where the list applies, each entry takes effect immediately, including
+for work already underway and access you previously allowed. A yes you give after that
+opens it as far as you say. To be asked about a tool, put it in
+`require_approval`, which can also set how long its question waits. That too
+holds from then on. Codex cannot be made to ask halfway through a turn, so
+where it could run commands or change files unasked, its turn is stopped and
+the next one asks. A Docker
+or Podman socket you add to **Local sockets** yourself is allowed by that, and
+is not asked about again unless you name that socket on the list.
+
+Whether a login waits is kept with the login, under **Settings → Logins**: an
+agent then asks each time it would enter it, on its own site too, until you
+say yes for longer than the one time. Under **Only what you gave it** it asks
+before it enters a login that does not name it, too. Any other is entered on the
+site you stored it for.
+
+A session whose own folder is on the list still starts. It works in its
+scratch folder instead, and the agent asks you when it needs the listed one.
+What you put on one topic's list leaves the other topics' schedules with what
+you allowed them.
+
+A folder an agent has never opens a private place inside it, whether or not
+`private` is on the list. With `private` off the list, an agent that names one
+gets it without asking you.
 
 ### Finding a tool in Settings
 
 **Tool allow rules**, **Tool deny rules** and each bundle under **Tool
 bundles** are lists you add to from the tools this installation has: Swage's
-own, those offered only where named, and those of each plugin that is
+own and those of each plugin that is
 serving. Type in the field under a list to find a tool by its name or by what
 it does, and each tool says what it does beside its name. The arrow keys move
 through the matches and Enter takes the one marked.
 
 A list also takes what no tool is called. Type it and choose the entry that
 adds it as typed, or leave the field. Both lists take bundle names.
-Use `*` in **Tool allow rules** or a pattern such as `browser_*` in
-**Tool deny rules**. An entry that names no
+In **Tool allow rules**, `*` includes every tool, even those that change
+settings or act on your behalf. **Tool deny rules** take patterns such as
+`browser_*` and take precedence over `*`. An entry that names no
 tool the installation has, such as a tool of a plugin since removed, stays in
 its list and says so until you remove it.
 
@@ -890,17 +1038,18 @@ refused. A judge's model that is not among your models is saved but judges
 nothing. Text typed into one of these fields is taken when you press Enter or
 leave the field.
 
-### Tools a definition names but does not get
+### Tools it does not start with
 
-An agent definition can name a tool that another rule withholds. **Settings →
-Agents** lists such names under **Tools it does not get**, each with the rule
-that withholds it and what to change:
+**Settings → Agents** shows which tools an agent's definition names but
+doesn't give it at the start of a turn. The agent can still ask for a tool
+by name or use it without asking, depending on the [permission
+preset](#permission-presets). A denied tool stays denied.
 
-| Why | What to change |
+| Why the agent starts without it | How to include it from the start |
 |---|---|
-| The tool is not allowed on this installation | Name it in **Tool allow rules** under **Settings → Tools** |
+| The installation's allow list omits it | Name it in **Tool allow rules** under **Settings → Tools** |
 | **Tool deny rules** withhold it | Change the rule under **Settings → Tools**, which may be a pattern that matches the name |
-| The topic's or the agent's own `config.toml` withholds it | Change the rules under `[tools]` in that file |
+| The topic's or agent's `config.toml` omits or denies it | Check the allow and deny rules under `[tools]` in that file |
 | The definition allows one of the **Tool bundles** in **Settings → Tools** by its name | Name the tools you want from it one by one in the definition |
 
 A name under two rules needs both changed. `*` is listed only where it gives
@@ -920,32 +1069,30 @@ checks permissions in this order:
 
 1. **Deny list.** A tool name, bundle or glob pattern in `deny` rejects every
    matching call.
-2. **Allow gate.** The tool must appear in `allow`, either by direct name,
-   the `"*"` wildcard, or through a named bundle that expands to include it.
-   If no match is found, the call is rejected.
-3. **Approval check.** In an attended session, if the tool matches a
-   `require_approval` entry, the call pauses for human approval before
-   proceeding. Unattended turns pass tool and hook review automatically.
-   A request beyond the turn's location grants is decided before it runs:
-   an attended session asks the person unless a configured judge is
-   confident, and an unattended one is refused unless the judge allows it
-   (see [Requests beyond the grants](#requests-beyond-the-grants)).
+2. **Starting tools.** A tool in `allow`, directly, through a bundle or
+   through `*`, is available from the start. For other tools, the
+   [permission preset](#permission-presets) decides what the agent can
+   have by naming it and what needs your permission.
+3. **Approval.** Where the session asks about a tool, a hook requests a
+   review or the call needs something that [waits for your
+   yes](#what-waits-for-your-yes), the call waits for permission. Work
+   nobody attends leaves the question with you.
 4. **Allowed.** The call proceeds.
 
-Because the allow gate precedes the approval check, `require_approval`
-entries never grant access on their own. They only gate tools that are already in the
-allow set. An approval entry for a tool that is not allowed is inert — the
-tool is rejected at step 2 before the approval check at step 3 is reached.
+An approval rule tells Swage when to ask. It never overrides a denial.
 
 ### What happens when an agent restricts its allow list
 
-When an agent definition sets a narrow allow list — say `allow:
-["knowledge_search", "knowledge_orient"]` — the overlay intersects it with the
-config's default `["*"]`. Since `*` on the config side defers to the overlay,
-the effective allow becomes just those two tools. The [tools a wildcard leaves
-out](#tools-a-wildcard-leaves-out) are the exception: the config's `*` does
-not cover them. Setting `allow: []` yields zero permitted tools — a fully
-locked-down agent.
+With the default installation rule `*`, an agent with
+`allow: ["knowledge_search", "knowledge_orient"]` starts with just those
+two tools. With `allow: []` it starts with none. It can still name another
+tool. Under **No limits** or with [questions skipped](#skipping-questions)
+it can use that tool without asking. **Ask me before it changes anything**
+still applies if you select it.
+
+To keep a tool from an agent however it runs, add it to the agent's
+`deny` list. To withhold it from all agents, add it to **Settings → Tools →
+Tool deny rules**.
 
 ## Dispatch-bound grant intersection
 
@@ -975,20 +1122,14 @@ two that both sides agree on survive.
 
 ### Approval demands carry forward
 
-Dispatch-bound intersection also handles approval requirements:
+When a worker names a tool, Swage checks both the worker's and the
+sender's `require_approval` lists, even if the tool was missing from one
+or both starting lists. A denial on either side still rules the tool out.
 
-- If the dispatcher's allow list is restricted, Swage keeps only the worker's
-  `require_approval` entries for tools in the resulting allow set. A wildcard
-  dispatcher leaves the worker's existing entries in place, including any for
-  tools the worker cannot call.
-- The tools the dispatcher's own `require_approval` list names carry onto
-  the worker as tools needing approval, for tools in the resulting allow
-  set that the worker's policy does not already require approval for. What
-  carries is that the tool needs approval: a timeout or timeout policy the
-  dispatcher's entry sets stays behind, and the worker's approval defaults
-  apply. No other approval requirement is added. An
-  attended worker pauses for a decision. An unattended worker passes tool
-  review automatically.
+The worker keeps its own timers. For a tool only the sender marked for
+review, the worker's default timeout and timeout policy apply. A worker
+nobody attends leaves its question with you in the conversation that
+started it.
 
 ### Audit record
 
@@ -996,13 +1137,13 @@ After applying all bounds, the gateway records the effective `allow`,
 `deny` and `require_approval` lists. It expands bundle labels in all three lists
 and retains deny patterns. The
 `require_approval` list shows which calls the turn reviews under its
-session preset. It is empty under unrestricted or with questions skipped.
+session preset. It is empty under **No limits** or with questions skipped.
 Where a workspace turn meant to run sandboxed runs without the sandbox, it
 lists every tool that can change something. The gateway attaches the record to the delegated assembly
 report and emits it in the `ContextAssembled` event.
-The child's model is not told these lists, which are enforced when each call
-is dispatched. It is told only of tools its definition [names but does not
-get](#tools-a-definition-names-but-does-not-get).
+The child's model is told which tools its definition names that it
+[starts without](#tools-it-does-not-start-with). It does not receive the
+lists themselves.
 
 ## Topic-targeted session creation
 
@@ -1013,8 +1154,14 @@ POST /api/topics/{topic_id}/sessions
 ```
 
 The request body is the same `CreateConversationRequest` used elsewhere
-(with optional `selected_model_id`, `agent_id` and `effort` fields), or it can be
-omitted entirely. The endpoint returns 201 on success or 404 if the topic is
+(with optional `selected_model_id`, `agent_id`, `effort`, `permission_preset`,
+`ask_before_changes` and `permission_preset_confirmed` fields), or it can be
+omitted entirely. `permission_preset` starts the session with that way of
+running in place of its topic's, and `ask_before_changes` says whether it asks
+before changes. `unrestricted` takes effect at once only with
+`permission_preset_confirmed` set to `true`, which says the person has
+confirmed it, or where they have asked not to be asked again. Otherwise the
+session starts with its topic's and the question a switch asks waits in it. The endpoint returns 201 on success or 404 if the topic is
 not found.
 
 The topic comes from the path; the body has no `topic_id` field. Any field
@@ -1055,7 +1202,7 @@ are readable and runnable but not writable, and so is the folder of each
 skill active in the turn. A grant that names the data
 root reopens it.
 
-Writes go only to the workspace (when its grant allows), the workspace's git
+Unless an agent is given another folder, writes go only to the workspace (when its grant allows), the workspace's git
 metadata where a linked worktree keeps it outside the tree, temporary space,
 the shared build and package caches under the home (`~/.cache`, the `registry`
 and `git` caches in Cargo's home — `CARGO_HOME`, else `~/.cargo`, the rest of
@@ -1084,6 +1231,41 @@ The child receives only named settings from the gateway's environment, listed
 under [Configuration](#configuration), and no provider credential unless you
 name one there. Nothing inside the sandbox calls a model: the child runs the
 turn's tool calls, and the gateway makes every model request itself.
+
+### When an agent lacks something
+
+An agent that is stopped is told what stopped it, what is open to it, and how
+to name the one thing it lacks. How the conversation runs decides what happens
+when it does:
+
+| How it runs | What the agent names |
+|---|---|
+| Only what you gave it | You are asked |
+| Gets what it needs | It has it, unless it is on the list below, which you are asked about |
+| No limits, but asks about the short list | It has everything, unless it is on the list below |
+| No limits | It has everything |
+
+What it takes, and what you allow once, ends with the turn. It names one thing
+at a time: there is no way to ask for everything. What you refused by name, in
+a deny list or by attaching a folder for reading only, stays refused however it
+runs.
+
+| What it can name | How far it reaches |
+|---|---|
+| A folder to write in | That folder and what is inside it. Your home folder is the exception: it opens the files directly in it and the folders whose names start with a dot, where programs keep their settings. Your own folders, such as Documents, are each named |
+| A tool | That tool |
+| A website on this machine or your network, such as a development server | That site, in the browser and when it fetches a page. Swage's own address is never opened |
+| A local service, by its socket | That socket, or the folder of sockets it named |
+| Running without the sandbox | The one command that asked for it |
+
+The list below is [what waits for your yes](#what-waits-for-your-yes), and the
+tools and logins you marked to be asked about first. Where nobody is there to
+answer, such as in a schedule's run, the question is [left with
+you](#a-question-that-waits) and the agent goes on without the thing.
+
+**Activity** has one record for each thing an agent had, took, asked you for or
+was refused, whether a command, a file tool or a program such as Codex needed
+it.
 
 ### Git on the operator's behalf
 
@@ -1158,12 +1340,14 @@ other host is put to the request judge, a model you name to decide such
 requests, and without its yes the connection is refused. The judge is off
 until you name one (see [Requests beyond the
 grants](#requests-beyond-the-grants)), and with none only the listed hosts are
-reachable. A host you take off the list is like any other from the next turn,
+reachable. Work an agent handed on reaches a listed host only where that agent
+could have it without asking; any other is put to the judge. A host you take off the list is like any other from the next turn,
 for a command, a Python run and a plugin's process: the judge, if you have
 one, is asked about it. No connection made before that stays open: a command
 and a Python run end with their turn, and a plugin's process that is kept for
 later calls loses its connections when the turn that called it ends. The
-browser an agent drives goes by its own list of sites and not by this one.
+browser an agent drives has a list of sites of its own, and also opens a host
+written out in full on this one, but not one that only a `*.` pattern covers.
 
 ### What a command cannot do as you
 
@@ -1192,15 +1376,17 @@ Everything outside the sandbox works as before: the `swage` command, the web
 UI, pairing, your own scripts, reverse proxies and tunnels.
 
 Where a command's output shows that it was refused one of these, its result
-tells the agent that the sandbox refused it and what you could change. It is
-told of a host the recording proxy turned it away from, too, and so is a
-plugin's tool that fails after connecting to one, where the call or its
-failure names the host.
+tells the agent that the sandbox refused it. It is told of a host the recording
+proxy turned it away from, too, and so is a plugin's tool that fails after
+connecting to one, where the call or its failure names the host. An agent can
+have a local service for the rest of its turn by naming its socket, and a host
+by naming the site: see
+[When an agent lacks something](#when-an-agent-lacks-something).
 
-To let commands use a service through its local socket, add the socket, or a
-folder of them, to **Local sockets** under **Settings → Security**, for the
-install or a topic. An agent granted `security_settings` can add it too. The
-list is `local_sockets` in that scope's `config.toml`:
+To let every command use a service through its local socket, add the socket, or
+a folder of them, to **Local sockets** under **Settings → Security**, for the
+install or a topic. An agent granted `security_settings` can add it too,
+once you say yes. The list is `local_sockets` in that scope's `config.toml`:
 
 ```toml
 [sandbox]
@@ -1257,7 +1443,7 @@ The sandbox does not keep a command from everything:
 - It can ask your SSH agent to sign in as you wherever your key is accepted,
   this machine included if it runs an SSH server that accepts it.
 - A turn that runs without the sandbox is not held by it. With the sandbox
-  turned off, or under **Unrestricted**, a command can do whatever you can.
+  turned off, or under **No limits**, a command can do whatever you can.
 
 ### Landlock
 
@@ -1365,21 +1551,20 @@ give the two ways out:
   `enabled = false` under `[sandbox]` in the install's `config.toml`. It is
   recorded as a security relaxation, and Settings → Security turns it back on.
 
-Until one is taken, an attended conversation under the **Workspace** preset
-asks before a turn runs without sandbox isolation; an attended **Read-only**
-turn fails as an unattended one does. Allowing the question lets that turn
-run, and lets the conversation's later attended turns run without the sandbox,
-without asking again, whenever theirs cannot start; a turn whose sandbox does
-start still runs in it. The approval never reaches unattended work. A refusal
-leaves the turn **Failed** and the next message asks again. The question waits
-until you answer it, unless you set it [a timer](#timeout-behaviour). An
-unattended turn fails, naming what stops the sandbox and the ways out. A
-delegation whose sandbox cannot start is refused before the delegated agent
-runs at all: the delegating turn gets the refusal back as the delegation's
-error, and no delegated turn exists. Setting `allow_degraded_execution` to
-`true` runs such turns without the question, for attended, unattended and
-delegated turns alike. A topic's or agent's own configuration can set either
-setting differently from the install's, and the turn follows its own.
+Until one is taken, an attended conversation with any limits asks before a
+turn runs without sandbox isolation. Allowing the question lets that turn run, and lets the
+conversation's later attended turns run without the sandbox, without asking
+again, whenever theirs cannot start; a turn whose sandbox does start still
+runs in it. The approval never reaches unattended work. A refusal leaves
+the turn **Failed** and the next message asks again. The question
+waits until you answer it, unless you set it [a timer](#timeout-behaviour). An unattended turn fails, naming what stops
+the sandbox and the ways out. A delegation whose sandbox cannot start is
+refused before the delegated agent runs at all: the delegating turn gets
+the refusal back as the delegation's error, and no delegated turn exists.
+Setting `allow_degraded_execution` to `true` runs such turns without the
+question, for attended, unattended and delegated turns alike. A topic's or
+agent's own configuration can set either setting differently from the
+install's, and the turn follows its own.
 
 The audit trail tells these apart. A sandbox that failed to start is
 recorded as a failed setup, whether or not anything then ran; a turn that
@@ -1408,14 +1593,36 @@ In neither case is anything hidden that the sandbox would have masked. Where Pyt
 the tool refuses each call with the reason.
 
 On a machine that can sandbox, a turn whose sandbox still fails to start is
-handled the same way: an attended turn under the **Workspace** preset asks,
+handled the same way: an attended turn with any limits asks,
 and any other turn fails.
 
 ## Approval flow
 
-When a tool call needs your say-so, the turn pauses and the question
-appears in the conversation. You allow it or deny it. When you allow it,
-you also choose how far your answer reaches.
+When an agent needs your yes, Swage puts the question in the conversation, in
+words that say what would change and name the folder, topic, secret or agent
+as you know it. The call itself is one step away, under **The call**. Swage
+writes the question and only you can allow it; no agent can answer for you.
+
+Answer with the buttons, or say it, typed or spoken, in the conversation or in
+a chat linked to it: "allow", "allow for this topic", "don't allow". A plain
+"yes" or "no" does as well, unless the agent has asked you something itself
+in the branch you are writing in and you have not answered it: then it goes to
+the agent. In a linked chat, if your reply could answer more than one
+question, Swage leaves them all open and asks which one you mean. Add the
+code shown beside that question to your answer, as in “allow #ab123456”.
+A message with other words, or one that starts with a slash, goes to the agent. If a question runs out just as you answer it,
+or cannot be allowed for whom you say, Swage says that your answer changed
+nothing. Asked to use a page yourself, you open it with **Open the page**, since
+saying yes does not do it. You can say "not now" from anywhere.
+
+One call is one question. Where a call has to wait for your yes and also needs
+something you would be asked about by itself, such as a folder to write in or a
+login, the question says what else a yes lets the agent do, and for how long.
+Your yes gives all of it, and with a no nothing runs.
+
+A question about a schedule's or a helper's work goes to the conversation the
+work belongs to and, where that is nobody's conversation, to every linked
+chat.
 
 ### What you can be asked
 
@@ -1427,73 +1634,138 @@ you also choose how far your answer reaches.
 | Running without the sandbox | The sandbox could not start (see above) |
 | A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
-| A login | The agent wants to use a login you marked to be asked about first or, under the **Workspace** preset, any login that names no agents. A schedule's run, with nobody to ask, is refused it. Choose the agent by name [under the login](interfaces-and-tooling.md#logins) and it has the login without this question, unless you marked it |
-| Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked under every preset, since nobody else can do it |
-| Switching to unrestricted | You switch the conversation to the unrestricted preset from its session bar |
+| A login | The agent wants to use a login you marked to be asked about first or, under **Only what you gave it**, any login that names no agents. Choose the agent by name [under the login](interfaces-and-tooling.md#logins) and it has the login without this question, unless you marked it |
+| Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked however the session runs, since nobody else can do it |
+| Something on the list | An agent needs something that [waits for your yes](#what-waits-for-your-yes) |
+| What a schedule needs | An agent makes or changes a schedule whose runs will need something that waits for your yes |
+| Keeping a change | An agent changed the model or the voice you talk to Swage with ([below](#changes-that-go-back-unless-you-keep-them)) |
+| Switching to no limits | You choose **No limits** from the conversation's **Permissions** menu |
 
 ### How far an answer reaches
 
-| Scope | What is remembered | Where it applies |
-|---|---|---|
-| Once | Nothing after this turn | The requested action, or the rest of this turn for a location a shell command asks for |
-| This session | Your answer, kept with the session | Later questions in the same session, across gateway restarts |
-| This topic | Your answer, kept with the topic | Every session of that topic |
-| Everywhere | Your answer | Every session of the install |
+| Your yes is for | Where it applies |
+|---|---|
+| Just this once | The one thing you were asked about: a login for the one command, and a folder until the agent has finished its turn. The question says which |
+| This conversation | Later questions in the same conversation, across gateway restarts |
+| This topic | Every conversation of that topic |
+| This schedule | Every run of the schedule, also after its instructions change |
+| This task | Whoever does the task |
+| This agent | That agent, everywhere |
+| Every agent | Every conversation of the install |
 
-When a shell command asks for a **location**, **Allow once** opens it
-immediately. The agent can use it again until the turn ends, even if you
-deny another request and the command never runs. For a **login**, **Allow
-once** lets only that command fetch it. The next command needs its own
-permission.
+A question offers the ones that make sense for it. "This topic", "this
+schedule" and "this task" are offered only for work that has one. In a
+schedule's run a yes is for the schedule unless you say otherwise, so a
+schedule asks once and not again. A yes that is for more than this once allows
+every later call of the tool there, whatever it does, and a question sent to a
+chat says so. A site is never allowed for one time alone.
+Where the list applies, each change to how freely agents run or to the
+list is asked about by itself, and a yes to one says nothing about the next.
+Running without the sandbox is answered for the conversation. Running a
+topic or the whole install without it
+is a setting under Security.
 
-Each question offers only the scopes that make sense for it. A tool's call,
-a skill, a secret, a login and a location offer all four, except that a
-session without a topic is never offered "this topic". A site is allowed for the session or
-everywhere. Switching to unrestricted is allowed once or everywhere.
-Running without the sandbox is answered for the session; running a topic or the whole install without it is a setting under
-Security.
+A remembered answer covers what you were asked and nothing more. When you pick
+one that lasts longer than this once, the question says beneath the buttons
+what it will allow. Allowing one tool says nothing about another tool, or about
+a location: what else a call's question asked for is allowed for that call or
+that turn alone, however long you allow the tool for. Trusting a
+skill covers loading it and running its scripts directly, also after its
+files change.
+Allowing a secret on a website covers that secret on that site alone, and
+allowing the browser to type never covers typing a secret. Allowing a
+location for reading does not allow writing to it: the first write there
+asks again. Allowing it for writing allows reading as well. A location
+answer covers the directory you were asked about and everything inside it,
+for commands the agent runs in the sandbox as well as for its file tools,
+with two limits. A private place inside it (Swage's own data root, or a
+store of keys and credentials) is asked about on its own; allowing that
+place itself opens it. A read-only attachment blocks a remembered write
+grant where that attachment governs the path, even when the attachment is
+untrusted. Swage checks the deepest covering attachment that is trusted or
+read-only. A more specific trusted writable attachment can grant writes
+inside its own folder. A question about a single file outside the granted
+locations asks about the folder that holds it, so allowing it allows that
+whole folder; a private file the
+folder's answer would not open, such as `~/.netrc`, is asked about by its
+own path. An agent you
+delegate to uses the answers given for its topic, its agent, its task, the
+schedule it works for or everywhere, and work already handed on has what you
+allow after it began.
 
-A remembered answer covers what you were asked and nothing more. Allowing one
-tool says nothing about another tool, or about a location. Some tools are
-asked about one action at a time, such as a click in the browser or one
-operation of `settings`: the button names the action, and the answer covers
-that action alone. Trusting a skill covers loading it and running its scripts
-directly, for the version you were shown: changing any file in the skill's
-folder asks again. Allowing a secret on a website covers that secret on that
-site alone, and allowing the browser to type never covers typing a secret.
-Allowing a location for reading does not allow writing to it: the first write
-there asks again. Allowing it for writing allows reading as well. A location
-answer covers the directory you were asked about and everything inside it, for
-commands the agent runs in the sandbox as well as for its file tools, with two
-limits. A private place inside it (Swage's own data root, or a store of keys
-and credentials) is asked about on its own; allowing that place itself opens
-it. A read-only attachment blocks a remembered write grant where that
-attachment governs the path, even when the attachment is untrusted. Swage
-checks the deepest covering attachment that is trusted or read-only. A more
-specific trusted writable attachment can grant writes inside its own folder. A
-question about a single file outside the granted locations asks about the
-folder that holds it, so allowing it allows that whole folder; a private file
-the folder's answer would not open, such as `~/.netrc`, is asked about by its
-own path. An agent you delegate to in a topic uses the answers given for that
-topic or everywhere.
+Where the call would type a stored secret, the question names the secret and
+the address of the page it would go into. **Waiting on you** in **Activity**
+offers the same answers as the conversation, with a link to the conversation
+that asked.
 
-The question shows the arguments of the call you are deciding about. Where the
-call would type a stored secret, it also names the secret and the address of
-the page it would go into. **Waiting on you** in **Activity** offers the same
-answers as the conversation. While a question waits you can still send
-messages, which queue for the next turn, and **Stop** the turn. Messages
-still queued when you press **Stop** stay held, and your next message sends
-them with it.
+### A question that waits
 
-A denial is never remembered. Every question, from the moment it is asked,
+A waiting question holds up nothing else. If you say something else instead of
+answering, the agent goes on without the answer and the question stays open.
+Messages still queued when you press **Stop** stay held, and your next message
+sends them with it.
+Work nobody attends, such as a schedule's run, leaves its question with you and
+carries on with what does not need it. A question stays open when the gateway
+restarts. When you answer, the agent is told and takes the work up again, in
+the branch of the conversation it was doing it in. A question with a
+[timer](#timeout-behaviour) keeps it.
+
+A denial is not remembered. If you change your mind, open the call that was
+refused and choose **Allow after all**: the agent is told, as if you had
+allowed it then. It allows that call and not the same one refused another time.
+What a schedule was refused is also listed with the schedule on the
+**Schedules** page.
+
+### What a schedule is allowed
+
+An agent that makes a schedule for you says what its runs will need, and Swage
+asks you for what of that waits for your yes, once, as the schedule is made. The
+question shows the script the runs start with, where there is one. If the
+schedule changes before you answer, the question changes with it, and it goes
+when the schedule is deleted.
+
+Your yes covers the schedule's runs and the work they start. It does not
+extend to a message you send later in the same conversation. **Forget**
+takes that permission away from later runs.
+
+If the instructions, script, what it needs, what follows it or the check
+changes, the schedule keeps your permission. Swage tells you what changed
+in a conversation and its linked chats. The **Schedules** page shows what
+the schedule may do. If you reconsider a refusal after the work changes,
+Swage shows you the current work before accepting your permission. A run
+that needs something nobody named asks then, and that answer belongs to
+the schedule too.
+
+A [script the schedule runs first](interfaces-and-tooling.md#scripts-in-schedules)
+has what the schedule was allowed. It cannot ask for more: one that needs a yes
+you have not given fails its run, which says what to ask an agent for.
+
+### Changes that go back unless you keep them
+
+A model that does not answer, or a voice that says nothing, could leave you
+with no way to put it right. So when an agent changes the default model, the
+model of your conversation, or the voice settings, the change takes effect and
+Swage asks whether to keep it. Say "keep it" and it stays. Say "put it back",
+or nothing for ten minutes, and it goes back to what it was, also if the
+gateway restarted meanwhile. Each setting goes back by itself, and one you have
+changed since stays as you left it. A change you make yourself in Settings
+stays.
+
+The question is put in the conversation the agent is working in or, where it
+changed the model of a linked chat, in that chat. Nobody is asked about a change
+to the model of another conversation, since you still have the one you are in.
+
+### The record of your answers
+
+Every question, from the moment it is asked,
 every answer, and every remembered answer is in the audit trail.
 
 **Settings → Security** lists every answer the install remembers under
 **Allowed without asking**, with where each applies; a topic's own Security
 tab lists those given for that topic and for single sessions in it. **Forget**
-removes one: Swage asks again from the next turn. A forgotten location also
-leaves a running turn's sandbox from its next command, and a forgotten site is
-asked about at the browser's next move there.
+removes one: Swage asks again from the next turn, and a forgotten folder, site
+or local service is closed to a running turn too, from its next command or
+browser step.
 
 ### Timeout behaviour
 
@@ -1507,18 +1779,18 @@ tool calls or completions. The question whether to run without the sandbox is
 the exception: refusing it, or letting its timer run out under **Deny request
 and continue**, fails the turn.
 
-A question a turn asked does not survive a gateway restart. Every such
-question still waiting when the gateway starts again expires, timer or not,
-and the turn that asked it is interrupted; send the request again. The
-confirmation of a switch to unrestricted belongs to the session, not a
-turn: it stays open across a restart unless its timer ran out meanwhile.
+A question stays open across a gateway restart, unless its timer ran out
+meanwhile. The turn that asked it is interrupted by the restart, and the work
+is taken up again when you answer. Two kinds end with their turn and are asked
+again by the next: running without the sandbox, and a review a plugin's hook
+asked for.
 
 Each kind of question can have a timer of its own, in a table named for the
 kind — `tool_call` (which also times questions about loading a skill, running
 its scripts, or typing a secret into a website), `location`, `site` (which
 also times being asked to use a page yourself, and stops while you have it),
-`unsandboxed` or `unrestricted` (the confirmation of a switch to the
-unrestricted preset). A field the table leaves out is taken from `[hitl]`:
+`unsandboxed` or `unrestricted` (the confirmation of a switch to no
+limits). A field the table leaves out is taken from `[hitl]`:
 
 ```toml
 [hitl]
@@ -1543,11 +1815,11 @@ The object form accepts `tool` (required), `timeout` (seconds), and
 ### Requests beyond the grants
 
 A tool call that asks for a location outside the session's granted locations
-is decided before it runs. In a turn nobody attends — one started by a script,
-a schedule, a workflow, a delegation, another conversation's agent or a
-message in a linked chat — the request is refused unless a judge allows it.
-The agent is told to work within its folders, or to say in its reply which
-location it needs and why. An attended session asks the person, as above.
+is decided before it runs. An attended session asks you, as above. A turn
+nobody attends (one started by a script, a schedule, a workflow, a delegation,
+another conversation's agent or a message in a linked chat) leaves its
+question with you and goes on without the answer. With a judge configured, the
+judge decides there instead, and the agent is told why it refused.
 
 Swage's own data root — its database, memory pages and secret store — and the
 places in your home that hold keys and credentials (`~/.ssh`, `~/.gnupg`,

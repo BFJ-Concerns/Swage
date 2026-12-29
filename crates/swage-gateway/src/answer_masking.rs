@@ -118,6 +118,7 @@ pub(crate) fn mask_message(message: &mut MessageView, secrets: &[String]) {
     mask_record_text(&mut message.content, secrets);
     mask_optional_text(&mut message.submitted_content, secrets);
     mask_optional_text(&mut message.failure_message, secrets);
+    mask_optional_text(&mut message.refused_because, secrets);
     if let Some(failure) = &mut message.provider_failure {
         failure.mask(|text| {
             mask_record_text(text, secrets);
@@ -230,8 +231,22 @@ fn mask_payload(payload: &mut serde_json::Value, secrets: &[String]) {
     mask_answer(payload, secrets, &Default::default());
 }
 
+/// What a run and its script call a worker's session, which either may have
+/// put a stored value into.
+pub(crate) fn mask_worker(
+    worker: &mut Option<swage_protocol::client::conversation::SessionWorkflowWorker>,
+    secrets: &[String],
+) {
+    if let Some(worker) = worker {
+        mask_record_text(&mut worker.run_name, secrets);
+        mask_optional_text(&mut worker.run_given, secrets);
+        mask_optional_text(&mut worker.label, secrets);
+    }
+}
+
 pub(crate) fn mask_conversation_list(response: &mut ConversationListResponse, secrets: &[String]) {
     for summary in &mut response.conversations {
+        mask_worker(&mut summary.workflow_worker, secrets);
         for text in summary
             .message_preview
             .iter_mut()
@@ -251,21 +266,16 @@ pub(crate) fn mask_recent_sessions(response: &mut RecentSessionsResponse, secret
                 mask_record_text(message, secrets);
                 None
             }
-            RecentSessionsSource::WorkflowRun { label, .. } => {
-                if let Some(label) = label {
-                    mask_record_text(label, secrets);
-                }
+            RecentSessionsSource::WorkflowRun { label, given, .. } => {
+                mask_optional_text(label, secrets);
+                mask_optional_text(given, secrets);
                 None
             }
         };
         for session in source_session.into_iter().chain(&mut entry.automated) {
             mask_record_text(&mut session.topic_name, secrets);
             mask_record_text(&mut session.agent_display_name, secrets);
-            if let Some(worker) = &mut session.workflow_worker {
-                mask_record_text(&mut worker.run_name, secrets);
-                mask_optional_text(&mut worker.run_given, secrets);
-                mask_optional_text(&mut worker.label, secrets);
-            }
+            mask_worker(&mut session.workflow_worker, secrets);
             for text in session
                 .message_preview
                 .iter_mut()
@@ -371,6 +381,7 @@ mod tests {
                 model: "model-top-secret-value".into(),
                 cause: "Cannot use top-secret-value".into(),
             }),
+            refused_because: Some("Refused over top-secret-value".into()),
             step_failure_notices: vec!["Skipped top-secret-value".into()],
             timestamp: chrono::Utc::now(),
         };

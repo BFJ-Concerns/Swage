@@ -293,8 +293,6 @@ pub struct QuestionTimer {
 /// The reason a tool was denied by the permission resolver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PermissionDeniedReason {
-    /// The granted call can change state outside a read-only conversation.
-    ReadOnlySession,
     /// The tool was not found in any allow entry — default-deny applies.
     NotAllowed,
     /// The tool was found in the explicit deny list.
@@ -378,6 +376,11 @@ pub enum ToolError {
         /// call.
         refusal: Box<swage_protocol::client::resource::ResourceRefusal>,
     },
+
+    /// What the call asked for waits for the person's yes, and the call went
+    /// on without it. The model reads `told` whole.
+    #[error("{told}")]
+    WaitsForYes { name: String, told: String },
 
     /// Tool requires human approval before it may execute.
     ///
@@ -516,9 +519,6 @@ pub struct DelegationRequest {
 impl std::fmt::Display for PermissionDeniedReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PermissionDeniedReason::ReadOnlySession => {
-                write!(f, "this action is unavailable in a read-only session")
-            }
             PermissionDeniedReason::NotAllowed => {
                 write!(f, "not in any allow entry")
             }
@@ -539,6 +539,7 @@ impl ToolError {
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
             | Self::ResourceRefused { .. }
+            | Self::WaitsForYes { .. }
             | Self::InvalidParameters { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
@@ -558,6 +559,7 @@ impl ToolError {
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
             | Self::ResourceRefused { .. }
+            | Self::WaitsForYes { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
             | Self::ExecutionUncertain { .. } => self,
@@ -574,6 +576,7 @@ impl ToolError {
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
             | Self::ResourceRefused { .. }
+            | Self::WaitsForYes { .. }
             | Self::AfterExecution { .. } => self,
             _ => Self::AfterExecution {
                 source: Box::new(self),
@@ -1120,6 +1123,26 @@ mod tests {
             .to_string(),
             "tool shell did not run: the call was refused"
         );
+    }
+
+    #[test]
+    fn a_call_that_waits_for_a_yes_stays_not_run_through_every_wrapper() {
+        let waits = || ToolError::WaitsForYes {
+            name: "browser_navigate".into(),
+            told: "It waits.".into(),
+        };
+        for wrapped in [
+            waits().execution_uncertain(),
+            waits().before_execution(),
+            waits().after_execution(),
+        ] {
+            assert_eq!(wrapped.to_string(), "It waits.");
+            assert_eq!(
+                wrapped.execution(),
+                swage_protocol::client::conversation::ToolExecution::refused()
+            );
+            assert!(!wrapped.is_retriable());
+        }
     }
 
     #[test]

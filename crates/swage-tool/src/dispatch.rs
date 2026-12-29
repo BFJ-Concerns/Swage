@@ -11,7 +11,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::ToolError;
-use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::question::{AlsoOpens, LocationAccess, QuestionSubject};
 use swage_safety::LeakDetector;
 
 use crate::context::ToolContext;
@@ -107,6 +107,105 @@ pub trait ToolExecutionStrategy: Send + Sync {
         ctx: &dyn ToolContext,
     ) -> Option<String> {
         tool.approval_note(params, ctx).await
+    }
+
+    /// What a call of `tool` with `params` needs that waits for a yes of its
+    /// own, for the question about the call to ask for with it.
+    async fn also_opens(
+        &self,
+        _tool: &dyn Tool,
+        _params: &Value,
+        _ctx: &dyn ToolContext,
+    ) -> Vec<AlsoOpens> {
+        Vec::new()
+    }
+
+    /// Take up a yes the person gave to `subject`, raised by `call` (a tool's
+    /// name and its arguments), while nothing was waiting on it, where its
+    /// question said that a yes opens all of `also_opens`. Each such yes is
+    /// taken up once, and named so that it can be given back.
+    async fn use_answer(
+        &self,
+        _subject: &QuestionSubject,
+        _call: Option<(String, Value)>,
+        _also_opens: &[AlsoOpens],
+        _ctx: &dyn ToolContext,
+    ) -> Option<crate::question::TakenYes> {
+        None
+    }
+
+    /// Give back answers taken with [`Self::use_answer`] for a call that then
+    /// did not run, for when it does.
+    async fn give_back_answers(&self, _answers: Vec<uuid::Uuid>, _ctx: &dyn ToolContext) {}
+
+    /// Whether the person has a question about `subject`, raised by `call`,
+    /// that they have not answered and nothing waits on. Asking again would
+    /// only put it twice.
+    async fn question_waits(
+        &self,
+        _subject: &QuestionSubject,
+        _call: Option<&(String, Value)>,
+        _ctx: &dyn ToolContext,
+    ) -> bool {
+        false
+    }
+
+    /// The question about `subject`, raised by `call`, as the person reads
+    /// it. `asked` is the question as its asker put it, which is what stands
+    /// where nothing knows the things it names by their names.
+    async fn question_in_words(
+        &self,
+        _subject: &QuestionSubject,
+        _call: Option<&(String, Value)>,
+        asked: String,
+        _ctx: &dyn ToolContext,
+    ) -> String {
+        asked
+    }
+
+    /// Leave `question` with the person for work that goes on without the
+    /// answer: a turn nobody attends has nobody to wait for. Whoever answers
+    /// starts the work again. Says how the question stands: waiting, refused
+    /// already, or unavailable where there is no way to leave one.
+    async fn leave_question(
+        &self,
+        _question: crate::question::ToolQuestion,
+        _ctx: &dyn ToolContext,
+    ) -> crate::question::QuestionError {
+        crate::question::QuestionError::Unavailable
+    }
+
+    /// Have `tool` for this call of it, which the grants gave `refusal` for:
+    /// `Ok` where the turn now has it. `reviewed` says that the call goes on
+    /// to a question of its own.
+    async fn have_tool(
+        &self,
+        _tool: &dyn Tool,
+        _params: &Value,
+        _ctx: &dyn ToolContext,
+        _reviewed: bool,
+        refusal: ToolError,
+    ) -> Result<(), ToolError> {
+        Err(refusal)
+    }
+
+    /// Have `tool`, which the grants allow, for this call of it: they are not
+    /// all that limits a turn whose work another agent handed on. `reviewed`
+    /// is as for [`Self::have_tool`].
+    async fn have_granted_tool(
+        &self,
+        _tool: &dyn Tool,
+        _params: &Value,
+        _ctx: &dyn ToolContext,
+        _reviewed: bool,
+    ) -> Result<(), ToolError> {
+        Ok(())
+    }
+
+    /// The tools the turn has beside its grants, for the model to be offered
+    /// from now on.
+    fn tools_taken(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Execute the tool with the given parameters and context.
@@ -232,14 +331,11 @@ fn review_call(
     params: &Value,
 ) -> Result<PermissionCheckResult, ToolError> {
     match policy {
-        Some(policy) => policy.session.check_call(
-            permissions,
-            tool,
-            params,
-            policy.attendance,
-            policy.sandboxed,
-            |_| false,
-        ),
+        Some(policy) => {
+            policy
+                .session
+                .check_call(permissions, tool, params, policy.sandboxed, |_| false)
+        }
         None => check_permission(permissions, tool.name()),
     }
 }
@@ -248,13 +344,24 @@ fn review_call(
 /// tool, sorted by name: each of `tools` whose call is reviewed at dispatch
 /// (at the effect of a call with no arguments), with that review's timer;
 /// and each approval entry naming no tool among `tools`, where a call of it
-/// would be reviewed — the grants reach it and the policy asks. A tool the
-/// policy asks nothing about, or refuses, is not listed.
+/// would be reviewed. A turn can name a tool outside its starting list.
+/// A tool the policy asks nothing about, or refuses, is not listed.
 pub fn enforced_approvals(
     permissions: &PermissionConfig,
     policy: Option<&TurnCallPolicy>,
     tools: &[Arc<dyn crate::tool::Tool>],
 ) -> Vec<RequireApprovalEntry> {
+    // Project the review a call would meet after naming its tool, as
+    // dispatch does in step 2. This changes only the report, never what
+    // the dispatcher offers or what a denial withholds.
+    let mut named;
+    let permissions = if policy.is_some() && !permissions.allow.iter().any(|name| name == "*") {
+        named = permissions.clone();
+        named.allow = vec!["*".into()];
+        &named
+    } else {
+        permissions
+    };
     let entry = |tool_name: &str, review| match review {
         Ok(PermissionCheckResult::RequiresApproval {
             timeout_secs,
@@ -266,10 +373,7 @@ pub fn enforced_approvals(
         }),
         _ => None,
     };
-    let asks = policy.is_none_or(|policy| {
-        policy.session.reviews_calls()
-            && policy.attendance == crate::session_policy::TurnAttendance::Attended
-    });
+    let asks = policy.is_none_or(|policy| policy.session.reviews_calls());
     let mut approvals: Vec<RequireApprovalEntry> = tools
         .iter()
         .filter_map(|tool| {
@@ -446,6 +550,94 @@ impl ToolDispatcher {
         Ok(crate::approval_subject::approval_subject(tool, params))
     }
 
+    /// Take up a yes the person gave to `subject` while nothing was waiting on
+    /// it (`ToolExecutionStrategy::use_answer`).
+    pub async fn use_answer(
+        &self,
+        subject: &swage_protocol::client::question::QuestionSubject,
+        call: Option<(String, Value)>,
+        also_opens: &[AlsoOpens],
+        ctx: &dyn ToolContext,
+    ) -> Option<crate::question::TakenYes> {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.use_answer(subject, call, also_opens, ctx).await,
+            None => None,
+        }
+    }
+
+    /// Give back answers taken for a call that did not run
+    /// (`ToolExecutionStrategy::give_back_answers`).
+    pub async fn give_back_answers(&self, answers: Vec<uuid::Uuid>, ctx: &dyn ToolContext) {
+        if let Some(strategy) = &self.execution_strategy {
+            strategy.give_back_answers(answers, ctx).await;
+        }
+    }
+
+    /// Whether the person has this question already
+    /// (`ToolExecutionStrategy::question_waits`).
+    pub async fn question_waits(
+        &self,
+        subject: &swage_protocol::client::question::QuestionSubject,
+        call: Option<&(String, Value)>,
+        ctx: &dyn ToolContext,
+    ) -> bool {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.question_waits(subject, call, ctx).await,
+            None => false,
+        }
+    }
+
+    /// The question about `subject` as the person reads it
+    /// (`ToolExecutionStrategy::question_in_words`).
+    pub async fn question_in_words(
+        &self,
+        subject: &swage_protocol::client::question::QuestionSubject,
+        call: Option<&(String, Value)>,
+        asked: String,
+        ctx: &dyn ToolContext,
+    ) -> String {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.question_in_words(subject, call, asked, ctx).await,
+            None => asked,
+        }
+    }
+
+    /// Leave `question` with the person, for work that goes on without the
+    /// answer (`ToolExecutionStrategy::leave_question`).
+    pub async fn leave_question(
+        &self,
+        question: crate::question::ToolQuestion,
+        ctx: &dyn ToolContext,
+    ) -> crate::question::QuestionError {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.leave_question(question, ctx).await,
+            None => crate::question::QuestionError::Unavailable,
+        }
+    }
+
+    /// The context to keep with a question about a held call of `tool_name`
+    /// with `arguments`, beside the `context` its asker gives it: what else
+    /// the call needs a yes for (`ToolExecutionStrategy::also_opens`), which
+    /// the question then says. A yes to it opens that too, through the call's
+    /// [`Admission`](crate::admission::Admission).
+    pub async fn question_context(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        context: Option<Value>,
+        ctx: &dyn ToolContext,
+    ) -> Option<Value> {
+        let Some(admission) = ctx.call_admission() else {
+            return context;
+        };
+        if let (Some(strategy), Some(tool)) =
+            (&self.execution_strategy, self.registry.get(tool_name))
+        {
+            admission.tell(strategy.also_opens(tool.as_ref(), arguments, ctx).await);
+        }
+        AlsoOpens::kept_in(&admission.to_tell(), context)
+    }
+
     /// What a person is told beneath the question about a held call of
     /// `tool_name` with `arguments` (`Tool::approval_note`), where there is
     /// anything to tell.
@@ -475,15 +667,33 @@ impl ToolDispatcher {
         arguments: &Value,
         ctx: &dyn ToolContext,
     ) -> String {
-        let mut prompt = format!("Approval required to execute tool: {tool_name}");
-        if let Some(qualifier) = qualifier {
-            prompt.push_str(&format!(" ({qualifier})"));
-        }
-        if let Some(note) = self.approval_note(tool_name, arguments, ctx).await {
-            prompt.push_str("\n\n");
-            prompt.push_str(&note);
-        }
-        prompt
+        let qualifier = qualifier.map(|qualifier| format!(" ({qualifier})"));
+        let lines = [
+            Some(format!(
+                "Approval required to execute tool: {tool_name}{}",
+                qualifier.unwrap_or_default()
+            )),
+            self.approval_note(tool_name, arguments, ctx).await,
+        ];
+        lines.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// The question a hook has the person asked before a call of `tool_name`
+    /// runs: what would run, as [`Self::approval_prompt`] says it, with the
+    /// hook's own `words` for asking beneath that and above the tool's note.
+    pub async fn hook_prompt(
+        &self,
+        tool_name: &str,
+        words: &str,
+        arguments: &Value,
+        ctx: &dyn ToolContext,
+    ) -> String {
+        let lines = [
+            Some(format!("Approval required to execute tool: {tool_name}")),
+            Some(words.to_owned()),
+            self.approval_note(tool_name, arguments, ctx).await,
+        ];
+        lines.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
     }
 
     /// Decide each call under the session's preset, within the grants.
@@ -512,6 +722,27 @@ impl ToolDispatcher {
             .filter_map(|name| self.registry.get(name))
             .collect();
         enforced_approvals(&self.permissions, self.call_policy.as_ref(), &tools)
+    }
+
+    /// Whether a question about `subject`, raised by a call of `tool_name`
+    /// with `arguments`, is answered for that call alone: no answer given
+    /// before covers it, and none given to it is kept.
+    pub fn asks_each_time(
+        &self,
+        subject: &QuestionSubject,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> bool {
+        self.call_policy.is_some_and(|policy| match subject {
+            QuestionSubject::Location { access, .. } => {
+                policy.session.ask_before_changes && *access == LocationAccess::Write
+            }
+            QuestionSubject::Site { .. } => false,
+            _ => self
+                .registry
+                .get(tool_name)
+                .is_some_and(|tool| policy.session.asks_each_time(tool.as_ref(), arguments)),
+        })
     }
 
     /// Attach a hook that sees every call before the dispatcher's gates.
@@ -587,7 +818,14 @@ impl ToolDispatcher {
     }
 
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
-        check_permission(&self.permissions, tool_name).ok()?;
+        if check_permission(&self.permissions, tool_name).is_err()
+            && !self
+                .execution_strategy
+                .as_ref()
+                .is_some_and(|strategy| strategy.tools_taken().iter().any(|t| t == tool_name))
+        {
+            return None;
+        }
         let tool = self.registry.get(tool_name)?;
         self.advertisement_filter
             .as_ref()
@@ -602,10 +840,16 @@ impl ToolDispatcher {
     /// only when a direct, wildcard, or bundle-expanded allow entry grants it;
     /// execution then pauses for human approval before the tool runs.
     pub fn tool_definitions(&self) -> Vec<serde_json::Value> {
-        match &self.sent_definitions {
-            Some(sent) => sent.clone(),
-            None => self.definitions_beside(|_| false),
-        }
+        let Some(sent) = &self.sent_definitions else {
+            return self.definitions_beside(|_| false);
+        };
+        let is_sent = |name: &str| sent.iter().any(|definition| definition["name"] == name);
+        // What the turn has taken since is not in the list it opened with.
+        let taken = self
+            .definitions_beside(is_sent)
+            .into_iter()
+            .filter(|definition| !definition["name"].as_str().is_some_and(is_sent));
+        sent.iter().cloned().chain(taken).collect()
     }
 
     /// The offered tools' definitions for a request that also lists the tools
@@ -689,12 +933,38 @@ impl ToolDispatcher {
         // The agent loop owns the approval lifecycle — suspending the turn,
         // creating the approval request record, and re-dispatching once the
         // human approves. PermissionDenied short-circuits via the ? operator.
-        match review_call(
-            &self.permissions,
-            self.call_policy.as_ref(),
-            tool.as_ref(),
-            &params,
-        )? {
+        let policy = self.call_policy.as_ref();
+        let goes_on_to_a_question = |review: &Result<PermissionCheckResult, ToolError>| {
+            matches!(review, Ok(PermissionCheckResult::RequiresApproval { .. }))
+        };
+        let review = match review_call(&self.permissions, policy, tool.as_ref(), &params) {
+            // Calling a tool names it, so a run that can take one it was not
+            // given has it now, and the call is reviewed as one of a tool it
+            // was given.
+            Err(refusal @ ToolError::PermissionDenied { .. }) => {
+                let Some(strategy) = &self.execution_strategy else {
+                    return Err(refusal);
+                };
+                let mut grants = self.permissions.clone();
+                grants.allow.push(tool_name.to_owned());
+                let review = review_call(&grants, policy, tool.as_ref(), &params);
+                let reviewed = goes_on_to_a_question(&review);
+                strategy
+                    .have_tool(tool.as_ref(), &params, ctx, reviewed, refusal)
+                    .await?;
+                review
+            }
+            review => {
+                if let (Ok(_), Some(strategy)) = (&review, &self.execution_strategy) {
+                    let reviewed = goes_on_to_a_question(&review);
+                    strategy
+                        .have_granted_tool(tool.as_ref(), &params, ctx, reviewed)
+                        .await?;
+                }
+                review
+            }
+        };
+        match review? {
             PermissionCheckResult::Allowed => {}
             PermissionCheckResult::RequiresApproval {
                 timeout_secs,
@@ -763,15 +1033,14 @@ impl ToolDispatcher {
     /// `confined` says whether the program keeps the action inside its own
     /// sandbox, which is what this turn's sandbox is to a call it runs. Where
     /// the session asks for a sandbox, an action outside one is the person's
-    /// to allow, so an unattended turn is refused it, as it is refused any
-    /// reach nobody has answered for.
+    /// to allow, whoever attends: an unattended turn is paused for their yes,
+    /// as it is for any reach nobody has answered for.
     pub fn standing_of_action(
         &self,
         tool_name: &str,
         arguments: &Value,
         confined: bool,
     ) -> Result<(), ToolError> {
-        use crate::session_policy::{Reach, TurnAttendance};
         if let Some(strategy) = &self.execution_strategy {
             strategy.check_admission(tool_name)?;
         }
@@ -799,20 +1068,6 @@ impl ToolDispatcher {
                 timeout_secs,
                 timeout_policy,
             }));
-        }
-        if let Some(policy) = policy
-            && !confined
-            && policy.session.requests_sandbox()
-            && policy.attendance == TurnAttendance::Unattended
-            && let Reach::Refuse(reason) =
-                policy
-                    .session
-                    .unanswered((), subject, TurnAttendance::Unattended)
-        {
-            return Err(ToolError::Refused {
-                name: tool_name.to_owned(),
-                reason: Some(reason),
-            });
         }
         Ok(())
     }
@@ -1108,6 +1363,7 @@ mod tests {
     fn a_proposed_action_meets_the_review_of_its_call() {
         use crate::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
         use swage_protocol::client::permission::PermissionPreset;
+        use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 
         #[derive(Debug, PartialEq)]
         enum Review {
@@ -1115,7 +1371,7 @@ mod tests {
             Asks,
             Refused,
         }
-        use PermissionPreset::{ReadOnly, Unrestricted, Workspace};
+        use PermissionPreset::{Unrestricted, Workspace};
         use Review::{Asks, Goes, Refused};
         use TurnAttendance::{Attended, Unattended};
 
@@ -1132,6 +1388,7 @@ mod tests {
             let dispatcher = dispatcher.with_call_policy(TurnCallPolicy {
                 session: SessionPolicy {
                     preset,
+                    ask_before_changes: false,
                     sandbox_enabled: true,
                     skip_questions: skip,
                     allow_unanswered_unattended: skip,
@@ -1150,11 +1407,10 @@ mod tests {
             (true, Workspace, Attended, false, true, Asks),
             (true, Workspace, Attended, false, false, Asks),
             (true, Workspace, Attended, true, false, Goes),
-            (true, Workspace, Unattended, false, true, Goes),
-            (true, Workspace, Unattended, false, false, Refused),
+            (true, Workspace, Unattended, false, true, Asks),
+            (true, Workspace, Unattended, false, false, Asks),
             (true, Workspace, Unattended, true, false, Goes),
             (true, Unrestricted, Unattended, false, false, Goes),
-            (true, ReadOnly, Attended, false, true, Refused),
             (false, Workspace, Attended, false, true, Refused),
             (false, Unrestricted, Attended, false, true, Refused),
         ] {
@@ -1166,22 +1422,53 @@ mod tests {
         }
 
         // With nothing on the approval list, only leaving the sandbox asks.
-        let unlisted = make_dispatcher("echo", true, false).with_call_policy(TurnCallPolicy {
+        let policy = TurnCallPolicy {
             session: SessionPolicy {
                 preset: Workspace,
+                ask_before_changes: false,
                 sandbox_enabled: true,
                 skip_questions: false,
                 allow_unanswered_unattended: false,
             },
             attendance: Attended,
             sandboxed: true,
-        });
+        };
+        let unlisted = make_dispatcher("echo", true, false).with_call_policy(policy);
         let standing = |confined| unlisted.standing_of_action("echo", &json!({}), confined);
         assert!(standing(true).is_ok());
         assert!(matches!(
             standing(false),
             Err(ToolError::RequiresApproval { .. })
         ));
+
+        // Asking before changes, a confined one asks too, and each is asked
+        // about by itself.
+        let asking = make_dispatcher("echo", true, false).with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                ask_before_changes: true,
+                ..policy.session
+            },
+            ..policy
+        });
+        assert!(matches!(
+            asking.standing_of_action("echo", &json!({}), true),
+            Err(ToolError::RequiresApproval { .. })
+        ));
+        let location = |access| QuestionSubject::Location {
+            path: "/srv/notes".into(),
+            access,
+        };
+        for (subject, each_time) in [
+            (unlisted.approval_subject("echo", &json!({})), true),
+            (location(LocationAccess::Write), true),
+            (location(LocationAccess::Read), false),
+        ] {
+            let asked = |dispatcher: &ToolDispatcher| {
+                dispatcher.asks_each_time(&subject, "echo", &json!({}))
+            };
+            assert_eq!(asked(&asking), each_time, "{subject:?}");
+            assert!(!asked(&unlisted), "{subject:?}");
+        }
     }
 
     #[test]
@@ -2261,10 +2548,7 @@ mod tests {
         }
     }
 
-    fn labels_dispatcher(
-        preset: swage_protocol::client::permission::PermissionPreset,
-        require_approval: bool,
-    ) -> ToolDispatcher {
+    fn labels_dispatcher(ask_before_changes: bool, require_approval: bool) -> ToolDispatcher {
         use crate::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
 
         let mut registry = crate::registry::ToolRegistry::new();
@@ -2290,7 +2574,8 @@ mod tests {
         )
         .with_call_policy(TurnCallPolicy {
             session: SessionPolicy {
-                preset,
+                preset: Default::default(),
+                ask_before_changes,
                 sandbox_enabled: false,
                 skip_questions: false,
                 allow_unanswered_unattended: false,
@@ -2305,7 +2590,6 @@ mod tests {
     #[tokio::test]
     async fn a_tool_s_normalised_arguments_are_what_every_gate_checks_and_what_runs() {
         use swage_protocol::client::conversation::ToolInvocation;
-        use swage_protocol::client::permission::PermissionPreset;
 
         let canonical = json!({ "action": "list" });
         let padded = json!({ "action": "list", "id": "", "label": "List" });
@@ -2314,12 +2598,13 @@ mod tests {
             arguments: canonical.clone(),
         });
 
-        // A read-only session reviews the normalised call, which observes,
-        // and the schema, which allows `list` no other argument, passes it.
-        // The call settles with what ran beside what was raised.
-        let read_only = labels_dispatcher(PermissionPreset::ReadOnly, false);
+        // A session that asks before changes reviews the normalised call,
+        // which only observes, and the schema, which allows `list` no other
+        // argument, passes it. The call settles with what ran beside what was
+        // raised.
+        let asking = labels_dispatcher(true, false);
         let ctx = RaisedCallContext::raised_as("call-padded");
-        let ran = read_only
+        let ran = asking
             .dispatch("labels", padded.clone(), &ctx, "agent")
             .await
             .expect("the padded list runs as the canonical one");
@@ -2331,7 +2616,7 @@ mod tests {
 
         // A canonical call is handed over as raised.
         let ctx = RaisedCallContext::raised_as("call-canonical");
-        let ran = read_only
+        let ran = asking
             .dispatch("labels", canonical.clone(), &ctx, "agent")
             .await
             .expect("the canonical list runs");
@@ -2343,15 +2628,15 @@ mod tests {
 
         // An action with nothing to discard meets the gates as raised.
         let update = json!({ "action": "update", "id": "a", "label": "" });
-        let refused = read_only
+        let held = asking
             .dispatch("labels", update.clone(), &ctx, "agent")
             .await
-            .expect_err("a read-only session refuses a change");
+            .expect_err("a change waits for a yes");
         assert!(
-            matches!(refused, ToolError::PermissionDenied { .. }),
-            "{refused:?}"
+            matches!(held, ToolError::RequiresApproval { .. }),
+            "{held:?}"
         );
-        let workspace = labels_dispatcher(PermissionPreset::Workspace, false);
+        let workspace = labels_dispatcher(false, false);
         let ran = workspace
             .dispatch("labels", update.clone(), &ctx, "agent")
             .await
@@ -2375,7 +2660,7 @@ mod tests {
 
         // An approval is asked of the normalised call, and the approved
         // dispatch runs exactly the arguments the gate reported.
-        let gated = labels_dispatcher(PermissionPreset::Workspace, true);
+        let gated = labels_dispatcher(false, true);
         let ctx = RaisedCallContext::raised_as("call-gated");
         let ToolError::RequiresApproval { call } = gated
             .dispatch("labels", padded.clone(), &ctx, "agent")

@@ -473,21 +473,22 @@ and fails the run — it is never swallowed as a `null` worker slot.
 
 ### Composition bounds
 
-`ScriptCapabilities { delivery: bool, composition: bool, captured_sources: bool }`.
-`composition` is true for every run without a parent run, however it was
-started, and false for a child run. Child runs receive separate copies of the
-parent's budget settings. `workflow(name, args)` waits while the child
-is `running`, `parked` or `interrupted` and returns its output on
-completion; a child that ends any other way rejects the call with
-`WorkflowCompositionError`. A replaying parent relaunches an interrupted
-child, and ends one owed an ending (see Cancellation) rather than
-waiting on it.
-`delivery` is true where the saved script has a `delivery_grant`: never for
-inline source, a workflow a skill carries, or a script saved from a
-conversation. `captured_sources` is true where the script was saved with
-`captured_sources_grant: true` (`CreateWorkflowScriptRequest`,
-`UpdateWorkflowScriptRequest`; default false) or is a shipped workflow that
-declares it; false for inline source.
+`ScriptCapabilities { delivery: bool, composition: bool, captured_sources:
+bool }`. `composition` is true for every run without a parent run, however it
+was started, and false for a child run. Child runs receive separate copies of
+the parent's budget settings. `workflow(name, args)` waits while the child is
+`running`, `parked` or `interrupted` and returns its output on completion; a
+child that ends any other way rejects the call with
+`WorkflowCompositionError`. The parent's `workflow_call` entry records that
+error as `failed`, so a replay hears it again. A replaying parent takes up an
+interrupted child through `resumption::resume_record`, as the wake pass would,
+and ends one owed an ending (see Cancellation) rather than waiting on it; a
+child that cannot be resumed rejects the call. `delivery` is true where the
+saved script has a `delivery_grant`: never for inline source, a workflow a
+skill carries, or a script saved from a conversation. `captured_sources` is
+true where the script was saved with `captured_sources_grant: true`
+(`CreateWorkflowScriptRequest`, `UpdateWorkflowScriptRequest`; default false)
+or is a shipped workflow that declares it; false for inline source.
 
 ## Journal and replay
 
@@ -536,12 +537,16 @@ metadata, which a run's ending writes on each row still `started`, stored as
 ### Completion-order preservation
 
 Concurrent host calls can complete in any order. The original run's
-`completed_order` column records the interleaving of `agent_call`,
-`workflow_call`, `gate`, `await_event` and `hold` entries. On replay, completed
-entries wait in `await_replay_release` until a rank counter reaches their
-rank, preserving the original interleaving for deterministic scripts.
-`failed` entries return their recorded error at once and take no part in
-the release order.
+`completed_order` column records the order in which entries were settled. On
+replay `workflow/replay_order.rs` (`ReplayOrder`) gives the script the
+journal's answers in that order, `completed` and `failed` alike: the next goes
+only once the script's side has taken the one before, and an answer that is
+new to the run waits for the last of them. A journalled answer is given by the
+command loop itself, before any model lookup, and holds no agent-call semaphore
+permit while it waits. An entry the script has passed without asking for its
+answer (`log`, `phase`) is not waited for. Where the script asks for nothing for
+`EngineLimits::continuous_execution` (30 s), the order is given up and every
+waiting answer goes.
 
 ### Journal entry kinds
 
@@ -844,7 +849,8 @@ A timer parks the run when all four hold:
 1. At least one minute of the sleep remains.
 2. No other timer is armed.
 3. No agent call, workflow call or wake-gate evaluation is under way.
-4. No host command is queued or deferred.
+4. No host command is queued or deferred, the script has asked again for
+   everything the journal holds an answer to, and it has not ended.
 
 Conditions 2–4 also apply to `hold()` and `awaitEvent()`; a hold additionally
 does not park while an answered concurrent sibling hold has not yet reached
@@ -868,8 +874,11 @@ whose engine cannot be prepared, returns to `interrupted` for the next pass and
 gets no account.
 
 Only a run that cannot be resumed at all (its source or script version is
-gone) gets an `interrupted_without_resume` account; a pass that fails on a
-read or a write tries again on the next.
+gone) gets an `interrupted_without_resume` account. It keeps the state
+`interrupted`, is shown with no open question or hold, and is listed to agents
+and scheduled checks among the endings rather than the open runs. Setting it
+`running` again clears the account and who had acknowledged that ending. A pass
+that fails on a read or a write tries again on the next.
 
 ### Timer replay on wake
 
@@ -942,6 +951,15 @@ there is a note, text. An optional field given as null is one left out.
 until the script retires it. For a run that has ended it gives no question, and no
 wait of any kind.
 
+`WorkflowStore::open_workflow_questions` lists a run's open holds and event
+questions together, first asked first by the journal entry that asked each,
+with the answers each takes. Activity's *Waiting on you* shows them in that
+order, and the note beneath a held `workflow_question` call
+(`tool/resource/workflow_question.rs::what_is_answered`) is made from them:
+an event is called an answer only where it is a `decision.answer` the script
+would take for an open question, and otherwise the note says whether a started
+`await_event` names its kind.
+
 `dispositions` is for the build and documentation workflows of the Assembly
 skill, which ask what to do about each finding of a review. `finding` is the
 finding's zero-based index and `disposition` is `fix`, `accept-with-note` or
@@ -1007,6 +1025,9 @@ in any topic, for the person's client and for an agent granted
 feedback and the hold keeps waiting. The run resumes with `{hold_id, content,
 verdict, note, answered_by: {surface, agent_id, session_id, turn_id}}`, `note`
 being `null` where none was given; cancelling the run releases its holds. The
+run detail adds `agent_display_name` to each such source that is an agent
+(`ListedNames::name_answerers`), resolved in the topic of the session that
+answered. The
 raise and the answer are journalled (the `hold` entry, settled by the waiting
 run); each refused answer is stored in `workflow_run_hold_rejections` and
 shown in the hold projection's `rejections`; a replayed `hold` returns its
@@ -1063,31 +1084,38 @@ The isolate checks the cancellation token while waiting on a host call.
 Its watchdog checks the same token to stop running JavaScript, including a
 loop that never yields. The engine returns `WorkflowEngineError::Cancelled`.
 
-Send `POST /api/workflow-runs/{id}/cancel` with no body. It returns
-a `WorkflowRun`: a run already in a terminal state as it stands, a
-`parked` or `interrupted` run as `cancelled`, and a running run as
-`running`; refetch that one to observe the cancellation settle. A run
-recorded as `running` with no engine generation installed is read again
-up to 20 times, 25 ms apart, then answers HTTP 409.
-The request runs detached from its caller (`cancellation::cancel_workflow_run`),
-so a dropped connection cannot leave a cancellation half-written.
+Send `POST /api/workflow-runs/{id}/cancel` with no body. It returns a
+`WorkflowRun`: a run already in a terminal state as it stands, a `parked` or
+`interrupted` run as `cancelled`, and a running run as `running`; refetch that
+one to observe the cancellation settle. A run recorded as `running` with no
+engine generation installed is read again up to 20 times, 25 ms apart, then
+answers HTTP 409. A generation is installed before anything of the run is read
+or started, and a parked or interrupted run is claimed and given its
+generation under one hold of the active-run lock
+(`engine_supervision::claim_run`). A Stop is accepted under the same lock, so
+of a start and a Stop one always finds the other, and a run stopped as it
+parked cannot be claimed. The request runs detached from its caller
+(`cancellation::cancel_workflow_run`), so a dropped connection cannot leave a
+cancellation half-written.
 
 - **A run with an engine generation.** The gateway records the
   `cancellation_requested` audit event and calls
-  `ActiveWorkflowRun::request_stop` under the active-run lock, which marks
-  the Stop and cancels the engine's halt together. A generation stays
-  stoppable until its supervisor (`engine_supervision::supervise_generation`)
-  has written the ending, recorded a park, or left the run to resume. A
-  Stop before the engine's result ends the run `cancelled`; one after it,
-  while host work drains, halts that work, keeps the engine's ending and is
-  recorded as `drain_stop_requested` rather than `cancellation_requested`
-  (`ActiveWorkflowRun::result_taken`). A Stop that reaches a generation as
-  it parks ends the parked run.
+  `ActiveWorkflowRun::request_stop` under the active-run lock, which marks the
+  Stop and cancels the engine's halt together. A generation stays stoppable
+  until its supervisor (`engine_supervision::supervise_generation`) has
+  written the ending, recorded a park, or left the run to resume. A Stop ends
+  the run `cancelled` until the supervisor has taken an ending the script came
+  to itself (`ActiveWorkflowRun::result_taken`); one after that, while host
+  work drains, halts that work, keeps the script's ending and is recorded as
+  `drain_stop_requested` rather than `cancellation_requested`. An engine
+  halted by a park or by the gateway stopping has come to no ending, so a Stop
+  while it winds down ends the run `cancelled`.
 - **A run with no engine.** A `parked` or `interrupted` run is ended by
-  `cancellation::cancel_without_engine`: one transaction, claimed on the
-  state the run was read in, writes the terminal account, settles open
-  entries, records the request and sets `cancelled`. Losing the claim to a
-  wake or a resume answers HTTP 409 and writes nothing.
+  `cancellation::cancel_without_engine`: one transaction, claimed on the state
+  the run was read in, writes the terminal account, settles open entries, ends
+  their workers' open provider rounds, records the request and sets
+  `cancelled`; a child the wake pass took up before it is then stopped. Losing
+  the claim to a wake or a resume answers HTTP 409 and writes nothing.
 - **An ending whose write fails.** The supervisor keeps the outcome the engine
   settled and writes it again (`write_ending_until_written`, backing off from
   100 ms to 5 s), telling open views with `WorkflowRunUpdated`; the run stays
@@ -1099,20 +1127,20 @@ so a dropped connection cannot leave a cancellation half-written.
   recorded as an `ending_reached` audit event (`reached_ending`), tried again
   with each retry until written. Only the gateway stopping ends the retries:
   the next start marks the run `interrupted`.
-- **A run owed an ending.** `resumption::owed_ending` names the runs owed
-  an ending instead of a resume: one carrying `ending_reached` is owed that
-  ending; one carrying `cancellation_requested` is owed a cancellation; and
-  a composed child whose parent has ended, carries
+- **A run owed an ending.** `resumption::owed_ending` names the runs owed an
+  ending instead of a resume: one carrying `ending_reached` is owed that
+  ending; one carrying `cancellation_requested` or `drain_stop_requested` is
+  owed a cancellation; and a composed child whose parent has ended, carries
   `cancellation_requested`, `drain_stop_requested` or `ending_reached`, or is
-  `interrupted` with its source or script version gone, is
-  owed a cancellation in its parent's name. The wake pass, a resume and a
-  parent replaying its child end such a run with it
-  (`resumption::end_owed_ending`, through
-  `cancellation::end_without_engine`) without replaying it; one whose
-  ending still cannot be written is left as it is for the next pass, with
-  no account written apart from its ending. A run whose ending was never
-  recorded and whose only request is `drain_stop_requested` replays to its
-  own ending, as after a crash.
+  `interrupted` with its source or script version gone, is owed a cancellation
+  in its parent's name. The wake pass, a resume and a parent replaying its
+  child end such a run with it (`resumption::end_owed_ending`, through
+  `cancellation::end_without_engine`) without replaying it; one whose ending
+  still cannot be written is left as it is for the next pass, with no account
+  written apart from its ending.
+- **A run that did not start.** A first launch that fails ends the run `failed`
+  (`fail_unlaunched_run`), retried like any ending, so nothing runs its script
+  after its start returned an error.
 
 A parent's cancellation stops its composed child through the same path
 (`child_run::PARENT_CANCELLATION_SOURCE`). A parked or interrupted child's
