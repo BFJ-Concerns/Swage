@@ -93,6 +93,11 @@ at setup. The wider choice allows any command for each pair shown. It
 doesn’t let the agent swap their logins. The scheduled agent runs the
 commands, so include the instructions in its message.
 
+If Swage says it stopped collecting output, the command may still have
+succeeded. For example, a service it started can keep the output stream
+open after the command exits. Check the service on the computer before
+running the command again.
+
 ## Check a stopped command
 
 There’s no time limit unless the agent sets one. The ordinary shell time

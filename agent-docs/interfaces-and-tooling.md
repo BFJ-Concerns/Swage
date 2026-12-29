@@ -4411,9 +4411,13 @@ The schedule’s own `script` cannot make these calls. General
 Leave a pending call undone and respect a refusal.
 
 Check `success`, `exit_code` (nullable), `output` (stdout then stderr) and
-`partial`. Output can be incomplete even on success. `stopped` and
-`timed_out` distinguish Stop from a deadline. On interruption or loss of
-contact, read `termination`.
+`partial`. If a detached service keeps a stream open after the command
+exits, Swage can stop collecting output. The result then sets
+`partial: true` and gives the reason in `output_incomplete`. A confirmed
+exit code still stands, including `0` with `success: true`.
+
+`stopped` and `timed_out` distinguish Stop from a deadline. On interruption
+or loss of contact, read `termination`.
 
 - `ended` confirms exit.
 - `ending` acknowledges the interrupt without confirming exit.
