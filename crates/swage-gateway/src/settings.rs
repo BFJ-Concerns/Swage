@@ -2866,11 +2866,15 @@ pub async fn discover_models_for(
     let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
     let read = state.listing_reads.begin();
     let standing = follows_listing.then(|| state.provider_standings.of(&provider_id, &provider));
-    let listing = list_models(state, &keys, &provider_id, &provider, draft_api_key).await;
-    let mut models = match standing {
-        Some(standing) => note_listing(&keys, &standing, &provider, listing).await?,
-        None => listing?,
-    };
+    let mut models = list_models(
+        state,
+        &keys,
+        &provider_id,
+        &provider,
+        draft_api_key,
+        standing,
+    )
+    .await?;
     if follows_listing {
         listing_refresh::follow_listing_for(
             state,
@@ -2902,34 +2906,6 @@ pub async fn discover_models_for(
     })
 }
 
-/// Note what `listing`, read from `provider`, says of sending it a message,
-/// and give the listing back. A refusal of a key that messages are answered
-/// with is told as a listing kept from it.
-///
-/// `keys` are those the listing was read through, so the key found there is
-/// the one it was sent with.
-async fn note_listing<T>(
-    keys: &crate::provider_keys::ProviderKeys,
-    standing: &crate::provider_standing::ProviderStanding,
-    provider: &swage_config::ProviderEndpointConfig,
-    listing: Result<T, ApiError>,
-) -> Result<T, ApiError> {
-    let key = crate::provider_keys::BuiltKey::of(&keys.key(provider).await);
-    standing.listing(listing_call::outcome(&listing), &key);
-    listing.map_err(|error| {
-        if error.code() == swage_protocol::client::error::ErrorCode::ProviderRefusedKey
-            && standing.listing_refuses_a_good_key(&key)
-        {
-            return listing_call::listing_failure(
-                "The provider answers messages but does not list its models for this request. \
-                 Add the ones you use by their ids"
-                    .to_owned(),
-            );
-        }
-        error
-    })
-}
-
 /// Whether two provider entries reach the same listing.
 pub(crate) fn same_endpoint(
     a: &swage_config::ProviderEndpointConfig,
@@ -2947,6 +2923,7 @@ pub(crate) async fn list_models(
     provider_id: &str,
     provider: &swage_config::ProviderEndpointConfig,
     draft_api_key: Option<String>,
+    standing: Option<crate::provider_standing::ProviderStanding>,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     if provider.protocol.runs_installed_program() {
         return read_models(state, provider_id, provider, None).await;
@@ -2959,37 +2936,53 @@ pub(crate) async fn list_models(
         provider.request_base_url(),
         draft_api_key,
     )
-    .await?;
-    // Use the mark of this very request, even for a draft or a key
-    // replaced while a page was in flight.
+    .await;
+    if key.is_err()
+        && let Some(standing) = &standing
+    {
+        standing.listing(listing_call::outcome(&key));
+    }
+    let key = key?;
     let mark = key.as_deref().map(crate::model_connection::key_mark);
-    let account = swage_config::ProviderAccount::of(provider, mark.clone());
-    let checks = model_check::PendingChecks::new(&state.model_checks, account);
+    let account = swage_config::ProviderAccount::of(provider, mark);
+    let checks = model_check::PendingChecks::new(&state.model_checks, account.clone());
     let work = checks.work();
     if let Some(error) = work.refusal() {
         return Err(adapter_listing_failure(&error, true));
     }
+    let standing = standing.map(|saved| saved.listing_with(account.clone()));
     let listing = work
         .clone()
         .within(read_models(state, provider_id, provider, key.as_deref()))
         .await;
-    // A server can withhold its catalogue without rejecting the key, and a
-    // listing held back here was refused by no server.
-    if matches!(
-        listing_call::outcome(&listing),
+    if listing_call::held_back(&listing) {
+        return listing;
+    }
+    // Judge the reply once, with the key this request actually sent.
+    let outcome = listing_call::outcome(&listing);
+    let refused = matches!(
+        outcome,
         crate::provider_standing::ListingOutcome::KeyRefused
-    ) && !listing_call::held_back(&listing)
-        && !state
+    );
+    let withheld = match standing {
+        Some(standing) => standing.listing(outcome),
+        None => state
             .provider_standings
-            .of(provider_id, provider)
-            .listing_refuses_a_good_key(&crate::provider_keys::BuiltKey::Sent(mark))
-    {
+            .listing_refuses_a_good_key(&account),
+    };
+    if refused {
+        if withheld {
+            return Err(listing_call::listing_failure(
+                "The provider answers messages but does not list its models for this request. \
+                 Add the ones you use by their ids"
+                    .to_owned(),
+            ));
+        }
         let error = swage_core::ProviderError::Auth {
             provider: provider_id.to_owned(),
             model: None,
         };
-        work.refused(&error);
-        checks.failed(&error);
+        checks.failed(&work, &error);
     }
     listing
 }

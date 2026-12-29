@@ -1205,16 +1205,18 @@ async fn a_check_that_fails_guesses_nothing_and_forgets_nothing() {
         })
         .await;
         let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+        let before = gateway.row().await.answers.unwrap();
         let checked = gateway.check_again().await;
         assert!(checked.failed.is_some());
         let row = gateway.row().await;
         let answers = row.answers.unwrap();
         assert_eq!(answers.api.unwrap().source, CapabilitySource::NotKnown);
         assert_eq!(
-            answers.drops_earlier_reasoning.source,
-            CapabilitySource::NotKnown
+            answers.drops_earlier_reasoning,
+            before.drops_earlier_reasoning
         );
-        assert!(row.checked.drops_earlier_reasoning.unwrap().failed);
+        assert!(row.checked.api.unwrap().failed);
+        assert!(row.checked.drops_earlier_reasoning.is_none());
 
         endpoint.now(CARRIES);
         assert_eq!(gateway.check_again().await.failed, None);
@@ -1273,6 +1275,11 @@ async fn a_key_refused_after_the_greeting_ends_the_remaining_questions() {
             assert!(failure.contains("refused the key"), "{failure}");
             assert!(!failure.contains("private response body"));
             assert_eq!(endpoint.asked(), index + 1);
+            let checked = gateway.row().await.checked;
+            assert!(
+                checked.reads_images.is_none() && checked.supports_tools.is_none(),
+                "unasked questions: {checked:?}"
+            );
         }
     }
 }
@@ -1437,6 +1444,91 @@ async fn a_key_that_cannot_be_read_after_a_check_is_what_the_person_is_told() {
     assert!(gateway.row().await.checked.is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_stopped_by_plaintext_policy_asked_nothing() {
+    let endpoint = running(CARRIES).await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+    const SOURCE: &str = "SWAGE_CHECK_PLAINTEXT_POLICY";
+    env.set_var(SOURCE, "first");
+    gateway
+        .set_provider("base_url", "http://192.0.2.1/v1")
+        .await;
+    gateway
+        .set_provider("plaintext_credentials", "refuse")
+        .await;
+    gateway.set_provider("api_key_env", SOURCE).await;
+    let checked = gateway.check_again().await;
+    assert!(checked.failed.is_some());
+    assert_eq!(checked.requests, 0, "{checked:?}");
+    assert!(checked.failures.is_empty());
+    assert!(gateway.row().await.checked.is_empty());
+}
+
+/// A wrapper may still be preparing a request when another call meets a
+/// refusal. A check which started after that refusal can still proceed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_refusal_does_not_cancel_a_later_check() {
+    let wait = Arc::new(tokio::sync::Notify::new());
+    let endpoint = running(Endpoint {
+        only: None,
+        wait: Some(wait.clone()),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai-responses", json!({})).await;
+    gateway
+        .save(json!({
+            "default_provider":"local",
+            "providers":{"local":{"protocol":"openai-responses","base_url":endpoint.base_url}},
+            "default_model":KEY,
+            "models":{
+                KEY:{"provider_id":"local","model_id":"chat","aliases":[]},
+                "local:next":{"provider_id":"local","model_id":"next","aliases":[]}
+            },
+            "generation_presets":{}
+        }))
+        .await;
+    let state = &gateway.state;
+    state.model_checks.start();
+    gateway.use_model().await;
+    crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+        .await
+        .expect("greeting");
+    let config = state.active_config();
+    before_use(state, &config, "local:next", None)
+        .await
+        .unwrap();
+    let account = swage_config::ProviderAccount::of(&config.providers.entries["local"], None);
+    use futures::StreamExt;
+    use swage_provider::LlmProvider;
+    let storage = Arc::clone(&gateway.storage) as Arc<dyn Storage>;
+    let delayed = crate::completion_record::RecordingProvider::new(
+        Arc::new(crate::test_support::MockProvider::new(vec![
+            swage_core::StreamChunk::ProviderRequestNotSent,
+            swage_core::StreamChunk::ProviderFailure(swage_core::ProviderError::KeyRefusedBefore {
+                provider: "local".into(),
+                model: None,
+            }),
+        ])),
+        Arc::clone(&storage),
+        crate::secret::SecretManager::new(storage),
+    )
+    .with_pending_checks(super::PendingChecks::new(&state.model_checks, account));
+    delayed.stream(completion()).collect::<Vec<_>>().await;
+    wait.notify_one();
+    state.model_checks.drained().await;
+    assert!(
+        endpoint
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["model"] == "next"),
+        "the queued check should run"
+    );
+}
+
 /// Another call's refusal stops a check between two of its questions. The
 /// questions it then held back were never sent.
 #[tokio::test(flavor = "multi_thread")]
@@ -1467,6 +1559,10 @@ async fn a_check_counts_only_the_requests_it_sent() {
     assert_eq!(endpoint.asked(), 2, "the greeting and the refused message");
     assert_eq!(response.requests, 1);
     assert_eq!(response.failures, Vec::<String>::new());
+    assert!(
+        gateway.row().await.checked.is_empty(),
+        "the greeting asked no capability questions"
+    );
     let failure = response.failed.expect("the check was stopped");
     assert!(failure.contains("refused"), "{failure}");
 }

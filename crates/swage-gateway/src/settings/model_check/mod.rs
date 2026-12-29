@@ -113,6 +113,13 @@ async fn store_findings(state: &AppState, findings: CheckFindings<'_>) -> Result
         }
         Err(error) => return Ok(Kept::KeyUnread(error.to_string())),
     };
+    // This fresh read, under the same lock as a save, also selects
+    // which account's replies Settings should show after a file edit.
+    state.provider_standings.key_found(
+        provider_id,
+        &active.providers.entries[provider_id],
+        &crate::provider_keys::BuiltKey::Sent(now.connection.account.key.clone()),
+    );
     if !now.connection.is_described_by(connection) {
         return Ok(Kept::Superseded);
     }

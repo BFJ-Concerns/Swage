@@ -218,7 +218,8 @@ impl ProviderError {
     pub fn never_sent(&self) -> bool {
         matches!(
             self,
-            Self::KeyUnavailable { .. }
+            Self::InvalidConfig { .. }
+                | Self::KeyUnavailable { .. }
                 | Self::KeyRefusedBefore { .. }
                 | Self::ClientUnavailable { .. }
                 | Self::NotConnected(_)
