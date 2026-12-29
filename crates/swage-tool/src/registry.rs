@@ -45,9 +45,12 @@ const PROTECTED_NAMES: &[&str] = &[
     "memory_edit",
     "memory_delete",
     "shell",
+    crate::permission::READ_ONLY_SHELL,
+    crate::permission::LISTING_SHELL,
     "file_edit",
     "file_read",
     "file_write",
+    // Names of tools that are gone, which rules written with them still use.
     "file_search",
     "file_list",
     "web_search",
@@ -93,6 +96,10 @@ pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
     /// Fast membership check for protected built-in names.
     protected: HashSet<&'static str>,
+    /// Tools the model is not told of, which run where they are named.
+    unlisted: BTreeSet<String>,
+    /// The tools that cannot work here, and why.
+    idle: HashMap<String, String>,
 }
 
 impl ToolRegistry {
@@ -101,7 +108,51 @@ impl ToolRegistry {
         Self {
             tools: HashMap::new(),
             protected: protected_names().collect(),
+            unlisted: BTreeSet::new(),
+            idle: HashMap::new(),
         }
+    }
+
+    /// Leave `names` out of what the model is told of. A grant of one stands:
+    /// a call of it runs, and naming it as something needed lists it.
+    pub fn leave_unlisted(&mut self, names: impl IntoIterator<Item = String>) {
+        self.unlisted.extend(names);
+    }
+
+    /// Whether the model is told of the tool `name` where it is granted.
+    pub fn is_listed(&self, name: &str) -> bool {
+        !self.unlisted.contains(name)
+    }
+
+    /// The registry without the tools that cannot work here
+    /// (`Tool::cannot_work_here`), for a session whose tools run here. Where
+    /// they run on another machine, that one says what works on it.
+    pub fn working_here(&self) -> Self {
+        let idle: HashMap<_, _> = self
+            .tools
+            .iter()
+            .filter_map(|(name, tool)| Some((name.clone(), tool.cannot_work_here()?)))
+            .collect();
+        let names: Vec<_> = idle.keys().cloned().collect();
+        Self {
+            idle,
+            ..self.withholding(&names)
+        }
+    }
+
+    /// The tool a call names, or why it cannot be called.
+    pub fn called(&self, name: &str) -> Result<Arc<dyn Tool>, ToolError> {
+        self.get(name).ok_or_else(|| {
+            let name = name.to_owned();
+            match self.idle.get(&name) {
+                Some(reason) => ToolError::ExecutionFailed {
+                    name,
+                    message: reason.clone(),
+                }
+                .before_execution(),
+                None => ToolError::NotFound { name },
+            }
+        })
     }
 
     /// The registry as one agent sees it in one session: every tool except
@@ -121,6 +172,8 @@ impl ToolRegistry {
                 .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
                 .collect(),
             protected: self.protected.clone(),
+            unlisted: self.unlisted.clone(),
+            idle: self.idle.clone(),
         }
     }
 
@@ -135,6 +188,8 @@ impl ToolRegistry {
                 .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
                 .collect(),
             protected: self.protected.clone(),
+            unlisted: self.unlisted.clone(),
+            idle: self.idle.clone(),
         }
     }
 

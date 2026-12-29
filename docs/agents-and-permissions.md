@@ -88,8 +88,7 @@ Definitions can be created and edited through two surfaces.
 future sessions. For example:
 
 > Create a global agent called Researcher, id researcher, to find information
-> in files and on the web. Start it with file_read, file_list, file_search,
-> url_fetch and web_search.
+> in files and on the web. Start it with file_read, url_fetch and web_search.
 
 To edit it, ask “Change Researcher's instructions to cite the file path or
 web address for each finding, keeping its other settings.”
@@ -171,7 +170,7 @@ a topic's own, deletes one. A complete request to `POST`:
   "description": "Finds information in files and on the web.",
   "instructions": "Cite the file path or web address for each finding.",
   "tool_permissions": {
-    "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "file_list", "file_search", "url_fetch", "web_search"],
+    "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "url_fetch", "web_search"],
     "deny": ["file_write", "file_edit", "shell", "python_execute", "configuration", "memory-authoring", "surfaces-write", "knowledge-write", "scheduling", "browser_actions"],
     "bundles": {}
   }
@@ -705,7 +704,8 @@ fields; `base_url` names your SearxNG instance. Unsupported provider types and
 unrecognised keys are refused when configuration loads and when settings are
 saved. To set it in the web UI, open **Settings → Tools**, switch on **Enable
 web search** under **Web search** and give the **Base URL**. Saved changes
-apply to new turns.
+apply to new turns. Until one is configured, no agent is offered
+`web_search`.
 
 ## Tool permission model
 
@@ -1610,8 +1610,8 @@ however it was allowed. A delegation's records belong to the conversation
 and turn that delegated, so they appear when you look at that
 conversation.
 
-`python_execute` is offered on every machine, and a program runs where the
-turn's commands do:
+`python_execute` is offered wherever a Python runtime is found, and a program
+runs where the turn's commands do:
 
 - **Run without isolation after the sandbox could not start** (the question
   allowed, or `allow_degraded_execution`): the shell and Python run on the

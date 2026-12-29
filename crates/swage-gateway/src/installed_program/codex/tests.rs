@@ -653,13 +653,7 @@ async fn run_scripted_turn_inner(
     Arc<crate::test_support::MockStorage>,
     Vec<AgentEvent>,
 ) {
-    let Ran {
-        result,
-        frames,
-        storage,
-        events,
-        ..
-    } = Scripted {
+    let scripted = Scripted {
         dispatcher,
         config,
         effort,
@@ -667,9 +661,14 @@ async fn run_scripted_turn_inner(
         model_call_steps,
         step_failures,
         ..Scripted::new(scenario)
-    }
-    .run()
-    .await;
+    };
+    let Ran {
+        result,
+        frames,
+        storage,
+        events,
+        ..
+    } = Box::pin(scripted.run()).await;
     (result, frames, storage, events)
 }
 

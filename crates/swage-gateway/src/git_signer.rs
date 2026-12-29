@@ -218,15 +218,10 @@ async fn openpgp_key(workspace: &Path, signing_key: Option<String>) -> Result<Op
 /// name looked up on `PATH`. A relative path names nothing fixed.
 fn resolve_program(program: &str) -> Option<PathBuf> {
     let path = Path::new(program);
-    if path.is_absolute() {
-        return path.is_file().then(|| path.to_path_buf());
-    }
-    if program.contains('/') {
+    if program.contains('/') && !path.is_absolute() {
         return None;
     }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|directory| directory.join(program))
-        .find(|candidate| candidate.is_file())
+    swage_core::program::find_program(path)
 }
 
 /// One of the operator's programs run on the host — their git, signing

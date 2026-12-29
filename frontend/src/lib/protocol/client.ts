@@ -314,7 +314,7 @@ export async function createConversation(body?: CreateConversationRequest): Prom
   return request<ConversationResponse>("POST", `/api/conversations`, body);
 }
 
-/** Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Excludes copies inherited by branches and results of earlier conversation searches. Each match shows a masked excerpt, time and speaker. Identify the conversation by its opening words in `opening_message` when available. Open a match with `get_thread`. For the next page, repeat the search with `next_cursor` unchanged as `query.cursor`. */
+/** Find `query.text` (required, literal, case-insensitive) in what people, agents and tools said in every conversation, archived ones and branches included, but not in the results of earlier searches. Each match gives a masked excerpt, its time and speaker, and the conversation's opening words in `opening_message`. Open one with `get_thread`. For the next page, repeat the search with `next_cursor` as `query.cursor`. */
 export async function searchConversations(text: string, cursor?: string | null): Promise<ConversationSearchResponse> {
   const query = new URLSearchParams();
   query.set("text", text);
@@ -367,7 +367,7 @@ export async function switchPermissionPreset(id: string, body: SwitchPermissionP
   return request<PermissionPresetResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/permission-preset`, body);
 }
 
-/** Read the effort a conversation's next turn asks for. */
+/** Read the effort chosen for a conversation. Where none is, each turn takes its model's default. */
 export async function getConversationEffort(id: string): Promise<ConversationEffortResponse> {
   return request<ConversationEffortResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/effort`);
 }
@@ -392,7 +392,7 @@ export async function createConversationBranch(id: string, body: CreateConversat
   return request<ConversationBranchResponse>("POST", `/api/conversations/${encodeURIComponent(id)}/branches`, body);
 }
 
-/** Read the whole thread and its branch lineage with `thread_id` as `path.id`. Add `message_id` as `query.around_message_id` to read just that message and its neighbours. For a match in a tool result, also pass the match's `call_id` as `query.around_call_id` and the original search text as `query.text` to open the matching passage. */
+/** Read a whole thread and its branch lineage, by its `thread_id` as `path.id`. With a `message_id` as `query.around_message_id`, read just that message and its neighbours. For a match in a tool result, add its `call_id` as `query.around_call_id` and the text searched for as `query.text`. */
 export async function getThread(id: string, aroundMessageId?: string | null, aroundCallId?: string | null, text?: string | null): Promise<ConversationThreadDetail> {
   const query = new URLSearchParams();
   if (aroundMessageId != null) query.set("around_message_id", aroundMessageId);
@@ -480,12 +480,12 @@ export async function createMaterial(body: CreateMaterialRequest): Promise<Mater
   return request<MaterialResponse>("POST", `/api/materials`, body);
 }
 
-/** Remove attached material from the conversation it was attached to. */
+/** Take attached material out of later turns. The file it came from is left as it is. */
 export async function archiveMaterial(id: string): Promise<MaterialResponse> {
   return request<MaterialResponse>("POST", `/api/materials/${encodeURIComponent(id)}/archive`);
 }
 
-/** Send a message to a conversation, on its branch `thread_id` or, without one, the first branch it began on, starting a reply or waiting behind the one running. `retry_of` names a failed turn whose request this sends again, and counts only with that request's exact text and attachments; otherwise the message is a new request. */
+/** Send a message to a conversation, on its branch `thread_id` or, without one, the first branch it began on, starting a reply or waiting behind the one running. */
 export async function submitTurn(body: SubmitTurnRequest): Promise<SubmitTurnResponse> {
   return request<SubmitTurnResponse>("POST", `/api/turns`, body);
 }
@@ -545,7 +545,7 @@ export async function getTurnGraph(): Promise<TurnGraphResponse> {
   return request<TurnGraphResponse>("GET", `/api/turn-graph`);
 }
 
-/** Propose a revision of the turn graph: refused unrecorded if `replaces` is not the revision serving, otherwise validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving. */
+/** Propose a revision of the turn graph: validated, recorded, and activated if valid; refused unrecorded if `replaces` is not the revision serving. */
 export async function proposeTurnGraph(body: ProposeTurnGraphRequest): Promise<TurnGraphRevision> {
   return request<TurnGraphRevision>("POST", `/api/turn-graph/revisions`, body);
 }
@@ -729,7 +729,7 @@ export async function listSecrets(): Promise<SecretListResponse> {
   return request<SecretListResponse>("GET", `/api/secrets`);
 }
 
-/** Store a secret, whose value the gateway keeps, or saves in the person's own password store where the settings name one, or reads from its environment, a file on its host or a command. With the header `x-swage-separate-login`, one that would answer an agent's waiting request for a login is refused. */
+/** Store a secret, whose value the gateway keeps, or saves in the person's own password store where the settings name one, or reads from its environment, a file on its host or a command. */
 export async function createSecret(body: CreateSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets`, body);
 }
@@ -744,7 +744,7 @@ export async function getSecret(id: string): Promise<SecretResponse> {
   return request<SecretResponse>("GET", `/api/secrets/${encodeURIComponent(id)}`);
 }
 
-/** Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these. With the `updated_at` it was read with in the header `x-swage-secret-version`, the change of a secret that has changed since is refused. */
+/** Change what a stored secret is listed as and what is kept with it. `details` replaces all that is kept. */
 export async function changeSecret(id: string, body: ChangeSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("PUT", `/api/secrets/${encodeURIComponent(id)}/details`, body);
 }
@@ -754,7 +754,7 @@ export async function removeSecret(id: string): Promise<SecretRemovalResponse> {
   return request<SecretRemovalResponse>("DELETE", `/api/secrets/${encodeURIComponent(id)}`);
 }
 
-/** Replace a stored secret's value, or where an environment, file or command secret is read from; whatever uses the secret reads the new value from then on. The new value of a login saved in the person's own password store is saved there. */
+/** Replace a stored secret's value, or where an environment, file or command secret is read from; whatever uses the secret reads the new value from then on. */
 export async function rotateSecret(id: string, body: RotateSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/rotate`, body);
 }

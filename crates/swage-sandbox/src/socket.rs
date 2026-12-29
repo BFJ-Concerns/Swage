@@ -63,6 +63,12 @@ fn socket_root(prefix: &str) -> Result<PathBuf, SandboxError> {
     Ok(root)
 }
 
+/// The directory, private to this user, where Swage keeps what lasts no longer
+/// than a run.
+pub fn runtime_directory() -> Result<PathBuf, SandboxError> {
+    socket_root("programs")
+}
+
 /// Creates `root` if needed and ensures it is a directory owned by this user
 /// with mode 0700. The fallback lives in world-writable `/tmp`, so a
 /// pre-existing directory owned by someone else is refused, not reused.

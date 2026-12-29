@@ -1495,8 +1495,8 @@ saved scripts plus the workflows carried by every skill
 `discover_available_for_session` returns for it — available, not only
 activated. Discovery leaves out a skill switched off
 (`skill::switches::SkillSwitches::is_on`), so its workflows are not listed and
-do not start. `assembly`, `commission`, `email`, `maestro`, `project-docs` and
-`shakedown` ship off (`ShippedSkill::on_by_default`): switch one on in
+do not start. `assembly`, `commission`, `email`, `maestro`, `project-docs`,
+`shakedown` and `workflow-authoring` ship off (`ShippedSkill::on_by_default`): switch one on in
 Settings → Skills or with the `skill` tool's `switch_skill`. `workflow_list`
 projects that list, and `workflow_run` starts any entry by `name`. Starting a
 carried workflow with `workflow_run` activates its skill in the calling

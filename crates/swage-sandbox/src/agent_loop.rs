@@ -59,6 +59,15 @@ pub fn confine_process() -> Result<(), SandboxError> {
 
 #[cfg(target_os = "linux")]
 fn confine_to(config: &crate::config::SandboxConfig) -> Result<(), SandboxError> {
+    if let Some(look) = &config.looks_only {
+        if !crate::landlock::KernelRefusals::holds_to_looking() {
+            return Err(SandboxError::SpawnFailed {
+                message: "this machine cannot keep a command from changing anything".into(),
+            });
+        }
+        crate::landlock::LandlockRuleset::looking(look)?.apply()?;
+        return crate::look_filter::apply();
+    }
     let status = crate::landlock::LandlockRuleset::new(config).apply()?;
     // The filter closes the ways round a port Landlock refuses. Where the
     // kernel lacks either, `tcp_ports` is false: the port is reported as

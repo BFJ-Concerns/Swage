@@ -31,28 +31,26 @@ impl Tool for WorkflowRunTool {
     fn description(&self) -> &str {
         "Start a workflow run. A workflow is a script that carries out a job as many agent \
          calls, each one recorded, so that an interrupted run carries on from where it \
-         stopped. Give `name` to start a workflow this session can already see, as \
-         `workflow_list` shows them, or `source` to run a script written in this session \
-         without saving it: one of the two, never both. Where an available workflow already \
-         does what is being asked for, starting it is the way to do the job, in place of \
-         carrying the work out by hand in the conversation. A script run from `source` can \
-         reach no further than this session can, and can deliver nothing outside the run. \
-         The result gives `id`, `state` and `view_url` (the run's page). By default it \
-         returns on launch. If this turn needs the result, set `wait: true` to wait until \
-         the run first leaves `running` or ten minutes pass, whichever comes first. \
-         `completed` gives the script's return value in `final_output`. A run that has \
-         already failed is reported as a failed call. `parked` means the run is waiting. \
-         Give the `id` as `run_id` to `workflow_run_status` to see what it needs. A person \
-         can answer an open decision on the run's page.\n\n\
-         A run still `running` at ten minutes continues. Stopping the reply does not \
-         cancel a run. Its later ending, including any failure, reaches the starting \
-         conversation like a delegated result. This needs no new user message and \
-         starts no turn. There's no need to poll for it.\n\n\
-         Use `model_list` for model ids, families and supported effort levels (`minEffort` \
-         sets a floor). To tell whether a second family checked the work, compare the \
-         answers with `familiesDiffer` after the workers finish. \
-         The script interface is set out by the `workflow-authoring` skill and by the \
-         `workflow-engine` document that `docs_read` returns."
+         stopped. Where an available workflow already does what is being asked for, start \
+         it instead of carrying the work out by hand in the conversation.\n\n\
+         Give either `name`, for a workflow this session can already see, or `source`, for \
+         a script written in this session, which runs without being saved, can reach no \
+         further than this session can, and delivers nothing outside the run. \
+         `workflow_list` lists the names. Where it is not among your tools, name \
+         `tool:workflow_list` in the `needs` of a call that takes it, such as one of \
+         `shell`, and then call it.\n\n\
+         The call returns the run's `id`, `state` and `view_url` (its page) as soon as it \
+         starts. If this turn needs the result, set `wait` true: it then returns when the \
+         run first leaves `running`, or after ten minutes with the run going on. \
+         `completed` has the script's return value in `final_output`. `parked` means the \
+         run is waiting, and `workflow_run_status` says for what. A later ending, a \
+         failure included, reaches this conversation like a delegated result, without \
+         starting a turn, so do not poll for it. Stopping your reply does not stop the \
+         run. When the person asks to stop it, `workflow` does, which you can have in the \
+         same way as `workflow_list`.\n\n\
+         Before you write a script, read `workflow-engine` with `docs_read`: it sets out \
+         the script's interface. `model_list` gives the model ids and effort levels its \
+         calls can name."
     }
     fn execution_outcome(
         &self,
@@ -85,14 +83,14 @@ impl Tool for WorkflowRunTool {
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "The name of an available workflow, as `workflow_list` gives it."
+                    "description": "The name of an available workflow, in place of `source`."
                 },
                 "source": {
                     "type": "string",
                     "description": "The JavaScript source of a workflow to run once, unsaved."
                 },
                 "args": {
-                    "description": "The value the script receives as `args`: whatever JSON the workflow's argument contract asks for."
+                    "description": "The JSON value the script reads as `args`, in the shape the workflow asks for."
                 },
                 "budget": {
                     "type": "object",
@@ -107,7 +105,7 @@ impl Tool for WorkflowRunTool {
                 "wait": {
                     "type": "boolean",
                     "default": false,
-                    "description": "True waits for the first state other than running, including parked, for at most ten minutes. False or omitted returns on launch. Either way the call returns the current run record."
+                    "description": "True waits until the run first leaves `running`, for at most ten minutes. Left out or false, the call returns as the run starts."
                 }
             },
             "additionalProperties": false

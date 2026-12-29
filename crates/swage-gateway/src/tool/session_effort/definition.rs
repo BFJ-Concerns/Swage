@@ -1,51 +1,23 @@
 use serde_json::{Value, json};
 use swage_tool::normalisation::IgnoredArguments;
 
-pub(super) const DESCRIPTION: &str = "Read or change the reasoning effort of this session: how hard its model is asked to reason \
-     on each turn, which the person otherwise chooses in the Effort menu of the message \
-     composer. A session has either a level chosen for it or none, and with none each of its \
-     turns takes the default effort of the model serving it.\n\n\
-     `read` returns `effort`, the level chosen for the session, or null where none is chosen; \
-     `model`, the id of the model the session's next turn runs on, as `model_list` gives it; \
-     `model_default_effort`, the level a turn on that model takes while the session has none \
-     chosen, or null if no effort setting would be sent by default; \
-     `effort_levels`, the levels the model serves as asked, lowest first, as in `model_list`; \
-     and `change_costs_cache`, whether a change of effort costs this session its provider's \
-     prompt cache. Where nothing describes the model, as when it has since been removed \
-     from Settings, `model_default_effort` and `effort_levels` are null.\n\n\
-     When `effort_levels` holds only `off`, an explicit `off` disables reasoning. With \
-     `effort_switches_reasoning: true` beside that list, any other level turns reasoning \
-     on at the model's own depth. Without that flag, Swage omits any other requested \
-     level and the model uses its own default.\n\n\
-     `set` chooses a level for the session, or with `effort: null` clears its choice so that \
-     its turns take the model's default again. It returns what `read` returns as things then \
-     stand, with `previous_effort`, what was chosen before the call, and `status`: `changed`, \
-     or `unchanged` where the session already had what the call asked for. A change is in \
-     force from the session's next turn, so the turn that makes the call finishes at the \
-     effort it started with, and it stays until it is changed again. The person sees it in the \
-     Effort menu at once, and it is recorded in the audit trail against this session with the \
-     effort before and after.\n\n\
-     On some models a request at a different effort from the request before it loses the \
-     provider's prompt cache, and the session's next turn then pays for the whole conversation \
-     again where it would have read most of it from the cache. `change_costs_cache` is true \
-     where that is so for the session's model, and where nothing describes the model, since \
-     the loss cannot then be ruled out. The Effort menu asks the person before it makes a \
-     change that costs the cache, while a `set` is made as given and carries no such \
-     question. So where `change_costs_cache` is true and the person has asked for a different \
-     effort without showing that they know of the cost, say what it costs and make the change \
-     once they agree. Where it is false there is nothing to warn of.\n\n\
-     It applies when the person asks what effort this session is running at, or asks for more \
-     or less reasoning from here on. It reads and changes the calling session only: another \
-     session's effort is changed with `conversation`'s `set_conversation_effort`, where you \
-     have that tool, or in that session, by the person or by its own agent. A turn \
-     that a workflow call or a delegation starts at an effort of its own runs at that effort \
-     whatever the session's is. When a message from the person moves the session to another \
-     model, a chosen level the new model is not served at is cleared, and the session takes \
-     that model's default. The effort that every session on a model takes while none is chosen \
-     for it is the model's `default_effort`, and whether a change of effort costs a model's \
-     cache is its `effort_change_costs_cache`: both are settings of the whole installation, \
-     read and changed with `model_provider`. The effort levels of the other models this \
-     session could run on are in `model_list`.";
+pub(super) const DESCRIPTION: &str = "Read or change the reasoning effort of this session: \
+     how hard its model is asked to reason on each turn. Use it when the person asks what \
+     effort this session is running at, or for more or less reasoning from here on. \
+     Another conversation's is `conversation`'s `set_conversation_effort`, where you have \
+     that tool. The default every session on a model starts from is an installation \
+     setting, `default_effort` in `model_provider`.\n\n\
+     `read` returns `effort`, the level chosen for the session, or null where each turn \
+     takes `model_default_effort`; `model`, which its next turn runs on; `effort_levels`, \
+     the levels that model serves as asked, lowest first; and `change_costs_cache`. Where \
+     nothing describes the model, the default and the levels are null.\n\n\
+     `set` changes the effort from the next turn until it is changed again, and returns \
+     the same with `previous_effort` and `status`. A move to a model that does not serve \
+     the level chosen clears it.\n\n\
+     Where `change_costs_cache` is true, the turn after a change cannot use the provider's \
+     prompt cache and pays for the whole conversation again. `set` does not ask the person \
+     about that. So where they have not shown that they know of the cost, say what it is, \
+     and make the change once they agree.";
 
 pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
     action: "read",
@@ -59,12 +31,17 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["read", "set"],
-                "description": "Use read alone for this session's effort as it stands, with what its model offers and whether a change costs the provider's prompt cache. Use set to choose a level for the session or clear its choice; it needs `effort`, where null is a value to give and not the same as leaving the argument out."
+                "description": "`read` takes nothing else. `set` needs `effort`, for which null is a value to give."
             },
             "effort": {
                 "type": ["string", "null"],
                 "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
-                "description": "For set, give null to clear the session's choice and use `model_default_effort`, or choose a level from `effort_levels`. For an on/off switch, give any level above `off` to turn reasoning on. The session keeps the level you choose even when Swage omits or adjusts it. An empty list means no effort setting is sent. Where reasoning levels are listed, an unlisted level falls back to the nearest lower reasoning level or, failing that, the lowest. Swage never substitutes `off` for another level."
+                "description": "For `set`: a level from `effort_levels`, or null to clear the \
+                    session's choice. With `effort_switches_reasoning` true, `off` turns reasoning \
+                    off and any other level turns it on at the model's own depth. A level that is \
+                    not listed falls back to the next lower one or, failing that, the lowest, and \
+                    never to `off`. Where only `off` is listed, any other leaves the model to its \
+                    own default. An empty list means that no effort is sent."
             }
         },
         "required": ["action"],

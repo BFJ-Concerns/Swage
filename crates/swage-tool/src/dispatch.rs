@@ -888,12 +888,9 @@ impl ToolDispatcher {
     }
 
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
-        if check_permission(&self.permissions, tool_name).is_err()
-            && !self
-                .execution_strategy
-                .as_ref()
-                .is_some_and(|strategy| strategy.tools_taken().iter().any(|t| t == tool_name))
-        {
+        let granted = self.registry.is_listed(tool_name)
+            && check_permission(&self.permissions, tool_name).is_ok();
+        if !granted && !self.has_taken(tool_name) {
             return None;
         }
         let tool = self.registry.get(tool_name)?;
@@ -939,14 +936,16 @@ impl ToolDispatcher {
             .map(|tool| {
                 let mut description = tool.description().to_owned();
                 for stretch in tool.about_other_tools() {
-                    if !stretch.tools.iter().any(|name| listed(name)) {
+                    if !stretch.tools.iter().all(|name| listed(name)) {
                         description = description.replacen(stretch.text, "", 1);
                     }
                 }
+                let mut parameters = tool.parameters();
+                crate::run_access::explain_needs_once(tool.as_ref(), &mut parameters, listed);
                 serde_json::json!({
                     "name": tool.name(),
                     "description": description,
-                    "parameters": tool.parameters(),
+                    "parameters": parameters,
                 })
             })
             .collect()
@@ -985,12 +984,7 @@ impl ToolDispatcher {
         };
         let tool_name = tool_name.as_str();
         // Step 1: Registry lookup — reject unknown tools immediately.
-        let tool = self
-            .registry
-            .get(tool_name)
-            .ok_or_else(|| ToolError::NotFound {
-                name: tool_name.to_owned(),
-            })?;
+        let tool = self.registry.called(tool_name)?;
 
         // The tool's own canonical form of the arguments, taken once, here:
         // every gate below checks it, an approval is asked of it, and it is
@@ -1114,12 +1108,7 @@ impl ToolDispatcher {
         if let Some(strategy) = &self.execution_strategy {
             strategy.check_admission(tool_name)?;
         }
-        let tool = self
-            .registry
-            .get(tool_name)
-            .ok_or_else(|| ToolError::NotFound {
-                name: tool_name.to_owned(),
-            })?;
+        let tool = self.registry.called(tool_name)?;
         let policy = self.call_policy.map(|policy| TurnCallPolicy {
             sandboxed: confined,
             ..policy
@@ -1163,12 +1152,7 @@ impl ToolDispatcher {
             strategy.check_admission(tool_name)?;
         }
         // Step 1: Registry lookup.
-        let tool = self
-            .registry
-            .get(tool_name)
-            .ok_or_else(|| ToolError::NotFound {
-                name: tool_name.to_owned(),
-            })?;
+        let tool = self.registry.called(tool_name)?;
 
         // Step 2 (permission check) intentionally skipped — human approved.
         self.run_reviewed(tool.as_ref(), params, ctx, agent_id)
@@ -1248,7 +1232,7 @@ impl ToolDispatcher {
         // If an execution strategy is set, delegate to it; otherwise call the
         // tool directly.
         let start = Instant::now();
-        let raw_output = match &self.execution_strategy {
+        let mut raw_output = match &self.execution_strategy {
             Some(strategy) => strategy.execute(tool, tool_name, &params, ctx).await,
             None => {
                 ctx.mark_execution_started();
@@ -1256,6 +1240,7 @@ impl ToolDispatcher {
             }
         }
         .map_err(ToolError::execution_uncertain)?;
+        self.point_to_tools_held(&mut raw_output);
         let execution = tool.execution_outcome(&raw_output);
         let duration = start.elapsed();
 
@@ -1282,6 +1267,70 @@ impl ToolDispatcher {
             raw,
         };
         Ok(self.after_run(tool_name, output, ctx).await)
+    }
+
+    /// Have each call that `result` says to make next be of a tool the agent
+    /// is told of: the one named or, where it is not told of that, one that
+    /// does the same (`Tool::stands_in_for`). Where there is none, the call
+    /// stays if it would run and is left out if not.
+    fn point_to_tools_held(&self, result: &mut Value) {
+        let Some(fields) = result.as_object_mut() else {
+            return;
+        };
+        fields.retain(|field, next| {
+            let Some(tool) = next["tool"].as_str() else {
+                return true;
+            };
+            // What a plugin's result means by such a field is its own affair.
+            if !field.ends_with("follow_up")
+                || !crate::registry::is_built_in_name(tool)
+                || self.offered_tool(tool).is_some()
+            {
+                return true;
+            }
+            let stand_in = self
+                .registry
+                .list()
+                .into_iter()
+                .filter_map(|name| {
+                    let offered = self.offered_tool(name)?;
+                    let arguments = offered.stands_in_for(tool, &next["arguments"])?;
+                    Some((name, arguments))
+                })
+                .min_by_key(|(name, _)| self.waits_for_a_yes(name));
+            let Some((stand_in, arguments)) = stand_in else {
+                return self.would_run(tool);
+            };
+            *next = serde_json::json!({ "tool": stand_in, "arguments": arguments });
+            true
+        });
+    }
+
+    /// Whether a call of the tool `name` waits for a yes first.
+    fn waits_for_a_yes(&self, name: &str) -> bool {
+        matches!(
+            check_permission(&self.permissions, name),
+            Ok(PermissionCheckResult::RequiresApproval { .. })
+        )
+    }
+
+    /// Whether a call of the tool `name` by this agent would run, told of it
+    /// or not.
+    fn would_run(&self, name: &str) -> bool {
+        let is_granted = check_permission(&self.permissions, name).is_ok();
+        (is_granted || self.has_taken(name))
+            && self.registry.get(name).is_some_and(|tool| {
+                self.advertisement_filter
+                    .as_ref()
+                    .is_none_or(|filter| filter(tool.as_ref()))
+            })
+    }
+
+    /// Whether the turn has taken the tool `name` since it began.
+    fn has_taken(&self, name: &str) -> bool {
+        self.execution_strategy
+            .as_ref()
+            .is_some_and(|strategy| strategy.tools_taken().iter().any(|t| t == name))
     }
 
     /// Step 8: the call hook sees the output of a tool that ran.

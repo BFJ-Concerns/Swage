@@ -1518,6 +1518,20 @@ pub struct SaveSettingsRequest {
 /// not name stays as it stands, read when the change is applied, so a
 /// change made meanwhile by someone else is kept. The changed document is
 /// checked, saved and applied as a save of the whole is.
+///
+/// An address reads as its origin alone, so a change names one only to set it.
+/// An agent gives a provider or the search backend a public address, or one the
+/// person has already given such a service. A provider's key is given as
+/// `api_key` in its entry, is stored as a secret and never reads back. Choosing
+/// `default_model` makes the provider that serves it the default provider too.
+/// A choice in `display` that is unset leaves each browser to its own.
+///
+/// Some settings are the person's alone, on the Providers page or in
+/// `config.toml`: attaching a stored secret to a provider, naming the
+/// environment variable that holds its key, a provider's program and sign-in
+/// directory, and the Python interpreter and browser executable the gateway
+/// runs. A provider holding a stored or an environment key keeps its endpoint
+/// and its `plaintext_credentials` policy unless the person changes them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsChangeRequest {

@@ -249,7 +249,7 @@ async fn turn_built(
         })
     });
     let of = (session.id, whose, handed_on);
-    Some(started(state, config, of, own, notes, person, directories).await)
+    Some(Box::pin(started(state, config, of, own, notes, person, directories)).await)
 }
 
 /// A turn of a session, with what the person has allowed for it so far, held

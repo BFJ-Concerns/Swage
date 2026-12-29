@@ -140,7 +140,7 @@ topic's) deletes one and answers with `schedules_without_agent`. A complete
   "description": "Finds information in files and on the web.",
   "instructions": "Cite the file path or web address for each finding.",
   "tool_permissions": {
-    "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "file_list", "file_search", "url_fetch", "web_search"],
+    "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "url_fetch", "web_search"],
     "deny": ["file_write", "file_edit", "shell", "python_execute", "configuration", "memory-authoring", "surfaces-write", "knowledge-write", "scheduling", "browser_actions"],
     "bundles": {}
   }
@@ -867,7 +867,10 @@ workspace roots appear as `Topic`.
 `[tools.search]` configures `web_search`. SearxNG is the only supported backend.
 The only fields are `provider_type` (must be `"searxng"`) and `base_url` (the
 SearxNG instance URL). Unsupported provider types and unrecognised keys are
-refused when configuration loads and when settings are saved.
+refused when configuration loads and when settings are saved. Without a
+provider `web_search` is not registered for a turn (`Tool::cannot_work_here`),
+nothing the model is sent names it, and a call of it, as from a Python program,
+is refused with the reason.
 
 The web search provider can be edited in the web UI under **Settings**; saved
 changes apply to new turns.
@@ -1369,7 +1372,7 @@ sandbox (`swage-sandbox`):
    `tool/workspace.rs`, from `masked_paths`): a path in a masked place
    resolves only through a granted root at or beneath that place, so an
    attached workspace that contains one raises a location question, whose
-   prompt names what the place holds, and `file_search` walks past it.
+   prompt names what the place holds.
 2. **Landlock** — kernel-enforced per-path filesystem access control,
    applied inside the child process with the same write set; everything
    else is readable and executable. Supports ABI 1 (Linux 5.13+), ABI 2
@@ -1440,7 +1443,7 @@ the tool alone.
 
 | Kind | How it is named | What opens it |
 |---|---|---|
-| `folder:` | In `needs`, of `shell`, `python_execute`, `file_write` and `file_edit`. A file tool that raises a location is answered by `TurnAccess::reach_place`: a folder to write in that was not named is refused with its name, since a path is easily mistaken | The sandbox policy, and `GatewayToolContext::taken_places` for the file tools |
+| `folder:` | In `needs`, of `shell`, `shell_read_only` and `shell_list_only` (`folder.read:` alone, as they write nowhere), `python_execute`, `file_write` and `file_edit`. A file tool that raises a location is answered by `TurnAccess::reach_place`: a folder to write in that was not named is refused with its name, since a path is easily mistaken | The sandbox policy, and `GatewayToolContext::taken_places` for the file tools |
 | `folder.read:` | Nothing to name under `takes_what_it_needs`, where a command reads it anyway; otherwise by the file tool that reads there | The same |
 | `tool:` | By calling it (`ToolExecutionStrategy::have_tool`), or in `needs`. It is offered to the model from the next round | The dispatcher |
 | `site:` | The browser names the site it opens. `url_fetch` names local and private sites and those in `waits_for_yes`, redirects included. A command under `sandbox.network = "proxy"` names it in `needs` | The browser's site gate, `url_fetch`, the egress proxy. The gateway's own address stays shut |
@@ -1450,6 +1453,9 @@ the tool alone.
 
 `setting:` and `administrator` can be named, and are answered that nothing
 opens them yet.
+
+A request explains `needs` whole in one of the tools it lists, `shell` where
+that is one, and the others point to it (`run_access::explain_needs_once`).
 
 A run starts with its workspaces, the answers the person gave, the tools its
 configuration grants, and the entries of `tools.browser.allow_hosts`,
@@ -1822,8 +1828,8 @@ accepts. The fallback has no mount layer, so masked paths stay readable (the
 degraded record's `unmasked:` list), and it shares the host's network whatever
 `sandbox.network` says: under `proxy` only programs that honour the proxy
 variables are judged and recorded. Where no Python runtime resolves or the
-worker pool cannot start, the registered tool refuses each call with the
-reason (`PythonExecuteTool::unavailable`).
+worker pool cannot start, no turn is offered the tool
+(`PythonExecuteTool::cannot_work_here`), and a call to it refuses with the reason.
 
 ### Requests beyond the grants
 

@@ -135,13 +135,15 @@ pub(super) async fn delegation_bounds_state(
         .await
         .unwrap();
     let (provider, captured) = CapturingMultiRoundProvider::new(rounds);
+    let search = crate::tool::web_search::WebSearchTool::for_config(&config);
     let state = AppState::for_test(
         storage.clone(),
         storage.clone(),
         Arc::new(provider),
         config,
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>,
+            Arc::new(search),
         ]),
         None,
     );
