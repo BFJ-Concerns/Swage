@@ -601,6 +601,41 @@ pub fn reviewed_change_digest(context: Option<&serde_json::Value>) -> Option<&st
         .filter(|value| !value.is_empty())
 }
 
+/// Where a versioned tool question's context stores the full inspected work
+/// description (e.g. inherited schedule script/check or named workflow source)
+/// so reopening the refusal still shows the exact work being approved.
+pub const REVIEWED_VERSION_NOTE_KEY: &str = "reviewed_version_note";
+
+/// Attach `note` to `context` under [`REVIEWED_VERSION_NOTE_KEY`].
+pub fn keep_reviewed_version_note(
+    note: &str,
+    context: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return context;
+    }
+    let mut kept = match context {
+        Some(Value::Object(fields)) => fields,
+        Some(other) => serde_json::Map::from_iter([("context".to_owned(), other)]),
+        None => serde_json::Map::new(),
+    };
+    kept.insert(
+        REVIEWED_VERSION_NOTE_KEY.to_owned(),
+        Value::String(trimmed.to_owned()),
+    );
+    Some(Value::Object(kept))
+}
+
+/// Read the inspected work description kept in `context`, if any.
+pub fn reviewed_version_note(context: Option<&serde_json::Value>) -> Option<&str> {
+    context?
+        .get(REVIEWED_VERSION_NOTE_KEY)?
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+}
+
 impl QuestionSubject {
     /// The question whether an agent may use `resource`.
     pub fn for_resource(resource: &Resource) -> Self {

@@ -1377,6 +1377,52 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
+    async fn record_chat_delivery_range(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+        started_at: DateTime<Utc>,
+        sent_at: DateTime<Utc>,
+        status: crate::model::ChatDeliveryStatus,
+        first_external_message_id: Option<i64>,
+        external_message_id: Option<i64>,
+    ) -> Result<(), StorageError> {
+        let integration = integration.to_owned();
+        let account = account.to_owned();
+        let conversation = conversation.to_owned();
+        let started_at = started_at.to_rfc3339();
+        let sent_at = sent_at.to_rfc3339();
+        let first_id = first_external_message_id.or(external_message_id);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO approval_chat_deliveries
+                 (approval_id, integration, account, conversation, started_at, sent_at, delivery_status, first_external_message_id, external_message_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(approval_id, integration, account, conversation) DO UPDATE SET
+                   started_at = MIN(COALESCE(approval_chat_deliveries.started_at, excluded.started_at), excluded.started_at),
+                   sent_at = excluded.sent_at,
+                   delivery_status = excluded.delivery_status,
+                   first_external_message_id = COALESCE(excluded.first_external_message_id, approval_chat_deliveries.first_external_message_id),
+                   external_message_id = excluded.external_message_id",
+                params![
+                    approval_id.to_string(),
+                    integration,
+                    account,
+                    conversation,
+                    started_at,
+                    sent_at,
+                    status.as_str(),
+                    first_id,
+                    external_message_id,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn record_chat_delivery_outcome(
         &self,
         approval_id: Uuid,
@@ -1387,27 +1433,17 @@ impl ApprovalStore for SqliteStorage {
         status: crate::model::ChatDeliveryStatus,
         external_message_id: Option<i64>,
     ) -> Result<(), StorageError> {
-        let integration = integration.to_owned();
-        let account = account.to_owned();
-        let conversation = conversation.to_owned();
-        let sent_at = sent_at.to_rfc3339();
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO approval_chat_deliveries
-                 (approval_id, integration, account, conversation, sent_at, delivery_status, external_message_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    approval_id.to_string(),
-                    integration,
-                    account,
-                    conversation,
-                    sent_at,
-                    status.as_str(),
-                    external_message_id,
-                ],
-            )?;
-            Ok(())
-        })
+        self.record_chat_delivery_range(
+            approval_id,
+            integration,
+            account,
+            conversation,
+            sent_at,
+            sent_at,
+            status,
+            external_message_id,
+            external_message_id,
+        )
         .await
     }
 
@@ -1443,7 +1479,7 @@ impl ApprovalStore for SqliteStorage {
         let conversation = conversation.to_owned();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS}, q.chat_code, d.sent_at, d.delivery_status, d.external_message_id
+                "SELECT {APPROVAL_COLUMNS}, q.chat_code, COALESCE(d.started_at, d.sent_at), d.sent_at, d.delivery_status, d.first_external_message_id, d.external_message_id
                  FROM approval_chat_deliveries d
                  JOIN session_questions q ON q.id = d.approval_id
                  WHERE d.integration = ?1 AND d.account = ?2 AND d.conversation = ?3
@@ -1454,14 +1490,18 @@ impl ApprovalStore for SqliteStorage {
                 let chat_code = row
                     .get::<_, Option<i64>>(20)?
                     .and_then(|c| u64::try_from(c).ok());
-                let sent_at = parse_dt(&row.get::<_, String>(21)?)?;
-                let status_str: String = row.get(22)?;
-                let external_message_id: Option<i64> = row.get(23)?;
+                let started_at = parse_dt(&row.get::<_, String>(21)?)?;
+                let sent_at = parse_dt(&row.get::<_, String>(22)?)?;
+                let status_str: String = row.get(23)?;
+                let first_external_message_id: Option<i64> = row.get(24)?;
+                let external_message_id: Option<i64> = row.get(25)?;
                 Ok(crate::model::ChatQuestionDelivery {
                     question,
                     chat_code,
+                    started_at,
                     sent_at,
                     status: crate::model::ChatDeliveryStatus::from_column(&status_str),
+                    first_external_message_id,
                     external_message_id,
                 })
             })?;

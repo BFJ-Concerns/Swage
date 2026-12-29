@@ -327,7 +327,7 @@ impl TelegramClient {
         &self,
         chat_id: &str,
         content: &str,
-    ) -> Result<Option<i64>, TelegramError> {
+    ) -> Result<Option<(i64, i64)>, TelegramError> {
         let (_, token) = self.current_bot(Wanted::Message).await?;
         self.send(&token, chat_id, content).await
     }
@@ -337,7 +337,7 @@ impl TelegramClient {
         account: &str,
         chat_id: &str,
         content: &str,
-    ) -> Result<Option<i64>, TelegramError> {
+    ) -> Result<Option<(i64, i64)>, TelegramError> {
         let (id, token) = self.current_bot(Wanted::Message).await?;
         if id != account {
             return Err(TelegramError {
@@ -354,7 +354,8 @@ impl TelegramClient {
         token: &BotToken,
         chat_id: &str,
         content: &str,
-    ) -> Result<Option<i64>, TelegramError> {
+    ) -> Result<Option<(i64, i64)>, TelegramError> {
+        let mut first_message_id = None;
         let mut last_message_id = None;
         for (confirmed_parts, chunk) in split_telegram_message(content).into_iter().enumerate() {
             let request = SendMessageRequest {
@@ -418,6 +419,7 @@ impl TelegramClient {
                         }
                         return Err(err);
                     };
+                    first_message_id.get_or_insert(message_id);
                     last_message_id = Some(message_id);
                 }
                 Err(mut error) => {
@@ -432,7 +434,7 @@ impl TelegramClient {
                 }
             }
         }
-        Ok(last_message_id)
+        Ok(first_message_id.zip(last_message_id))
     }
 
     async fn poll(

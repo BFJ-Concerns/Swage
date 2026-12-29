@@ -150,21 +150,25 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
                 .await;
         match outcome {
             QuestionChatDelivery::Delivered {
+                first_external_message_id,
                 external_message_id,
             } => {
-                // Record when delivery finished rather than started so a reply
-                // sent while delivery was still in flight cannot pass the
-                // ordering check for a confirmed delivery.
+                // Keep `started_at` alongside the finish timestamp and first
+                // chunk message ID so a reply sent between multipart chunks
+                // still sees this question as overlapping and cannot silently
+                // land on an earlier question.
                 let delivered_at = Utc::now();
                 if let Err(error) = state
                     .storage
-                    .record_chat_delivery_outcome(
+                    .record_chat_delivery_range(
                         question.id,
                         chat.integration.as_metadata_value(),
                         &chat.account,
                         &chat.conversation,
+                        started_at,
                         delivered_at,
                         ChatDeliveryStatus::Delivered,
+                        first_external_message_id,
                         external_message_id,
                     )
                     .await
@@ -544,25 +548,16 @@ fn closed_just_now(question: &ApprovalRequest, received_at: DateTime<Utc>) -> bo
 const DELIVERY_UNCERTAIN: &str = "That question’s delivery to this chat could not be confirmed, \
      so your answer changed nothing. Answer it in Swage.";
 
-/// Whether an inbound message with `(received_at, sent_at, external_message_id)`
-/// may be replying to `delivery`:
-/// - For a confirmed (`Delivered`) question, the reply must have been sent
-///   strictly after delivery finished.
-/// - For an in-flight or `Uncertain` delivery (whose `sent_at` marks when
-///   sending started), any reply sent at or after sending started could be
-///   answering a delivered part and therefore counts as visible (blocking
-///   unqualified replies from landing on another question).
-fn reply_after_delivery(
+/// Whether an inbound message was sent strictly after `delivery` completely
+/// finished arriving in the chat, so it may answer `delivery`.
+fn reply_after_complete_delivery(
     delivery: &ChatQuestionDelivery,
     received_at: DateTime<Utc>,
     sent_at: Option<DateTime<Utc>>,
     external_message_id: Option<i64>,
 ) -> bool {
-    if delivery.status == ChatDeliveryStatus::Uncertain {
-        return match sent_at {
-            Some(platform_sent_at) => platform_sent_at.timestamp() >= delivery.sent_at.timestamp(),
-            None => delivery.sent_at <= received_at,
-        };
+    if delivery.status != ChatDeliveryStatus::Delivered {
+        return false;
     }
     if let (Some(delivery_msg_id), Some(inbound_msg_id)) =
         (delivery.external_message_id, external_message_id)
@@ -577,6 +572,61 @@ fn reply_after_delivery(
         Some(platform_sent_at) => platform_sent_at.timestamp() > delivery.sent_at.timestamp(),
         None => delivery.sent_at <= received_at,
     }
+}
+
+/// Whether an inbound message arrived after `delivery` started appearing in
+/// the chat (including between parts of a multipart send that later finished,
+/// or during an in-flight/uncertain send), so it must block unqualified
+/// replies from silently landing on another question.
+fn reply_may_have_seen_delivery(
+    delivery: &ChatQuestionDelivery,
+    received_at: DateTime<Utc>,
+    sent_at: Option<DateTime<Utc>>,
+    external_message_id: Option<i64>,
+) -> bool {
+    if reply_after_complete_delivery(delivery, received_at, sent_at, external_message_id) {
+        return true;
+    }
+    if delivery.status == ChatDeliveryStatus::Uncertain {
+        return match sent_at {
+            Some(platform_sent_at) => {
+                platform_sent_at.timestamp() >= delivery.started_at.timestamp()
+            }
+            None => delivery.started_at <= received_at,
+        };
+    }
+    // Confirmed delivery whose final chunk had not finished yet when the reply
+    // was sent: check whether the reply came after the first chunk (message ID
+    // order) or after sending started (timestamp order).
+    if let (Some(first_id), Some(inbound_id)) =
+        (delivery.first_external_message_id, external_message_id)
+    {
+        return inbound_id > first_id;
+    }
+    if external_message_id.is_some() && delivery.external_message_id.is_some() {
+        return false;
+    }
+    match sent_at {
+        Some(platform_sent_at) => platform_sent_at.timestamp() >= delivery.started_at.timestamp(),
+        None => delivery.started_at <= received_at,
+    }
+}
+
+/// Whether the reply is known to have landed between the first and final
+/// chunks of a multipart delivery.
+fn reply_between_multipart_chunks(
+    delivery: &ChatQuestionDelivery,
+    external_message_id: Option<i64>,
+) -> bool {
+    matches!(
+        (
+            delivery.first_external_message_id,
+            delivery.external_message_id,
+            external_message_id,
+        ),
+        (Some(first_id), Some(last_id), Some(inbound_id))
+            if first_id < last_id && inbound_id > first_id && inbound_id <= last_id
+    )
 }
 
 /// Only a code at the end of an otherwise complete answer names a question.
@@ -616,37 +666,41 @@ pub(crate) async fn answer_with_origin_meta(
             &chat.conversation,
         )
         .await?;
-    // Keep every question delivered to this chat before this message was sent,
-    // recording whether it is still meant for this chat. Questions no longer
-    // meant for this chat (for instance after relinking) cannot be answered,
-    // but still block an unqualified reply from silently landing on another
-    // question that was open beside them.
-    let mut delivered: Vec<(ChatQuestionDelivery, bool)> = Vec::new();
+    // Keep every question that had started arriving in this chat before this
+    // message was sent, recording both whether it is still meant for this chat
+    // and whether it had completely finished arriving before the message.
+    // Questions no longer meant for this chat (for instance after relinking)
+    // or still arriving (in-flight, uncertain, or between multipart chunks)
+    // cannot be answered, but still block an unqualified reply from silently
+    // landing on another question open beside them.
+    let mut delivered: Vec<(ChatQuestionDelivery, bool, bool)> = Vec::new();
     for delivery in deliveries {
-        if !reply_after_delivery(&delivery, received_at, sent_at, external_message_id) {
+        if !reply_may_have_seen_delivery(&delivery, received_at, sent_at, external_message_id) {
             continue;
         }
         if delivered
             .iter()
-            .any(|(existing, _)| existing.question.id == delivery.question.id)
+            .any(|(existing, _, _)| existing.question.id == delivery.question.id)
         {
             continue;
         }
+        let completely_delivered =
+            reply_after_complete_delivery(&delivery, received_at, sent_at, external_message_id);
         let still_for_chat = chats_for(state, &delivery.question).await?.contains(chat);
-        delivered.push((delivery, still_for_chat));
+        delivered.push((delivery, still_for_chat, completely_delivered));
     }
 
     // Refresh deadlines on any pending delivered questions so ones whose timer
     // has run out are settled before we inspect them.
     let pending: Vec<ApprovalRequest> = delivered
         .iter()
-        .filter(|(d, _)| d.question.state == ApprovalState::Pending)
-        .map(|(d, _)| d.question.clone())
+        .filter(|(d, _, _)| d.question.state == ApprovalState::Pending)
+        .map(|(d, _, _)| d.question.clone())
         .collect();
     let still_pending = deadline::pending_questions(state, pending)
         .await
         .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
-    for (delivery, _) in &mut delivered {
+    for (delivery, _, _) in &mut delivered {
         if delivery.question.state == ApprovalState::Pending
             && !still_pending
                 .iter()
@@ -665,10 +719,10 @@ pub(crate) async fn answer_with_origin_meta(
     if let Some(ref_code) = reference {
         let matching: Vec<_> = delivered
             .into_iter()
-            .filter(|(d, still_for_chat)| {
+            .filter(|(d, still_for_chat, _)| {
                 *still_for_chat && ref_matches(&ref_code, &d.question, d.chat_code)
             })
-            .map(|(d, _)| d)
+            .map(|(d, _, completely_delivered)| (d, completely_delivered))
             .collect();
         if matching.is_empty() {
             return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
@@ -676,11 +730,10 @@ pub(crate) async fn answer_with_origin_meta(
         if matching.len() > 1 {
             let pending_matching: Vec<_> = matching
                 .into_iter()
-                .filter(|d| {
-                    d.question.state == ApprovalState::Pending
-                        && d.status == ChatDeliveryStatus::Delivered
+                .filter(|(d, completely_delivered)| {
+                    *completely_delivered && d.question.state == ApprovalState::Pending
                 })
-                .map(|d| {
+                .map(|(d, _)| {
                     let label = d
                         .chat_code
                         .map(|n| n.to_string())
@@ -693,8 +746,8 @@ pub(crate) async fn answer_with_origin_meta(
             }
             return Ok(Some(which(&pending_matching, said, true)));
         }
-        let delivery = matching.into_iter().next().expect("single match");
-        if delivery.status == ChatDeliveryStatus::Uncertain {
+        let (delivery, completely_delivered) = matching.into_iter().next().expect("single match");
+        if !completely_delivered {
             return Ok(Some(Reply::Notice(DELIVERY_UNCERTAIN.into())));
         }
         let question = delivery.question;
@@ -713,30 +766,31 @@ pub(crate) async fn answer_with_origin_meta(
         };
     }
 
-    // No explicit code: consider every delivered (or uncertainly delivered)
+    // No explicit code: consider every delivered (or in-flight/overlapping)
     // question that is still open or closed/withdrawn just before/around this
     // message — including ones no longer meant for this chat after relinking —
     // so that "allow" never silently redirects to a remaining question.
-    let mut visible: Vec<(ChatQuestionDelivery, bool, String)> = delivered
+    let mut visible: Vec<(ChatQuestionDelivery, bool, bool, String)> = delivered
         .into_iter()
-        .filter(|(d, _)| {
+        .filter(|(d, _, _)| {
             d.question.subject != QuestionSubject::Unrestricted
                 && (d.question.state == ApprovalState::Pending
                     || closed_just_now(&d.question, effective_time))
         })
-        .map(|(d, still_for_chat)| {
+        .map(|(d, still_for_chat, completely_delivered)| {
             let label = d
                 .chat_code
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| hex_code(&d.question));
-            (d, still_for_chat, label)
+            (d, still_for_chat, completely_delivered, label)
         })
         .collect();
-    visible.sort_by_key(|(d, _, _)| (d.question.owner.turn_id().is_none(), d.question.created_at));
+    visible
+        .sort_by_key(|(d, _, _, _)| (d.question.owner.turn_id().is_none(), d.question.created_at));
 
-    let applicable: Vec<(ChatQuestionDelivery, bool, String)> = visible
+    let applicable: Vec<(ChatQuestionDelivery, bool, bool, String)> = visible
         .into_iter()
-        .filter(|(d, _, _)| {
+        .filter(|(d, _, _, _)| {
             said.to(&d.question).is_some()
                 || (d.question.offered.is_empty() && said.matches_question_kind(&d.question))
         })
@@ -744,7 +798,7 @@ pub(crate) async fn answer_with_origin_meta(
     // If nothing applicable is still meant for this chat (for instance after
     // relinking to a fresh conversation with no open questions), treat the
     // message as ordinary conversation input rather than answering old work.
-    if applicable.is_empty() || !applicable.iter().any(|(_, still, _)| *still) {
+    if applicable.is_empty() || !applicable.iter().any(|(_, still, _, _)| *still) {
         return Ok(None);
     }
 
@@ -752,10 +806,10 @@ pub(crate) async fn answer_with_origin_meta(
         && let Some(thread) = in_words::waiting_agent(state, session_id, None).await?
     {
         let mut turn_waiting = Vec::new();
-        for (delivery, still_for_chat, label) in &applicable {
+        for (delivery, still_for_chat, completely_delivered, label) in &applicable {
             if *still_for_chat
+                && *completely_delivered
                 && delivery.question.state == ApprovalState::Pending
-                && delivery.status == ChatDeliveryStatus::Delivered
                 && in_words::waits_in(state, &delivery.question, thread).await?
             {
                 turn_waiting.push((delivery.question.clone(), label.clone()));
@@ -773,9 +827,14 @@ pub(crate) async fn answer_with_origin_meta(
     }
 
     if applicable.len() == 1 {
-        let (delivery, _, _) = applicable.into_iter().next().expect("single");
-        if delivery.status == ChatDeliveryStatus::Uncertain {
-            return Ok(Some(Reply::Notice(DELIVERY_UNCERTAIN.into())));
+        let (delivery, _, completely_delivered, _) = applicable.into_iter().next().expect("single");
+        if !completely_delivered {
+            if delivery.status == ChatDeliveryStatus::Uncertain
+                || reply_between_multipart_chunks(&delivery, external_message_id)
+            {
+                return Ok(Some(Reply::Notice(DELIVERY_UNCERTAIN.into())));
+            }
+            return Ok(None);
         }
         if delivery.question.state != ApprovalState::Pending {
             return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
@@ -790,22 +849,24 @@ pub(crate) async fn answer_with_origin_meta(
     }
 
     // Two or more questions were open (or one just closed/withdrawn, belonged
-    // to the chat before relinking, or had uncertain delivery beside another):
-    // ask which confirmed question still meant for this chat they mean rather
-    // than silently answering the remaining one.
+    // to the chat before relinking, or had uncertain/overlapping delivery
+    // beside another): ask which confirmed question still meant for this chat
+    // they mean rather than silently answering the remaining one.
     let pending_confirmed: Vec<_> = applicable
         .iter()
-        .filter(|(d, still_for_chat, _)| {
-            *still_for_chat
-                && d.question.state == ApprovalState::Pending
-                && d.status == ChatDeliveryStatus::Delivered
+        .filter(|(d, still_for_chat, completely_delivered, _)| {
+            *still_for_chat && *completely_delivered && d.question.state == ApprovalState::Pending
         })
-        .map(|(d, _, label)| (d.question.clone(), label.clone()))
+        .map(|(d, _, _, label)| (d.question.clone(), label.clone()))
         .collect();
     if pending_confirmed.is_empty() {
-        let any_uncertain = applicable.iter().any(|(d, still_for_chat, _)| {
-            *still_for_chat && d.status == ChatDeliveryStatus::Uncertain
-        });
+        let any_uncertain =
+            applicable
+                .iter()
+                .any(|(d, still_for_chat, completely_delivered, _)| {
+                    *still_for_chat
+                        && (!completely_delivered || d.status == ChatDeliveryStatus::Uncertain)
+                });
         return Ok(Some(Reply::Notice(if any_uncertain {
             DELIVERY_UNCERTAIN.into()
         } else {

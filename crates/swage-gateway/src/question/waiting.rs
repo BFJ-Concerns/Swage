@@ -190,7 +190,15 @@ pub(crate) async fn leave(
         offered.retain(|scope| *scope != AnswerScope::Session);
     }
     let mut context = question.context;
-    if let Some(schedule_id) = place.schedule_id
+    // Preserve the `schedule_work` digest already stamped from the reading
+    // that composed `question.prompt`; only read the schedule here if no
+    // digest was stamped yet (for example on a hook-worded question).
+    let already_stamped = context
+        .as_ref()
+        .and_then(|value| value.get(swage_storage::model::SCHEDULE_WORK_KEY))
+        .is_some();
+    if !already_stamped
+        && let Some(schedule_id) = place.schedule_id
         && let Some(schedule) = state.storage.get_schedule(schedule_id).await?
     {
         context = swage_storage::model::with_schedule_work(context, &schedule);

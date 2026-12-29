@@ -686,8 +686,16 @@ impl ChatDeliveryStatus {
 pub struct ChatQuestionDelivery {
     pub question: ApprovalRequest,
     pub chat_code: Option<u64>,
+    /// When sending this question to the chat started (preserved across
+    /// multipart completion so replies sent between parts are still seen as
+    /// overlapping this delivery).
+    pub started_at: DateTime<Utc>,
+    /// When delivery finished (or started, for an in-flight/uncertain send).
     pub sent_at: DateTime<Utc>,
     pub status: ChatDeliveryStatus,
+    /// Platform message ID of the first delivered chunk (for multipart sends).
+    pub first_external_message_id: Option<i64>,
+    /// Platform message ID of the final delivered chunk.
     pub external_message_id: Option<i64>,
 }
 

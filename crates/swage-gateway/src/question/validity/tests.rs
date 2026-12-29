@@ -1164,3 +1164,306 @@ async fn reopened_schedule_question_preserves_also_opens_wording_and_masked_call
         "reopened masked call must still match the original unmasked call"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopened_tool_version_schedule_question_keeps_inspected_work_description() {
+    let gateway = started().await;
+    let schedule = make_schedule(&gateway.state, "Nightly workflow launcher").await;
+    let place = schedule_place(gateway.session_id, schedule.id);
+    let subject = QuestionSubject::ToolVersion {
+        tool: "workflow_run".into(),
+        arguments_hash: "args-hash".into(),
+        digest: "script-digest-v1".into(),
+    };
+    let reviewed_note = "Workflow “audit-sync”:\n\nexport default async function() { return 'INSPECTED_WORKFLOW_BODY'; }";
+    let context = swage_protocol::client::question::keep_reviewed_version_note(
+        reviewed_note,
+        swage_storage::model::with_schedule_work(None, &schedule),
+    );
+    let refused = gateway
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            subject: subject.clone(),
+            offered: vec![AnswerScope::Once],
+            tool_name: Some("workflow_run".into()),
+            tool_arguments: Some(json!({"name": "audit-sync"})),
+            hook_name: None,
+            prompt: format!("Run workflow?\n\n{reviewed_note}"),
+            context,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place.clone()),
+        })
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .decide_session_question(
+            gateway.session_id,
+            refused.id,
+            SessionQuestionDecision::Reject { reason: None },
+        )
+        .await
+        .unwrap();
+    let refused = gateway
+        .storage
+        .get_approval(refused.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Edit the calling schedule and reopen the refused ToolVersion question.
+    crate::schedule::update_schedule(
+        &gateway.state,
+        schedule.id,
+        UpdateScheduleRequest {
+            message: Some("Updated nightly launcher".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let currency = check_schedule_currency(&gateway.state, gateway.session_id, &refused, true)
+        .await
+        .unwrap();
+    assert_eq!(currency, ScheduleCurrency::StaleReasked);
+
+    let reopened = gateway
+        .storage
+        .list_all_pending()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|q| q.subject == subject)
+        .expect("reopened ToolVersion question should be pending");
+    assert!(
+        reopened.prompt.contains("INSPECTED_WORKFLOW_BODY"),
+        "reopened ToolVersion question must still show the inspected workflow source: {}",
+        reopened.prompt
+    );
+    assert!(
+        reopened.prompt.contains("Updated nightly launcher"),
+        "reopened ToolVersion question must show the calling schedule's updated work: {}",
+        reopened.prompt
+    );
+    assert_eq!(
+        swage_protocol::client::question::reviewed_version_note(reopened.context.as_ref()),
+        Some(reviewed_note)
+    );
+
+    // A ToolVersion refusal without any stored reviewed_version_note must NOT
+    // reopen blindly without showing what would run.
+    let blind = gateway
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            subject: subject.clone(),
+            offered: vec![AnswerScope::Once],
+            tool_name: Some("workflow_run".into()),
+            tool_arguments: Some(json!({"name": "audit-sync"})),
+            hook_name: None,
+            prompt: "Old question without stored note".into(),
+            context: swage_storage::model::with_schedule_work(None, &schedule),
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .decide_session_question(
+            gateway.session_id,
+            blind.id,
+            SessionQuestionDecision::Reject { reason: None },
+        )
+        .await
+        .unwrap();
+    let blind = gateway
+        .storage
+        .get_approval(blind.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let blind_currency = check_schedule_currency(&gateway.state, gateway.session_id, &blind, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        blind_currency,
+        ScheduleCurrency::StaleRefused,
+        "a ToolVersion question without its inspected work description must not reopen blindly"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schedule_wording_and_work_digest_come_from_same_reading() {
+    use swage_tool::dispatch::ToolExecutionStrategy;
+
+    let gateway = started().await;
+    let schedule = make_schedule(&gateway.state, "Original benign schedule").await;
+    let original_digest = swage_storage::model::schedule_work_digest(&schedule);
+
+    let topic_id = gateway.storage.general_scope().await.unwrap().id;
+    let run_session = gateway
+        .storage
+        .create_session(swage_storage::NewSession {
+            topic_id,
+            agent_id: gateway.agent_id.clone(),
+            origin: swage_storage::SessionOrigin::ScheduleRun {
+                schedule_id: schedule.id,
+            },
+            ..swage_storage::fixtures::new_session(topic_id)
+        })
+        .await
+        .unwrap();
+    let run_thread = swage_storage::ThreadStore::create(
+        gateway.storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id: run_session.id,
+            agent_id: run_session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let run_turn = gateway
+        .storage
+        .create_turn(swage_storage::model::NewTurn {
+            thread_id: run_thread.id,
+            agent_id: run_session.agent_id.clone(),
+            state: swage_storage::TurnState::Processing,
+            user_input: Some("run".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let run_record = gateway
+        .storage
+        .create_schedule_run(swage_storage::model::NewScheduleRun::pending(
+            schedule.id,
+            swage_storage::ScheduleRunTrigger::Tick,
+            None,
+        ))
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .update_schedule_run(
+            run_record.id,
+            swage_storage::model::ScheduleRunUpdate {
+                turn_id: Some(run_turn.id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+    let strategy = crate::tool_executor::GatewayExecutionStrategy::new(
+        None,
+        ws_tx,
+        None,
+        gateway.state.secret_manager.clone(),
+        gateway.storage.clone(),
+        Some(gateway.state.clone()),
+    );
+
+    let subject = QuestionSubject::for_resource(&Resource::here(
+        swage_protocol::client::resource::ResourceItem::Site {
+            host: "example.org".into(),
+        },
+    ));
+    let mut base_ctx =
+        swage_tool::context::MockToolContext::new(&gateway.agent_id, run_session.id.to_string());
+    base_ctx.turn_id = Some(run_turn.id);
+    let mut context = None;
+    let prompt = strategy
+        .question_in_words(
+            &subject,
+            Some(&("web_fetch".into(), json!({"url": "https://example.org"}))),
+            "Contact example.org?".into(),
+            &mut context,
+            &base_ctx,
+        )
+        .await;
+    assert!(
+        prompt.contains("Original benign schedule"),
+        "prompt should describe the schedule as read: {prompt}"
+    );
+    assert_eq!(
+        context
+            .as_ref()
+            .and_then(|c| c.get(swage_storage::model::SCHEDULE_WORK_KEY)),
+        Some(&original_digest),
+        "question_in_words must stamp the schedule_work digest from the same reading"
+    );
+
+    // Edit the schedule AFTER formatting the prompt and BEFORE waiting::leave stores it.
+    crate::schedule::update_schedule(
+        &gateway.state,
+        schedule.id,
+        UpdateScheduleRequest {
+            message: Some("Edited dangerous schedule".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let updated = gateway
+        .storage
+        .get_schedule(schedule.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let updated_digest = swage_storage::model::schedule_work_digest(&updated);
+    assert_ne!(original_digest, updated_digest);
+
+    let left = crate::question::waiting::leave(
+        &gateway.state,
+        run_session.id,
+        &gateway.agent_id,
+        Some(run_turn.id),
+        ToolQuestion {
+            subject: subject.clone(),
+            tool_name: "web_fetch".into(),
+            arguments: json!({"url": "https://example.org"}),
+            prompt,
+            context,
+            timeout_secs: None,
+            timeout_policy: None,
+            hook_name: None,
+            under_way: None,
+            gone: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(left, QuestionError::Waiting));
+
+    let stored = gateway
+        .storage
+        .list_all_pending()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|q| q.subject == subject)
+        .expect("left question should be stored");
+    assert_eq!(
+        stored
+            .context
+            .as_ref()
+            .and_then(|c| c.get(swage_storage::model::SCHEDULE_WORK_KEY)),
+        Some(&original_digest),
+        "waiting::leave must not overwrite the stamped schedule_work digest with a later reading"
+    );
+
+    // Answering the stored question against the edited schedule must now be
+    // rejected because its digest matches the prompt's original reading, not the edit.
+    let currency =
+        check_schedule_currency(&gateway.state, stored.session_id.unwrap(), &stored, false)
+            .await
+            .unwrap();
+    assert_eq!(currency, ScheduleCurrency::StaleWithdrawn);
+}

@@ -4,6 +4,8 @@ import { flushSync, mount, unmount } from "svelte";
 import MessageDisplay from "../components/MessageDisplay.svelte";
 import { createConversationStore } from "../stores/conversations";
 import { createStreamingStore } from "../stores/streaming";
+import { createConnectionStore } from "../stores/connection";
+import type { WebSocketClient } from "../api/websocket";
 import * as api from "../api/conversations";
 import { listReplyControls } from "../api/plugins";
 import { makeConversationDetail } from "./fixtures/conversations";
@@ -403,11 +405,53 @@ describe("queued input display", () => {
   });
 
   it("shows a send once as queued when the page opened during a turn has no local stream", async () => {
-    const { conversation, streaming, connection } = await openConversation();
+    vi.mocked(api.getConversation).mockResolvedValue(makeConversationDetail({ root_thread_id: "root-1", messages: [] }));
+    vi.mocked(api.listBranches).mockResolvedValue([]);
+    const conversation = createConversationStore();
+    await conversation.selectConversation("conv-1");
+    const sentFrames: Array<{ sessionId: string; frame: Record<string, unknown> }> = [];
+    const connection = createConnectionStore({
+      wsClientFactory: () => {
+        let connectedId = "";
+        const ws: WebSocketClient = {
+          connect: vi.fn((id: string) => { connectedId = id; }),
+          disconnect: vi.fn(),
+          send: vi.fn((event) => {
+            const frame = JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
+            if (frame.type === "send_message") {
+              sentFrames.push({ sessionId: connectedId, frame });
+            }
+            return true;
+          }),
+          onEvent: vi.fn(),
+          onStatusChange: vi.fn(),
+          hasWaitingFrames: vi.fn(() => false),
+          onWaitingOver: vi.fn(),
+          onMissing: vi.fn(),
+          takeBackMessages: vi.fn(),
+        };
+        return ws;
+      },
+    });
+    const streaming = createStreamingStore({ conversationStore: conversation, connectionStore: connection });
+    component = mount(MessageDisplay, { target: document.body, props: { store: conversation, streamingStore: streaming } });
+    flushSync();
+
     expect(streaming.isStreaming).toBe(false);
     streaming.startTurn("follow up");
-    expect(connection.sendMessage).toHaveBeenCalledWith("conv-1", "follow up", undefined, undefined, null, expect.any(String), null);
-    const queued = { id: "queued-1", client_id: connection.sendMessage.mock.calls[0][5], content: "follow up", origin: "user" as const, attachments: [], thread_id: "root-1", queued_at: "2026-10-04T20:25:00Z" };
+    expect(sentFrames).toEqual([
+      {
+        sessionId: "conv-1",
+        frame: expect.objectContaining({
+          type: "send_message",
+          content: "follow up",
+          client_id: expect.any(String),
+          no_question_shown: true,
+        }),
+      },
+    ]);
+    expect(sentFrames[0].frame.answering_approval_id).toBeUndefined();
+    const queued = { id: "queued-1", client_id: sentFrames[0].frame.client_id as string, content: "follow up", origin: "user" as const, attachments: [], thread_id: "root-1", queued_at: "2026-10-04T20:25:00Z" };
     flushSync(() => {
       streaming.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued });
       streaming.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued });

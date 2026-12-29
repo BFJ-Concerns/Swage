@@ -171,12 +171,15 @@ pub trait ToolExecutionStrategy: Send + Sync {
 
     /// The question about `subject`, raised by `call`, as the person reads
     /// it. `asked` is the question as its asker put it, which is what stands
-    /// where nothing knows the things it names by their names.
+    /// where nothing knows the things it names by their names. May also stamp
+    /// `context` with the exact schedule work reading used to compose the
+    /// question so prompt and recorded work digest never come from two reads.
     async fn question_in_words(
         &self,
         _subject: &QuestionSubject,
         _call: Option<&(String, Value)>,
         asked: String,
+        _context: &mut Option<Value>,
         _ctx: &dyn ToolContext,
     ) -> String {
         asked
@@ -667,16 +670,22 @@ impl ToolDispatcher {
     }
 
     /// The question about `subject` as the person reads it
-    /// (`ToolExecutionStrategy::question_in_words`).
+    /// (`ToolExecutionStrategy::question_in_words`), stamping `context` from
+    /// the same reading when the question belongs to a schedule.
     pub async fn question_in_words(
         &self,
         subject: &swage_protocol::client::question::QuestionSubject,
         call: Option<&(String, Value)>,
         asked: String,
+        context: &mut Option<Value>,
         ctx: &dyn ToolContext,
     ) -> String {
         match &self.execution_strategy {
-            Some(strategy) => strategy.question_in_words(subject, call, asked, ctx).await,
+            Some(strategy) => {
+                strategy
+                    .question_in_words(subject, call, asked, context, ctx)
+                    .await
+            }
             None => asked,
         }
     }
@@ -719,6 +728,9 @@ impl ToolDispatcher {
             let digest = swage_core::canonical_json_hash(&change);
             context =
                 swage_protocol::client::question::keep_reviewed_change_digest(&digest, context);
+        }
+        if let Some(note) = admission.review_note(tool_name) {
+            context = swage_protocol::client::question::keep_reviewed_version_note(&note, context);
         }
         context
     }

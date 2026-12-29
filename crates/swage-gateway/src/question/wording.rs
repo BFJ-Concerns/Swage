@@ -59,17 +59,36 @@ pub(crate) async fn in_words_for_place(
     call: Option<&(String, Value)>,
     asked: String,
 ) -> String {
-    let who = agent_name(state, agent_id, session_id).await;
     let schedule = match schedule_id {
-        Some(id) => state
-            .storage
-            .get_schedule(id)
-            .await
-            .ok()
-            .flatten()
-            .map(|schedule| schedule_name(&schedule.message)),
+        Some(id) => state.storage.get_schedule(id).await.ok().flatten(),
         None => None,
     };
+    in_words_for_schedule(
+        state,
+        session_id,
+        agent_id,
+        schedule.as_ref(),
+        subject,
+        call,
+        asked,
+    )
+    .await
+}
+
+/// As [`in_words_for_place`], using an already-read [`Schedule`] snapshot so
+/// the prompt wording and the `schedule_work` digest stamped into the
+/// question's context always come from the same reading.
+pub(crate) async fn in_words_for_schedule(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    schedule: Option<&swage_storage::Schedule>,
+    subject: &QuestionSubject,
+    call: Option<&(String, Value)>,
+    asked: String,
+) -> String {
+    let who = agent_name(state, agent_id, session_id).await;
+    let schedule = schedule.map(|schedule| schedule_name(&schedule.message));
     let act = match subject {
         QuestionSubject::Location { path, access } => folder_words(path, *access),
         QuestionSubject::Site { host } => format!("contact {host}"),
@@ -169,15 +188,21 @@ pub(crate) fn schedule_needs(schedule: &swage_storage::Schedule, needs: &[Resour
     question
 }
 
-/// Re-asking a specific schedule subject after an edit, showing the
-/// schedule's current work without turning the question into a blanket
-/// schedule-wide grant.
+/// Re-asking a specific schedule subject after an edit, showing both any
+/// inspected version description (such as a target schedule's inherited script
+/// or a named workflow's source) and the calling schedule's current work
+/// without turning the question into a blanket schedule-wide grant.
 pub(crate) fn reopened_schedule_question(
     schedule: &swage_storage::Schedule,
     subject: &QuestionSubject,
+    reviewed_note: Option<&str>,
 ) -> String {
     let name = schedule_name(&schedule.message);
     let mut question = format!("Let the schedule {name} {}?", allowed_words(subject));
+    if let Some(note) = reviewed_note.map(str::trim).filter(|n| !n.is_empty()) {
+        question.push_str("\n\n");
+        question.push_str(note);
+    }
     describe_run(&mut question, schedule);
     question
 }

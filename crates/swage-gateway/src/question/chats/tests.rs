@@ -1319,3 +1319,187 @@ async fn in_flight_and_uncertain_delivery_blocks_unqualified_reply_to_earlier_qu
     .unwrap();
     assert!(matches!(after_clean_fail, Some(Reply::Answer(_))));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let subject_a = QuestionSubject::for_resource(&Resource::here(ResourceItem::Site {
+        host: "alpha.example".into(),
+    }));
+    let subject_b = QuestionSubject::for_resource(&Resource::here(ResourceItem::Site {
+        host: "beta.example".into(),
+    }));
+    let place = crate::question::question_place(&gateway.state, gateway.session_id)
+        .await
+        .unwrap();
+    let q_a = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: subject_a.offered_scopes(&place),
+            subject: subject_a,
+            tool_name: None,
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow alpha.example?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place.clone()),
+        })
+        .await
+        .unwrap();
+    let q_b = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: subject_b.offered_scopes(&place),
+            subject: subject_b,
+            tool_name: None,
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow beta.example?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+
+    let t0 = Utc::now() - chrono::Duration::seconds(30);
+    // Deliver A as message 100.
+    gateway
+        .state
+        .storage
+        .record_chat_delivery_range(
+            q_a.id,
+            "dev_dm",
+            "local",
+            "own",
+            t0,
+            t0,
+            swage_storage::ChatDeliveryStatus::Delivered,
+            Some(100),
+            Some(100),
+        )
+        .await
+        .unwrap();
+
+    // Start B provisionally as Uncertain at t0 + 2s, then complete B as
+    // multipart messages 101..103 at t0 + 6s BEFORE processing the inbox.
+    let b_started = t0 + chrono::Duration::seconds(2);
+    let b_finished = t0 + chrono::Duration::seconds(6);
+    gateway
+        .state
+        .storage
+        .record_chat_delivery_outcome(
+            q_b.id,
+            "dev_dm",
+            "local",
+            "own",
+            b_started,
+            swage_storage::ChatDeliveryStatus::Uncertain,
+            None,
+        )
+        .await
+        .unwrap();
+    gateway
+        .state
+        .storage
+        .record_chat_delivery_range(
+            q_b.id,
+            "dev_dm",
+            "local",
+            "own",
+            b_started,
+            b_finished,
+            swage_storage::ChatDeliveryStatus::Delivered,
+            Some(101),
+            Some(103),
+        )
+        .await
+        .unwrap();
+
+    // Reply "allow" sent as message 102 (between B's part 1 = 101 and part 2 = 103),
+    // processed after B has already finished as message 103: must NOT land on A.
+    let between_parts = answer_with_origin_meta(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        t0 + chrono::Duration::seconds(7),
+        Some(t0 + chrono::Duration::seconds(3)),
+        Some(102),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(between_parts, Some(Reply::Notice(_))),
+        "a reply sent between parts of a completed multipart delivery must not redirect to A"
+    );
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .get_approval(q_a.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
+
+    // Explicitly addressing B with message 102 (before B's final chunk 103) must
+    // also refuse rather than accepting an answer sent before B finished.
+    let b_code = gateway
+        .state
+        .storage
+        .chat_code_of(q_b.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let addressed_b = answer_with_origin_meta(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        &format!("allow #{b_code}"),
+        t0 + chrono::Duration::seconds(7),
+        Some(t0 + chrono::Duration::seconds(3)),
+        Some(102),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(addressed_b, Some(Reply::Notice(_))));
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .get_approval(q_b.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
+
+    // Same overlap protection without message IDs (timestamp-only channel):
+    // reply at t0 + 3s while B spanned t0 + 2s..t0 + 6s must not land on A.
+    let between_by_time = answer_with_origin_meta(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        t0 + chrono::Duration::seconds(7),
+        Some(t0 + chrono::Duration::seconds(3)),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(between_by_time, Some(Reply::Notice(_))));
+}

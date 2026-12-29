@@ -206,6 +206,14 @@ pub(crate) async fn check_schedule_currency(
             Ok(ScheduleCurrency::StaleReasked)
         }
         subject => {
+            let reviewed_note =
+                swage_protocol::client::question::reviewed_version_note(question.context.as_ref());
+            if matches!(subject, QuestionSubject::ToolVersion { .. }) && reviewed_note.is_none() {
+                // Without the inspected description of the target work (e.g.
+                // inherited script or named workflow source), reopening a
+                // ToolVersion question would ask for a blind yes.
+                return Ok(ScheduleCurrency::StaleRefused);
+            }
             let target_conversation =
                 super::notice::conversation(state, Some(conversation), Some(&schedule)).await?;
             let place = question.place.clone().unwrap_or_default();
@@ -226,9 +234,13 @@ pub(crate) async fn check_schedule_currency(
                     serde_json::to_value(&also_opens).unwrap_or_default(),
                 );
             }
+            if let Some(note) = reviewed_note {
+                context =
+                    swage_protocol::client::question::keep_reviewed_version_note(note, context);
+            }
             let prompt = AlsoOpens::said_with(
                 &also_opens,
-                wording::reopened_schedule_question(&schedule, subject),
+                wording::reopened_schedule_question(&schedule, subject, reviewed_note),
             );
             let Some(reopened) = state
                 .storage

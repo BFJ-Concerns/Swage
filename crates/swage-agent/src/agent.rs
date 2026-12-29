@@ -5726,7 +5726,7 @@ impl Agent {
         tool_arguments: Option<serde_json::Value>,
         hook_name: Option<String>,
         mut prompt: String,
-        context: Option<serde_json::Value>,
+        mut context: Option<serde_json::Value>,
         mut clock: swage_tool::question::QuestionClock,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
@@ -5764,7 +5764,7 @@ impl Agent {
             // A hook words its own question.
             if hook_name.is_none() {
                 prompt = dispatcher
-                    .question_in_words(&subject, raised.as_ref(), prompt, &ctx)
+                    .question_in_words(&subject, raised.as_ref(), prompt, &mut context, &ctx)
                     .await;
             }
             prompt = AlsoOpens::said_with(&also_opens, prompt);

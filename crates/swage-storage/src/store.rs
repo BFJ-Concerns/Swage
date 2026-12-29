@@ -2294,6 +2294,34 @@ pub trait ApprovalStore: Send + Sync {
     }
 
     /// Record that `approval_id` was delivered to (or left uncertain on) the
+    /// linked chat identified by `(integration, account, conversation)`,
+    /// keeping both the start and finish bounds of a multipart send.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_chat_delivery_range(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+        _started_at: chrono::DateTime<chrono::Utc>,
+        sent_at: chrono::DateTime<chrono::Utc>,
+        status: crate::model::ChatDeliveryStatus,
+        _first_external_message_id: Option<i64>,
+        external_message_id: Option<i64>,
+    ) -> Result<(), StorageError> {
+        self.record_chat_delivery_outcome(
+            approval_id,
+            integration,
+            account,
+            conversation,
+            sent_at,
+            status,
+            external_message_id,
+        )
+        .await
+    }
+
+    /// Record that `approval_id` was delivered to (or left uncertain on) the
     /// linked chat identified by `(integration, account, conversation)`.
     async fn record_chat_delivery_outcome(
         &self,
@@ -2350,8 +2378,10 @@ pub trait ApprovalStore: Send + Sync {
                 |(question, chat_code, sent_at)| crate::model::ChatQuestionDelivery {
                     question,
                     chat_code,
+                    started_at: sent_at,
                     sent_at,
                     status: crate::model::ChatDeliveryStatus::Delivered,
+                    first_external_message_id: None,
                     external_message_id: None,
                 },
             )
