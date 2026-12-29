@@ -12,9 +12,7 @@ use swage_gateway::cli::{Cli, Command, GatewayCommand};
 use swage_gateway::self_restart::{RunEnd, StartedAs};
 use swage_gateway::tool::{
     file_edit::FileEditTool,
-    file_list::FileListTool,
     file_read::FileReadTool,
-    file_search::FileSearchTool,
     file_write::FileWriteTool,
     shell::{ShellEnvironment, ShellTool},
 };
@@ -93,12 +91,20 @@ fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> V
         Box::new(FileReadTool { max_output_bytes }),
         Box::new(FileEditTool),
         Box::new(FileWriteTool),
-        Box::new(FileSearchTool { max_output_bytes }),
-        Box::new(FileListTool { max_output_bytes }),
     ]
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    // Before anything of Swage's own is set up: each is a program like any
+    // other to whoever runs it.
+    if let Some(code) = swage_gateway::programs::run_own() {
+        return code;
+    }
+    run_swage();
+    std::process::ExitCode::SUCCESS
+}
+
+fn run_swage() {
     // A process of the sandbox's confines itself while this is its only
     // thread, so everything it goes on to start is confined with it.
     if std::env::args_os()
@@ -345,14 +351,7 @@ mod tests {
         let tools = super::build_sandbox_agent_tools(None);
         let names: std::collections::HashSet<_> = tools.iter().map(|tool| tool.name()).collect();
 
-        for name in [
-            "shell",
-            "file_edit",
-            "file_read",
-            "file_write",
-            "file_search",
-            "file_list",
-        ] {
+        for name in ["shell", "file_edit", "file_read", "file_write"] {
             assert!(names.contains(name), "sandbox agent must register {name}");
         }
         assert!(

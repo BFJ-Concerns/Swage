@@ -505,17 +505,14 @@ mod shipped_skill_tests {
             .map(|skill| skill.name)
             .collect::<Vec<_>>()
         };
-        assert_eq!(
-            names(&SkillSwitches::default()),
-            ["research", "workflow-authoring"]
-        );
+        assert_eq!(names(&SkillSwitches::default()), ["research"]);
         assert_eq!(
             names(
                 &SkillSwitches::default()
                     .with("assembly", true)
                     .with("research", false)
             ),
-            ["assembly", "workflow-authoring"]
+            ["assembly"]
         );
     }
 

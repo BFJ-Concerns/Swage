@@ -159,12 +159,12 @@ async function narratedRounds(response, messages, pause, gateId) {
   } else if (hasToolResult(messages, "narrated-first")) {
     await narratedToolResponse(
       response, ["Second passage, ", "between the calls. "], pause,
-      "narrated-second", "file_list", { path: "." },
+      "narrated-second", "shell_read_only", { command: "ls" },
     );
   } else {
     await narratedToolResponse(
       response, ["First passage, ", "before any call. "], pause,
-      "narrated-first", "file_list", { path: "." },
+      "narrated-first", "shell_read_only", { command: "ls" },
     );
   }
 }
@@ -260,7 +260,7 @@ async function handle(request, response) {
       lastMessage.includes("A research sweep turns a subject") && lastMessage.includes("directory")) {
     await textResponse(response, ["Received the research instructions."]);
   } else if (thinking?.[2] && !hasToolResult(body.messages.slice(asked + 1), "list-for-reasoning")) {
-    await toolResponse(response, "list-for-reasoning", "file_list", { path: "." }, undefined, `arguments-${thinking[1]}`);
+    await toolResponse(response, "list-for-reasoning", "shell_read_only", { command: "ls" }, undefined, `arguments-${thinking[1]}`);
   } else if (thinking) {
     await reasoningResponse(response, thinking[1]);
   } else if (narrated) {

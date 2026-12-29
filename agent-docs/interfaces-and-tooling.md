@@ -3908,28 +3908,53 @@ paths on paired devices. Device writes using `~/` are refused.
 | `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. |
 | `file_write` | Write `content` at `path`. |
 | `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
-| `file_list` | List one directory or supply `glob` for recursive file discovery. |
-| `file_search` | Search for a literal `pattern`. Optional `glob` filters files, `case_sensitive` matches case and `files_only` returns each matching path once. |
 | `shell` | Run `command` under the turn’s execution policy. |
+| `shell_read_only` | Run `command` held to reading the turn's folders (`tool/looking_shell.rs`). Every grant of a file tool brings it. |
+| `shell_list_only` | Run `command` held to listing the turn's folders: names, and no contents but the session's own saved output. Every grant of a file tool brings it. |
 | `python_execute` | Run `code` under the turn’s execution policy. |
 
-A filename glob matches at any depth. A glob with a slash matches relative
-to `path`, so `./*.rs` selects only direct children. Globs are case-sensitive.
-`**` crosses directories. Brace alternatives are rejected. Recursive listing
-and content search share directory exclusions and include Git-ignored files
-outside those exclusions. Both default to the working directory.
+Find files, and text in them, from a shell with `rg`: `rg 'pattern'` searches
+with a regular expression, `rg --files -g '*.rs'` lists by name, `-l` gives
+one path per matching file, `-F` takes the pattern literally. Hidden files and
+those a `.gitignore` names are passed over without `--hidden` or
+`--no-ignore`, save any that a `-g` pattern matches. `rg` is ripgrep, vendored as a library (`vendor/ripgrep`) and
+run by the gateway's own executable under that name (`programs.rs`); a `rg`
+already on the command's `PATH` is used instead. A paired
+device running this release has it too.
 
-`partial: true` means the result covers only part of the search. Read
-`skipped` and `first_error` for unreadable entries or `timed_out` for a
-deadline. An empty partial page cannot rule out a match.
+`shell_read_only` and `shell_list_only` confine themselves, in or out of the sandbox
+(`SandboxPolicy::looks_only`, `swage_sandbox::looking_shell`): Landlock leaves
+readable `LookOnly::places` and the machine's program directories, listable
+`LookOnly::listed`, writable nothing, and a seccomp filter refuses sockets and
+changes to a file's metadata. Where the kernel lacks what that takes
+(`KernelRefusals::holds_to_looking`) a call takes one `rg` or `ls` command and
+no shell syntax (`tool/lone_command.rs`). The gateway's own executable runs it
+as the bundled ripgrep or its own listing, and checks each path it opens itself
+(`swage_sandbox::held_program`, `ripgrep::main_held`). `ls` and `rg --files`
+need a folder to be listable and a search needs it readable. The one pipe
+taken is `tail -c +N -- <path> | head -c M`, the command a result's follow-up
+gives, so that a follow-up works on either kind of system. For a session on a
+paired device, that device's kernel decides, and the device checks the command.
+Name a further folder in `needs` as `folder.read:<path>`. Each is unlisted, and
+still callable, beside a shell that does more and runs without asking.
 
-File listing, search and Python default to 300 seconds, web search and URL
-fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
+`permission.rs` reads `file_list` and `file_search`, tools of 0.4.0 and
+earlier, as `shell_list_only` and `shell_read_only` in every rule: allow,
+deny, approval and bundle. A denial of `file_read` or `file_list` also
+withholds `shell_read_only`, except where `*` or the name `file_search` grants
+it (`permission::withholds`). A review asked for on either holds for
+`shell_read_only` too.
+
+A result's `follow_up` fields name a tool the agent holds: where it lacks
+`file_read`, the dispatcher gives the same read as a command of a shell it
+has (`Tool::stands_in_for`), or leaves the field out where none can.
+
+Python defaults to 300 seconds, web search and URL fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
 Pass `timeout_secs` (1–3,600) to override one of these calls.
 `max_output_bytes` can reduce a page of file, web, documentation,
 reference material or stored tool output below the configured `[tools]`
 limit (default 100,000 bytes). Follow `follow_up` for the next
-page, which can repeat a search or fetch. An HTML `url_fetch` result has no
+page, which can repeat a fetch. An HTML `url_fetch` result has no
 `follow_up` and refuses a positive `offset_bytes`; it reports the saved raw
 body in `raw_body_artifact_path`, and where the body ran past the part
 rendered (`truncated: true`, `total_bytes`), `raw_body_follow_up` is a
@@ -3962,7 +3987,7 @@ call raises `swage.ToolError`, whose `result` holds any returned data.
 
 | Tool | Use |
 |---|---|
-| `browser_navigate` | Open a URL. |
+| `browser_navigate` | Open a URL. This and the others below are offered where a browser is installed. |
 | `browser_snapshot` | Inspect the current page. |
 | `browser_act` | Click, type, select or scroll on the current page. |
 | `browser_hand_over` | Ask the person to use the current page themselves, for the `reason` given, and wait until they hand it back. |
@@ -4149,6 +4174,14 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 ### Workflow
 
+A tool that serves the users of a skill says so (`Tool::comes_with_a_skill`)
+and is unlisted unless a skill that is on names it in its frontmatter's
+`tools` or the agent's allow list names it; its grant stands, a call reaches
+it, and a run that names it in `needs` is told of it. `workflow_list`,
+`workflow_save`, `workflow_hold`, `workflow_run_account`, `run_event_post`,
+`workflow` and `workflow_question` are such tools, named by
+`workflow-authoring` (`assembly` names some).
+
 | Tool | Use |
 |---|---|
 | `workflow_run` | Start a workflow: exactly one of `name`, a saved one, or `source`, JavaScript to run once unsaved; optional `args`, `budget` and `wait`. `wait: true` returns when the run first leaves `running`, or after ten minutes. |
@@ -4200,7 +4233,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable`, `disable` or `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`; `revoke_secret` with the first three of those. `revision` is the one `list` gives; any other is refused. A secret to grant must be active, managed or saved by Swage in the person's store, owned by `agent`, and scoped `global` or to the plugin. Each change returns `changed`, a sentence, and all but `remove` return `plugin` as `list` shows it. Optional on `install`, `enable` and `disable`: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable`, `disable` or `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`; `revoke_secret` with the first three of those. `revision` is the one `list` gives; any other is refused. A secret to grant must be active, managed or saved by Swage in the person's store, owned by `agent`, and scoped `global` or to the plugin. Each change returns `changed`, a sentence, and all but `remove` return `plugin` as `list` shows it. Optional on `install`, `enable` and `disable`: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: name it in a shell call's `needs` as `folder.read:<path>` first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
 
 ### Session and memory
 

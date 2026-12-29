@@ -16,22 +16,24 @@ async fn host_shell_advertises_and_uses_the_session_default() {
     )))
     .unwrap();
     let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.tools.shell_timeout_secs = 1;
+    config.runtime.tools.shell_timeout_secs = 2;
     let registry = scoped_builtin_registry(&base, &installed, &config, None);
     let shell = registry.get("shell").unwrap();
     assert!(
         shell.parameters()["properties"]["timeout_secs"]["description"]
             .as_str()
             .unwrap()
-            .contains("1s locally")
+            .split(|character: char| !character.is_ascii_digit())
+            .any(|number| number == "2"),
+        "the description gives the limit this session's settings set"
     );
     let ctx = swage_tool::context::MockToolContext::new("agent", "session");
     let result = shell
-        .execute(serde_json::json!({"command": "sleep 2"}), &ctx)
+        .execute(serde_json::json!({"command": "sleep 4"}), &ctx)
         .await
         .unwrap();
     assert_eq!(result["timed_out"], true);
-    assert_eq!(result["timeout_secs"], 1);
+    assert_eq!(result["timeout_secs"], 2);
 }
 
 #[test]

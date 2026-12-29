@@ -84,6 +84,9 @@ pub struct SandboxPolicy {
     /// command opens there is the sandbox's and none is the host's. Set by
     /// whatever builds the mounts; without it a command opens no terminal.
     pub own_devices: bool,
+    /// Where set, commands may only look, and only here. The paths above,
+    /// the sockets and the network do not apply to them.
+    pub looks_only: Option<LookOnly>,
     /// Host-selected environment inherited by sandboxed commands.
     pub environment: std::collections::BTreeMap<String, String>,
     /// Time to wait for graceful shutdown before SIGKILL.
@@ -95,6 +98,21 @@ pub struct SandboxPolicy {
     /// Session tool settings carried to the child, which builds its tools
     /// from them.
     pub tool_runtime: Option<crate::client::settings::ToolConfig>,
+}
+
+/// What a command that may only look can see: the places named and the folders
+/// the machine keeps its programs in. It changes nothing anywhere and opens no
+/// connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct LookOnly {
+    /// The files and folders it reads, each with everything in it.
+    pub places: Vec<PathBuf>,
+    /// The folders whose files it can list and not read, each with every
+    /// folder in it.
+    pub listed: Vec<PathBuf>,
+    /// The files and folders inside those that it does not read, but for one
+    /// of `places`. The names in such a folder can still be listed.
+    pub closed: Vec<PathBuf>,
 }
 
 /// A file the sandbox shows at `path` with the content of `source`, a
@@ -266,6 +284,7 @@ impl SandboxPolicyBuilder {
             refused_ports: self.refused_ports,
             reachable_sockets: self.reachable_sockets,
             own_devices: false,
+            looks_only: None,
             environment: std::collections::BTreeMap::new(),
             shutdown_grace_period: self.shutdown_grace_period,
             tool_call_timeout: self.tool_call_timeout,

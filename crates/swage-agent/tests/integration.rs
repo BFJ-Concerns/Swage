@@ -339,7 +339,7 @@ impl Tool for TruncatedMetadataTool {
             "truncated": true,
             "total_bytes": 4096,
             "follow_up": {
-                "tool": "file_read",
+                "tool": "truncated_metadata",
                 "arguments": {
                     "path": "large.txt",
                     "offset_bytes": 128
@@ -1017,7 +1017,7 @@ async fn approved_metadata_result() -> (swage_storage::model::ToolCallRecord, se
 fn expected_metadata_result() -> serde_json::Value {
     json!({
         "output": "preview", "truncated": true, "total_bytes": 4096,
-        "follow_up": { "tool": "file_read", "arguments": { "path": "large.txt", "offset_bytes": 128 } }
+        "follow_up": { "tool": "truncated_metadata", "arguments": { "path": "large.txt", "offset_bytes": 128 } }
     })
 }
 
@@ -1112,7 +1112,10 @@ async fn streaming_turn_persists_tool_result_truncation_metadata() {
         .expect("second provider request should include tool-result replay");
     let tool_result: serde_json::Value =
         serde_json::from_str(tool_result_content).expect("tool result should be JSON");
-    assert_eq!(tool_result["follow_up"]["tool"], json!("file_read"));
+    assert_eq!(
+        tool_result["follow_up"]["tool"],
+        json!("truncated_metadata")
+    );
     assert_eq!(
         tool_result["follow_up"]["arguments"]["offset_bytes"],
         json!(128)

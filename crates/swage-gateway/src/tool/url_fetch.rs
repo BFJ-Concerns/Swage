@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use swage_core::{ToolError, tool_result_reference};
 use swage_protocol::client::resource::Resource;
 use swage_tool::context::ToolContext;
+use swage_tool::tool::AboutOtherTools;
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
@@ -81,6 +82,21 @@ impl Tool for UrlFetchTool {
          carry on from `next_offset_bytes`; an HTML page does not, but every result names, \
          in `raw_body_artifact_path`, a file holding everything that was fetched, which \
          `file_read` opens. Where there is no address to give, `web_search` finds one."
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[
+            super::FILE_READ_OPENS_IT,
+            AboutOtherTools {
+                tools: &["browser_navigate"],
+                text: "; the `browser_*` tools, where they are offered, read \
+                    such a page",
+            },
+            AboutOtherTools {
+                tools: &["web_search"],
+                text: " Where there is no address to give, `web_search` finds one.",
+            },
+        ]
     }
 
     fn parameters(&self) -> Value {

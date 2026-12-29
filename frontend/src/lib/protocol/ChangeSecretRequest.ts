@@ -2,16 +2,20 @@
 import type { LoginDetails } from "./LoginDetails";
 
 /**
- * Change what a secret is listed as and what is kept with it. Its value
- * stays as it is.
+ * Change what a secret is listed as and what is kept with it. Its value stays
+ * as it is. With the `updated_at` it was read with in the header
+ * `x-swage-secret-version`, the change of a secret that has changed since is
+ * refused.
  */
 export type ChangeSecretRequest = {
 /**
- * What the secret is listed as from now on, which is also the name a
- * program asks for it by.
+ * What the secret is listed as from now on. Programs fetch a login by this
+ * name, and stop finding it under the old one.
  */
 name: string,
 /**
- * All that is kept with it from now on: a detail left out is cleared.
+ * All that is kept with it from now on: a detail left out is cleared. An
+ * agent changes `purpose` and `username` alone, and sends the others as
+ * they stand, because they are the person's to change.
  */
 details: LoginDetails, };

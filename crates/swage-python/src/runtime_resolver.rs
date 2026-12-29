@@ -5,6 +5,8 @@ use std::process::Command;
 use serde::Deserialize;
 use thiserror::Error;
 
+use swage_core::program::{find_program, is_program};
+
 use swage_config::model::{PythonExecuteToolConfig, PythonRuntimePolicy};
 
 #[derive(Debug, Clone)]
@@ -161,22 +163,11 @@ fn bundled_python_executable(path: &Path) -> Option<PathBuf> {
         path.join("Scripts").join("python.exe"),
     ]
     .into_iter()
-    .find(|candidate| candidate.is_file())
+    .find(|candidate| is_program(candidate))
 }
 
 fn find_system_python() -> Option<PathBuf> {
-    ["python3", "python"].into_iter().find_map(find_on_path)
-}
-
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    ["python3", "python"].into_iter().find_map(find_program)
 }
 
 fn probe_runtime(path: &Path) -> Result<RuntimeProbe, PythonRuntimeError> {

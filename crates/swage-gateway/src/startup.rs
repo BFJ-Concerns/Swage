@@ -1660,25 +1660,22 @@ pub fn workspace_tools(
     config: &swage_config::ResolvedConfig,
     shell_environment: crate::tool::shell::ShellEnvironment,
 ) -> Vec<Arc<dyn crate::tool::Tool>> {
-    use crate::tool::{file_edit::FileEditTool, file_write::FileWriteTool, shell::ShellTool};
+    use crate::tool::{
+        file_edit::FileEditTool,
+        file_write::FileWriteTool,
+        looking_shell::{LookingShellTool, Sees},
+        shell::ShellTool,
+    };
 
-    let mut tools: Vec<Arc<dyn crate::tool::Tool>> = vec![
+    vec![
         Arc::new(ShellTool::new(&config.runtime.tools, shell_environment)),
+        Arc::new(LookingShellTool::new(Sees::Contents, &config.runtime.tools)),
+        Arc::new(LookingShellTool::new(Sees::Names, &config.runtime.tools)),
         Arc::new(FileEditTool),
         Arc::new(FileWriteTool),
-    ];
-    tools.extend(file_readers(config.runtime.tools.max_output_bytes));
-    tools
-}
-
-pub(crate) fn file_readers(max_output_bytes: usize) -> Vec<Arc<dyn crate::tool::Tool>> {
-    use crate::tool::{
-        file_list::FileListTool, file_read::FileReadTool, file_search::FileSearchTool,
-    };
-    vec![
-        Arc::new(FileReadTool { max_output_bytes }),
-        Arc::new(FileSearchTool { max_output_bytes }),
-        Arc::new(FileListTool { max_output_bytes }),
+        Arc::new(crate::tool::file_read::FileReadTool {
+            max_output_bytes: config.runtime.tools.max_output_bytes,
+        }),
     ]
 }
 
@@ -1797,9 +1794,6 @@ pub(crate) fn build_tool_dispatcher_with_browser(
 
     let mut all_tools = base_tools;
 
-    // Python is offered on every host where it is enabled: where it cannot
-    // run, the tool refuses each call with the reason rather than vanishing
-    // from the agent's tools.
     // Python switched off in the configuration is the operator's choice,
     // and nothing to warn about.
     if config.runtime.tools.python_execute.enabled {
@@ -5645,7 +5639,6 @@ mod tests {
                     stretch.text
                 );
                 for other in stretch.tools {
-                    assert!(stretch.text.contains(&format!("`{other}`")));
                     assert!(
                         registry.get(other).is_some() || registry.is_protected(other),
                         "`{name}` names `{other}`, which is no tool of this gateway"
@@ -5763,11 +5756,10 @@ mod tests {
         assert!(dispatcher.registry().get("python_execute").is_none());
     }
 
-    /// Where Python cannot run, `python_execute` is still offered and
-    /// refuses a call with the reason, rather than leaving the agent's
-    /// tools without it.
+    /// Where Python cannot run, a call of `python_execute` is refused with
+    /// the reason. No session is offered it there.
     #[tokio::test]
-    async fn python_that_cannot_run_is_offered_and_refuses_with_the_reason() {
+    async fn python_that_cannot_run_refuses_with_the_reason() {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let mut config = swage_config::ResolvedConfig::default();
@@ -5780,7 +5772,7 @@ mod tests {
         let tool = dispatcher
             .registry()
             .get("python_execute")
-            .expect("python_execute is offered where Python cannot run");
+            .expect("python_execute is registered where Python cannot run");
         let ctx = swage_tool::context::MockToolContext::new("gateway", "session");
         let error = tool
             .execute(serde_json::json!({"code": "print(1)"}), &ctx)

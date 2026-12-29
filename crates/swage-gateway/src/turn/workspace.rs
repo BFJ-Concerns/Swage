@@ -887,16 +887,18 @@ pub(super) fn path_within_device_workspace(path: &Path, workspace_roots: &[PathB
 }
 
 /// The tools a configured `name` reaches: a bundle's label reaches its
-/// members, and a name that is itself a tool reaches that tool as well.
+/// members, and a name that is itself a tool reaches that tool as well. A name
+/// of a tool that is gone reaches the one that does its work now.
 pub(super) fn expanded_name(
     name: String,
     bundles: &std::collections::BTreeMap<String, Vec<String>>,
     is_tool: impl Fn(&str) -> bool,
 ) -> Vec<String> {
+    let current = |name: &String| swage_tool::permission::current_name(name).to_owned();
     let Some(members) = bundles.get(&name) else {
-        return vec![name];
+        return vec![current(&name)];
     };
-    let mut reached = members.clone();
+    let mut reached: Vec<String> = members.iter().map(current).collect();
     if is_tool(&name) && !reached.contains(&name) {
         reached.push(name);
     }

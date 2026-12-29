@@ -2683,7 +2683,7 @@ mod tests {
 
         let call = tokio::spawn(async move {
             runtime
-                .dispatch_tool("file_list", json!({ "path": workspace }))
+                .dispatch_tool("file_read", json!({ "path": workspace.join("notes.txt") }))
                 .await
         });
         asked.notified().await;
@@ -2716,7 +2716,7 @@ mod tests {
             .filter(|event| event.event_kind == "tool_call")
             .map(|event| event.summary)
             .collect();
-        assert_eq!(summaries, ["tool file_list cancelled"]);
+        assert_eq!(summaries, ["tool file_read cancelled"]);
     }
 
     /// A yes the person keeps for the session was not given to the run that
@@ -2732,6 +2732,7 @@ mod tests {
         use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
 
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "kept").unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let state = crate::state::AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
@@ -2751,7 +2752,7 @@ mod tests {
             .session_id;
         let answer = RememberedAnswer {
             subject: QuestionSubject::ToolCall {
-                tool: "file_list".into(),
+                tool: "file_read".into(),
                 action: None,
             },
             remembered_for: RememberedFor::Session { session_id },
@@ -2761,7 +2762,7 @@ mod tests {
         let permissions = PermissionConfig {
             allow: vec!["*".into()],
             require_approval: vec![RequireApprovalEntry {
-                tool_name: "file_list".into(),
+                tool_name: "file_read".into(),
                 ..Default::default()
             }],
             ..PermissionConfig::default()
@@ -2781,7 +2782,7 @@ mod tests {
 
         let asks = swage_tool::run_access::RunAccess {
             preset: PermissionPreset::TakesWhatItNeeds,
-            asks: vec!["tool:file_list".parse().unwrap()],
+            asks: vec!["tool:file_read".parse().unwrap()],
             ..Default::default()
         };
         for limits in [Limits::NONE, Limits::of(asks)] {
@@ -2802,7 +2803,7 @@ mod tests {
             ));
             let result =
                 NestedToolRuntime::for_call(&running, Arc::clone(&dispatcher), turn_id, "p".into())
-                    .dispatch_tool("file_list", json!({ "path": dir.path() }))
+                    .dispatch_tool("file_read", json!({ "path": "notes.txt" }))
                     .await;
             assert_eq!(result.is_err(), limited, "{result:?}");
         }
@@ -2814,7 +2815,7 @@ mod tests {
             .filter(|event| event.event_kind == "resource_decided")
             .map(|event| event.metadata["resource"].clone())
             .collect();
-        assert_eq!(decided, ["tool:file_list", "tool:file_list"]);
+        assert_eq!(decided, ["tool:file_read", "tool:file_read"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

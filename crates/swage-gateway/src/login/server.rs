@@ -1,8 +1,7 @@
 //! The run's end of `swage-login`: the socket its programs ask over, and the
-//! directory that puts the command on their path.
+//! directory that puts the command, and the rest of Swage's own, on their
+//! path.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 use std::sync::Weak;
 use std::time::Duration;
 
@@ -12,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use super::{PROGRAM, SOCKET_ENV};
+use crate::programs::{self, ProgramLinks};
 use crate::turn::TurnAccess;
 
 /// How long one fetch may take. A login kept in a password store of the
@@ -24,20 +24,16 @@ const RUN_ENDED: &str = "the run this program belongs to has ended";
 pub(super) const LONGEST_LINE: u64 = 1024 * 1024;
 
 /// Answers one run's programs until it is dropped, which stops the service
-/// and removes the socket and the command.
+/// and removes the socket and the commands.
 pub(crate) struct LoginServer {
     socket: swage_sandbox::SocketManager,
-    /// Holds the command alone, so that it adds nothing else to a path.
-    programs: PathBuf,
+    programs: ProgramLinks,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for LoginServer {
     fn drop(&mut self) {
         self.task.abort();
-        if let Err(error) = std::fs::remove_dir_all(&self.programs) {
-            tracing::debug!(%error, path = %self.programs.display(), "the run's login command was not removed");
-        }
     }
 }
 
@@ -46,27 +42,11 @@ impl LoginServer {
     /// holds it weakly and gives nothing once it is gone.
     pub(crate) fn start(run: Weak<TurnAccess>) -> Result<Self, SandboxError> {
         let (socket, listener) = swage_sandbox::SocketManager::create("login")?;
-        let programs = socket.path().with_extension("bin");
-        let failed = |error: std::io::Error| SandboxError::SpawnFailed {
-            message: format!(
-                "the command that fetches logins could not be placed at {}: {error}",
-                programs.display()
-            ),
-        };
-        std::fs::create_dir(&programs).map_err(failed)?;
-        let placed = std::fs::set_permissions(&programs, std::fs::Permissions::from_mode(0o700))
-            .map_err(failed)
-            .and_then(|()| {
-                std::os::unix::fs::symlink(
-                    swage_sandbox::resolve_agent_binary()?,
-                    programs.join(PROGRAM),
-                )
-                .map_err(failed)
-            });
-        if let Err(error) = placed {
-            let _ = std::fs::remove_dir_all(&programs);
-            return Err(error);
+        let mut commands = vec![PROGRAM];
+        if !programs::has_own_search(std::env::var("PATH").ok().as_deref()) {
+            commands.push(programs::SEARCH);
         }
+        let programs = ProgramLinks::place(socket.path().with_extension("bin"), &commands)?;
         let task = tokio::spawn(async move {
             // One program's fetch may wait on the person's password store, so
             // each has a task of its own. They end with this one.
@@ -99,27 +79,22 @@ impl LoginServer {
         })
     }
 
-    /// What a program needs in its environment to find the command and the
+    /// What a program needs in its environment to find the commands and the
     /// socket, over the `path` it would otherwise have.
     pub(crate) fn environment(&self, path: Option<&str>) -> Vec<(String, String)> {
-        let programs = self.programs.display();
         vec![
             (SOCKET_ENV.into(), self.socket.path().display().to_string()),
-            (
-                "PATH".into(),
-                match path.filter(|path| !path.is_empty()) {
-                    Some(path) => format!("{programs}:{path}"),
-                    None => programs.to_string(),
-                },
-            ),
+            ("PATH".into(), self.programs.ahead_of(path)),
         ]
     }
 
-    /// Open the command and the socket to programs run under `config`.
+    /// Open the commands and the socket to programs run under `config`.
     pub(crate) fn configure(&self, config: &mut swage_sandbox::SandboxConfig) {
         config.read_only_paths.push(self.socket.path().to_owned());
         config.reachable_sockets.push(self.socket.path().to_owned());
-        config.read_only_paths.push(self.programs.clone());
+        config
+            .read_only_paths
+            .push(self.programs.folder().to_owned());
         let path = config
             .environment
             .get("PATH")

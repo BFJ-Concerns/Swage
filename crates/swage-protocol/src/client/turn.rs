@@ -18,11 +18,29 @@ pub enum MessageAttachment {
     ImageUrl { url: String },
 }
 
+/// Send a message to a conversation.
+///
+/// To send again what was sent before, build the request from the thread's
+/// messages. A turn's request is every message with `origin` `user` that
+/// carries its `turn_id`, in order, because several sent while a reply was
+/// running are one request. Its text is their texts joined with a blank line
+/// (two newlines), each taken from `submitted_content` where the message has it
+/// and from `content` otherwise. Its attachments are all of theirs, in order.
+///
+/// - Edit and resend: branch before the message (`create_conversation_branch`
+///   with `before` true), then send the edited text on the new branch with that
+///   message's attachments.
+/// - Ask again: branch the same way before the first message of the request,
+///   then send the whole request on the new branch.
+/// - Retry a turn that failed: send the whole request on the branch it failed
+///   on, with `retry_of` naming that turn.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct SubmitTurnRequest {
     pub conversation_id: Uuid,
+    /// The branch to send on. Absent, the first branch, the one the
+    /// conversation began on.
     pub thread_id: Option<Uuid>,
     pub message: String,
     /// Content parts submitted beside the text, in order. Absent means

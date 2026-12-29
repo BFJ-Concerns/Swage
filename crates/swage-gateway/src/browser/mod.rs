@@ -45,6 +45,7 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde_json::json;
 use swage_core::ToolError;
+use swage_core::program::find_program;
 use swage_core::secret_masking::{
     REDACTED_SECRET, RecordMask, RegisteredSecretValues, mask_record_text,
     mask_record_text_with_reason,
@@ -3805,6 +3806,15 @@ pub fn chromium_command(
     command
 }
 
+/// Whether the browser the settings name, or one this machine has, is there
+/// and can be started.
+pub(crate) fn is_installed(configured: Option<&str>) -> bool {
+    resolve_browser_binary(configured).is_ok_and(|binary| find_program(binary).is_some())
+}
+
+pub(crate) const NONE_FOUND: &str =
+    "no Chromium binary found; set [tools.browser].binary_path or SWAGE_BROWSER_BIN";
+
 fn resolve_browser_binary(configured: Option<&str>) -> Result<PathBuf, ToolError> {
     if let Some(path) = configured {
         return Ok(PathBuf::from(path));
@@ -3813,22 +3823,13 @@ fn resolve_browser_binary(configured: Option<&str>) -> Result<PathBuf, ToolError
         return Ok(PathBuf::from(path));
     }
     for candidate in ["chromium", "google-chrome-stable", "chromium-browser"] {
-        if let Some(path) = find_on_path(candidate) {
+        if let Some(path) = find_program(candidate) {
             return Ok(path);
         }
     }
     Err(ToolError::ExecutionFailed {
         name: "browser".to_string(),
-        message: "no Chromium binary found; set [tools.browser].binary_path or SWAGE_BROWSER_BIN"
-            .to_string(),
-    })
-}
-
-fn find_on_path(binary: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|path| path.join(binary))
-            .find(|path| path.is_file())
+        message: NONE_FOUND.to_string(),
     })
 }
 

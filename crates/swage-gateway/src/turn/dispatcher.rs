@@ -170,25 +170,34 @@ pub(super) async fn session_tool_surface(
 ) -> SessionToolSurface {
     let device = crate::device::resolve_device(state, session_metadata).await;
     let active = state.active_config();
-    let base_registry = Arc::new(scoped_builtin_registry(
+    let mut base_registry = scoped_builtin_registry(
         state.active_tool_dispatcher().registry(),
         &active.runtime.tools,
         config,
         browser,
-    ));
+    );
+    let permissions = build_permission_config(
+        config,
+        &active,
+        remembered_answers,
+        &base_registry,
+        &state.tool_names(),
+    );
+    let mut unlisted =
+        tools_of_skills_not_in_use(state, config, agent_id, topic_id, &base_registry).await;
+    unlisted.extend(shells_with_no_use(config, &permissions).map(str::to_owned));
+    base_registry.leave_unlisted(unlisted);
+    let runs_here = device
+        .as_ref()
+        .is_none_or(|device| device.kind == crate::device::DeviceKind::Local);
+    // An agent this one hands work to starts from the same tools.
+    if runs_here {
+        base_registry = base_registry.working_here();
+    }
+    let base_registry = Arc::new(base_registry);
     let mut registry = base_registry.for_agent(agent_id, person_conversation);
     // A gateway isolate cannot implement a tool forwarded to a paired device.
-    if device
-        .as_ref()
-        .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
-    {
-        let permissions = build_permission_config(
-            config,
-            &active,
-            remembered_answers,
-            &registry,
-            &state.tool_names(),
-        );
+    if runs_here {
         state
             .plugins
             .register_scoped_tools(
@@ -209,6 +218,69 @@ pub(super) async fn session_tool_surface(
         device,
         base_registry,
     }
+}
+
+/// The shells that only look which the agent has no use for, since it has one
+/// that does more and waits for nobody. Where that one does wait, looking is
+/// worth having without a question.
+fn shells_with_no_use(
+    config: &swage_config::ResolvedConfig,
+    permissions: &swage_tool::permission::PermissionConfig,
+) -> impl Iterator<Item = &'static str> {
+    use swage_tool::permission::{
+        LISTING_SHELL, PermissionCheckResult, READ_ONLY_SHELL, check_permission,
+    };
+    let waits_for_nobody = |tool| {
+        matches!(
+            check_permission(permissions, tool),
+            Ok(PermissionCheckResult::Allowed)
+        )
+    };
+    let changes = !config.ask_before_changes && waits_for_nobody("shell");
+    let reads = changes || waits_for_nobody(READ_ONLY_SHELL);
+    [(changes, READ_ONLY_SHELL), (reads, LISTING_SHELL)]
+        .into_iter()
+        .filter_map(|(no_use, shell)| no_use.then_some(shell))
+}
+
+/// The tools of `registry` that serve only those who use some skill
+/// ([`swage_tool::tool::Tool::comes_with_a_skill`]), where no skill switched on
+/// here names them and neither do the agent's own rules.
+async fn tools_of_skills_not_in_use(
+    state: &AppState,
+    config: &swage_config::ResolvedConfig,
+    agent_id: &str,
+    topic_id: Option<Uuid>,
+    registry: &swage_tool::registry::ToolRegistry,
+) -> Vec<String> {
+    let mut serving: Vec<String> = registry
+        .list()
+        .into_iter()
+        .filter(|name| {
+            registry
+                .get(name)
+                .is_some_and(|tool| tool.comes_with_a_skill())
+        })
+        .map(str::to_owned)
+        .collect();
+    let rules = &config.runtime.tools.permissions;
+    let named = super::expanded_names(rules.allow.clone(), &rules.bundles, &state.tool_names());
+    serving.retain(|name| !named.contains(name));
+    let Some(topic_id) = topic_id.filter(|_| !serving.is_empty()) else {
+        return serving;
+    };
+    // A workflow's own workers have no agent of their own for a skill to be
+    // kept with.
+    let agent = (agent_id != swage_config::RESERVED_WORKFLOW_AGENT_ID).then_some(agent_id);
+    match crate::skill::discover_available_for_topic(state, topic_id, agent, &state.config_root)
+        .await
+    {
+        Ok(skills) => {
+            serving.retain(|name| !skills.iter().any(|skill| skill.tools.contains(name)));
+        }
+        Err(error) => tracing::warn!(%error, "cannot tell which tools the skills in use need"),
+    }
+    serving
 }
 
 pub(crate) struct GatewayDispatcherRequest<'a> {
@@ -657,13 +729,6 @@ fn temporary_directory(roots: &PolicyRoots, writable: &[PathBuf]) -> Option<Path
     .then_some(directory)
 }
 
-/// Whether a command is installed: an executable of that name on `PATH`.
-fn on_path(command: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|directory| directory.join(command).is_file())
-    })
-}
-
 /// Where a workspace's git metadata lives when it is not under the
 /// workspace: a linked worktree's `.git` is a file naming its gitdir, whose
 /// `commondir` names the repository the worktree belongs to, and a
@@ -895,7 +960,9 @@ pub(super) fn build_sandbox_config_with_placement(
         .map(|(path, _)| path.to_path_buf())
         .collect();
     writable_for_discovery.extend(write_roots.iter().cloned());
-    let caches = shared_caches(roots, &writable_for_discovery, on_path);
+    let caches = shared_caches(roots, &writable_for_discovery, |command| {
+        swage_core::program::find_program(command).is_some()
+    });
     writable_for_discovery.extend(caches.iter().cloned());
     let shared = caches
         .into_iter()
@@ -1641,6 +1708,7 @@ fn scoped_builtin_registry(
     if settings.shell_timeout_secs != installed.shell_timeout_secs
         || settings.max_output_bytes != installed.max_output_bytes
     {
+        use crate::tool::looking_shell::{LookingShellTool, Sees};
         use crate::tool::shell::{ShellEnvironment, ShellTool};
         replacements.push(Arc::new(
             crate::tool::administrator::AdministratorTool::new(settings),
@@ -1649,9 +1717,14 @@ fn scoped_builtin_registry(
             settings,
             ShellEnvironment::Constructed,
         )));
+        for sees in [Sees::Contents, Sees::Names] {
+            replacements.push(Arc::new(LookingShellTool::new(sees, settings)));
+        }
     }
     if settings.max_output_bytes != installed.max_output_bytes {
-        replacements.extend(crate::startup::file_readers(settings.max_output_bytes));
+        replacements.push(Arc::new(crate::tool::file_read::FileReadTool {
+            max_output_bytes: settings.max_output_bytes,
+        }));
         replacements.extend(crate::startup::gateway_readers(settings.max_output_bytes));
     }
     if base.get("web_search").is_some() {
@@ -2123,22 +2196,13 @@ impl DispatcherEnvironment {
             false,
         )
         .with_call_policy(call_policy);
-        let mut nested_registry = swage_tool::registry::ToolRegistry::new();
-        for name in dispatcher
-            .registry()
-            .list()
-            .into_iter()
-            .filter(|name| *name != "python_execute")
-        {
-            nested_registry
-                .register_builtin(dispatcher.registry().get(name).expect("registered tool"))
-                .map_err(|error| swage_core::SandboxError::SpawnFailed {
-                    message: error.to_string(),
-                })?;
-        }
         // Calls from Python inherit the same permissions and question
         // policy as calls that come directly from the model.
-        let nested_registry = Arc::new(nested_registry);
+        let nested_registry = Arc::new(
+            dispatcher
+                .registry()
+                .withholding(&["python_execute".to_owned()]),
+        );
         let python_execution = |call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>| {
             let nested_dispatcher = ToolDispatcher::new(
                 Arc::clone(&nested_registry),
@@ -2410,7 +2474,7 @@ pub(crate) fn turn_offered_tools(
     let names = registry
         .list()
         .into_iter()
-        .filter(|name| tool_permission_offers(&permissions, name))
+        .filter(|name| registry.is_listed(name) && tool_permission_offers(&permissions, name))
         .filter(|name| {
             registry
                 .get(name)
@@ -2649,22 +2713,18 @@ mod tests {
             "match ".repeat(20),
         )
         .unwrap();
-        for (name, args) in [
-            ("file_list", json!({"path":"."})),
-            (
-                "file_search",
-                json!({"pattern":"match","path":"long-filename-for-a-topic.txt"}),
-            ),
-            ("file_read", json!({"path":"long-filename-for-a-topic.txt"})),
-        ] {
-            let page = build
-                .dispatcher
-                .dispatch(name, args, &ctx, "gateway")
-                .await
-                .unwrap()
-                .result;
-            assert_eq!(page["next_offset_bytes"], 24, "{name} {page}");
-        }
+        let page = build
+            .dispatcher
+            .dispatch(
+                "file_read",
+                json!({"path":"long-filename-for-a-topic.txt"}),
+                &ctx,
+                "gateway",
+            )
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(page["next_offset_bytes"], 24, "{page}");
         let result = build
             .dispatcher
             .dispatch("web_search", json!({"query": "scope"}), &ctx, "gateway")
@@ -3780,7 +3840,7 @@ mod tests {
             eprintln!("skipping: bwrap is not installed");
             return;
         };
-        if !on_path("ssh") {
+        if swage_core::program::find_program("ssh").is_none() {
             eprintln!("skipping: ssh is not installed");
             return;
         }

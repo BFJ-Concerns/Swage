@@ -84,6 +84,10 @@ impl Tool for WorkflowRunAccountTool {
         WORKFLOW_RUN_ACCOUNT_TOOL
     }
 
+    fn comes_with_a_skill(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Read how a workflow run ended and where its workers stood when it did. The account names the ending (returned, threw, cancelled, wound down, or interrupted without resume) and partitions every worker the run dispatched into done, failed, cut short, and unsettled, each with the directory its work was left in. A run that ended without returning also carries the completed workers' output as partial results — recoverable work, never the run's result. Use this after a run ends, especially one that ended without a result, to find out what survived and where."
     }

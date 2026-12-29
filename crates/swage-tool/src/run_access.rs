@@ -548,7 +548,7 @@ impl RunAccess {
             ResourceItem::Tool { name } => self.refused.iter().any(|refused| {
                 refused.machine == asked.machine
                     && matches!(&refused.item, ResourceItem::Tool { name: pattern }
-                        if crate::permission::denies_name(std::slice::from_ref(pattern), name, |_| false))
+                        if crate::permission::denies_name(std::slice::from_ref(pattern), name, |_, _| false))
             }),
             // A name that has not been looked up is no login.
             ResourceItem::Login { id, .. } if id.is_none() || self.logins_unread => true,
@@ -890,23 +890,35 @@ pub fn about_refused(refusal: &ResourceRefusal, ran: bool) -> String {
 /// [`NEEDS`]. It names the kinds of thing the gateway's `TurnAccess::settle`
 /// opens, so a kind added there is added here. Settings and administrator
 /// commands have their own tools.
-const NEEDS_DESCRIPTION: &str = "What this call needs that you do not have yet, each thing by its \
-    name. Name it before you are refused it, where you can tell.\n\
-    - `folder:<path>`: write in a folder and everything inside it. `folder.read:<path>`: only read \
-    there. The path is absolute or starts with `~/`.\n\
+const NEEDS_DESCRIPTION: &str = "What this call needs that you do not have yet, each \
+    thing by its name. Name it before you are refused it, where you can tell.\n\
+    - `folder:<path>`: write in a folder and everything inside it. `folder.read:<path>`: \
+    only read there. The path is absolute or starts with `~/`.\n\
     - `site:<host>`: a website, by its host name alone.\n\
-    - `service:<path>`: a local service, by the path of its socket or of a folder of sockets.\n\
+    - `service:<path>`: a local service, by the path of its socket or of a folder of \
+    sockets.\n\
     - `tool:<name>`: one of Swage's tools that you were not given, to call afterwards.\n\
     - `login:<name>`: a stored login that a program in this call fetches.\n\
-    - `unconfined`: run this command or program outside Swage's sandbox, where it cannot work \
-    inside it.\n\
-    You have the thing at once, or, where it waits for the person's yes, as `unconfined` and \
-    private folders such as those holding keys usually do, Swage asks them and the call waits for \
-    the answer. You keep it for the rest of this turn, except `unconfined`, which is for this call \
-    alone, and a login that waits for the person's yes, which may be: name that login in every call \
-    that uses it, and the person is asked again only where you no longer have it. If any of them cannot be had, none of the call runs and the error says why. So name only \
-    what the work needs: the folder it is in, and not a wider one. Nothing can be named \
-    for a call that runs on another device.";
+    - `unconfined`: run outside Swage's sandbox, for what cannot work inside it.\n\
+    You have the thing at once or, where it waits for the person's yes, as `unconfined` \
+    and private folders usually do, Swage asks them and the call waits. It is yours for \
+    the rest of this turn, except that `unconfined` is for this call alone, and a login \
+    that waits for their yes is named in every call that uses it. If one of them cannot be \
+    had, none of the call runs and the error says why, so name only what the work needs: \
+    the folder it is in, and not a wider one. Nothing can be named for a call that runs on \
+    another device.";
+
+/// The tools that take [`NEEDS`], in the order in which one of those a request
+/// lists is given all of [`NEEDS_DESCRIPTION`] to carry. The rest point to it.
+const NEEDS_EXPLAINED_BY: [&str; 6] = [
+    "shell",
+    crate::permission::READ_ONLY_SHELL,
+    crate::permission::LISTING_SHELL,
+    "python_execute",
+    "file_edit",
+    "file_write",
+];
+
 /// The schema of [`NEEDS`], for a tool to put among its parameters.
 pub fn needs_schema() -> Value {
     json!({
@@ -920,6 +932,27 @@ pub fn needs_schema() -> Value {
 /// tool may have a parameter of that name that means something else.
 pub fn names_needs(tool: &dyn Tool) -> bool {
     tool.parameters()["properties"].get(NEEDS) == Some(&needs_schema())
+}
+
+/// Leave what `needs` takes to be read in one of the tools a request lists,
+/// where `parameters` belong to another of them, `tool`. It is the same for
+/// each, and long.
+pub(crate) fn explain_needs_once(
+    tool: &dyn Tool,
+    parameters: &mut Value,
+    listed: impl Fn(&str) -> bool,
+) {
+    let explained_by = NEEDS_EXPLAINED_BY.into_iter().find(|name| listed(name));
+    if let Some(explained_by) = explained_by
+        && explained_by != tool.name()
+        && names_needs(tool)
+    {
+        parameters["properties"][NEEDS]["description"] = json!(format!(
+            "What this call needs that you do not have yet, each thing by its name, such as \
+             `folder:<path>` to write in a folder. `{NEEDS}` of `{explained_by}` gives the names \
+             and what naming one does: read it before you name anything."
+        ));
+    }
 }
 
 /// Take [`NEEDS`] out of `params`, so that no tool sees it, and read what it

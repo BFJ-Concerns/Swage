@@ -15,12 +15,12 @@
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use swage_core::SandboxError;
 use tracing::{debug, warn};
 
-use crate::config::SandboxConfig;
+use crate::config::{LookOnly, SandboxConfig};
 
 // ---------------------------------------------------------------------------
 // Landlock access rights
@@ -63,6 +63,9 @@ const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
 // ABI 6 (Linux 6.12+) — keeps the domain from abstract Unix sockets made
 // outside it, which have no path for a rule to name.
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+
+// ABI 6 — keeps the domain from signalling a process outside it.
+const SCOPE_SIGNAL: u64 = 1 << 1;
 
 const NET_ABI: i64 = 4;
 const SCOPE_ABI: i64 = 6;
@@ -152,6 +155,21 @@ const OWN_TERMINALS_RULE: (&str, u64) = (
     ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE | ACCESS_FS_READ_DIR | ACCESS_FS_IOCTL_DEV,
 );
 
+/// The folders a machine keeps its programs in, with what they read as they
+/// start: all a command that may only look sees beside its own places.
+const PROGRAM_PLACES: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/etc",
+    "/opt",
+    "/nix/store",
+    "/run/current-system",
+];
+
 /// Where the broad read rule is rooted: the sandboxed process reads and
 /// executes everything it can see. Private paths are hidden by the mount
 /// layer before this rule applies.
@@ -230,6 +248,12 @@ impl KernelRefusals {
         Self::for_abi(detect_abi(), crate::socket_filter::available())
     }
 
+    /// Whether this machine can hold a command to looking
+    /// ([`crate::LookOnly`]).
+    pub fn holds_to_looking() -> bool {
+        detect_abi() > 0 && crate::socket_filter::available()
+    }
+
     fn for_abi(abi: i64, filters_calls: bool) -> Self {
         Self {
             tcp_ports: abi >= NET_ABI && filters_calls,
@@ -263,6 +287,10 @@ pub struct LandlockRuleset {
     socket_paths: Vec<PathBuf>,
     /// The TCP ports the agent may not connect to.
     refused_ports: Vec<u16>,
+    /// Folders whose names alone are read.
+    listed_paths: Vec<PathBuf>,
+    /// Whether signals stop at what the agent started.
+    keeps_signals: bool,
 }
 
 impl LandlockRuleset {
@@ -287,7 +315,40 @@ impl LandlockRuleset {
             device_rules,
             socket_paths: crate::local_sockets::reachable(config),
             refused_ports: config.refused_ports.clone(),
+            listed_paths: Vec::new(),
+            keeps_signals: false,
         }
+    }
+
+    /// Builds the ruleset of a command that may only look: read what it is
+    /// given and the machine's programs, and write nowhere.
+    pub fn looking(look: &LookOnly) -> Result<Self, SandboxError> {
+        let mut read_paths: Vec<PathBuf> = PROGRAM_PLACES
+            .iter()
+            .map(PathBuf::from)
+            .filter(|place| place.exists())
+            .collect();
+        // The commands Swage adds are this binary under other names.
+        read_paths.push(crate::resolve_agent_binary()?);
+        let mut listed_paths = Vec::new();
+        for place in look.places.iter().filter(|place| place.exists()) {
+            open_all_but(place, &look.closed, &mut read_paths, &mut listed_paths);
+        }
+        listed_paths.extend(look.listed.iter().filter(|place| place.exists()).cloned());
+        let device_rules = SYSTEM_DEVICE_RULES
+            .iter()
+            .filter(|(path, _)| *path != "/dev/tty")
+            .map(|(path, access)| (PathBuf::from(path), *access))
+            .collect();
+        Ok(Self {
+            read_paths,
+            write_paths: Vec::new(),
+            device_rules,
+            socket_paths: Vec::new(),
+            refused_ports: Vec::new(),
+            listed_paths,
+            keeps_signals: true,
+        })
     }
 
     /// Applies the Landlock ruleset to the calling thread.
@@ -333,10 +394,10 @@ impl LandlockRuleset {
             } else {
                 0
             },
-            scoped: if abi >= SCOPE_ABI {
-                SCOPE_ABSTRACT_UNIX_SOCKET
-            } else {
-                0
+            scoped: match (abi >= SCOPE_ABI, self.keeps_signals) {
+                (true, true) => SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL,
+                (true, false) => SCOPE_ABSTRACT_UNIX_SOCKET,
+                (false, _) => 0,
             },
         };
         let ruleset_fd = unsafe {
@@ -359,7 +420,16 @@ impl LandlockRuleset {
 
         // Add rules for each read path.
         for path in &self.read_paths {
-            add_path_rule(ruleset_fd, path, READ_ALLOWED & handled_flags);
+            let access = if path.is_dir() {
+                READ_ALLOWED
+            } else {
+                READ_ALLOWED & !ACCESS_FS_READ_DIR
+            };
+            add_path_rule(ruleset_fd, path, access & handled_flags);
+        }
+
+        for path in &self.listed_paths {
+            add_path_rule(ruleset_fd, path, ACCESS_FS_READ_DIR & handled_flags);
         }
 
         // Add rules for each write path, capping to available ABI flags.
@@ -423,6 +493,34 @@ impl LandlockRuleset {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Sorts `place` into what is read whole and, where it holds a closed place,
+/// the folders on the way there, whose names alone are read. A rule reaches
+/// everything below it, so what is beside a closed place is named instead.
+fn open_all_but(
+    place: &Path,
+    closed: &[PathBuf],
+    whole: &mut Vec<PathBuf>,
+    listed: &mut Vec<PathBuf>,
+) {
+    let within: Vec<PathBuf> = closed
+        .iter()
+        .filter(|closed| closed.starts_with(place) && *closed != place)
+        .cloned()
+        .collect();
+    if within.is_empty() {
+        whole.push(place.to_owned());
+        return;
+    }
+    listed.push(place.to_owned());
+    for entry in std::fs::read_dir(place).into_iter().flatten().flatten() {
+        let path = entry.path();
+        // A rule for a link would open where it leads.
+        if !within.contains(&path) && entry.file_type().is_ok_and(|kind| !kind.is_symlink()) {
+            open_all_but(&path, &within, whole, listed);
+        }
+    }
+}
 
 /// Queries the kernel Landlock ABI version.
 ///
@@ -526,7 +624,7 @@ fn allow_other_ports(ruleset_fd: i32, refused: &[u16]) -> Result<(), SandboxErro
 ///
 /// Failures are logged as warnings rather than propagated — a missing or
 /// inaccessible path should not abort the entire sandboxing setup.
-fn add_path_rule(ruleset_fd: i32, path: &std::path::Path, allowed_access: u64) {
+fn add_path_rule(ruleset_fd: i32, path: &Path, allowed_access: u64) {
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         warn!("Landlock: skipping path with embedded NUL: {path:?}");
         return;

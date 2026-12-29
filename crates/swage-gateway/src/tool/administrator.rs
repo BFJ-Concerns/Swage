@@ -119,17 +119,29 @@ impl Request {
 
     async fn resolve(&self, state: &AppState, purpose: Purpose) -> Result<Resource, ToolError> {
         let password = self.password(state).await?;
-        let digest = target::script_digest(self, purpose).await?;
+        let mut call = AdministratorCommand {
+            destination: self.machine.clone(),
+            login: password.as_ref().map(|record| record.name.clone()),
+            login_id: password.as_ref().map(|record| record.id),
+            times_marked: password.as_ref().map(|record| record.times_marked),
+            command: self.command.clone().unwrap_or_default(),
+            script: self.script.clone(),
+            digest: None,
+        };
+        // A declaration asks for every run. There is no single call to
+        // approve instead, so refuse it before saving or editing the schedule.
+        if matches!(purpose, Purpose::Schedule) {
+            let secrets = state.storage.registered_secret_values();
+            if call.mask_arguments(|text| secrets.mask(text)) {
+                return Err(invalid(
+                    "Swage would hide part of this administrator command as a stored secret, \
+                     so it cannot remember permission for it. The schedule was not changed.",
+                ));
+            }
+        }
+        call.digest = target::script_digest(self, purpose).await?;
         Ok(Resource::here(ResourceItem::AdministratorCommand {
-            call: Box::new(AdministratorCommand {
-                destination: self.machine.clone(),
-                login: password.as_ref().map(|record| record.name.clone()),
-                login_id: password.as_ref().map(|record| record.id),
-                times_marked: password.as_ref().map(|record| record.times_marked),
-                command: self.command.clone().unwrap_or_default(),
-                script: self.script.clone(),
-                digest,
-            }),
+            call: Box::new(call),
         }))
     }
 }

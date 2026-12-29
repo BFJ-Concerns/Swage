@@ -49,12 +49,17 @@ REMEMBERED = "Their data root is carried from release to release."
 PLUGIN_QUESTION = "What does the plugin say?"
 PLUGIN_TOOL = "release_check_echo"
 PLUGIN_SAYS = "the plugin still runs"
+# Releases up to 0.4.0 listed a folder with a tool of its own. A rule written
+# about it holds for the shell that took its place.
+LISTED_WITH = "file_list"
+LISTS_WITH_NOW = "shell_list_only"
 # The memory curator is offered the first and a conversation the others.
 CALLS = {
     "memory_write": {"reference": MEMORY, "summary": "How they upgrade.",
                      "body": REMEMBERED},
     PLUGIN_TOOL: {"text": PLUGIN_SAYS},
-    "file_list": {"path": "."},
+    LISTED_WITH: {"path": "."},
+    "shell": {"command": "ls"},
 }
 PLUGIN = "release-check"
 PLUGIN_FILES = {
@@ -142,7 +147,7 @@ CALL_FOR = re.compile(r"^Call (\w+) with (\{.*\})$", re.MULTILINE)
 # A preset 0.3.0 and the releases before it had: its session read, changed nothing and asked nobody.
 READ_ONLY = "read_only"
 DENIED = "file_edit"
-ASKED_ABOUT = "file_list"
+ASKED_ABOUT = LISTED_WITH
 # A skill every release ships switched on, for a person to have switched off.
 # Every other skill is left as the release has it.
 SWITCHED_OFF = "research"
@@ -567,8 +572,10 @@ def held_back(gateway, work, limits, upgraded):
         return True
 
     def tool_under_approval():
-        asked, _ = attended_call(gateway, held, ASKED_ABOUT, {"path": str(folder["project"])})
-        expect("asked about", [subject.get("tool") for subject in asked], [ASKED_ABOUT])
+        due, arguments = ((LISTS_WITH_NOW, {"command": "ls"}) if upgraded
+                          else (ASKED_ABOUT, {"path": str(folder["project"])}))
+        asked, _ = attended_call(gateway, held, due, arguments)
+        expect("asked about", [subject.get("tool") for subject in asked], [due])
         return True
 
     def folder_allowed_for_reading():
@@ -693,7 +700,8 @@ def found(gateway, work, kept, upgraded):
         whole = call("GET", f"/api/conversations/{kept['conversation']}")
         return (("user", QUESTION) in said and ("assistant", ANSWER) in said
                 and said[:len(kept["messages"])] == kept["messages"]
-                and "file_list" in json.dumps(whole["messages"]))
+                and any(f'"{tool}"' in json.dumps(whole["messages"])
+                        for tool in (LISTED_WITH, "shell")))
 
     def settings():
         shown = call("GET", "/api/settings")
