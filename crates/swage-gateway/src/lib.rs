@@ -478,18 +478,32 @@ pub(crate) mod test_support {
 
         use super::{SwageHomeGuard, XdgRuntimeDirGuard};
 
-        const CHILD_TIMEOUT: Duration = Duration::from_secs(2);
+        const CHILD_TIMEOUT: Duration = super::HANG_BOUND;
 
         #[tokio::test]
+        #[ignore = "run in an isolated child process by environment_guard_order"]
         #[should_panic(expected = "acquire SwageHomeGuard before ProcessEnvGuard")]
         async fn secret_before_home_is_refused() {
+            // With the home occupied, checking only after taking the
+            // lock would deadlock. The parent bounds the child process.
             let _secret = crate::secret::tests::with_secret_env().await;
-            let _home = SwageHomeGuard::new();
+            thread::scope(|scope| {
+                let (ready, held) = std::sync::mpsc::channel();
+                let (_release, wait) = std::sync::mpsc::channel::<()>();
+                scope.spawn(move || {
+                    let _home = SwageHomeGuard::new();
+                    ready.send(()).unwrap();
+                    let _ = wait.recv();
+                });
+                held.recv().unwrap();
+                let _home = SwageHomeGuard::new();
+            });
         }
 
         #[test]
-        fn guards_can_be_acquired_in_either_order() {
+        fn environment_guard_order() {
             for child_test in [
+                "test_support::tests::secret_before_home_is_refused",
                 "test_support::tests::nested_home_child",
                 "test_support::tests::home_then_runtime_child",
                 "test_support::tests::runtime_then_home_child",
@@ -547,7 +561,7 @@ pub(crate) mod test_support {
         }
 
         #[test]
-        #[ignore = "run in an isolated child process by guards_can_be_acquired_in_either_order"]
+        #[ignore = "run in an isolated child process by environment_guard_order"]
         fn nested_home_child() {
             let home = SwageHomeGuard::new();
             let error = std::panic::catch_unwind(|| {
@@ -568,7 +582,7 @@ pub(crate) mod test_support {
         }
 
         #[test]
-        #[ignore = "run in an isolated child process by guards_can_be_acquired_in_either_order"]
+        #[ignore = "run in an isolated child process by environment_guard_order"]
         fn home_then_runtime_child() {
             let home = SwageHomeGuard::new();
             assert_eq!(
@@ -587,7 +601,7 @@ pub(crate) mod test_support {
         }
 
         #[test]
-        #[ignore = "run in an isolated child process by guards_can_be_acquired_in_either_order"]
+        #[ignore = "run in an isolated child process by environment_guard_order"]
         fn runtime_then_home_child() {
             let runtime = XdgRuntimeDirGuard::new();
             assert_eq!(
