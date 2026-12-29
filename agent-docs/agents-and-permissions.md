@@ -362,15 +362,10 @@ sign-in, or signs a provider in or out.
 
 ### Installing a plugin
 
-Use `plugin_package` with `action: install` and `source_path`. If the package
-or what it would change differs from what the person approved, Swage refuses
-the install. Tell the person nothing was installed. Submit a new `install`
-call for fresh approval of the current package and its effects.
-
-Check `changed` and the returned `plugin` for the result. Installing a provider
-wrapper package leaves enablement unchanged whatever `scope` you requested.
-A wrapper takes effect only when its revision is in the
-[saved list](#editing-provider-call-wrappers) and the gateway restarts.
+Use [`plugin_package`](interfaces-and-tooling.md#plugins) with
+`action: install` and `source_path`. Check `changed` and the returned `plugin`.
+See [package approval](interfaces-and-tooling.md#plugin-packages) before
+retrying a refused install.
 
 ### Editing plugin settings
 
@@ -398,36 +393,14 @@ and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-setting
 
 ### Editing provider call wrappers
 
-Use `settings`' `get_provider_wrappers` before `save_provider_wrappers`.
-In `body`, send the original `saved` list in `replaces` and the complete
-desired list in `wrappers`, each in request order. Include only `plugin`,
-`wrapper` and `revision` per entry. Use `offered` for additions and updates.
-Keep a wrapper with its own `problem` unless the person chooses to update
-or remove it. It blocks provider calls while in force.
-
-For a valid empty list send `replaces: []` and omit `replace_unreadable`. A
-top-level `problem` means the file could not be read as a list, even though
-`saved` is also empty. Explain what went wrong and that saving would
-overwrite the file. Only if the person chooses to replace it, copy that
-reading's `unreadable_revision` into `replace_unreadable` alongside
-`replaces: []` and `wrappers`. Without that string replacement is refused.
-
-Swage refuses a save if the list changes or becomes unreadable, or if
-someone edits or repairs the unreadable file. If Swage cannot check whether
-a write took effect, it records the outcome as uncertain and returns a
-conflict. Tell the person the save is unconfirmed.
-
-After a conflict, call `get_provider_wrappers` again. If the requested
-change is already there, report what the file holds and leave it alone.
-Otherwise apply only what is still needed to the fresh list, preserving
-other edits. Ask the person which edit to keep if they conflict and get a
-fresh decision before replacing a different unreadable revision.
+Follow [Saving wrappers with the settings tool](interfaces-and-tooling.md#saving-wrappers-with-the-settings-tool)
+for `get_provider_wrappers`, `save_provider_wrappers` and recovery from
+`save_unconfirmed`. Keep a wrapper with its own `problem` unless the person
+chooses to update or remove it. It blocks provider calls while in force.
 
 A save is `Admit`. Changing the list or replacing an unreadable file leaves
 a `configuration_change` against the calling session. An identical list
-leaves no such entry. Check `restart_required` and restart only with the
-person's agreement, since every running turn ends. See [Saving wrappers
-with the settings tool](interfaces-and-tooling.md#saving-wrappers-with-the-settings-tool).
+leaves no such entry.
 
 ### Model settings
 
@@ -1147,9 +1120,7 @@ For a registered tool in a gateway turn, follow these checks in order
    An attended turn pauses. An unattended turn leaves the question with the
    person and proceeds without the call.
 5. An allowed call still has to meet the checks for what it uses, including
-   locations. A configured request judge decides location requests in an
-   unattended turn and defers to the person in an attended turn unless
-   confident.
+   locations. See [decisions by a plugin](#requests-beyond-the-grants).
 
 ### Defaults
 
@@ -1476,8 +1447,13 @@ the tool alone.
 | `login:` | In `needs`, of `shell` and `python_execute`, for a login that waits for the person's yes; one the run already has is fetched without naming it | `TurnAccess::admit_fetch`, for a program that fetches it, and the browser as it types one |
 | `unconfined` | In `needs`, for the one command or program | The execution strategy, which runs that call on the host |
 
-`setting:` and `administrator` can be named, and are answered that nothing
-opens them yet.
+In `needs`, `setting:` and `administrator` return `not_offered`. For
+`sudo`, use [administrator_command](interfaces-and-tooling.md#administrator-commands).
+It checks the specific command against `administrator` and any login
+restriction, then runs outside the sandbox. Keeping `unconfined` or
+`private` in `waits_for_yes` does not hold it back. Without `administrator`,
+`takes_what_it_needs` and `unrestricted_but_asks` allow it unasked unless
+another check applies, such as a marked login or a tool review.
 
 A request explains `needs` whole in one of the tools it lists, `shell` where
 that is one, and the others point to it (`run_access::explain_needs_once`).
@@ -1858,19 +1834,24 @@ worker pool cannot start, no turn is offered the tool
 
 ### Requests beyond the grants
 
-A file request beyond the grants follows `TurnAccess::reach_place`.
-Where a question is needed it goes to the person, and unattended work
-continues without the call. The install's old `[judge] model` is ignored.
+With the built-in `judge`, a file request that needs approval goes to the
+person. Unattended work continues without the call. The installation’s
+`[judge]` table accepts the old string `model` and has no effect. Omit
+`judge` from settings API writes.
 
 An enabled plugin selected for the `judge` slot can decide a file request
 outside the grants or a connection the proxy would refuse. The person's
-list takes precedence. A nested Python call's location request never goes
-to the plugin. See `swage-agent/src/judge.rs` and the gateway's
-`turn/access/judge.rs`. An attended file request goes to the person unless
-the plugin answers confidently. Unattended calls and connections require
-an explicit allow. A decision covers one request and is recorded before
-use as a `request_judged` audit event with the reach, arguments, reason,
-verdict, confidence and plugin name.
+list takes precedence. Nested Python calls and turns with
+`ask_before_changes` do not send file requests to the plugin. Selection at
+`slot.judge` follows the session’s variant. Newly enabled revisions cannot
+take over during a turn. See [Turn graph](interfaces-and-tooling.md#turn-graph)
+for plugin selection and the `judge` contract.
+
+An attended file request goes to the person unless the plugin answers
+confidently. Unattended calls and connections require an explicit allow.
+A decision covers one request and is recorded before use as a
+`request_judged` audit event with the reach, arguments, reason, verdict,
+confidence and plugin name.
 
 ### Questions and remembered answers
 
@@ -1904,6 +1885,12 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `sign_in { site, session_id }` | The person using a page of the agent's browser themselves (`browser_hand_over`). `session_id` is the session whose page it is. Raised under every preset, answered by closing the page ([Pages the person uses](interfaces-and-tooling.md#pages-the-person-uses)), never remembered. Timed by the `site` table | `once` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to **No limits** | `once`, `everywhere` |
+
+For an administrator command, the subject is `resource` with item kind
+`administrator_command`. A remembered answer can select the wider subject
+from `alternatives`. For `schedule_needs` that widens each command to any
+command for its destination and login, preserving other needs. See
+[approval decisions](interfaces-and-tooling.md#stream-a-conversations-events).
 
 `tool_call` and `location` are raised by the agent's gates
 (`handle_approval_gate`), `secret` or `skill` in place of `tool_call` where
@@ -1968,9 +1955,12 @@ A remembered answer covers a later question only by the subject's own rule
   whole tool never covers a question that names an action, nor the reverse.
 - a `tool_version` answer requires the same tool, canonical arguments and
   inspection digest, even when the answer is remembered everywhere.
-- a location answer covers the directory and what lies inside it, for the
-  access it was given: `write` includes `read`, `read` never includes
-  `write`;
+- a location answer covers the directory and its contents for the given
+  access. `write` includes `read`. A read grant alone never allows writing.
+  A remembered `write` grant for the home directory covers writes to files
+  directly in it and under dot-prefixed directories.
+  Name ordinary subdirectories such as `~/Documents` separately for writing.
+  Private places still require their own grant. See [What a run may use](#what-a-run-may-use).
 - a site answer covers that host;
 - a skill answer covers a question about the same skill `name` and
   `directory`, whatever has changed in the bundle since;

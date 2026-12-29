@@ -19,6 +19,7 @@ pub mod orientation_card;
 pub mod plugin;
 mod prepared;
 pub mod provider_round;
+mod record_content;
 mod record_masking;
 mod release_steps;
 pub mod schedule;

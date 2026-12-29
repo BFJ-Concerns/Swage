@@ -1972,6 +1972,26 @@ async fn a_windows_question_needs_its_own_site_allowed() {
     host.shutdown().await;
 }
 
+// A click or navigation can finish before a frame asks its question.
+// Stop on the first message or refusal. Check its site separately so
+// misattribution fails immediately instead of looking like a slow page.
+async fn wait_for_question(
+    turn: &BrowserTurn,
+    message: &str,
+) -> Result<BrowserObservation, swage_core::ToolError> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let shown = turn.snapshot().await?;
+            if shown.output.contains(message) {
+                return Ok(shown);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the page never asked {message}"))
+}
+
 /// A site's permission can change between the click and the answer.
 /// The agent and the action record see the address of the question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1999,12 +2019,8 @@ async fn a_window_is_named_and_checked_again_when_answered() {
         let button = extract_ref_for_name(&page.output, button).unwrap();
         let (mut question, audit) = turn.click(&button).await.unwrap();
         assert_eq!(audit.url_after, question.url);
-        for _ in 0..20 {
-            if question.output.contains("We use cookies.") {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            question = turn.snapshot().await.unwrap();
+        if !question.output.contains("We use cookies.") {
+            question = wait_for_question(&turn, "We use cookies.").await.unwrap();
         }
         let url = format!("http://localhost:{}{path}", fixture.port);
         assert_eq!(question.url, url);
@@ -2064,18 +2080,12 @@ async fn a_window_is_named_and_checked_again_when_answered() {
 
 async fn first_question(turn: &BrowserTurn, page: &str, button: &str) -> String {
     let mut first = click_on(turn, page, button).await;
-    for _ in 0..20 {
-        if first.contains("First question") {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        first = turn
-            .snapshot()
+    if !first.contains("First question") {
+        first = wait_for_question(turn, "First question")
             .await
             .expect("read the first question")
             .output;
     }
-    assert!(first.contains("First question"), "{first}");
     extract_ref_for_name(&first, "OK").expect("first answer")
 }
 
@@ -2171,17 +2181,13 @@ async fn a_question_in_an_embedded_site_only_blocks_its_own_conversation() {
     config.allow_hosts.push("localhost".into());
     let host = FixtureBrowser::new(config);
     let first = host.turn("first");
-    soon("the embedded question", async {
-        let mut asked = first
-            .navigate(&fixture.url("/embed-question"))
-            .await
-            .unwrap();
-        while !asked.output.contains("We use cookies.") {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            asked = first.snapshot().await.unwrap();
-        }
-    })
-    .await;
+    let asked = first
+        .navigate(&fixture.url("/embed-question"))
+        .await
+        .unwrap();
+    if !asked.output.contains("We use cookies.") {
+        wait_for_question(&first, "We use cookies.").await.unwrap();
+    }
     let other = host.turn("other");
     let loaded = soon(
         "a second conversation embedding the same site",
@@ -2414,6 +2420,7 @@ async fn an_empty_window_belongs_to_the_site_of_the_frame_that_opened_it() {
             part(v, "heading", "Ready").is_some()
         })
         .await;
+        let before = fixture.landed();
         act(
             &pages.router,
             page,
@@ -2422,6 +2429,14 @@ async fn an_empty_window_belongs_to_the_site_of_the_frame_that_opened_it() {
                 {"kind":"pointer","phase":"up","x":100,"y":100}
             ]),
         )
+        .await;
+        // The widget's click handler fetches /hold-input before opening
+        // the empty window. Do not change page ownership mid-click.
+        soon("the widget receiving the click", async {
+            while fixture.landed() == before {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
         .await;
         if !hand_back {
             fixture.release_input.notify_one();
@@ -2445,23 +2460,22 @@ async fn an_empty_window_belongs_to_the_site_of_the_frame_that_opened_it() {
         let (asker, asked) = answer_sites(Err("refused here".into()));
         let _hold = pages.host.hold_sites(&session, asker, true, unrestricted());
         fixture.release_input.notify_one();
-        let error = soon("checking the widget's question", async {
-            loop {
-                match restricted.snapshot().await {
-                    Ok(view) => assert!(!view.output.contains("Widget asks?"), "{}", view.output),
-                    Err(error) => break error,
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-        })
-        .await;
+        let error = wait_for_question(&restricted, "Widget asks?")
+            .await
+            .expect_err("the refused widget must not disclose its question");
         assert!(error.to_string().contains("refused here"), "{error}");
+        assert!(!error.to_string().contains("Widget asks?"), "{error}");
         assert_eq!(
             asked.lock().unwrap().pop(),
             Some(("localhost".into(), site.clone()))
         );
 
         let question = agent.snapshot().await.unwrap();
+        assert!(
+            question.output.contains("Widget asks?"),
+            "{}",
+            question.output
+        );
         assert_eq!(question.url, site);
         let error = restricted
             .type_text(&box_field(&question.output), "Ada", true, true)
@@ -3943,6 +3957,47 @@ async fn agent_asks_for_a_sign_in(
     navigate: tokio::sync::mpsc::Sender<StreamChunk>,
     hand_over: tokio::sync::mpsc::Sender<StreamChunk>,
 ) -> (String, AbortOnDropHandle<()>, WsStream) {
+    let session = agent_opens_page(router, addr, address, navigate).await;
+    ask_for_sign_in(hand_over).await;
+    session
+}
+
+async fn ask_for_sign_in(round: tokio::sync::mpsc::Sender<StreamChunk>) {
+    send_browser_call(
+        round,
+        "ask-person",
+        "browser_hand_over",
+        json!({"reason": "The site asks you to sign in."}),
+    )
+    .await;
+}
+
+async fn send_browser_call(
+    round: tokio::sync::mpsc::Sender<StreamChunk>,
+    call_id: &str,
+    name: &str,
+    arguments: Value,
+) {
+    for chunk in [
+        StreamChunk::ToolUse {
+            call_id: call_id.into(),
+            name: name.into(),
+            arguments,
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ] {
+        round.send(chunk).await.expect("send the agent's call");
+    }
+}
+
+async fn agent_opens_page(
+    router: &Router,
+    addr: SocketAddr,
+    address: String,
+    navigate: tokio::sync::mpsc::Sender<StreamChunk>,
+) -> (String, AbortOnDropHandle<()>, WsStream) {
     let (_, body) = http(router, "POST", "/api/conversations").await;
     let conversation = body["id"].as_str().expect("conversation id").to_owned();
     let (mut ws_write, ws_read) = connect_ws(addr, &conversation).await;
@@ -3956,33 +4011,13 @@ async fn agent_asks_for_a_sign_in(
         json!({"type": "send_message", "content": "Read my account"}),
     )
     .await;
-    for (round, call_id, name, arguments) in [
-        (
-            navigate,
-            "open-account",
-            "browser_navigate",
-            json!({"url": address}),
-        ),
-        (
-            hand_over,
-            "ask-person",
-            "browser_hand_over",
-            json!({"reason": "The site asks you to sign in."}),
-        ),
-    ] {
-        for chunk in [
-            StreamChunk::ToolUse {
-                call_id: call_id.into(),
-                name: name.into(),
-                arguments,
-            },
-            StreamChunk::Done {
-                finish_reason: Some(FinishReason::ToolUse),
-            },
-        ] {
-            round.send(chunk).await.expect("send the agent's call");
-        }
-    }
+    send_browser_call(
+        navigate,
+        "open-account",
+        "browser_navigate",
+        json!({"url": address}),
+    )
+    .await;
     // A view that answers none of the gateway's heartbeats is let go.
     let kept_up = tokio::spawn(async move {
         loop {
@@ -6358,15 +6393,50 @@ async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&st
     let (router, addr, host) =
         start_browser_tool_server(temp.path(), provider, browser.clone(), storage.clone()).await;
     let (session, _kept_up, mut ws_read) =
-        agent_asks_for_a_sign_in(&router, addr, site.url(path), navigate, hand_over).await;
+        agent_opens_page(&router, addr, site.url(path), navigate).await;
+    let opened = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "tool_end" && event["call_id"] == "open-account"
+    })
+    .await;
+    // An opaque frame may ask before navigation takes its own snapshot.
+    // In that case navigation itself must withhold the message.
+    if expected.is_none() {
+        let result = opened["result"].as_str().expect("navigation result");
+        assert!(!result.contains("Framed?"), "{path}: {opened}");
+        if opened["status"] != "success" {
+            assert!(
+                result.contains("could not be identified"),
+                "{path}: {opened}"
+            );
+        }
+    } else {
+        assert_eq!(opened["status"], "success", "{path}: {opened}");
+    }
+    let agent = BrowserTurn::new(host.clone(), session.clone(), &browser);
+    let observed = wait_for_question(&agent, "Framed?").await;
+    if let Some(origin) = &expected {
+        let shown = observed.expect("the frame's message is readable before handover");
+        assert_eq!(shown.url, *origin, "asking site before handover for {path}");
+    } else {
+        let error = observed.expect_err("a message of unknown origin stays private");
+        let message = error.to_string();
+        assert!(
+            message.contains("could not be identified") && !message.contains("Framed?"),
+            "{message}"
+        );
+    }
+    ask_for_sign_in(hand_over).await;
     let question = ws_recv_until(&mut ws_read, |event| {
         event["type"] == "approval_required"
             || (event["type"] == "tool_end" && event["call_id"] == "ask-person")
     })
     .await;
-    let agent = BrowserTurn::new(host.clone(), session.clone(), &browser);
+    assert_eq!(question["type"], "approval_required", "{path}: {question}");
     if let Some(origin) = &expected {
-        assert_eq!(question["subject"]["site"], *origin, "{question}");
+        assert_eq!(
+            question["subject"]["site"], *origin,
+            "handover for {path}: {question}"
+        );
         let shown = agent.snapshot().await.expect("read an allowed message");
         assert!(shown.output.contains("Framed?"), "{}", shown.output);
         assert_eq!(shown.url, *origin);
@@ -6386,6 +6456,7 @@ async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&st
             let _hold = host.hold_sites(&session, asker, true, unrestricted());
             let error = restricted.snapshot().await.expect_err("reading is refused");
             assert!(error.to_string().contains("refused here"), "{error}");
+            assert!(!error.to_string().contains("Framed?"), "{error}");
             assert_eq!(
                 asked.lock().expect("site questions").pop(),
                 Some(("localhost".into(), origin.clone()))
@@ -6531,17 +6602,9 @@ async fn a_window_that_asks_as_it_loads_is_answered() {
         let clicked = std::time::Instant::now();
         let mut shown = click_on(&agent, &opened, button).await;
         // The window opens a moment after the click that opened it.
-        for _ in 0..20 {
-            if shown.contains(says) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            shown = soon("reading", agent.snapshot())
-                .await
-                .expect("read")
-                .output;
+        if !shown.contains(says) {
+            shown = wait_for_question(&agent, says).await.unwrap().output;
         }
-        assert!(shown.contains(says), "{button}: {shown}");
         let address = pages.site.url(match button {
             "Open a window" => "/asks-as-it-loads",
             "Open one apart" => "/asks-once-loaded",

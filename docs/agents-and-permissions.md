@@ -370,17 +370,13 @@ with `secret`, whose value the agent gave or had generated; a secret you
 stored, one you have since given a value of your own, or one read from the
 gateway's environment or a file, is yours to grant on the Plugins page,
 because a plugin's code reads what it is granted and an agent can install the
-plugin it grants to. A plugin runs code outside the sandbox in every turn
-where it is enabled, so you are asked before each install, enablement or
-secret grant in the turns that [the changes
-above](#configuration-in-conversation) are asked about in. The question for an
-install or enablement says how the plugin runs, its grants, tools, hooks,
-placements and secrets. It names the browser controls the plugin can replace
-and the setting for each in the requested scope. For the conversation’s topic
-it also shows any different choice configured for the conversation’s agent. A
-disablement, a removal or taking a grant away is reviewed like any other
-action. See [Installing from a
-conversation](interfaces-and-tooling.md#installing-from-a-conversation).
+plugin it grants to. Installing or enabling a script plugin can run code
+outside the sandbox. In a session that reviews calls you are asked about
+an install, enablement or secret grant unless an answer already covers it.
+An install approval covers the package and the effects shown, including
+the controls an upgrade removes. Disabling or removing a plugin or taking
+a grant away is reviewed like any other action. See
+[Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
 `secret` lists the secrets the gateway keeps, never with their values, and
 stores, changes, rotates, revokes, restores, removes and checks them. It
@@ -740,7 +736,7 @@ denied however it runs. The name in brackets is the value `permission_preset`
 takes in a configuration file.
 
 - **Only what you gave it** (`workspace`, the default). A file tool asks
-  before it uses a file outside the folders you gave the agent. A command
+  before it uses a file outside the folders you gave the agent. A sandboxed command
   can write only in those folders, and can read the rest of the machine
   except private places: keys, stored logins and Swage's own data. The
   browser asks before it opens a site it has not been allowed, including one
@@ -772,7 +768,9 @@ folder, a website or a local service of your own on it. The tools you marked to
 ask first (`require_approval`) and the logins you marked wait for your yes in
 the same way.
 
-These limits on commands are the sandbox's. Where the sandbox is off, or
+[Administrator commands](guides/run-administrator-commands.md) always run
+outside the sandbox. The sandbox limits ordinary commands.
+Where the sandbox is off, or
 this machine cannot run it or cannot refuse a command everything it should,
 Swage says so beside each place you choose, and marks the **Permissions**
 menu *Not fully in force*. Turning the sandbox off in Security changes only
@@ -987,10 +985,20 @@ These are the initial entries.
 - a change to how freely an agent runs, to the tools that an agent or a task
   you already have may use, or to this list. This entry stays on the list.
 
-Move anything on or off by asking an agent, as in "you need not ask about
-administrator rights any more". Where the list applies, Swage asks you
-before making the change. You can also change the list under **Settings →
-Security → What waits for your yes**, for the installation or for one topic. In `config.toml` it is `waits_for_yes`, a list of names:
+Change the list under **Settings → Security → What waits for your yes**,
+for the installation or for one topic. You can also ask an agent to change
+it. Where the list applies, Swage asks you before making the change.
+
+> [!WARNING]
+> Under **Gets what it needs** and **No limits, but asks about the short
+> list**, removing **Run commands as an administrator** lets an agent run
+> [administrator commands](guides/run-administrator-commands.md) without
+> asking you. Keeping **Run something outside Swage's limits**, private
+> places or individual folders and sites on the list won’t confine those
+> commands. A login marked to ask first, a separate tool review or **Ask me
+> before it changes anything** can still require your approval.
+
+In `config.toml` it is `waits_for_yes`, a list of names:
 
 ```toml
 waits_for_yes = ["administrator", "unconfined", "private"]
@@ -1004,7 +1012,7 @@ ports, including when another address redirects there, and the same host
 written another way, such as with a dot at its end. The list applies to
 the browser, page fetches and commands using Swage's network proxy. Only
 you can allow a listed site there, even if another setting allows it or
-a judge would approve it. **With open networking or without a sandbox,
+a [judging plugin](#requests-beyond-the-grants) would approve it. **With open networking or without a sandbox,
 commands can reach listed sites without asking.**
 
 Where the list applies, each entry takes effect immediately, including
@@ -1711,6 +1719,7 @@ chat.
 | Running without the sandbox | The sandbox could not start (see above) |
 | A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
+| An administrator command | The agent wants to run a command or script with `sudo`. Check the computer and login before [choosing what to allow](guides/run-administrator-commands.md#ask-for-the-work). |
 | A login | The agent wants to use a login you marked to be asked about first or, under **Only what you gave it**, any login that names no agents. Choose the agent by name [under the login](interfaces-and-tooling.md#logins) and it has the login without this question, unless you marked it |
 | Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked however the session runs, since nobody else can do it |
 | Something on the list | An agent needs something that [waits for your yes](#what-waits-for-your-yes) |
@@ -1737,9 +1746,13 @@ schedule's run a yes is for the schedule unless you say otherwise.
 A remembered tool approval covers later calls within the scope you chose.
 For a tool reviewed as a whole, that includes all its actions. For a tool
 reviewed by action, it includes only that action. For example, allowing
-`browser_act` to click does not allow it to type. **Ask me before it
-changes anything** still asks about each change. A site is never allowed
-for one time alone.
+`browser_act` to click does not allow it to type. For a
+[plugin install](interfaces-and-tooling.md#installing-from-a-conversation),
+the arguments, package and effects must all match. For an [administrator
+command](guides/run-administrator-commands.md#ask-for-the-work), you
+choose whether it covers other commands on that computer with that
+login. **Ask me before it changes anything** still asks about each change.
+A site is never allowed for one time alone.
 Where the list applies, each change to how freely agents run or to the
 list is asked about by itself, and a yes to one says nothing about the next.
 Running without the sandbox is answered for the conversation. Running a
@@ -1756,13 +1769,18 @@ files change.
 Allowing a secret on a website covers that secret on that site alone, and
 allowing the browser to type never covers typing a secret. Allowing a
 location for reading does not allow writing to it: the first write there
-asks again. Allowing it for writing allows reading as well. A location
-answer covers the directory you were asked about and everything inside it,
-for commands the agent runs in the sandbox as well as for its file tools,
-with two limits. A private place inside it (Swage's own data root, or a
-store of keys and credentials) is asked about on its own; allowing that
-place itself opens it. A read-only attachment blocks a remembered write
-grant where that attachment governs the path, even when the attachment is
+asks again. Allowing it for writing allows reading as well.
+
+A location answer normally covers the folder and everything inside it,
+for file tools and sandboxed commands. A remembered answer to write in
+your home folder covers files directly in it and folders whose names
+start with a dot, such as `.config`. To write in Documents, the agent
+needs permission for that folder separately. See [When an agent lacks
+something](#when-an-agent-lacks-something).
+
+A private place inside a folder, such as Swage’s data root or a store
+of keys, needs an answer naming that place itself. A read-only attachment
+blocks a remembered write grant where it governs the path, even when it is
 untrusted. Swage checks the deepest covering attachment that is trusted or
 read-only. A more specific trusted writable attachment can grant writes
 inside its own folder. A question about a single file outside the granted
@@ -1804,6 +1822,12 @@ asks you for what of that waits for your yes, once, as the schedule is made. The
 question shows the script the runs start with, where there is one. If the
 schedule changes before you answer, the question changes with it, and it goes
 when the schedule is deleted.
+
+For [administrator commands](guides/run-administrator-commands.md), the
+agent can declare several commands and computers together. The question
+covers the listed actions or, if you choose, any administrator command
+for each computer and login shown. Other permissions in the question stay
+the same.
 
 Your yes covers the schedule's runs and the work they start. It does not
 extend to a message you send later in the same conversation. **Forget**
@@ -1918,12 +1942,15 @@ The object form accepts `tool` (required), `timeout` (seconds), and
 
 ### Requests beyond the grants
 
-A tool call that asks for a location outside the session's granted locations
-is decided before it runs. An attended session asks you, as above. A turn
-nobody attends (one started by a script, a schedule, a workflow, a delegation,
-another conversation's agent or a message in a linked chat) leaves its
-question with you and goes on without the answer. You can answer later in
-Activity.
+When a file request goes beyond the folders you’ve allowed, Swage
+applies your rules. If you’ve chosen a plugin to decide requests, it
+can decide some of them for you, even in unattended work.
+
+When a request still needs your approval, an attended turn pauses to
+ask you. An unattended turn leaves the question in **Activity** and
+continues without the call. You can answer it there later. This applies
+to turns started by scripts, schedules, workflows, delegations, another
+conversation’s agent or a message in a linked chat.
 
 Swage's own data root — its database, memory pages and secret store — and the
 places in your home that hold keys and credentials (`~/.ssh`, `~/.gnupg`,
@@ -1938,15 +1965,17 @@ You can give a plugin permission to decide individual file requests and
 connections through the proxy. Enable a plugin that provides the `judge`
 slot, then choose it under **Settings → Turn graph → Decide requests for
 files and sites**. Choose **Use my rules and ask me** to stop using it.
-Swage supplies no judging model. An old `[judge]` table has no effect.
+Swage supplies no judging model. The installation’s old `[judge]` model
+setting has no effect. Start a new turn to use a newly selected plugin.
 
-The plugin sees the task, the request and any reason the agent gave.
-Things on your list still wait for you. For an attended file request the
-plugin can decide when confident. Otherwise you are asked. For an
-unattended file request or a proxy connection the plugin has to give a
-clear yes for the request to go through. A yes applies once. Each
-decision is recorded as a `request_judged` event. File calls made inside
-a Python program do not go to the plugin.
+The plugin sees the request, the task when available and any reason the
+agent gave. Things on your list still wait for you. With **Ask me before
+it changes anything**, file requests that need approval go to you. For an
+attended file request the plugin can decide when confident. Otherwise you
+are asked. For an unattended file request or a proxy connection the plugin
+has to give a clear yes for the request to go through. A yes applies
+once. Each decision is recorded as a `request_judged` event. File calls
+made inside a Python program do not go to the plugin.
 
 ## Context configuration
 

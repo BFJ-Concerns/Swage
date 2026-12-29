@@ -30,10 +30,9 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 For an argument-free script send `"args": {}`. The `workflow_run` tool starts
 a workflow by name. A saved workflow can also fill the turn graph's succession
 slot, or be an added step at any slot but `judge`. New top-level starts check
-a soft cap of four active runs. Composition and resumption bypass that check,
-and concurrent starts can all pass it (the count is read under a lock released
-before the run registers, `workflow/start.rs`), so the active count can exceed
-four; no mechanism reduces it but runs parking or ending.
+a soft cap of four active runs. Concurrent starts can all pass the
+check. Child runs and resumptions bypass it, so more than four runs can
+be active at once.
 
 A returned script produces `completed` with `final_output`. Failure
 produces `failed` with an error and handover. A parked or interrupted run
@@ -314,6 +313,13 @@ A completed `agent_call` result records `served_model`, the catalogue model
 that actually served the call, and `served_family`, that model's family where
 it is known. Continuation calls ignore `fallbackModel` and never make a
 fallback attempt.
+
+A refused server and key pair cannot be retried within the same
+`LiveWork`, including under a different model or provider ID. Choose
+a fallback on another account. A turn’s workflows and child workflows
+inherit that state, including after parking in the same gateway process.
+It does not survive a gateway restart. Without inherited state, each
+worker call shares refusals across its own attempts and fallback.
 
 A fallback after the provider failed the requested model is admitted against
 the ledger for the fallback model's own route before it runs. A refusal there
@@ -847,18 +853,19 @@ One minute. A shorter timer runs as an in-process sleep.
 
 ### Parking conditions
 
-A timer parks the run when all four hold:
+A timer with at least one minute remaining, `hold()` or `awaitEvent()`
+can park a run with other open holds and event waits. Otherwise the wait
+continues in process. For every park, check all of the following.
 
-1. At least one minute of the sleep remains.
-2. No other timer is armed.
-3. No agent call, workflow call or wake-gate evaluation is under way.
-4. No host command is queued or deferred, the script has asked again for
-   everything the journal holds an answer to, and it has not ended.
+- The script is idle and still live. No command is queued or deferred.
+- No other timer is armed and no host work is in flight.
+- Replay has reached every command with a recorded answer. The script
+  has taken all available replies, including failures.
+- Every awaited hold is open and no undelivered event matches any
+  awaited kind. SQLite checks both in the update to `parked`.
 
-Conditions 2–4 also apply to `hold()` and `awaitEvent()`; a hold additionally
-does not park while an answered concurrent sibling hold has not yet reached
-the script. Where the conditions do not hold, the engine stays up and waits in
-process.
+Start independent calls before awaiting their results. A worker can run
+alongside an open hold. Holds can settle in either order.
 
 ### How parking works
 
@@ -912,9 +919,18 @@ matches none. The same validation applies to an event posted from an agent
 worker through `run_event_post`. Pass `{action: "post", run_id, kind,
 payload}` with the target run UUID. The tool reaches only runs in the calling
 session's topic: `post_external_run_event` takes that topic as its scope and
-answers a run outside it as not found. `workflow_question` posts to a run in
-any topic through `POST /api/workflow-runs/{id}/events`, in the person's place
-(`stand_in::refuse_own_run`).
+answers a run outside it as not found.
+
+`workflow_question` can post on the person’s behalf in any topic through
+`POST /api/workflow-runs/{id}/events`. It cannot post to a run that
+originates in the caller’s own work. See
+[Answering a workflow run](agents-and-permissions.md#answering-a-workflow-run)
+for the conditions that return 409.
+
+Posting an external event to a parked run stores the event and makes
+the run due in one transaction. `wake_provisioned: true` means the run
+was parked. It says nothing about delivery. Even an unrelated event can
+wake a run. Only a matching kind resolves `awaitEvent`.
 
 ### Decision questions
 
@@ -1022,12 +1038,15 @@ note, and shows the answer once it is given (`WorkflowRunView.svelte`, reading
 `workflow-decisions.ts`); an agent granted the `workflow_hold` tool lists the
 open holds in its topic (`action: "list"`) and answers one (`action: "answer"`
 with the `hold_id` and a `verdict` from the set, optionally with a text
-`note`), the answering session recorded; the script names no decider. `POST
-/api/workflow-runs/{id}/holds` (`workflow/hold.rs::answer_hold`) answers one
-in any topic, for the person's client and for an agent granted
-`workflow_question`, and takes an optional `note`, kept in
-`workflow_run_holds.answer_note`. An answer outside the set is refused with
-feedback and the hold keeps waiting. The run resumes with `{hold_id, content,
+`note`), the answering session recorded. The script names no decider.
+
+`POST /api/workflow-runs/{id}/holds` accepts answers from the person’s
+client in any topic. An agent with `workflow_question` can answer on the
+person’s behalf except on runs originating in its own work. See
+[Answering a workflow run](agents-and-permissions.md#answering-a-workflow-run).
+The optional `note` is kept in `workflow_run_holds.answer_note`.
+An answer outside the set is refused with feedback and the hold keeps
+waiting. The run resumes with `{hold_id, content,
 verdict, note, answered_by: {surface, agent_id, session_id, turn_id}}`, `note`
 being `null` where none was given; cancelling the run releases its holds. The
 run detail adds `agent_display_name` to each such source that is an agent
