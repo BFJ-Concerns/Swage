@@ -2241,8 +2241,9 @@ the result of the call whose program asked, which `SWAGE_LOGIN_CALL` names. One
 from a program that names no running call, such as a Python program, is told
 with the output that names the login. The refusal of a login
 the agent may not use says that it exists. Masking a printed value requires a
-registered value of at least four characters. A one-time code is registered while the turn goes on and until ten
-minutes after the next code takes its place.
+registered value of at least four characters. A one-time code stays
+registered through the turn and until ten minutes after the next code
+takes its place.
 
 #### Asking the person for one
 
@@ -4416,10 +4417,14 @@ questions give the sentences as they would stand after the change
 (`control_account::Prospect`). A preview answers for the topic in
 `shown_topic_id`, or else the one `enable` names. The tool's questions answer
 for the topic a change is made in, or else under the installation's settings
-with the calling conversation's topic beside them. An install that carries
-`shown`, the preview as it was returned, is refused with a conflict where the
-copy taken for the install would be previewed differently
-(`installation::install_as_shown`).
+with the calling conversation's topic beside them.
+
+With `shown`, `installation::install_as_shown` compares the supplied
+`PluginControlPreview` to one built from the copied manifest and settings
+read before the copy. A mismatch returns a conflict. This compares the
+name and the offered controls, leaving other package contents unchecked
+by the comparison. Keep the source stable from preview through install.
+`plugin_package` reads the source again after approval without `shown`.
 
 A web action whose chosen plugin cannot serve the session's scope is selected
 as `FunctionSelection::StandIn`: the built-in serves, the session's
@@ -4933,6 +4938,10 @@ outcome.
 
 `provider-calls.toml` in the data root places them, in order: `[[wrappers]]` of
 `plugin`, `wrapper` and `revision`. Declaring a wrapper places nothing.
+Serialise edits with Settings saves. On filesystems supporting `flock`,
+`swage-config/src/provider_calls.rs` locks the open file. An in-place
+edit outside that lock can be overwritten or truncated during a save
+or its recovery. After a failed save, read the file before restarting.
 
 - Placed revisions that list one `provider_wrappers.<name>` in `variant_of` form a
   variant group at its first entry.

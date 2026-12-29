@@ -909,10 +909,8 @@ plugin and nested Python dispatchers:
   (`ToolDispatcher::asks_each_time`). An `Admit`
   call in a session that reviews calls is always treated as unconfined
   and asks, whatever the sandbox, unless a remembered answer covers it.
-- All three presets that review calls ask for every `Act` and `Run` tool
-  (anything that
-  can change state outside the conversation) when the configuration enables
-  the sandbox and the call runs outside it (the sandbox could not start).
+- If the configuration enables the sandbox but it cannot start, all three
+  presets that review calls put `Act` and `Run` calls through review too.
   With the sandbox switched off in configuration (`enabled = false` under
   `[sandbox]`; `sandbox_enabled` in a Security settings request)
   no such question is added: commands run unconfined under the grants'
@@ -1100,10 +1098,9 @@ re-exported by `swage-config/src/model.rs`) is:
 
 - `allow: ["*"]` — all tools permitted
 - `deny: []`
-- `require_approval: []` — nothing asks by default; the sandbox and the
-  session's preset decide what runs inside the workspace. A
-  `require_approval` list at any configuration level replaces this list
-  (`merge.rs`).
+- `require_approval: []` adds no tool reviews. The session's other checks
+  still apply. A `require_approval` list at any configuration level
+  replaces this list (`merge.rs`).
 - Default bundles: `browsing`, `browser_actions`, `logins` (`login`),
   `scheduling`, `session-authoring`, `definition-authoring`, `configuration` (see
   [Configuration in conversation](#configuration-in-conversation)),

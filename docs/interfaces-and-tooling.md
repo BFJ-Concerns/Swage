@@ -1809,9 +1809,9 @@ conversation and the session's tools. The session's permissions cover both:
   asking.
 - A change outside the workspace can go ahead if the sandbox already
   allows writing there, for example in a shared cache. Otherwise Swage
-  checks the folder as it would for a command that names it. One into a folder attached for reading only is declined without
-  asking, and so is a request to have the network, or everything, for the rest
-  of the turn.
+  checks the folder as it would for a command that names it. Swage refuses
+  writes in a folder attached for reading only without asking. It also
+  refuses requests for network access or full access for the rest of the turn.
 - A single file you allowed to be written, rather than its folder, can only be
   read by Codex's commands, or is hidden from them where it lies inside a
   hidden place. Codex asks before it changes one.
@@ -4187,13 +4187,13 @@ label with the prior and new saved decisions. A null decision means the
 scope has no saved answer. Deleting a topic records a
 `plugin_enablement_cleared` event for each saved plugin decision it clears.
 
-When you choose a package directory, Settings → Plugins shows the controls of
-the page the package touches before anything is installed: the browser
-controls it offers to replace, and the buttons it puts under a reply. Each
-comes with who will serve it once the package is installed and enabled as
-you asked, under the installation's settings and, where a topic is selected
-in Settings, in that topic. The topic is answered for whichever way you
-choose to enable the plugin.
+When you choose a package directory, **Settings → Plugins** lists the
+browser controls the package offers to replace and the buttons it offers
+under a reply. It shows who would serve each under the settings for the
+installation and for the topic selected in Settings. Check the existing
+plugin too when upgrading. A control the new package drops can be missing
+from the preview. If the package wraps provider calls, installing it leaves
+its enablement as it was, whatever you chose for the preview.
 
 A button under a reply has nothing of Swage's behind it. A button that only
 one package provides is that package's own. Where several packages share
@@ -4215,15 +4215,19 @@ is null. A choice that names a plugin which is switched off there, not
 installed or no longer offers the control says so, and that Swage's built-in
 control serves a browser control until the plugin can.
 
-The package is read again when it is installed, so the page sends the
-preview it showed as `shown`, and the topic it was made for as
-`shown_topic_id`, with `POST /api/plugins`. If the package taken for the
-install would now be previewed differently, the install is refused with a
-conflict that names the difference, nothing is installed, and the page shows
-what the install would change now for you to install again. That covers a
-package that offers other controls, one that has come to serve a control
-under another name or by sharing a button it kept to itself, and settings or
-other plugins that changed meanwhile.
+Keep the package folder unchanged until the install finishes, including
+when an agent installs it for you. **Settings → Plugins** sends the preview
+it showed as `shown`, and the topic it was made for as `shown_topic_id`,
+with `POST /api/plugins`. Swage checks the plugin name and the controls
+in that preview against the copy it takes for installation. If they differ,
+Swage refuses the install. Check the controls again before retrying.
+
+Two versions of a package can show the same controls and run different
+code. The check uses the settings Swage read before copying the package.
+If you changed those settings meanwhile, check which plugin serves each
+control after installing. When an agent asks to install a plugin, Swage
+reads the folder again after you agree.
+
 Enabling a plugin makes it eligible. An agent can have its own settings,
 and a conversation keeps a choice it has already made.
 
@@ -4791,20 +4795,16 @@ that differs from the active list, the page offers **Restart Swage** (see
 file and the wrappers in force, with the paths each reads from the provider
 and how long it keeps the answers.
 
-You can edit the file by hand while Swage runs, and a save from Settings
-does not write over an edit it can see. Swage reads the file again just
-before it writes, and checks it once more afterwards. If the file has
-changed, or your editor has put a new file in its place, your edit stays as
-you made it and the save is refused with a message that says what the file
-now lists. The page keeps the change you were making, combined with the
-file's list, for you to check and save again.
+If you edit the file by hand while Swage runs, avoid saving the list in
+Settings at the same time. Swage checks the file before writing, before
+cutting it to length and after saving. If it sees your edit before it
+writes, it leaves the file alone. Check the list before you save again.
 
-One case is not caught. Swage has to write this file in place, so an editor
-that also writes it in place can land its text in the instant between
-Swage's last look and its write. Swage then writes over that edit and
-reports the save as made. An editor that saves by putting a new file at the
-path cannot lose an edit this way. To rule the case out with any editor,
-hold the file's lock while you edit, for example with
+An editor that writes in place can still lose some or all of your edit
+if Swage writes, cuts the file to length or restores the previous contents
+after a failed save at the same time. Check the file before restarting
+if a save failed. On a filesystem that supports file locks, hold the
+file's lock while you edit, for example with
 `flock ~/.swage/provider-calls.toml nano ~/.swage/provider-calls.toml`.
 Swage takes the same lock to save, and for as long as another program holds
 it Swage saves nothing and says the file is locked. The lock covers the file

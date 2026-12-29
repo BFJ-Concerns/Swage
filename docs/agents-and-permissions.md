@@ -828,9 +828,9 @@ install does. One that sets a `permission_preset` asks only where it says so
 itself.
 
 Releases up to 0.4.0 had a **Read-only** preset, which refused changes
-without asking. A conversation, topic or install that used it now runs with **Only
-what you gave it**, asking before changes, and `permission_preset = "read_only"` in a configuration file
-is read as those two lines.
+without asking. A conversation, topic or install that used it now runs
+with **Only what you gave it**, asking before changes. Swage reads
+`permission_preset = "read_only"` in a configuration file as those two lines.
 
 ### Work an agent hands on
 
