@@ -55,8 +55,51 @@
 //! the conversations whose agents last wrote it. They are read from the
 //! record of its changes: each conversation there still is that saved it
 //! since a person last changed it, as freely as it runs at the upgrade.
+//!
+//! Keep the large reports and requests out of the rebuilt tables from
+//! the start. The step reads them one at a time from the attached store,
+//! including the exact escaping of the watched request. Image references
+//! still point into that same text once its parts are back together.
 
-use super::{ColumnValue, LeftBehind, Step};
+use rusqlite::{Connection, params};
+
+use super::super::carry::Failure;
+use super::super::record_content::{self, Record};
+use super::{ColumnValue, DataRoot, LeftBehind, Step};
+
+// Use the same selection for removing the inline copy and marking the
+// rows whose contents the conversion must read from the previous store.
+macro_rules! large_event {
+    () => {
+        "event_kind IN ('turn_graph_step', 'provider_call_leaving')
+         AND octet_length(metadata_json) >= 4096"
+    };
+}
+
+fn share_records(conn: &Connection, _: &dyn DataRoot) -> Result<(), Failure> {
+    let mut events = conn.prepare(concat!(
+        "SELECT id, metadata_json FROM previous.audit_events WHERE ",
+        large_event!()
+    ))?;
+    let mut update = conn.prepare("UPDATE audit_events SET metadata_json = ?2 WHERE id = ?1")?;
+    let mut rows = events.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let metadata: String = row.get(1)?;
+        update.execute(params![id, record_content::search_keys(conn, &metadata)?])?;
+        Record::Event(&id).store(conn, &metadata)?;
+    }
+    let mut reports = conn.prepare(
+        "SELECT old.turn_id, old.report_json FROM context_snapshots new
+         JOIN previous.context_snapshots old ON old.rowid = new.rowid
+         WHERE new.shared_bytes IS NOT NULL",
+    )?;
+    let mut rows = reports.query([])?;
+    while let Some(row) = rows.next()? {
+        Record::Snapshot(&row.get::<_, String>(0)?).store(conn, &row.get::<_, String>(1)?)?;
+    }
+    Ok(())
+}
 
 /// What holds the work a row's metadata keeps at `$path`, in the next form's
 /// words.
@@ -77,7 +120,36 @@ macro_rules! held_by_now {
 
 pub(super) const STEP: Step = Step {
     afterwards: AFTERWARDS,
+    from_data_root: Some(share_records),
     values: &[
+        ColumnValue {
+            table: "audit_events",
+            column: "metadata_json",
+            value: concat!(
+                "CASE WHEN ",
+                large_event!(),
+                " THEN '{}' ELSE metadata_json END"
+            ),
+        },
+        ColumnValue {
+            table: "audit_events",
+            column: "shared_bytes",
+            value: concat!(
+                "CASE WHEN ",
+                large_event!(),
+                " THEN octet_length(metadata_json) END"
+            ),
+        },
+        ColumnValue {
+            table: "context_snapshots",
+            column: "report_json",
+            value: "CASE WHEN octet_length(report_json) >= 4096 THEN '' ELSE report_json END",
+        },
+        ColumnValue {
+            table: "context_snapshots",
+            column: "shared_bytes",
+            value: "CASE WHEN octet_length(report_json) >= 4096 THEN octet_length(report_json) END",
+        },
         ColumnValue {
             table: "secrets",
             column: "last_used_at",

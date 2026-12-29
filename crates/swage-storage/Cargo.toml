@@ -31,6 +31,7 @@ base64 = { workspace = true }
 sha2 = { workspace = true }
 aes-gcm-siv = { workspace = true }
 tempfile = { workspace = true }
+fastcdc = "5.0.0"
 
 [dev-dependencies]
 swage-storage = { path = ".", features = ["test-fixtures"] }

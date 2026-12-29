@@ -367,8 +367,11 @@ CREATE TABLE audit_events (
     entity_id    TEXT NOT NULL,
     event_kind   TEXT NOT NULL,
     summary      TEXT NOT NULL,
+    -- For a shared record only the search keys stay here. Its complete
+    -- metadata, before restoring inline images, is shared_bytes bytes.
     metadata_json TEXT NOT NULL,
-    created_at   TEXT NOT NULL
+    created_at   TEXT NOT NULL,
+    shared_bytes INTEGER CHECK (shared_bytes > 0)
 );
 
 CREATE INDEX idx_audit_events_session_id
@@ -585,8 +588,40 @@ CREATE TABLE workflow_script_versions (
 CREATE TABLE context_snapshots (
     turn_id     TEXT NOT NULL PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
     report_json TEXT NOT NULL,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    shared_bytes INTEGER CHECK (shared_bytes IS NULL OR (shared_bytes > 0 AND report_json = ''))
 );
+
+-- A document belongs to one event or snapshot. Its short integer key
+-- keeps each occurrence of an unchanged stretch of conversation cheap.
+CREATE TABLE record_documents (
+    id       INTEGER PRIMARY KEY,
+    event_id TEXT UNIQUE REFERENCES audit_events(id) ON DELETE CASCADE,
+    turn_id  TEXT UNIQUE REFERENCES context_snapshots(turn_id) ON DELETE CASCADE,
+    CHECK ((event_id IS NULL) != (turn_id IS NULL))
+);
+
+CREATE TABLE record_chunks (
+    id      INTEGER PRIMARY KEY,
+    digest  BLOB NOT NULL UNIQUE,
+    content BLOB NOT NULL
+);
+
+CREATE TABLE record_parts (
+    document_id INTEGER NOT NULL REFERENCES record_documents(id) ON DELETE CASCADE,
+    byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
+    chunk_id    INTEGER NOT NULL REFERENCES record_chunks(id),
+    PRIMARY KEY (document_id, byte_offset)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_record_parts_chunk ON record_parts(chunk_id);
+
+CREATE TRIGGER trg_record_chunk_released
+    AFTER DELETE ON record_parts
+    BEGIN
+        DELETE FROM record_chunks WHERE id = OLD.chunk_id
+            AND NOT EXISTS (SELECT 1 FROM record_parts WHERE chunk_id = OLD.chunk_id);
+    END;
 
 -- What a turn's requests opened with ahead of the conversation, where the
 -- turn sent it for the first time, and what the turn told the model had
