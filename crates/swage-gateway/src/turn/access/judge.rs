@@ -143,6 +143,15 @@ impl TurnAccess {
         if answer.read_secret {
             return Err("a plugin that read a login cannot decide a request".into());
         }
+        // Serde also accepts a positional struct and a tagged unit variant.
+        // The published reply names its fields and gives a decision string.
+        if !answer
+            .value
+            .get("decision")
+            .is_some_and(serde_json::Value::is_string)
+        {
+            return Err("the plugin returned an invalid decision".into());
+        }
         let mut reply: JudgeReply = serde_json::from_value(answer.value)
             .map_err(|_| "the plugin returned an invalid decision")?;
         if reply.reason.trim().is_empty() {
@@ -308,5 +317,25 @@ mod tests {
         assert_eq!(judgement.verdict, JudgeVerdict::Allowed, "{judgement:?}");
         assert!(judgement.reason.starts_with("checking "));
         assert!(!judgement.reason.contains(secret));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_decision_needs_all_three_named_fields() {
+        let (state, session) = crate::test_support::sqlite_state_with_session().await;
+        crate::fixtures::install_judge(&state, r#"request.task === "array" ? ["allow", true, "requested"] :
+            request.task === "tagged" ? {decision:{allow:null}, confident:true, reason:"requested"} :
+            request.task === "missing" ? {decision:"allow", reason:"requested"} :
+            request.task === "extra" ? {decision:"allow", confident:true, reason:"requested", grant:true} :
+            {decision:"allow", confident:true, reason:" "}"#).await;
+        let access = TurnAccess::for_tests(&state, session, PermissionPreset::Workspace);
+        for task in ["array", "tagged", "missing", "extra", "blank"] {
+            let mut site = request(session);
+            site.task = Some(task.into());
+            assert_eq!(
+                access.judge(site).await.verdict,
+                JudgeVerdict::Unavailable,
+                "{task}"
+            );
+        }
     }
 }
