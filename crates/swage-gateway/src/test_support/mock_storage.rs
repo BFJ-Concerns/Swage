@@ -3833,13 +3833,18 @@ impl TurnStore for MockStorage {
         message: &str,
     ) -> Result<(), StorageError> {
         let mut db = self.db.lock().await;
-        if let Some(turn) = db.turns.get_mut(&id) {
-            turn.step_failure_notices.push(message.to_owned());
-            db.step_failure_notice_recorded_at
-                .entry(id)
-                .or_default()
-                .push(chrono::Utc::now());
-        }
+        let turn = db
+            .turns
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "Turn".into(),
+                id: id.to_string(),
+            })?;
+        turn.step_failure_notices.push(message.to_owned());
+        db.step_failure_notice_recorded_at
+            .entry(id)
+            .or_default()
+            .push(chrono::Utc::now());
         Ok(())
     }
 
@@ -3895,6 +3900,12 @@ impl ContextSnapshotStore for MockStorage {
                 })
             });
         let mut db = self.db.lock().await;
+        if !db.turns.contains_key(&turn_id) {
+            return Err(StorageError::NotFound {
+                entity: "Turn".into(),
+                id: turn_id.to_string(),
+            });
+        }
         db.snapshots
             .insert(turn_id, (report_json.to_owned(), chrono::Utc::now()));
         if history_compacted {

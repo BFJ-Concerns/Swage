@@ -909,3 +909,21 @@ async fn branches_keep_the_history_compaction_fact_and_its_cutoff() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_missing_turn_cannot_receive_a_notice_or_a_snapshot() {
+    let sqlite = SqliteStorage::in_memory().unwrap();
+    let mock = MockStorage::new();
+    for storage in [&sqlite as &dyn BranchStore, &mock] {
+        let id = Uuid::new_v4();
+        assert!(
+            storage
+                .append_step_failure_notice(id, "check failed")
+                .await
+                .is_err()
+        );
+        let report = r#"{"compaction_applied":[{"element":"history","messages_removed":3}]}"#;
+        assert!(storage.store_snapshot(id, report).await.is_err());
+        assert_eq!(storage.get_snapshot(id).await.unwrap(), None);
+    }
+}
