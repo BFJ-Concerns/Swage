@@ -237,6 +237,7 @@ mod tests {
     #[test]
     fn approval_decision_approved() {
         let d = ApprovalDecision {
+            alternative: None,
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Once,
             reason: None,
@@ -247,6 +248,7 @@ mod tests {
     #[test]
     fn approval_decision_rejected() {
         let d = ApprovalDecision {
+            alternative: None,
             decision: ApprovalDecisionValue::Rejected,
             scope: AnswerScope::Once,
             reason: Some("too dangerous".to_string()),
@@ -257,6 +259,7 @@ mod tests {
     #[test]
     fn approval_decision_debug_and_clone() {
         let d = ApprovalDecision {
+            alternative: None,
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Once,
             reason: Some("looks good".to_string()),
@@ -271,6 +274,7 @@ mod tests {
     async fn approval_decision_traverses_oneshot_channel() {
         let (tx, rx) = tokio::sync::oneshot::channel::<ApprovalDecision>();
         tx.send(ApprovalDecision {
+            alternative: None,
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Once,
             reason: None,

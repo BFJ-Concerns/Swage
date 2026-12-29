@@ -38,6 +38,7 @@ async fn put_for(gateway: &Fixture, session_id: Uuid) -> ApprovalRequest {
         .state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: QuestionOwner::Session(session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject.offered_scopes(&place),

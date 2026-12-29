@@ -77,6 +77,7 @@ pub(crate) fn summary(question: ApprovalRequest) -> ApprovalSummary {
         conversation_id: question.session_id,
         agent_id: question.agent_id,
         subject: question.subject,
+        alternatives: question.alternatives,
         offered: question.offered,
         tool_name: question.tool_name,
         tool_arguments: question.tool_arguments,
@@ -103,8 +104,6 @@ pub async fn decide_approval(
     Path(approval_id): Path<Uuid>,
     Json(req): Json<ApprovalDecisionRequest>,
 ) -> Result<Json<ApprovalDecisionResponse>, ApiError> {
-    use swage_agent::ApprovalDecision;
-
     let approval = state
         .storage
         .get_approval(approval_id)
@@ -115,13 +114,8 @@ pub async fn decide_approval(
     if allows && caller.agent().is_some() {
         return Err(ApiError::conflict(ONLY_THE_PERSON_ALLOWS.into()));
     }
-    let decision = ApprovalDecision {
-        decision: req.decision,
-        scope: req.scope,
-        reason: req.reason.clone(),
-    };
     stand_in::to_its_end(async move {
-        crate::approval_scope::decide_approval(&state, &approval, decision).await?;
+        crate::approval_scope::decide_approval(&state, &approval, req.clone()).await?;
         stand_in::record(
             &state,
             &caller,

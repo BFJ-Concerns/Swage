@@ -3553,6 +3553,7 @@ mod tests {
 
         let approval = storage
             .create_approval(NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {

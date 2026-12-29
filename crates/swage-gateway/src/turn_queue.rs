@@ -988,6 +988,7 @@ mod tests {
                 .remove(&approval.id)
                 .unwrap()
                 .send(swage_agent::approval::ApprovalDecision {
+                    alternative: None,
                     decision: swage_agent::approval::ApprovalDecisionValue::Approved,
                     scope: swage_agent::approval::AnswerScope::Once,
                     reason: None,

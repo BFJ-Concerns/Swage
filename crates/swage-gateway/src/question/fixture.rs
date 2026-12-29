@@ -211,6 +211,7 @@ impl Fixture {
             .state
             .storage
             .create_approval(swage_storage::NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: self.agent_id.clone(),
                 offered: subject.offered_scopes(&place),

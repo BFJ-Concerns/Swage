@@ -1571,6 +1571,7 @@ mod tests {
             };
             let question = storage
                 .create_approval(crate::model::NewApprovalRequest {
+                    alternatives: Vec::new(),
                     owner: QuestionOwner::Session(session),
                     agent_id: "post".into(),
                     subject: subject.clone(),
@@ -1591,6 +1592,7 @@ mod tests {
                     session,
                     question.id,
                     crate::model::SessionQuestionDecision::Allow {
+                        alternative: None,
                         scope: AnswerScope::Once,
                         remember: Vec::new(),
                         reason: None,

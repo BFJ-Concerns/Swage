@@ -2,4 +2,17 @@
 import type { AnswerScope } from "./AnswerScope";
 import type { ApprovalDecisionValue } from "./ApprovalDecisionValue";
 
-export type ApprovalDecisionRequest = { decision: ApprovalDecisionValue, scope?: AnswerScope, reason?: string | null, };
+/**
+ * The person's answer to a question: the verdict, and how far an allowing
+ * answer reaches.
+ */
+export type ApprovalDecisionRequest = { decision: ApprovalDecisionValue, scope?: AnswerScope,
+/**
+ * Zero-based index into the question's alternatives. Omit to allow
+ * the subject as asked. Only a remembered yes can choose another.
+ */
+alternative?: number | null,
+/**
+ * Optional human-readable rationale from the reviewer.
+ */
+reason?: string | null, };

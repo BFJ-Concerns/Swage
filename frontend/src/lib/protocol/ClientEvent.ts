@@ -33,6 +33,11 @@ decision: string,
  */
 scope?: AnswerScope,
 /**
+ * Zero-based index into the question's alternatives for a
+ * remembered yes. Omit to allow the subject as asked.
+ */
+alternative?: number | null,
+/**
  * Optional explanation from the human reviewer.
  */
 reason?: string | null, } | { "type": "subscribe", channels: Array<string>, } | { "type": "unsubscribe", channels: Array<string>, } | { "type": "activate_skill", name: string, } | { "type": "deactivate_skill", name: string, } | { "type": "heartbeat" };

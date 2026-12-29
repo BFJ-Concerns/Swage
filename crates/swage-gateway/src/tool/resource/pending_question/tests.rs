@@ -33,6 +33,7 @@ async fn waiting_question(
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             subject: QuestionSubject::ToolCall {

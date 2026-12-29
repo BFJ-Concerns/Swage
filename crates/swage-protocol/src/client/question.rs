@@ -1,9 +1,11 @@
 //! What a question to the person is, and what an answer to one is
 //! remembered as.
 //!
-//! A question has a subject: the one thing the person is asked to allow.
-//! The subject decides everything else here, so nothing else decides it
-//! again:
+//! A question names the work waiting for a yes. For a remembered yes the
+//! asker may also offer other subjects covering that same work. The person
+//! chooses one of them independently of the scope, or keeps the subject as
+//! asked ([`super::approval::ApprovalDecision::selected_subject`]). Only
+//! that choice expands into grants ([`QuestionSubject::allows`]).
 //!
 //! - which scopes an allowing answer may be given
 //!   ([`QuestionSubject::offered_scopes`]);

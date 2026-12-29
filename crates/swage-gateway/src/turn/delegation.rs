@@ -3003,6 +3003,7 @@ mod settlement_tests {
         let approval = state
             .storage
             .create_approval(swage_storage::NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".into(),
                 subject: swage_protocol::client::question::QuestionSubject::Unsandboxed,

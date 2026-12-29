@@ -2147,6 +2147,7 @@ pub trait ApprovalStore: Send + Sync {
         id: Uuid,
         session_id: Uuid,
         scope: swage_protocol::client::question::AnswerScope,
+        alternative: Option<u32>,
         remember: Vec<RememberedAnswer>,
     ) -> Result<bool, StorageError>;
 
@@ -2240,6 +2241,7 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         id: Uuid,
         reason: Option<&str>,
+        alternative: Option<u32>,
         answer: RememberedAnswer,
         login: Option<(Uuid, u32)>,
     ) -> Result<Option<bool>, StorageError>;
@@ -4922,6 +4924,7 @@ mod tests {
             _: Uuid,
             _: Uuid,
             _: swage_protocol::client::question::AnswerScope,
+            _: Option<u32>,
             _: Vec<RememberedAnswer>,
         ) -> Result<bool, StorageError> {
             unimplemented!()
@@ -5030,6 +5033,7 @@ mod tests {
             &self,
             _: Uuid,
             _: Option<&str>,
+            _: Option<u32>,
             _: RememberedAnswer,
             _: Option<(Uuid, u32)>,
         ) -> Result<Option<bool>, StorageError> {

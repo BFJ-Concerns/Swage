@@ -244,6 +244,7 @@ async fn question_about(
     };
     let place = turn_question_place(state, conversation, turn_id).await?;
     Ok(NewApprovalRequest {
+        alternatives: Vec::new(),
         owner: QuestionOwner::Session(conversation),
         agent_id: agent.agent_id.to_string(),
         offered: subject.offered_scopes(&place),

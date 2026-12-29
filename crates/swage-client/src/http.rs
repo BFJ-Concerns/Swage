@@ -1017,6 +1017,7 @@ impl GatewayClient {
     ) -> Result<serde_json::Value, ClientError> {
         let url = format!("{}/api/approvals/{approval_id}", self.base_url);
         let body = ApprovalDecisionRequest {
+            alternative: None,
             decision,
             scope,
             reason: reason.map(str::to_owned),

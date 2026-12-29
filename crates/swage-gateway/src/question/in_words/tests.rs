@@ -82,6 +82,7 @@ async fn left_about(gateway: &Fixture, subject: QuestionSubject, turn_id: Option
         .state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject.offered_scopes(&place),

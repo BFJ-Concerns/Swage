@@ -71,6 +71,59 @@ async fn uses_a_yes(gateway: &Fixture) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_durable_question_remembers_only_the_chosen_access_for_the_chosen_scope() {
+    let gateway = started().await;
+    let state = &gateway.state;
+    let place = crate::question::question_place(state, gateway.session_id)
+        .await
+        .unwrap();
+    let read = QuestionSubject::Location {
+        path: "/srv/notes".into(),
+        access: LocationAccess::Read,
+    };
+    let write = folder();
+    let question = state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: read.offered_scopes(&place),
+            subject: read,
+            alternatives: vec![write.clone()],
+            prompt: "Let the assistant read /srv/notes, or read and change it?".into(),
+            tool_name: None,
+            tool_arguments: None,
+            hook_name: None,
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+
+    let answer = |index: u32| {
+        let decision = serde_json::from_value(json!({
+            "decision": "approved", "scope": "session", "alternative": index
+        }))
+        .unwrap();
+        crate::approval_scope::decide_approval(state, &question, decision)
+    };
+    assert!(answer(1).await.is_err());
+    assert_eq!(gateway.waiting().await.len(), 1);
+    answer(0).await.unwrap();
+    let kept = state.storage.every_remembered_answer().await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].answer.subject, write);
+    assert_eq!(
+        kept[0].answer.remembered_for,
+        swage_protocol::client::question::RememberedFor::Session {
+            session_id: gateway.session_id
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_question_nothing_waits_on_is_put_once_and_a_yes_to_it_is_used_once() {
     let gateway = started().await;
     assert!(matches!(ask(&gateway).await, QuestionError::Waiting));
@@ -303,6 +356,7 @@ async fn an_answer_stored_as_the_gateway_stopped_is_still_followed() {
     for (decided, words) in [
         (
             SessionQuestionDecision::Allow {
+                alternative: None,
                 scope: AnswerScope::Once,
                 remember: vec![],
                 reason: None,
@@ -463,7 +517,7 @@ async fn allowing_after_all_while_the_old_answer_is_being_followed_resumes_once(
             .unwrap();
         assert!(
             storage
-                .allow_after_all(asked.id, session, AnswerScope::Once, vec![])
+                .allow_after_all(asked.id, session, AnswerScope::Once, None, vec![])
                 .await
                 .unwrap()
         );

@@ -257,6 +257,7 @@ impl Said {
             AnswerScope::Once
         };
         Some(Ok(ApprovalDecision {
+            alternative: None,
             decision: if self.allows {
                 ApprovalDecisionValue::Approved
             } else {

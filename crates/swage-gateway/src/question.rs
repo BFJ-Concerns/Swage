@@ -154,13 +154,33 @@ pub(crate) async fn switched_off_in(
     Ok(config.dangerously_skip_permissions)
 }
 
-/// The answers to keep where `approval` is allowed with `scope`: none for
-/// `Once`. Each is kept as what the question's subject says it allows, so it
-/// covers what was asked, with the access that was asked, and for the place
-/// it was asked in.
+/// Resolve both choices against the question as stored, before a yes can
+/// settle even the call that is waiting now.
+pub(crate) fn offered_subject<'a>(
+    question: &'a ApprovalRequest,
+    decision: &swage_agent::ApprovalDecision,
+) -> Result<&'a QuestionSubject, ApiError> {
+    if decision.is_approved() && !question.offered.contains(&decision.scope) {
+        return Err(ApiError::validation(
+            "this question does not offer an answer with that scope".to_string(),
+        ));
+    }
+    decision
+        .selected_subject(&question.subject, &question.alternatives)
+        .ok_or_else(|| {
+            ApiError::validation(
+                "This question does not offer that choice. Choose again from the answers shown."
+                    .into(),
+            )
+        })
+}
+
+/// Expand only the chosen subject. A schedule may name several things
+/// together in one choice, each remembered for the same scope.
 pub(crate) async fn answers_to_remember(
     state: &AppState,
     approval: &ApprovalRequest,
+    selected: &QuestionSubject,
     scope: AnswerScope,
 ) -> Result<Vec<RememberedAnswer>, ApiError> {
     if scope.is_once() {
@@ -175,8 +195,7 @@ pub(crate) async fn answers_to_remember(
             question_place(state, session_id).await?
         }
     };
-    approval
-        .subject
+    selected
         .allows()
         .into_iter()
         .map(|subject| {

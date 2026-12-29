@@ -180,11 +180,22 @@
       ]
     },
     "ApprovalDecisionRequest": {
+      "description": "The person's answer to a question: the verdict, and how far an allowing\nanswer reaches.",
       "properties": {
+        "alternative": {
+          "description": "Zero-based index into the question's alternatives. Omit to allow\nthe subject as asked. Only a remembered yes can choose another.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "decision": {
           "$ref": "#/$defs/ApprovalDecisionValue"
         },
         "reason": {
+          "description": "Optional human-readable rationale from the reviewer.",
           "type": [
             "string",
             "null"
@@ -282,6 +293,13 @@
       "properties": {
         "agent_id": {
           "type": "string"
+        },
+        "alternatives": {
+          "description": "Other subjects the person may choose to remember, in index order.",
+          "items": {
+            "$ref": "#/$defs/QuestionSubject"
+          },
+          "type": "array"
         },
         "asked_in_turn": {
           "description": "The turn whose call met the question, which it keeps when the question\nis left to its conversation.",

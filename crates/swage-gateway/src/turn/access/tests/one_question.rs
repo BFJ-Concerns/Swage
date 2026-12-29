@@ -95,6 +95,7 @@ impl Turn {
                 seen.lock().unwrap().push(question.clone());
                 let (decision, scope) = answers.next().unwrap_or((Rejected, AnswerScope::Once));
                 let answer = ApprovalDecision {
+                    alternative: None,
                     decision,
                     scope,
                     reason: None,
@@ -395,10 +396,16 @@ async fn a_question_left_with_the_person_is_one_and_so_is_its_yes() {
         let questions = left().await;
         assert_eq!(questions.len(), 1, "{questions:?}");
         assert_says(&questions[0].prompt, &[&folder_name(&working.turn)]);
-        let remember = crate::question::answers_to_remember(&state, &questions[0], scope)
-            .await
-            .unwrap_or_else(|_| panic!("it can be kept"));
+        let remember = crate::question::answers_to_remember(
+            &state,
+            &questions[0],
+            &questions[0].subject,
+            scope,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("it can be kept"));
         let yes = SessionQuestionDecision::Allow {
+            alternative: None,
             scope,
             remember,
             reason: None,
@@ -432,6 +439,7 @@ async fn listing_what_a_left_question_said_ends_its_yes() {
     working.call("shell", command.clone()).await;
     let left = state.storage.list_pending_by_session(session_id).await;
     let yes = SessionQuestionDecision::Allow {
+        alternative: None,
         scope: AnswerScope::Once,
         remember: Vec::new(),
         reason: None,

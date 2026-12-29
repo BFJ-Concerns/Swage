@@ -209,11 +209,22 @@
         "type": "object"
       },
       "ApprovalDecisionRequest": {
+        "description": "The person's answer to a question: the verdict, and how far an allowing\nanswer reaches.",
         "properties": {
+          "alternative": {
+            "description": "Zero-based index into the question's alternatives. Omit to allow\nthe subject as asked. Only a remembered yes can choose another.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "decision": {
             "$ref": "#/components/schemas/ApprovalDecisionValue"
           },
           "reason": {
+            "description": "Optional human-readable rationale from the reviewer.",
             "type": [
               "string",
               "null"
@@ -311,6 +322,13 @@
         "properties": {
           "agent_id": {
             "type": "string"
+          },
+          "alternatives": {
+            "description": "Other subjects the person may choose to remember, in index order.",
+            "items": {
+              "$ref": "#/components/schemas/QuestionSubject"
+            },
+            "type": "array"
           },
           "asked_in_turn": {
             "description": "The turn whose call met the question, which it keeps when the question\nis left to its conversation.",
@@ -2245,6 +2263,15 @@
           {
             "description": "Human responds to a pending approval request.\n\nThe client sends this event when the user approves or rejects an action\nthat was held for review by the agent's approval gate. The server\nresolves the pending `ApprovalRequired` event and unblocks (or cancels)\nthe agent turn accordingly.",
             "properties": {
+              "alternative": {
+                "description": "Zero-based index into the question's alternatives for a\nremembered yes. Omit to allow the subject as asked.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "approval_id": {
                 "description": "Identifies the approval request being resolved.",
                 "format": "uuid",
@@ -15190,6 +15217,13 @@
               "agent_id": {
                 "description": "Agent that raised the gate.",
                 "type": "string"
+              },
+              "alternatives": {
+                "description": "Other subjects the person may choose to remember, in index order.",
+                "items": {
+                  "$ref": "#/components/schemas/QuestionSubject"
+                },
+                "type": "array"
               },
               "approval_id": {
                 "description": "Unique identifier for this approval request.",

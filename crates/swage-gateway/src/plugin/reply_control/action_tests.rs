@@ -925,6 +925,7 @@ async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
         &fixture.state,
         &approval,
         ApprovalDecision {
+            alternative: None,
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Once,
             reason: None,
