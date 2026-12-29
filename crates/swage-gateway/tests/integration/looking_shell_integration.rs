@@ -1270,6 +1270,116 @@ fn held_ripgrep_matches_ordinary_ripgrep_on_readable_ignore_rules() {
             );
         }
     }
+
+    // 10. Search paths containing `..` after a symbolic link resolve through
+    //     the symlink before applying `..` (`.ignore`, `.rgignore`, `.gitignore`).
+    for ignore_name in [".ignore", ".rgignore", ".gitignore"] {
+        let dotdot = root.join(format!(
+            "symlink-dotdot-{}",
+            ignore_name.trim_start_matches('.')
+        ));
+        std::fs::create_dir_all(dotdot.join(".git")).unwrap();
+        std::fs::create_dir_all(dotdot.join("extra/real")).unwrap();
+        std::fs::write(
+            dotdot.join("extra").join(ignore_name),
+            "*.txt\n/real/anchored.md\n",
+        )
+        .unwrap();
+        std::fs::write(dotdot.join("extra/real/a.txt"), "needle\n").unwrap();
+        std::fs::write(dotdot.join("extra/real/anchored.md"), "needle\n").unwrap();
+        std::fs::write(dotdot.join("extra/real/keep.rs"), "needle\n").unwrap();
+        std::fs::write(dotdot.join("extra/b.txt"), "needle\n").unwrap();
+        std::fs::write(dotdot.join("extra/keep_top.rs"), "needle\n").unwrap();
+        std::os::unix::fs::symlink(dotdot.join("extra/real"), dotdot.join("link")).unwrap();
+
+        for target in ["link/..", "link/../", "./link/..", "link/../real"] {
+            for args in [&["--files", target][..], &["-H", "needle", target][..]] {
+                assert_same(
+                    &format!("symlink-dotdot-{ignore_name}-{target}"),
+                    &dotdot,
+                    args,
+                    &[],
+                    &["keep.rs"],
+                    &["a.txt", "b.txt", "anchored.md"],
+                );
+            }
+        }
+    }
+
+    // 11. Overlapping search roots reaching the same file via different routes
+    //     apply the rules of the root that actually started each visit.
+    let overlap = root.join("overlapping-roots");
+    std::fs::create_dir_all(overlap.join(".git")).unwrap();
+    std::fs::create_dir_all(overlap.join("outside/target")).unwrap();
+    std::fs::create_dir_all(overlap.join("nest/sub")).unwrap();
+    std::fs::write(overlap.join("outside/target/z.txt"), "needle\n").unwrap();
+    std::fs::write(overlap.join("outside/.ignore"), "*.txt\n").unwrap();
+    std::os::unix::fs::symlink("../outside/target", overlap.join("nest/alias")).unwrap();
+
+    for roots_order in [&["nest", "nest/alias"][..], &["nest/alias", "nest"][..]] {
+        for args in [
+            vec!["--files", "-L", roots_order[0], roots_order[1]],
+            vec!["-H", "needle", "-L", roots_order[0], roots_order[1]],
+        ] {
+            assert_same(
+                &format!("overlap-outside-ignore-{roots_order:?}"),
+                &overlap,
+                &args,
+                &[],
+                &["nest/alias/z.txt"],
+                &[],
+            );
+        }
+    }
+
+    // Move `.ignore` from `outside/` to `nest/`: still reported once, never twice.
+    std::fs::remove_file(overlap.join("outside/.ignore")).unwrap();
+    std::fs::write(overlap.join("nest/.ignore"), "*.txt\n").unwrap();
+    for roots_order in [&["nest", "nest/alias"][..], &["nest/alias", "nest"][..]] {
+        for args in [
+            vec!["--files", "-L", roots_order[0], roots_order[1]],
+            vec!["-H", "needle", "-L", roots_order[0], roots_order[1]],
+        ] {
+            assert_same(
+                &format!("overlap-nest-ignore-{roots_order:?}"),
+                &overlap,
+                &args,
+                &[],
+                &["nest/alias/z.txt"],
+                &[],
+            );
+        }
+    }
+
+    // Non-symlink overlapping roots with `--no-ignore-parent`: ignored under
+    // `nest`, included once under `nest/sub`.
+    std::fs::write(overlap.join("nest/sub/a.txt"), "needle\n").unwrap();
+    for roots_order in [&["nest", "nest/sub"][..], &["nest/sub", "nest"][..]] {
+        for args in [
+            vec![
+                "--files",
+                "--no-ignore-parent",
+                roots_order[0],
+                roots_order[1],
+            ],
+            vec![
+                "-H",
+                "needle",
+                "--no-ignore-parent",
+                roots_order[0],
+                roots_order[1],
+            ],
+        ] {
+            assert_same(
+                &format!("overlap-no-ignore-parent-{roots_order:?}"),
+                &overlap,
+                &args,
+                &[],
+                &["nest/sub/a.txt"],
+                &[],
+            );
+        }
+    }
 }
 
 /// A search or listing in a workspace with a literal `~` directory reports
