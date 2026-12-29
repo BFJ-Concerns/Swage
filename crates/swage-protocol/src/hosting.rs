@@ -180,6 +180,12 @@ pub struct OperatorSessionSummary {
     /// own included.
     pub agent_display_name: String,
     pub parent_session_id: Option<Uuid>,
+    /// What started this work, including a schedule continuing an existing session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::client::conversation::SessionOrigin>,
+    /// What started the schedule run, while its record is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_trigger: Option<schedule::ScheduleRunTrigger>,
     /// The schedule or workflow run that opened this session, when applicable.
     pub source: Option<String>,
     /// The workflow run this session is a worker of, when it is one.

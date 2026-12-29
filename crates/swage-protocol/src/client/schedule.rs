@@ -524,6 +524,9 @@ pub struct Schedule {
     pub session: SessionPolicy,
     /// Where this schedule came from — a person or an agent.
     pub creator: ScheduleCreator,
+    /// The agent's name in the conversation that made the schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_display_name: Option<String>,
     pub routing: DeliveryRoutingRequest,
     pub gate: Option<GateConfig>,
     /// Declaration-time flags on the gate, derived from it as stored; empty

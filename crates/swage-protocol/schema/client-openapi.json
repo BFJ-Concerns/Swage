@@ -12786,6 +12786,13 @@
             "$ref": "#/components/schemas/ScheduleCreator",
             "description": "Where this schedule came from — a person or an agent."
           },
+          "creator_display_name": {
+            "description": "The agent's name in the conversation that made the schedule.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "gate": {
             "anyOf": [
               {

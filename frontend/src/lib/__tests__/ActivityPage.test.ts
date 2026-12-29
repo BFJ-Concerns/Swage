@@ -580,6 +580,22 @@ describe("ActivityPage", () => {
     }
   });
 
+  it.each([
+    ["manual", "Manual run"], ["tick", "Scheduled run"], ["agent", "Started by an agent"],
+  ] as const)("names the %s trigger the same way as Schedules", async (trigger, label) => {
+    const overview = makeOverview();
+    overview.sessions[0] = {
+      ...overview.sessions[0],
+      source: "Schedule schedule-1",
+      origin: { kind: "schedule_run", schedule_id: "schedule-1" },
+      schedule_trigger: trigger,
+    };
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    expect(rowLinkingTo("/conversations/conv-1").textContent).toContain(label);
+  });
+
   it("shows progress even when another signal arrives during every overview read", async () => {
     vi.useFakeTimers();
     const channel = fakeChannel();

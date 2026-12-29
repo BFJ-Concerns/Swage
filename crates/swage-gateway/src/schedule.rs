@@ -3820,6 +3820,29 @@ async fn map_schedule(
             }
             run
         });
+    // A maker and its target can belong to different topics, where even
+    // the same agent id may have a different meaning.
+    let creator_display_name = if let ScheduleCreator::Agent { agent_id } = &schedule.creator
+        && let Some(maker) = crate::session_lineage::parent_session(
+            state,
+            &swage_storage::SessionOrigin::ScheduleRun {
+                schedule_id: schedule.id,
+            },
+        )
+        .await?
+        && let Some(session) = state.storage.get_session(maker).await?
+    {
+        Some(
+            crate::workflow::session_agent_display_name(
+                state.storage.as_ref(),
+                agent_id,
+                session.topic_id,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     Ok(wire::Schedule {
         allowed: crate::question::for_schedule::allowed(state, schedule.id).await?,
         id: schedule.id,
@@ -3828,6 +3851,7 @@ async fn map_schedule(
         spec: ParsedSpec::parse_stored(schedule.kind, &schedule.expression)?.into_spec(),
         session,
         creator: schedule.creator,
+        creator_display_name,
         routing: serde_json::from_value(schedule.delivery_routing).map_err(|error| {
             GatewayError::ValidationError(format!("invalid stored delivery routing: {error}"))
         })?,
@@ -4024,6 +4048,68 @@ mod gate_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn activity_names_the_maker_in_its_own_topic_and_a_manual_start() {
+        let fixture = script::tests::fixture(1, |_| {}).await;
+        let state = &fixture.state;
+        let topic = state
+            .topic_store
+            .create(swage_storage::NewTopic {
+                name: "News".into(),
+                slug: "news".into(),
+            })
+            .await
+            .unwrap();
+        let maker = state
+            .storage
+            .create_session(swage_storage::NewSession {
+                agent_id: "reader".into(),
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
+        for (topic_id, name) in [(None, "Book reader"), (Some(topic.id), "News reader")] {
+            let agent = swage_storage::NewAgentDefinition {
+                topic_id,
+                display_name: name.into(),
+                ..script::tests::reader()
+            };
+            crate::service::upsert_agent_definition(state, agent, "test", None)
+                .await
+                .unwrap();
+        }
+        let schedule = create_schedule_change(
+            state,
+            wire::CreateScheduleRequest {
+                script: None,
+                ..script::tests::request("true", ScriptFollowUp::WakeAgent)
+            },
+            ScheduleCreator::Agent {
+                agent_id: maker.agent_id,
+            },
+            "schedule",
+            Some(AskedIn::session(maker.id)),
+            Limits::NONE,
+        )
+        .await
+        .unwrap();
+        let run = fixture.run(schedule.id).await;
+        let overview = crate::operator::operator_overview(state).await.unwrap();
+        assert_eq!(
+            overview.schedules.schedules[0]
+                .creator_display_name
+                .as_deref(),
+            Some("News reader")
+        );
+        let session = overview
+            .sessions
+            .iter()
+            .find(|s| Some(s.id) == run.session_id)
+            .unwrap();
+        assert_eq!(session.parent_session_id, Some(maker.id));
+        assert_eq!(session.schedule_trigger, Some(ScheduleRunTrigger::Manual));
+    }
 
     #[test]
     fn parses_natural_language_interval() {

@@ -1091,7 +1091,7 @@
             {/if}
             <div>
               <dt>Created by</dt>
-              <dd>{schedule.creator.kind === "agent" ? `the agent ${agentName(schedule.creator.agent_id, schedule.session.policy === "fresh" ? schedule.session.topic_id : undefined)}` : "you"}</dd>
+              <dd>{schedule.creator.kind === "agent" ? `the agent ${schedule.creator_display_name ?? schedule.creator.agent_id}` : "you"}</dd>
             </div>
           </dl>
 

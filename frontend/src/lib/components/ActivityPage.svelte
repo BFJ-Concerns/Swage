@@ -16,7 +16,7 @@
   import { messagePreview } from "../message-preview";
   import { takeSessionPage } from "../browser-page";
   import { conversationPath, type ModelCallsAddress } from "../router";
-  import { momentWords, scheduleName, scriptRunning, scriptTrouble, undeliveredWords } from "../schedule-words";
+  import { momentWords, runTriggerWords, scheduleName, scriptRunning, scriptTrouble, undeliveredWords } from "../schedule-words";
   import { workedRun } from "../session-origin-label";
   import { runningWork, type RunningWork } from "../running-work";
   import { relativeTime } from "../utils/relative-time";
@@ -202,7 +202,9 @@
 
   // What started a session that neither a person nor a workflow started.
   function startedBy(session: OperatorSessionSummary): string | null {
-    if (session.source?.startsWith("Schedule")) return "Started by a schedule";
+    if (session.schedule_trigger) return runTriggerWords({ trigger: session.schedule_trigger });
+    if (session.origin?.kind === "schedule_run") return "Schedule run";
+    if (session.origin?.kind === "memory_curation") return "Memory curation";
     return session.source ?? null;
   }
 
@@ -325,7 +327,7 @@
   {#if session.parent_session_id && session.parent_session_id !== session.id}
     {@render parentSession(
       session.parent_session_id,
-      session.source === "Memory curation" ? "For" : worker || origin ? "From" : "Started by",
+      session.origin?.kind === "memory_curation" ? "For" : worker || origin ? "From" : "Started by",
     )}
   {/if}
 {/snippet}

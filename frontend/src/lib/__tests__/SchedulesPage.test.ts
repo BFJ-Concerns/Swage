@@ -438,6 +438,21 @@ describe("SchedulesPage", () => {
     expect(fact(scheduleItem("Agent sweep."), "Created by")).toBe("the agent researcher");
   });
 
+  it("names the maker in the topic that made the schedule, even when the same id runs it elsewhere", async () => {
+    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([
+      makeAgentDefinition("reader", "topic", { display_name: "News reader" }),
+    ]);
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{
+      ...SCHEDULE, session: { policy: "fresh", topic_id: "target", agent_id: "reader" },
+      creator: { kind: "agent", agent_id: "reader" }, creator_display_name: "Book reader",
+    }] });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    expect(fact(item, "Where")).toContain("News reader");
+    expect(fact(item, "Created by")).toBe("the agent Book reader");
+  });
+
   it("names agents by their display names where their definitions are known", async () => {
     vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([
       makeAgentDefinition("gateway", "built_in", { display_name: "Assistant" }),
@@ -448,6 +463,7 @@ describe("SchedulesPage", () => {
         {
           ...SCHEDULE,
           session: { policy: "fresh", agent_id: "gateway" },
+          creator_display_name: "Researcher",
           creator: { kind: "agent", agent_id: "researcher" },
         },
       ],

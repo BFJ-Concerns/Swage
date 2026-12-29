@@ -273,7 +273,7 @@ const RUN_TRIGGER_WORDS: Record<ScheduleRun["trigger"], string> = {
 };
 
 /** What started a run. */
-export function runTriggerWords(run: ScheduleRun): string {
+export function runTriggerWords(run: Pick<ScheduleRun, "trigger">): string {
   return RUN_TRIGGER_WORDS[run.trigger];
 }
 
