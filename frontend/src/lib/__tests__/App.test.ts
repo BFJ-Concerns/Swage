@@ -3059,7 +3059,7 @@ describe("ambient channel control path", () => {
     button("New session", sessionIndex)!.click();
     await tick();
     wsClient.send.mockClear();
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", ask_before_changes: false, created_at: "", last_activity: "" });
 
     // The message goes to the session it was sent in, over that session's connection.
     await vi.waitFor(() => expect(wsClient.send).toHaveBeenCalledWith(
@@ -3082,7 +3082,7 @@ describe("ambient channel control path", () => {
     button("New session", sessionIndex)!.click();
     await tick();
     wsClient.send.mockClear();
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", ask_before_changes: false, created_at: "", last_activity: "" });
     await vi.waitFor(() => expect(wsClient.send).toHaveBeenCalledWith(expect.objectContaining({ type: "send_message" })));
     const sentAs = wsClient.send.mock.lastCall![0].client_id;
 
