@@ -151,7 +151,7 @@ pub(crate) async fn leave(
     let left = state
         .storage
         .create_approval(NewApprovalRequest {
-            alternatives: Vec::new(),
+            alternatives: question.subject.alternatives(),
             owner: QuestionOwner::Session(conversation),
             agent_id: agent_id.to_owned(),
             subject: question.subject,

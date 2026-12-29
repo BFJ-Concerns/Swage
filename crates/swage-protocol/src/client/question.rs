@@ -612,6 +612,38 @@ impl QuestionSubject {
         }
     }
 
+    /// An explicit wider answer keeps each machine and login paired. A
+    /// schedule's other needs stay exactly as they were put to the person.
+    pub fn alternatives(&self) -> Vec<Self> {
+        let mut wider = self.clone();
+        let resources = match &mut wider {
+            Self::Resource { resource } => std::slice::from_mut(resource),
+            Self::ScheduleNeeds { needs, .. } => needs.as_mut_slice(),
+            _ => return Vec::new(),
+        };
+        for resource in resources {
+            if let ResourceItem::AdministratorCommand {
+                command,
+                script,
+                digest,
+                ..
+            } = &mut resource.item
+            {
+                command.clear();
+                *script = None;
+                *digest = None;
+            }
+        }
+        if &wider == self {
+            return Vec::new();
+        }
+        if let Self::ScheduleNeeds { needs, .. } = &mut wider {
+            let mut seen = std::collections::HashSet::new();
+            needs.retain(|need| seen.insert(need.clone()));
+        }
+        vec![wider]
+    }
+
     pub fn kind(&self) -> QuestionKind {
         match self {
             Self::ToolCall { .. }
@@ -696,7 +728,9 @@ impl QuestionSubject {
                 resource.is_the_limits()
                     || matches!(
                         resource.item,
-                        ResourceItem::Unconfined | ResourceItem::Login { .. }
+                        ResourceItem::Unconfined
+                            | ResourceItem::Login { .. }
+                            | ResourceItem::AdministratorCommand { .. }
                     )
             }
             Self::Skill { .. }

@@ -144,7 +144,7 @@ fn as_text(question: &ApprovalRequest) -> String {
         question.prompt,
         replies(question, "")
     );
-    if question.offered.len() > 1 {
+    if question.offered.len() > 1 || !question.alternatives.is_empty() {
         text.push_str(&format!(" {}", ways_to_allow(question)));
         if let Some(more) = allowed_for_longer(&question.subject) {
             text.push_str(&format!(
@@ -160,15 +160,43 @@ pub(super) fn ways_to_allow(question: &ApprovalRequest) -> String {
     let [plain, others @ ..] = question.offered.as_slice() else {
         return String::new();
     };
-    let plain = format!("“Allow” is {}.", lasts(*plain, &question.subject));
-    if others.is_empty() {
-        return plain;
+    let mut how = format!("“Allow” is {}.", lasts(*plain, &question.subject));
+    if !others.is_empty() {
+        let others: Vec<_> = others
+            .iter()
+            .map(|scope| format!("“allow {}”", said_for(*scope)))
+            .collect();
+        how.push_str(&format!(" You can also say {}.", others.join(", ")));
     }
-    let others: Vec<_> = others
+    if let Some(wider) = wider_reply(question, "") {
+        how.push_str(&format!(
+            " These replies cover the exact actions shown. {wider}"
+        ));
+    }
+    how
+}
+
+/// A schedule can offer a single scope and still offer both choices.
+fn wider_reply(question: &ApprovalRequest, suffix: &str) -> Option<String> {
+    in_words::wider_commands(question)?;
+    let mut scopes = question
+        .offered
         .iter()
-        .map(|scope| format!("“allow {}”", said_for(*scope)))
-        .collect();
-    format!("{plain} You can also say {}.", others.join(", "))
+        .filter(|scope| !scope.is_once())
+        .map(|scope| said_for(*scope));
+    let example = scopes.next()?;
+    let mut how = format!(
+        "For other commands, say “allow any administrator command {example}{suffix}”. \
+         Only the computer and login shown for each command are covered."
+    );
+    let others: Vec<_> = scopes.map(|scope| format!("“{scope}”")).collect();
+    if !others.is_empty() {
+        how.push_str(&format!(
+            " You can replace “{example}” with {}.",
+            others.join(", ")
+        ));
+    }
+    Some(how)
 }
 
 /// What a yes for longer than once allows that the question, which shows one
@@ -276,7 +304,12 @@ fn which(choices: &[Answer], full: bool) -> Reply {
         let how = if question.state == ApprovalState::Expired {
             "This question has just closed.".to_owned()
         } else {
-            replies(question, &format!(" #{reference}"))
+            let suffix = format!(" #{reference}");
+            let mut how = replies(question, &suffix);
+            if let Some(wider) = wider_reply(question, &suffix) {
+                how.push_str(&format!(" {wider}"));
+            }
+            how
         };
         text.push_str(&format!("\n\n#{reference} {}\n{how}", question.prompt));
     }
@@ -353,7 +386,18 @@ fn taken(answered: &Answered) -> String {
     }
     let what = if answered.allowed {
         let lasts = lasts(answered.scope, &answered.question.subject);
-        format!("Allowed, {lasts}.")
+        let mut what = format!("Allowed, {lasts}.");
+        if answered.alternative == Some(0)
+            && let Some(commands) = in_words::wider_commands(&answered.question)
+        {
+            for command in commands {
+                what.push_str(&format!(
+                    "\nThe agent may {}.",
+                    super::wording::resource_words(command)
+                ));
+            }
+        }
+        what
     } else {
         "Not allowed. Nothing was done.".to_owned()
     };

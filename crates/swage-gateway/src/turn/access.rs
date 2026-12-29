@@ -1116,6 +1116,7 @@ impl TurnAccess {
             ResourceItem::Login { name, .. } => logins.settle(name),
             ResourceItem::Setting { .. }
             | ResourceItem::Administrator
+            | ResourceItem::AdministratorCommand { .. }
             | ResourceItem::Unconfined => Err(RefusedBecause::NotOffered),
         }
     }
@@ -1127,6 +1128,44 @@ impl TurnAccess {
             (Some(rest), Some(home)) if rest.starts_with('/') => home.join(&rest[1..]),
             _ => self.agent_config.working_directory.join(path),
         }
+    }
+
+    /// Decide one concrete action only. It never enters the turn's taken
+    /// resources, even if the same command is requested a second time.
+    pub(crate) async fn administrator_command(
+        &self,
+        resource: &Resource,
+        call: NamingCall<'_>,
+    ) -> Result<bool, ToolError> {
+        let access = self.now().await;
+        let standing = access.standing(resource);
+        let recorded = call.recorded();
+        let decision = match standing {
+            Standing::CannotHave => Decision::Refused(None),
+            Standing::MustAsk => {
+                self.record(resource, standing, &Decision::Asked, &recorded)
+                    .await?;
+                let action = crate::question::wording::resource_words(resource);
+                let prompt = format!(
+                    "Let the agent {action}?\n\nThis runs outside Swage’s sandbox. \
+                     Allowing it once covers just this call. A remembered answer covers \
+                     this exact command unless you choose any command for this computer and login."
+                );
+                self.ask(QuestionSubject::for_resource(resource), prompt, call)
+                    .await
+                    .0
+            }
+            Standing::CanTake => Decision::Taken,
+            Standing::Has => Decision::Had,
+        };
+        self.record(resource, standing, &decision, &recorded)
+            .await?;
+        if let Decision::Refused(because) = decision {
+            return Err(self
+                .refused(call, vec![lacked(resource, standing, because)], &access)
+                .await);
+        }
+        Ok(matches!(decision, Decision::Allowed(AnswerScope::Once)) || self.skips_questions())
     }
 
     /// Ask about the use the person would be allowing. Beside what they

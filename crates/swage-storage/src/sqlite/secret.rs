@@ -387,7 +387,7 @@ fn is_about(subject: &QuestionSubject, id: Uuid) -> bool {
     match subject {
         QuestionSubject::Secret { secret_id, .. } => *secret_id == id,
         QuestionSubject::Resource { resource } => {
-            matches!(resource.item, ResourceItem::Login { id: Some(login), .. } if login == id)
+            matches!(resource.item, ResourceItem::Login { id: Some(login), .. } | ResourceItem::AdministratorCommand { login_id: Some(login), .. } if login == id)
         }
         _ => false,
     }
@@ -431,7 +431,11 @@ fn rename_in_answers(
         match &mut subject {
             QuestionSubject::Secret { name, .. } => *name = now_called.to_owned(),
             QuestionSubject::Resource { resource } => {
-                if let ResourceItem::Login { name, .. } = &mut resource.item {
+                if let ResourceItem::Login { name, .. }
+                | ResourceItem::AdministratorCommand {
+                    login: Some(name), ..
+                } = &mut resource.item
+                {
                     *name = now_called.to_owned();
                 }
             }

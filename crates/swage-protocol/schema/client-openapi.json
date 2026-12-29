@@ -11634,6 +11634,66 @@
             "type": "object"
           },
           {
+            "description": "One invocation, or all invocations for this destination and login\nwhen both command and script are absent. Only the gateway resolves\nthese, never a name supplied in a tool's generic needs.",
+            "properties": {
+              "command": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "destination": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "digest": {
+                "description": "SHA-384 of the script bytes covered by this answer.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "administrator_command",
+                "type": "string"
+              },
+              "login": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "login_id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "script": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "times_marked": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "command"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Running something where Swage's limits do not hold it.",
             "properties": {
               "kind": {

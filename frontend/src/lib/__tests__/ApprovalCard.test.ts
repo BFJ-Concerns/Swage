@@ -4,7 +4,7 @@ import { flushSync, mount, unmount } from "svelte";
 
 import ApprovalCard from "../components/ApprovalCard.svelte";
 import { setOperatorBaseUrl } from "../api/operator";
-import type { PendingApproval } from "../stores/streaming";
+import { createStreamingStore, type PendingApproval } from "../stores/streaming";
 
 let component: ReturnType<typeof mount> | undefined;
 
@@ -218,6 +218,74 @@ describe("offered answers", () => {
     const decision = JSON.parse(fetch.mock.calls[0][1].body);
     expect(decision.decision).toBe("approved");
     expect(decision.scope).toBe("topic");
+  });
+});
+
+describe("administrator command approvals", () => {
+  function ask(owner: { turn_id: string } | { session_id: string }) {
+    const fetch = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetch);
+    const store = createStreamingStore();
+    const target = { kind: "administrator_command" as const, destination: "sam@nas", login: "Storage" };
+    store.handleServerEvent({
+      type: "approval_required", ...owner, agent_id: "agent", approval_id: "update",
+      subject: { kind: "resource", resource: { item: { ...target, command: ["/bin/check", "two words", ""] } } },
+      alternatives: [{ kind: "resource", resource: { item: { ...target, command: [] } } }],
+      offered: ["once", "session", "topic"], prompt: "Check the disk?", timeout_policy: "reject",
+    }, "conv");
+    const approval = store.streamFor!("conv").pendingApproval!;
+    component = mount(ApprovalCard, { target: document.body, props: { approval } });
+    flushSync();
+    const [exact, any] = document.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+    const allow = document.querySelector<HTMLButtonElement>("button.primary")!;
+    function reach(scope: string) {
+      const select = document.querySelector("select")!;
+      select.value = scope;
+      flushSync(() => select.dispatchEvent(new Event("change", { bubbles: true })));
+    }
+    function answer() {
+      allow.click();
+      expect(fetch.mock.calls[0][0]).toBe("/api/approvals/update");
+      return JSON.parse(fetch.mock.calls[0][1].body);
+    }
+    const preview = () => document.getElementById(allow.getAttribute("aria-describedby")!)?.textContent;
+    return { exact, any, reach, answer, preview };
+  }
+
+  it("keeps the exact command and literal arguments when only the scope changes", () => {
+    const { exact, any, reach, answer, preview } = ask({ turn_id: "turn" });
+    expect(exact.checked).toBe(true);
+    expect(exact.labels![0].textContent).toMatch(/only.*exact command/i);
+    expect(any.disabled).toBe(true);
+    expect(preview()).toContain("once");
+    reach("session");
+    expect(exact.checked).toBe(true);
+    expect(preview()).toContain('/bin/check "two words" ""');
+    const decision = answer();
+    expect(decision.scope).toBe("session");
+    expect(decision).not.toHaveProperty("alternative");
+  });
+
+  it("allows other commands only by choice, including on a question left with the conversation", () => {
+    const { any, reach, answer, preview } = ask({ session_id: "conv" });
+    reach("session");
+    expect(any.labels![0].textContent).toMatch(/any administrator command.*sam@nas.*Storage/i);
+    flushSync(() => any.click());
+    reach("topic");
+    expect(preview()).toMatch(/topic.*any administrator command.*sam@nas.*Storage/i);
+    expect(answer()).toMatchObject({ decision: "approved", scope: "topic", alternative: 0 });
+  });
+
+  it("clears broader permission when switching back to once", () => {
+    const { exact, any, reach, answer } = ask({ turn_id: "turn" });
+    reach("session");
+    flushSync(() => any.click());
+    reach("once");
+    expect(exact.checked).toBe(true);
+    expect(any.disabled).toBe(true);
+    const decision = answer();
+    expect(decision.scope).toBe("once");
+    expect(decision).not.toHaveProperty("alternative");
   });
 });
 

@@ -5659,7 +5659,7 @@ impl Agent {
             .create_approval_as(
                 approval_id,
                 NewApprovalRequest {
-                    alternatives: Vec::new(),
+                    alternatives: subject.alternatives(),
                     owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
                     agent_id: self.config.agent_id.clone(),
                     subject: subject.clone(),

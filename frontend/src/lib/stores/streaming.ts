@@ -9,11 +9,10 @@
 import { derived, fromStore, get, writable, type Writable } from "svelte/store";
 
 import { randomUuid } from "../random-uuid";
-import type { AnswerScope } from "../protocol/AnswerScope";
+import type { ApprovalSummary } from "../protocol/ApprovalSummary";
 import type { Effort } from "../protocol/Effort";
 import type { MessageView as RecordedMessage } from "../protocol/MessageView";
 import type { MessageAttachment } from "../protocol/MessageAttachment";
-import type { QuestionSubject } from "../protocol/QuestionSubject";
 import { stopConversationTurn } from "../api/conversations";
 import {
   appendText, callsOf, endCall, reportCall, hasReplyOutput, startCall, textOf, withCalls, type MessagePart, type RunEntry,
@@ -50,17 +49,13 @@ type TurnError = { code: string; message: string; provider_failure?: MessageView
 // Approval state surfaced for the ApprovalCard / MessageInput swap.
 // Fields match the `approval_required` server event so the UI can render
 // without an extra fetch.
-export interface PendingApproval {
+export interface PendingApproval extends Pick<ApprovalSummary, "subject" | "alternatives" | "offered"> {
   approval_id: string;
   /** The turn waiting for the answer; null where no turn waits: a control
    *  acting on a finished reply asked, or the question belongs to the
    *  conversation and starts the work again once it is allowed. */
   turn_id: string | null;
   agent_id: string;
-  /** What the person is asked to allow. */
-  subject: QuestionSubject;
-  /** The scopes an allowing answer may be given; the card offers these. */
-  offered: AnswerScope[];
   tool_name: string | null;
   /** The arguments of the call the question asks about, shown with it. */
   tool_arguments: unknown;
@@ -1436,6 +1431,7 @@ export function createStreamingStore(
               turn_id: "turn_id" in event ? event.turn_id : null,
               agent_id: event.agent_id,
               subject: event.subject,
+              alternatives: event.alternatives,
               offered: event.offered,
               tool_name: event.tool_name ?? null,
               tool_arguments: event.tool_arguments ?? null,

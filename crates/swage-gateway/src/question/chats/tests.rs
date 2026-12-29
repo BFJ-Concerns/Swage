@@ -133,6 +133,74 @@ fn reference(text: &str) -> &str {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_chat_can_choose_other_commands_for_one_schedule_by_code() {
+    use crate::tool::Tool;
+    use crate::tool::schedule::ScheduleTool;
+
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    let other = linked(&gateway, "other", None).await;
+    let made = ScheduleTool
+        .execute(
+            json!({
+                "action": "create",
+                "message": "Weekly checks",
+                "timing": "every",
+                "every": "every 7 days",
+                "session": "fresh",
+                "agent_id": gateway.agent_id,
+                "administrator_commands": [
+                    {"machine": "desk", "command": ["/usr/bin/id"]},
+                    {"machine": "nas", "command": ["/usr/bin/id"]}
+                ]
+            }),
+            &gateway.context(),
+        )
+        .await
+        .unwrap();
+    let [schedule] = gateway.waiting().await.try_into().unwrap();
+    let text = as_text(&schedule);
+    let words = "allow any administrator command for this schedule";
+    assert!(text.contains(words), "{text}");
+    let named = format!("{words} {}", reference(&text));
+    let elsewhere = answer(&gateway.state, &other, Uuid::new_v4(), &named)
+        .await
+        .unwrap();
+    assert!(matches!(elsewhere, Some(Reply::Notice(_))));
+
+    let unrelated = put(&gateway).await;
+    let choices = reply(&gateway, words).await;
+    assert!(choices.contains(&named), "{choices}");
+    assert_eq!(gateway.waiting().await.len(), 2);
+    let confirmation = reply(&gateway, &named).await;
+    let receipt = confirmation
+        .strip_suffix(&schedule.prompt)
+        .unwrap_or(&confirmation);
+    for detail in ["for this schedule", "any command", "desk", "nas"] {
+        assert!(receipt.contains(detail), "{confirmation}");
+    }
+    let [waiting] = gateway.waiting().await.try_into().unwrap();
+    assert_eq!(waiting.id, unrelated.id);
+    let id = serde_json::from_value(made["schedule"]["id"].clone()).unwrap();
+    let kept = crate::question::for_schedule::allowed(&gateway.state, id)
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 2);
+    for machine in ["desk", "nas"] {
+        assert!(kept.iter().any(|subject| matches!(
+            subject.resource().map(|resource| resource.item),
+            Some(ResourceItem::AdministratorCommand {
+                destination: Some(host),
+                command,
+                script: None,
+                login_id: None,
+                ..
+            }) if host == machine && command.is_empty()
+        )));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_chat_asks_which_question_and_accepts_only_the_chosen_one() {
     let gateway = started().await;
     linked(&gateway, "own", Some(gateway.session_id)).await;

@@ -174,7 +174,7 @@ fn opens(subject: &QuestionSubject, thing: &Resource) -> bool {
         (QuestionSubject::ToolCall { tool, .. }, ResourceItem::Tool { name }) => tool == name,
         (QuestionSubject::Unsandboxed, ResourceItem::Unconfined) => true,
         _ => subject.resource().is_some_and(|allowed| {
-            thing.covers(&allowed)
+            thing.lists(&allowed)
                 || (swage_tool::run_access::service_among(thing, &allowed).is_some()
                     && matches!(allowed.item, ResourceItem::LocalService { .. }))
         }),
@@ -268,7 +268,7 @@ impl TurnAccess {
             .filter(|listing| listing.at > at)
             .flat_map(|listing| listing.things(&self.state))
             .any(|thing| {
-                thing.covers(resource)
+                thing.lists(resource)
                     || swage_tool::run_access::service_among(&thing, resource).is_some()
             })
     }

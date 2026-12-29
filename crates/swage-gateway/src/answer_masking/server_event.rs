@@ -282,6 +282,24 @@ fn mask_resource(resource: &mut Resource, secrets: &[String]) -> bool {
         | ResourceItem::Login { name: text, .. }
         | ResourceItem::Setting { name: text }
         | ResourceItem::Site { host: text } => mask_record_text(text, secrets),
+        ResourceItem::AdministratorCommand {
+            destination,
+            command,
+            script,
+            login,
+            ..
+        } => {
+            let mut changed = false;
+            for text in command
+                .iter_mut()
+                .chain(destination)
+                .chain(script)
+                .chain(login)
+            {
+                changed |= mask_record_text(text, secrets);
+            }
+            changed
+        }
         ResourceItem::Administrator | ResourceItem::Unconfined => false,
     }
 }

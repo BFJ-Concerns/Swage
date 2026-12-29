@@ -1030,7 +1030,7 @@ impl InvocationEffect for QuestionWait {
             .create_approval_as(
                 approval_id,
                 NewApprovalRequest {
-                    alternatives: Vec::new(),
+                    alternatives: self.subject.alternatives(),
                     owner: QuestionOwner::ReplyAction(self.owner),
                     agent_id: self.agent_id.clone(),
                     subject: self.subject.clone(),

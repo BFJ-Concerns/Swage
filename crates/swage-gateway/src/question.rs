@@ -214,7 +214,8 @@ fn login_of(subject: &QuestionSubject) -> Option<Uuid> {
     match subject {
         QuestionSubject::Secret { secret_id, .. } => Some(*secret_id),
         QuestionSubject::Resource { resource } => match resource.item {
-            ResourceItem::Login { id, .. } => id,
+            ResourceItem::Login { id, .. }
+            | ResourceItem::AdministratorCommand { login_id: id, .. } => id,
             _ => None,
         },
         _ => None,

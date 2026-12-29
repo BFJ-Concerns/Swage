@@ -1,11 +1,11 @@
 //! An answer the person gives by saying it: typed or spoken in the
 //! conversation, or sent from a chat linked to it.
 //!
-//! A message is an answer only where the whole of it says yes or no, with
-//! nothing but whom the yes is for beside it ([`read`]); anything else is a
-//! message to the agent, as it always was. What it answers is the question
-//! open in that conversation ([`answer`]). Only the ways a person's own
-//! message arrives come here, so no agent's words can be an answer.
+//! An answer says yes or no and may say what the yes covers and whom it
+//! is for ([`read`]). Anything else is a message to the agent. An answer
+//! goes to the question open in that conversation ([`answer`]). Only the
+//! ways a person's own message arrives come here, so no agent's words can
+//! be an answer.
 //!
 //! "Yes" is also what a person says to the agent. Where the agent has asked
 //! something itself, in the branch the person writes in, and waits for them
@@ -22,6 +22,7 @@ use swage_core::GatewayError;
 use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
 use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::question::{AnswerScope, QuestionSubject};
+use swage_protocol::client::resource::{Resource, ResourceItem};
 use swage_storage::{ApprovalRequest, ApprovalState, MessageOrigin};
 use uuid::Uuid;
 
@@ -36,9 +37,14 @@ pub(crate) struct Said {
     scope: Option<AnswerScope>,
     /// Whether it could as well be said to the agent.
     bare: bool,
-    /// Whether it speaks of a change that was made, and so answers only a
-    /// question whether to keep one.
-    of_a_change: bool,
+    about: About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum About {
+    AsAsked,
+    Change,
+    AnyAdministratorCommand,
 }
 
 const BARE_YES: &[&str] = &[
@@ -185,15 +191,7 @@ pub(crate) fn read(message: &str) -> Option<Said> {
             allows: false,
             scope: None,
             bare: is(BARE_NO),
-            of_a_change: false,
-        });
-    }
-    if is(BARE_YES) || is(ALLOW) {
-        return Some(Said {
-            allows: true,
-            scope: None,
-            bare: is(BARE_YES),
-            of_a_change: false,
+            about: About::AsAsked,
         });
     }
     if is(KEEP) || is(PUT_BACK) {
@@ -201,20 +199,62 @@ pub(crate) fn read(message: &str) -> Option<Said> {
             allows: is(KEEP),
             scope: None,
             bare: false,
-            of_a_change: true,
+            about: About::Change,
         });
     }
-    FOR_WHOM.iter().find_map(|(scope, phrases)| {
-        phrases.iter().find_map(|phrase| {
-            let yes = words.strip_suffix(phrase)?.trim_end();
-            (BARE_YES.contains(&yes) || ALLOW.contains(&yes)).then_some(Said {
-                allows: true,
-                scope: Some(*scope),
-                bare: false,
-                of_a_change: false,
+    let allow = |yes: &str, scope: Option<AnswerScope>| {
+        let about = match yes {
+            "allow any administrator command"
+            | "yes allow any administrator command"
+            | "yes any administrator command"
+            | "allow any admin command"
+            | "yes allow any admin command"
+            | "yes any admin command" => About::AnyAdministratorCommand,
+            _ if BARE_YES.contains(&yes) || ALLOW.contains(&yes) => About::AsAsked,
+            _ => return None,
+        };
+        Some(Said {
+            allows: true,
+            scope,
+            bare: scope.is_none() && BARE_YES.contains(&yes),
+            about,
+        })
+    };
+    allow(&words, None).or_else(|| {
+        FOR_WHOM.iter().find_map(|(scope, phrases)| {
+            phrases.iter().find_map(|phrase| {
+                let yes = words.strip_suffix(phrase)?.strip_suffix(' ')?;
+                allow(yes, Some(*scope))
             })
         })
     })
+}
+
+/// The wider choice has to be on this question. Check it against the
+/// subject too, so a different alternative can never take these words.
+pub(super) fn wider_commands(question: &ApprovalRequest) -> Option<Vec<&Resource>> {
+    let offered = question.alternatives.first()?;
+    if question.offered.iter().all(AnswerScope::is_once)
+        || question.subject.alternatives().first() != Some(offered)
+    {
+        return None;
+    }
+    let resources = match offered {
+        QuestionSubject::Resource { resource } => std::slice::from_ref(resource),
+        QuestionSubject::ScheduleNeeds { needs, .. } => needs.as_slice(),
+        _ => return None,
+    };
+    let commands: Vec<_> = resources
+        .iter()
+        .filter(|resource| {
+            matches!(
+                &resource.item,
+                ResourceItem::AdministratorCommand { command, script: None, .. }
+                    if command.is_empty()
+            )
+        })
+        .collect();
+    (!commands.is_empty()).then_some(commands)
 }
 
 impl Said {
@@ -227,11 +267,12 @@ impl Said {
     }
 
     /// The answer this gives `question`, or `None` where it cannot be about
-    /// that question. One said for more than the question offers is given for
-    /// the one time, which is never more than was said, and where the question
-    /// has no one time to give it for, the person is told what it does take.
+    /// that question. A yes to the original request can fall back to once.
+    /// A wider choice needs an explicit scope the question offers.
     fn to(self, question: &ApprovalRequest) -> Option<Result<ApprovalDecision, String>> {
-        if self.of_a_change && !matches!(question.subject, QuestionSubject::KeepChange { .. }) {
+        if self.about == About::Change
+            && !matches!(question.subject, QuestionSubject::KeepChange { .. })
+        {
             return None;
         }
         // The switch is confirmed in the control the person makes it with. No
@@ -245,19 +286,36 @@ impl Said {
         if self.allows && matches!(question.subject, QuestionSubject::SignIn { .. }) {
             return Some(Err(TO_BE_DONE_THERE.into()));
         }
+        // Never look past the question on the page for one that happens
+        // to offer a wider yes. In chat, keep it among the choices too.
+        if self.about == About::AnyAdministratorCommand {
+            if wider_commands(question).is_none() {
+                return Some(Err(
+                    "This question does not offer that choice. Nothing has changed.".into(),
+                ));
+            }
+            if self.scope.is_none_or(|scope| scope.is_once()) {
+                return Some(Err(format!(
+                    "Nothing has changed. Say when the agent may run other administrator commands. {}",
+                    chats::ways_to_allow(question)
+                )));
+            }
+        }
         let scope = if self.allows {
             let offers = |scope: &AnswerScope| question.offered.contains(scope);
             match self.scope {
                 None => *question.offered.first()?,
                 Some(scope) if offers(&scope) => scope,
-                Some(_) if offers(&AnswerScope::Once) => AnswerScope::Once,
+                Some(_) if self.about == About::AsAsked && offers(&AnswerScope::Once) => {
+                    AnswerScope::Once
+                }
                 Some(scope) => return Some(Err(not_offered(scope, question))),
             }
         } else {
             AnswerScope::Once
         };
         Some(Ok(ApprovalDecision {
-            alternative: None,
+            alternative: (self.about == About::AnyAdministratorCommand).then_some(0),
             decision: if self.allows {
                 ApprovalDecisionValue::Approved
             } else {
@@ -290,6 +348,7 @@ pub(crate) struct Answered {
     pub(crate) question: ApprovalRequest,
     pub(crate) allowed: bool,
     pub(crate) scope: AnswerScope,
+    pub(super) alternative: Option<u32>,
 }
 
 /// An answer the person gave in words, and the open question that takes it.
@@ -325,15 +384,17 @@ impl Answer {
             Ok(decision) => decision,
             Err(told) => return Ok(Err(told)),
         };
-        let (allowed, scope) = (
+        let (allowed, scope, alternative) = (
             decision.decision == ApprovalDecisionValue::Approved,
             decision.scope,
+            decision.alternative,
         );
         match crate::approval_scope::decide_approval(state, &question, decision).await {
             Ok(()) => Ok(Ok(Answered {
                 question,
                 allowed,
                 scope,
+                alternative,
             })),
             Err(error) if error.code() == ErrorCode::Conflict => {
                 tracing::debug!(approval_id = %question.id, %error, "a spoken answer found its question closed");

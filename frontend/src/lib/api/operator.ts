@@ -3,6 +3,7 @@ import type { CreateSecretRequest } from "../protocol/CreateSecretRequest";
 import type { ChangeSecretRequest } from "../protocol/ChangeSecretRequest";
 import type { SecretResponse } from "../protocol/SecretResponse";
 import type { AnswerScope } from "../protocol/AnswerScope";
+import type { ApprovalDecisionRequest } from "../protocol/ApprovalDecisionRequest";
 import type { OperatorHistoryResponse } from "../protocol/OperatorHistoryResponse";
 import type { AuditEventListResponse } from "../protocol/AuditEventListResponse";
 import type { ModelCallCursor } from "../protocol/ModelCallCursor";
@@ -101,16 +102,20 @@ export async function fetchModelCalls(filter: ModelCallFilter = {}): Promise<Mod
   return response.json() as Promise<ModelCallListResponse>;
 }
 
+export type ApprovalChoice = [scope: AnswerScope, alternative?: number];
+
 export async function approvePendingAction(
   approvalId: string,
   reason?: string,
   scope: AnswerScope = "once",
+  alternative?: number,
 ): Promise<void> {
   await request(`/api/approvals/${approvalId}`, "POST", {
     decision: "approved",
     scope,
+    alternative: scope === "once" ? undefined : alternative,
     reason,
-  });
+  } satisfies ApprovalDecisionRequest);
 }
 
 export async function rejectPendingAction(

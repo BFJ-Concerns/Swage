@@ -409,7 +409,7 @@ impl RunAccess {
     pub fn lists(&self, asked: &Resource) -> bool {
         self.asks
             .iter()
-            .any(|listed| listed.covers(asked) || service_among(listed, asked).is_some())
+            .any(|listed| listed.lists(asked) || service_among(listed, asked).is_some())
     }
 
     /// Whether what the run would change waits for a yes, by its own person's
@@ -551,7 +551,8 @@ impl RunAccess {
             }),
             // A name that has not been looked up is no login.
             ResourceItem::Login { id, .. } if id.is_none() || self.logins_unread => true,
-            _ => self.refused.iter().any(|refused| refused.covers(asked)),
+            ResourceItem::AdministratorCommand { login_id: Some(_), .. } if self.logins_unread => true,
+            _ => self.refused.iter().any(|refused| refused.lists(asked)),
         }
     }
 

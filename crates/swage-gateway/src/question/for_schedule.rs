@@ -284,7 +284,7 @@ async fn put_together(
             needs,
         };
         let asked = NewApprovalRequest {
-            alternatives: Vec::new(),
+            alternatives: subject.alternatives(),
             owner: QuestionOwner::Session(asker.conversation),
             agent_id: asker.agent_id,
             offered: subject.offered_scopes(&asker.place),

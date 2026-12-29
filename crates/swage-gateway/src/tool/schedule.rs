@@ -400,6 +400,11 @@ impl Tool for ScheduleTool {
                     "description": "For session=continuation: the UUID of the existing session \
                                     every run continues."
                 },
+                "administrator_commands": {
+                    "type": "array",
+                    "items": crate::tool::administrator::definition::parameters(),
+                    "description": ADMINISTRATOR_COMMANDS_DESCRIPTION
+                },
                 "runs_need": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -691,7 +696,7 @@ impl ScheduleTool {
         .await?;
         let gate = build_gate(params)?;
         let routing = build_routing(params)?;
-        let needs = runs_need(params)?;
+        let needs = runs_need(state, params).await?;
 
         let request = wire::CreateScheduleRequest {
             message,
@@ -782,7 +787,7 @@ impl ScheduleTool {
             .map(str::to_owned);
         let gate = build_gate_update(params)?;
         let routing = build_routing(params)?;
-        let needs = runs_need(params)?;
+        let needs = runs_need(state, params).await?;
         let script = build_script_update(state, params, schedule_id).await?;
 
         let changed_agent = params
@@ -1014,8 +1019,25 @@ fn schedule_id(params: &Value) -> Result<Uuid, ToolError> {
     )
 }
 
-/// What the call says the schedule's runs will use.
-fn runs_need(params: &Value) -> Result<Vec<Resource>, ToolError> {
+/// Resolve the declarations before saving the schedule. A command's login
+/// belongs to that command alone, so it needs no separate login grant.
+async fn runs_need(state: &AppState, params: &Value) -> Result<Vec<Resource>, ToolError> {
+    let mut needs = named_needs(params)?;
+    if let Some(commands) = params.get("administrator_commands") {
+        let commands = commands.as_array().ok_or_else(|| {
+            invalid(
+                SCHEDULE_TOOL,
+                "'administrator_commands' is a list of commands",
+            )
+        })?;
+        for command in commands {
+            needs.push(crate::tool::administrator::declaration(state, command).await?);
+        }
+    }
+    Ok(needs)
+}
+
+fn named_needs(params: &Value) -> Result<Vec<Resource>, ToolError> {
     let Some(names) = params.get("runs_need") else {
         return Ok(Vec::new());
     };
