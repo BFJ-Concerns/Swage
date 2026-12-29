@@ -280,7 +280,12 @@ impl TurnAccess {
             handed_on: None,
             delegated_session: Default::default(),
             taken: SinceItBegan::new(
-                JudgeSlot::selected(state, None, &state.turn_graph.active()),
+                JudgeSlot::selected(
+                    state,
+                    None,
+                    &state.turn_graph.active(),
+                    &crate::plugin::invocation::TurnStop::current(&Default::default()),
+                ),
                 vec![],
             ),
             logins: Default::default(),

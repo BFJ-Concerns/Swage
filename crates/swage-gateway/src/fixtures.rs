@@ -158,6 +158,7 @@ pub(crate) async fn install_judge_plugin(
         {variant}
         version = "1"
         description = "Review requests"
+        grants = ["model"]
         script = "plugin.js"
         [[provides.slots]]
         name = "judge"
@@ -167,7 +168,7 @@ pub(crate) async fn install_judge_plugin(
     .expect("write the plugin manifest");
     std::fs::write(
         plugin.join("plugin.js"),
-        format!(r#"swage.provide.slot("judge", (request) => ({decision}));"#),
+        format!(r#"swage.provide.slot("judge", async (request) => ({decision}));"#),
     )
     .expect("write the plugin script");
     state

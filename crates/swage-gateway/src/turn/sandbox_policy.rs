@@ -492,8 +492,38 @@ impl Live {
 /// The worker that takes over the provisioned sandbox once its turn exists.
 pub(super) struct DelegatedTurn {
     pub(super) session_id: Uuid,
-    turn_id: Uuid,
+    pub(super) turn_id: Uuid,
     stop: CancellationToken,
+    pub(super) judge: Option<super::access::JudgeSlot>,
+}
+
+impl DelegatedTurn {
+    pub(super) fn new(
+        state: &crate::state::AppState,
+        session: &swage_storage::Session,
+        turn_id: Uuid,
+        graph: &crate::turn_graph::ActiveGraph,
+        stop: &crate::plugin::invocation::TurnStop,
+    ) -> Self {
+        Self {
+            session_id: session.id,
+            turn_id,
+            stop: stop.execution.clone(),
+            judge: super::access::JudgeSlot::selected(state, Some(session.topic_id), graph, stop),
+        }
+    }
+}
+
+impl TurnAccess {
+    /// A sandbox can be provisioned for a helper before it has a turn.
+    /// From binding onwards, its decisions and records all belong to it.
+    pub(crate) fn command_owner(&self, turn_id: Option<Uuid>) -> (Option<Uuid>, Option<Uuid>) {
+        self.delegated_session
+            .get()
+            .map_or((self.session_id, turn_id), |child| {
+                (Some(child.session_id), Some(child.turn_id))
+            })
+    }
 }
 
 /// A turn's sandbox for the whole turn: each tool call runs in the sandbox
@@ -597,15 +627,11 @@ impl TurnSandbox {
     pub(super) async fn bind_placement(
         &self,
         session_id: Uuid,
-        turn_id: Uuid,
-        stop: &CancellationToken,
+        turn: DelegatedTurn,
     ) -> Result<(), swage_core::SandboxError> {
         let access = &self.source.access;
-        let child = access.delegated_session.get_or_init(|| DelegatedTurn {
-            session_id,
-            turn_id,
-            stop: stop.clone(),
-        });
+        let turn_id = turn.turn_id;
+        let child = access.delegated_session.get_or_init(|| turn);
         if child.session_id != session_id || child.turn_id != turn_id {
             return Err(swage_core::SandboxError::Unavailable {
                 message: "the worker's sandbox belongs to another turn".into(),
@@ -651,7 +677,8 @@ impl TurnSandbox {
         &self,
         since: chrono::DateTime<chrono::Utc>,
     ) -> Vec<(String, String)> {
-        let (Some(_), Some(turn_id)) = (&self.egress, self.source.turn_id) else {
+        let (_, turn_id) = self.source.access.command_owner(self.source.turn_id);
+        let (Some(_), Some(turn_id)) = (&self.egress, turn_id) else {
             return Vec::new();
         };
         let storage = &self.source.access.state.storage;
@@ -832,10 +859,7 @@ impl TurnSandbox {
         &self,
         reach: &swage_sandbox::SandboxConfig,
     ) -> Result<(), swage_core::StorageError> {
-        let (turn_id, session_id) = self.source.access.delegated_session.get().map_or(
-            (self.source.turn_id, self.source.access.session_id),
-            |child| (Some(child.turn_id), Some(child.session_id)),
-        );
+        let (session_id, turn_id) = self.source.access.command_owner(self.source.turn_id);
         let (entity_kind, entity_id) = match (turn_id, session_id) {
             (Some(turn_id), _) => ("turn", turn_id.to_string()),
             (None, Some(session_id)) => ("session", session_id.to_string()),

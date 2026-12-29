@@ -1788,6 +1788,7 @@ async fn record_hook_admission(
 /// named filler rather than the draw's own answer where the draw could not
 /// stand.
 pub struct SlotDraw {
+    pub(crate) refused_variant: Option<String>,
     pub name: String,
     pub refusal: Option<String>,
     /// The location, where a trial can put one plugin in another's place
@@ -1824,15 +1825,33 @@ pub async fn slot_variant(
     let location = format!("slot.{function}");
     let candidates = state.plugins.variants_of(&location, topic_id);
     let registered: Vec<&str> = candidates.iter().map(String::as_str).collect();
-    let rivals = candidates.iter().any(|candidate| candidate != named);
-    let decision = crate::experimentation::select_session_variant(
+    slot_variant_from(
         state,
         config,
-        &location,
-        &registered,
+        function,
         named,
         session_id,
         turn_id,
+        &registered,
+    )
+    .await
+}
+
+/// Draw from the candidates captured with the graph when a turn must
+/// keep the same authority even if the installed set changes.
+pub(crate) async fn slot_variant_from(
+    state: &AppState,
+    config: &swage_config::model::ExperimentationConfig,
+    function: &str,
+    named: &str,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
+    registered: &[&str],
+) -> SlotDraw {
+    let location = format!("slot.{function}");
+    let rivals = registered.iter().any(|candidate| *candidate != named);
+    let decision = crate::experimentation::select_session_variant(
+        state, config, &location, registered, named, session_id, turn_id,
     )
     .await;
     // Told apart by whether a draw could go more than one way, never by how
@@ -1847,10 +1866,13 @@ pub async fn slot_variant(
         },
         Err(_) => rivals,
     };
-    let refusal = match decision {
-        Ok(decision) if decision.variant == named || candidates.contains(&decision.variant) => {
+    let (variant, refusal) = match decision {
+        Ok(decision)
+            if decision.variant == named || registered.contains(&decision.variant.as_str()) =>
+        {
             return SlotDraw {
                 name: decision.variant,
+                refused_variant: None,
                 refusal: None,
                 stands_at: on_trial.then(|| location.clone()),
                 drawn_at: location,
@@ -1864,16 +1886,23 @@ pub async fn slot_variant(
             } else {
                 format!("the session's recorded choice '{}'", decision.variant)
             };
-            format!(
-                "{choice} at {location} is neither the named filler nor a candidate for this scope now"
+            (
+                decision.variant,
+                format!(
+                    "{choice} at {location} is neither the named filler nor a candidate for this scope now"
+                ),
             )
         }
-        Err(error) => format!("the slot's variant could not be drawn: {error}"),
+        Err(error) => (
+            error.forced_variant.clone(),
+            format!("the slot's variant could not be drawn: {error}"),
+        ),
     };
     tracing::warn!(slot = function, %refusal, "the named filler serves");
     SlotDraw {
         name: named.to_owned(),
         refusal: Some(refusal),
+        refused_variant: Some(variant),
         stands_at: on_trial.then(|| location.clone()),
         drawn_at: location,
         session_id,
