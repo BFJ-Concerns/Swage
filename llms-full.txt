@@ -1869,7 +1869,8 @@ may be allowed later (`waiting::allowable_after_all`):
 `GET /api/approvals?refused_in={session_id}` lists those of a session and
 `POST /api/approvals/{id}` allows one. `asked_in_turn` says which turn's call
 met it. `GET /api/approvals?refused_to_schedules=true` lists the latest one for
-each thing a schedule asked for and does not have (`for_schedule::refused`). A
+each thing a schedule asked for and does not have (`for_schedule::refused`).
+`agent_id` narrows either listing, as it does the one of what waits. A
 question withdrawn, since it asks for nothing any more, offers no scope and
 cannot be allowed. Remembered answers of every kind are rows of the
 `remembered_answers` table, written by `question::remember_answer` in the
