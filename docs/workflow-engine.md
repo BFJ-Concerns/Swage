@@ -21,10 +21,15 @@ and text as it writes them.
 A run that has asked a question is under *Waiting on you*, with what it asks
 and a way to its page to answer it. Where it has asked several, they are
 listed first asked first. The row names the agent that started the run, and
-links to the run it is inside where another run started it. It stays there
-until somebody answers or the run ends. A run parked on anything else, such as a timer, is under
-*Waiting workflows*, and so is one the gateway stopped under that has not
-resumed yet, marked *Interrupted*.
+links to the parent run if another run started it. Answering one question
+can let work continue. If other questions are open, the run stays under
+*Waiting on you* until the last one closes or the run ends. For a
+[decision sent as an event](#run-events-and-the-wake-gate), the question
+stays open until the script reads a valid answer.
+
+A parked run with no open questions, such as one waiting on a timer,
+appears under *Waiting workflows*. A run interrupted by a gateway stop
+with no open questions appears there as *Interrupted* until it resumes.
 
 Swage records every call a script makes to the outside world in the run's
 journal, so a run that the gateway stopped part-way picks up where it left

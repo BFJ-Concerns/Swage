@@ -1735,13 +1735,18 @@ files change.
 Allowing a secret on a website covers that secret on that site alone, and
 allowing the browser to type never covers typing a secret. Allowing a
 location for reading does not allow writing to it: the first write there
-asks again. Allowing it for writing allows reading as well. A location
-answer covers the directory you were asked about and everything inside it,
-for commands the agent runs in the sandbox as well as for its file tools,
-with two limits. A private place inside it (Swage's own data root, or a
-store of keys and credentials) is asked about on its own; allowing that
-place itself opens it. A read-only attachment blocks a remembered write
-grant where that attachment governs the path, even when the attachment is
+asks again. Allowing it for writing allows reading as well.
+
+A location answer normally covers the folder and everything inside it,
+for file tools and sandboxed commands. A remembered answer to write in
+your home folder covers files directly in it and folders whose names
+start with a dot, such as `.config`. To write in Documents, the agent
+needs permission for that folder separately. See [When an agent lacks
+something](#when-an-agent-lacks-something).
+
+A private place inside a folder, such as Swage’s data root or a store
+of keys, needs an answer naming that place itself. A read-only attachment
+blocks a remembered write grant where it governs the path, even when it is
 untrusted. Swage checks the deepest covering attachment that is trusted or
 read-only. A more specific trusted writable attachment can grant writes
 inside its own folder. A question about a single file outside the granted
@@ -1903,12 +1908,15 @@ The object form accepts `tool` (required), `timeout` (seconds), and
 
 ### Requests beyond the grants
 
-A tool call that asks for a location outside the session's granted locations
-is decided before it runs. An attended session asks you, as above. A turn
-nobody attends (one started by a script, a schedule, a workflow, a delegation,
-another conversation's agent or a message in a linked chat) leaves its
-question with you and goes on without the answer. You can answer later in
-Activity.
+When a file request goes beyond the folders you’ve allowed, Swage
+applies your rules. If you’ve chosen a plugin to decide requests, it
+can decide some of them for you, even in unattended work.
+
+When a request still needs your approval, an attended turn pauses to
+ask you. An unattended turn leaves the question in **Activity** and
+continues without the call. You can answer it there later. This applies
+to turns started by scripts, schedules, workflows, delegations, another
+conversation’s agent or a message in a linked chat.
 
 Swage's own data root — its database, memory pages and secret store — and the
 places in your home that hold keys and credentials (`~/.ssh`, `~/.gnupg`,

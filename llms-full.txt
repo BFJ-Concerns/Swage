@@ -1814,12 +1814,14 @@ outside the grants or a connection the proxy would refuse. The person's
 list takes precedence. Nested Python calls and turns with
 `ask_before_changes` do not send file requests to the plugin. Selection at
 `slot.judge` follows the session’s variant. Newly enabled revisions cannot
-take over during a turn. See `swage-agent/src/judge.rs` and the gateway's
-`turn/access/judge.rs`. An attended file request goes to the person unless
-the plugin answers confidently. Unattended calls and connections require
-an explicit allow. A decision covers one request and is recorded before
-use as a `request_judged` audit event with the reach, arguments, reason,
-verdict, confidence and plugin name.
+take over during a turn. See [Turn graph](interfaces-and-tooling.md#turn-graph)
+for plugin selection and the `judge` contract.
+
+An attended file request goes to the person unless the plugin answers
+confidently. Unattended calls and connections require an explicit allow.
+A decision covers one request and is recorded before use as a
+`request_judged` audit event with the reach, arguments, reason, verdict,
+confidence and plugin name.
 
 ### Questions and remembered answers
 
@@ -1923,9 +1925,12 @@ A remembered answer covers a later question only by the subject's own rule
   whole tool never covers a question that names an action, nor the reverse.
 - a `tool_version` answer requires the same tool, canonical arguments and
   inspection digest, even when the answer is remembered everywhere.
-- a location answer covers the directory and what lies inside it, for the
-  access it was given: `write` includes `read`, `read` never includes
-  `write`;
+- a location answer covers the directory and its contents for the given
+  access. `write` includes `read`. A read grant alone never allows writing.
+  A remembered `write` grant for the home directory covers writes to files
+  directly in it and under dot-prefixed directories.
+  Name ordinary subdirectories such as `~/Documents` separately for writing.
+  Private places still require their own grant. See [What a run may use](#what-a-run-may-use).
 - a site answer covers that host;
 - a skill answer covers a question about the same skill `name` and
   `directory`, whatever has changed in the bundle since;
@@ -7029,8 +7034,13 @@ person’s own installation. Use a global login with `swage-login` or an
 existing password command. For webmail, hand sign-in to the person with
 `browser_hand_over`. Only test mail servers have been tried.
 
-Distinguish drafts (`--save drafts`) from sending (`--send`). With JSON
-output, `"sent": true` confirms sending even if filing the Sent copy fails.
+A request to send, reply or forward authorises sending, subject to tool
+and login permissions. For Himalaya 3, see **Send** in the `email` skill’s
+`SKILL.md` for the full `himalaya --json message compose`, `reply` and
+`forward` commands. Use `--send` to send. For a requested draft replace
+`--send` with `--save drafts`.
+
+`"sent": true` confirms sending even if filing the Sent copy fails.
 An interrupted send with no receipt is uncertain. A missing Sent copy
 alone does not establish failure.
 
@@ -8187,10 +8197,9 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 For an argument-free script send `"args": {}`. The `workflow_run` tool starts
 a workflow by name. A saved workflow can also fill the turn graph's succession
 slot, or be an added step at any slot but `judge`. New top-level starts check
-a soft cap of four active runs. Composition and resumption bypass that check,
-and concurrent starts can all pass it (the count is read under a lock released
-before the run registers, `workflow/start.rs`), so the active count can exceed
-four; no mechanism reduces it but runs parking or ending.
+a soft cap of four active runs. Concurrent starts can all pass the
+check. Child runs and resumptions bypass it, so more than four runs can
+be active at once.
 
 A returned script produces `completed` with `final_output`. Failure
 produces `failed` with an error and handover. A parked or interrupted run
@@ -9077,9 +9086,13 @@ matches none. The same validation applies to an event posted from an agent
 worker through `run_event_post`. Pass `{action: "post", run_id, kind,
 payload}` with the target run UUID. The tool reaches only runs in the calling
 session's topic: `post_external_run_event` takes that topic as its scope and
-answers a run outside it as not found. `workflow_question` posts to a run in
-any topic through `POST /api/workflow-runs/{id}/events`, in the person's place
-(`stand_in::refuse_own_run`).
+answers a run outside it as not found.
+
+`workflow_question` can post on the person’s behalf in any topic through
+`POST /api/workflow-runs/{id}/events`. It cannot post to a run that
+originates in the caller’s own work. See
+[Answering a workflow run](agents-and-permissions.md#answering-a-workflow-run)
+for the conditions that return 409.
 
 Posting an external event to a parked run stores the event and makes
 the run due in one transaction. `wake_provisioned: true` means the run
@@ -9192,12 +9205,15 @@ note, and shows the answer once it is given (`WorkflowRunView.svelte`, reading
 `workflow-decisions.ts`); an agent granted the `workflow_hold` tool lists the
 open holds in its topic (`action: "list"`) and answers one (`action: "answer"`
 with the `hold_id` and a `verdict` from the set, optionally with a text
-`note`), the answering session recorded; the script names no decider. `POST
-/api/workflow-runs/{id}/holds` (`workflow/hold.rs::answer_hold`) answers one
-in any topic, for the person's client and for an agent granted
-`workflow_question`, and takes an optional `note`, kept in
-`workflow_run_holds.answer_note`. An answer outside the set is refused with
-feedback and the hold keeps waiting. The run resumes with `{hold_id, content,
+`note`), the answering session recorded. The script names no decider.
+
+`POST /api/workflow-runs/{id}/holds` accepts answers from the person’s
+client in any topic. An agent with `workflow_question` can answer on the
+person’s behalf except on runs originating in its own work. See
+[Answering a workflow run](agents-and-permissions.md#answering-a-workflow-run).
+The optional `note` is kept in `workflow_run_holds.answer_note`.
+An answer outside the set is refused with feedback and the hold keeps
+waiting. The run resumes with `{hold_id, content,
 verdict, note, answered_by: {surface, agent_id, session_id, turn_id}}`, `note`
 being `null` where none was given; cancelling the run releases its holds. The
 run detail adds `agent_display_name` to each such source that is an agent

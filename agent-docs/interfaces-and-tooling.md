@@ -4226,8 +4226,13 @@ person’s own installation. Use a global login with `swage-login` or an
 existing password command. For webmail, hand sign-in to the person with
 `browser_hand_over`. Only test mail servers have been tried.
 
-Distinguish drafts (`--save drafts`) from sending (`--send`). With JSON
-output, `"sent": true` confirms sending even if filing the Sent copy fails.
+A request to send, reply or forward authorises sending, subject to tool
+and login permissions. For Himalaya 3, see **Send** in the `email` skill’s
+`SKILL.md` for the full `himalaya --json message compose`, `reply` and
+`forward` commands. Use `--send` to send. For a requested draft replace
+`--send` with `--save drafts`.
+
+`"sent": true` confirms sending even if filing the Sent copy fails.
 An interrupted send with no receipt is uncertain. A missing Sent copy
 alone does not establish failure.
 

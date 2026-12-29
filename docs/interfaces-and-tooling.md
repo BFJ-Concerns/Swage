@@ -13,8 +13,8 @@ sessions, workspaces and devices, or look up the API and plugin interfaces.
   credentials](#provider-credentials), [voice](#voice-capabilities).
 - **Working in the web UI:** [sessions](#recent-sessions),
   [branches](#conversation-branching), [commands and
-  skills](#commands-and-skills), [images](#image-attachments), [reference
-  material](#reference-material), [surfaces](#surfaces), [a workspace whose
+  skills](#commands-and-skills), [email](#email), [images](#image-attachments),
+  [reference material](#reference-material), [surfaces](#surfaces), [a workspace whose
   folder has moved](#workspace-relinking), [the memory
   tab](#settings-memory-view).
 - **Working while you are away:** [schedules](#schedules),

@@ -1813,12 +1813,14 @@ outside the grants or a connection the proxy would refuse. The person's
 list takes precedence. Nested Python calls and turns with
 `ask_before_changes` do not send file requests to the plugin. Selection at
 `slot.judge` follows the session’s variant. Newly enabled revisions cannot
-take over during a turn. See `swage-agent/src/judge.rs` and the gateway's
-`turn/access/judge.rs`. An attended file request goes to the person unless
-the plugin answers confidently. Unattended calls and connections require
-an explicit allow. A decision covers one request and is recorded before
-use as a `request_judged` audit event with the reach, arguments, reason,
-verdict, confidence and plugin name.
+take over during a turn. See [Turn graph](interfaces-and-tooling.md#turn-graph)
+for plugin selection and the `judge` contract.
+
+An attended file request goes to the person unless the plugin answers
+confidently. Unattended calls and connections require an explicit allow.
+A decision covers one request and is recorded before use as a
+`request_judged` audit event with the reach, arguments, reason, verdict,
+confidence and plugin name.
 
 ### Questions and remembered answers
 
@@ -1922,9 +1924,12 @@ A remembered answer covers a later question only by the subject's own rule
   whole tool never covers a question that names an action, nor the reverse.
 - a `tool_version` answer requires the same tool, canonical arguments and
   inspection digest, even when the answer is remembered everywhere.
-- a location answer covers the directory and what lies inside it, for the
-  access it was given: `write` includes `read`, `read` never includes
-  `write`;
+- a location answer covers the directory and its contents for the given
+  access. `write` includes `read`. A read grant alone never allows writing.
+  A remembered `write` grant for the home directory covers writes to files
+  directly in it and under dot-prefixed directories.
+  Name ordinary subdirectories such as `~/Documents` separately for writing.
+  Private places still require their own grant. See [What a run may use](#what-a-run-may-use).
 - a site answer covers that host;
 - a skill answer covers a question about the same skill `name` and
   `directory`, whatever has changed in the bundle since;

@@ -27,12 +27,20 @@ untested.
    `sudo`, using `/bin/sh` if the script names no interpreter. The temporary
    directory must allow execution for a script that names an interpreter
    and for the helper that supplies a password.
-3. If `sudo` needs a password, open **Settings → Logins → Add a login**.
-   Choose **Password**, give it a distinct name such as “Workshop updates”
-   and leave **One website** blank. Choose **Only these agents** to limit
-   who can use it, then **Store login**. This is the password for `sudo`.
-   SSH signs in separately. If the account can run both commands without
-   a password, skip this step. Swage ignores cached `sudo` authentication.
+3. Swage ignores cached `sudo` authentication. If the account can run both
+   commands without a password, you can skip this step. Otherwise, check
+   the `sudo` password first. It must be 1–511 bytes in UTF-8 and contain
+   no carriage return, line feed or NUL character. SSH signs in separately.
+
+   Open **Settings → Logins → Add a login**. Choose **Password**, give
+   it a distinct name such as “Workshop updates” and leave **One website**
+   blank.
+
+   **Other sites and programs can receive this password too**, subject
+   to the agent’s permissions. The name doesn’t restrict the login to
+   that computer or to `sudo`. Choose **Only these agents** to limit
+   who can use it, then **Store login**. See
+   [Logins](../interfaces-and-tooling.md#logins).
 
 You can also enter the password privately [when the agent asks for a
 login](../interfaces-and-tooling.md#when-an-agent-asks-for-a-login). Keep
