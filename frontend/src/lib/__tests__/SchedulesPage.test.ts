@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { buttonContaining, findButtonContaining } from "./fixtures/buttons";
 import { mount, unmount, type ComponentProps } from "svelte";
 
+import { ApiError } from "../api/error";
 import SchedulesPage from "../components/SchedulesPage.svelte";
 import * as workflowApi from "../api/workflows";
 import * as operatorApi from "../api/operator";
@@ -305,6 +306,41 @@ describe("SchedulesPage", () => {
       .mockResolvedValue([makeAgentDefinition("writer", "topic", { display_name: "Reporter" })]);
     await choose("other");
     expect(document.querySelector("form")?.textContent).toContain("Reporter");
+  });
+
+  it("keeps the draft and reads the latest schedule when a save conflicts at the gateway", async () => {
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "My draft");
+    vi.mocked(operatorApi.updateSchedule).mockRejectedValueOnce(new ApiError(409, "conflict", "Superseded"));
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [
+      { ...SCHEDULE, message: "Their edit", updated_at: "2026-03-01T00:00:00Z" },
+    ] });
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(fieldLabelled("Instruction").value).toBe("My draft");
+    expect(document.querySelector("form [role=alert]")?.textContent).toMatch(/reopen/i);
+    expect(scheduleItem("Their edit")).toBeTruthy();
+  });
+
+  it("does not replace someone else's change to the instructions while editing", async () => {
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "My draft");
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [
+      { ...SCHEDULE, message: "Their edit", updated_at: "2026-03-01T00:00:00Z" },
+    ] });
+    for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).not.toHaveBeenCalled();
+    expect(fieldLabelled("Instruction").value).toBe("My draft");
+    expect(document.querySelector("form [role=alert]")?.textContent).toMatch(/changed/i);
   });
 
   it("offers what a schedule asked for and was refused, on that schedule", async () => {
@@ -1051,6 +1087,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenLastCalledWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       gate: { action: "clear" },
       script: {
         action: "set",
@@ -1066,7 +1103,7 @@ describe("SchedulesPage", () => {
     await flushUi();
     buttonContaining("Save changes").click();
     await flushUi();
-    expect(operatorApi.updateSchedule).toHaveBeenLastCalledWith(SCHEDULE.id, { script: { action: "clear" } });
+    expect(operatorApi.updateSchedule).toHaveBeenLastCalledWith(SCHEDULE.id, { expected_updated_at: SCHEDULE.updated_at, script: { action: "clear" } });
   });
 
   it("shows what a schedule's script is, when it last ran, what it wrote and that it failed", async () => {
@@ -1202,6 +1239,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: routing,
       routing: { deliver_to_origin: false, explicit_targets: [{ kind: "webhook", url: "https://hooks.example/new" }], store_local_output: true },
     });
@@ -1226,6 +1264,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: routing,
       routing: { ...routing, explicit_targets: [first, { kind: "webhook", url: "https://hooks.example/two" }] },
     });
@@ -1261,6 +1300,7 @@ describe("SchedulesPage", () => {
       return;
     }
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: latest,
       routing: {
         deliver_to_origin: false, store_local_output: change === "add",
@@ -1285,6 +1325,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: SCHEDULE.routing,
       routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false },
     });
@@ -1303,6 +1344,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: { deliver_to_origin: false, home_target: TELEGRAM, store_local_output: true },
       routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false },
     });
@@ -1327,6 +1369,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM, surface], store_local_output: false },
       routing: { deliver_to_origin: false, explicit_targets: [surface], store_local_output: false },
     });
@@ -1373,6 +1416,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, {
+      expected_updated_at: SCHEDULE.updated_at,
       expected_routing: { deliver_to_origin: false, explicit_targets: [...targets], store_local_output: true },
       routing: { deliver_to_origin: false, explicit_targets: [...targets.slice(2), targets[0]], store_local_output: true },
     });
@@ -1635,7 +1679,7 @@ describe("SchedulesPage", () => {
     setFieldValue(fieldLabelled("Instruction"), "Check again.");
     buttonContaining("Save changes").click();
     await flushUi();
-    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, { message: "Check again." });
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, { expected_updated_at: SCHEDULE.updated_at, message: "Check again." });
   });
 
   it("re-arms a changed interval without overwriting the instruction or gate", async () => {
@@ -1646,7 +1690,7 @@ describe("SchedulesPage", () => {
     setFieldValue(fieldLabelled("Every"), "3");
     buttonContaining("Save changes").click();
     await flushUi();
-    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, { spec: { kind: "interval", every: "every 3 hours" } });
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, { expected_updated_at: SCHEDULE.updated_at, spec: { kind: "interval", every: "every 3 hours" } });
   });
 
   it("names a schedule in its own topic while the form uses another topic", async () => {
@@ -1697,6 +1741,7 @@ describe("SchedulesPage", () => {
 
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
     expect(operatorApi.updateSchedule).toHaveBeenCalledWith("schedule-1", {
+      expected_updated_at: SCHEDULE.updated_at,
       message: "Review the whole queue.",
       gate: { action: "clear" },
     });

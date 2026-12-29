@@ -19292,6 +19292,14 @@
             ],
             "description": "When replacing routing, refuse the edit if the destinations changed\nsince the caller read them."
           },
+          "expected_updated_at": {
+            "description": "Refuse the edit if the schedule changed since the caller read it.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "gate": {
             "anyOf": [
               {

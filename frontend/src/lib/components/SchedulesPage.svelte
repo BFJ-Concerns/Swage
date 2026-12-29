@@ -10,6 +10,7 @@
   import AllowAfterAll from "./AllowAfterAll.svelte";
   import Icon from "./Icon.svelte";
   import StatusBadge from "./StatusBadge.svelte";
+  import { ApiError } from "../api/error";
   import { createSchedule } from "../api/workflows";
   import {
     deleteSchedule,
@@ -254,7 +255,13 @@
 
   function setPaused(schedule: Schedule, paused: boolean): Promise<void> {
     return act(schedule, async () => {
-      await (paused ? pauseSchedule(schedule.id) : resumeSchedule(schedule.id));
+      try {
+        await (paused ? pauseSchedule(schedule.id) : resumeSchedule(schedule.id));
+      } catch (err) {
+        if (!(err instanceof ApiError && err.is("conflict"))) throw err;
+        await loadSchedules();
+        throw new Error("This schedule changed. Check its current status and try again.");
+      }
       return null;
     });
   }
@@ -658,6 +665,8 @@
     };
   }
 
+  const editConflict = "This schedule changed while you were editing. Reopen it to review the changes before saving.";
+
   async function save(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     formError = null;
@@ -684,8 +693,9 @@
           const script = scriptFromForm();
           patch.script = script ? { action: "set", ...script } : { action: "clear" };
         }
+        const latest = schedules.find(({ id }) => id === editing?.id);
+        if (!latest) throw new Error("This schedule is no longer listed. Reload schedules before saving.");
         if (destinationFields() !== initialDestinations) {
-          const latest = schedules.find(({ id }) => id === editing?.id) ?? editing;
           patch.routing = routingFromForm(latest);
           patch.expected_routing = latest.routing;
         }
@@ -693,6 +703,14 @@
           closeForm();
           return;
         }
+        // Destinations were merged above. Keep unrelated changes, but never
+        // replace a field edited elsewhere since this draft was opened.
+        for (const key of ["message", "spec", "gate", "script"] as const) {
+          if (patch[key] !== undefined && JSON.stringify(latest[key]) !== JSON.stringify(editing[key])) {
+            throw new Error(editConflict);
+          }
+        }
+        patch.expected_updated_at = latest.updated_at;
         await updateSchedule(editing.id, patch);
         if (generation === formGeneration) notice = "Schedule updated.";
       } else {
@@ -707,9 +725,11 @@
       if (generation === formGeneration) closeForm();
       await loadSchedules();
     } catch (err) {
-      const problem = reasonFrom(err, "Could not save schedule.");
+      const conflict = err instanceof ApiError && err.is("conflict");
+      const problem = conflict ? editConflict : reasonFrom(err, "Could not save schedule.");
       if (generation === formGeneration) formError = problem;
       else error = `Could not save “${messagePreview(instruction)}”. ${problem}`;
+      if (conflict) await loadSchedules();
     } finally {
       if (generation === formGeneration) saving = false;
     }
