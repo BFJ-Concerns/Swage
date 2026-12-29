@@ -312,11 +312,6 @@
     return targets.map((target) => destinationWords(target, addresses)).join(", ") || "Nowhere; it is kept with its runs";
   }
 
-  function gateWords(gate: GateConfig): string {
-    const files = gate.observations?.length ?? 0;
-    return `Checked first by ${gate.model}${files > 0 ? `, which reads ${files} file${files === 1 ? "" : "s"}` : ""}`;
-  }
-
   function follow(event: MouseEvent): void {
     if (!onNavigate || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
     const path = (event.currentTarget as HTMLAnchorElement).getAttribute("href");
@@ -1044,7 +1039,24 @@
               </div>
             {/if}
             {#if schedule.gate}
-              <div><dt>Check</dt><dd>{gateWords(schedule.gate)}</dd></div>
+              <div>
+                <dt>Check</dt>
+                <dd class="check">
+                  <p>Checked first by {schedule.gate.model}</p>
+                  {#if schedule.gate.criteria}
+                    <p>It wakes the agent when this is so:</p>
+                    <p class="criteria">{schedule.gate.criteria}</p>
+                  {:else}
+                    <p>It decides from the instructions and how the last run went.</p>
+                  {/if}
+                  {#if schedule.gate.observations?.length}
+                    <p>It looks at:</p>
+                    <ul>
+                      {#each schedule.gate.observations as observation, at (at)}<li><code>{observation.path}</code></li>{/each}
+                    </ul>
+                  {/if}
+                </dd>
+              </div>
             {/if}
             <div><dt>Output goes to</dt><dd>{destinationsWords(schedule)}</dd></div>
             {#if schedule.status === "active" && schedule.next_run_at}
@@ -1404,6 +1416,20 @@
 
   .schedule-facts dd {
     color: var(--ink-soft);
+  }
+
+  .check {
+    display: grid;
+    gap: var(--space-1);
+    overflow-wrap: anywhere;
+  }
+
+  .check .criteria {
+    white-space: pre-wrap;
+  }
+
+  .check ul {
+    padding-left: 1.2rem;
   }
 
   .schedule-facts .with-control {
