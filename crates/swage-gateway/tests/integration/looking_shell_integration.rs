@@ -415,6 +415,21 @@ async fn an_agent_is_told_of_the_shell_that_serves_it() {
             ("shell waits for a yes", asks(), vec!["shell", looks]),
             ("shell denied", granted(&["*"], &["shell"]), vec![looks]),
             (
+                "wildcard with file_read and shell denied",
+                granted(&["*"], &["shell", "file_read"]),
+                vec![lists],
+            ),
+            (
+                "wildcard with file_read denied and shell_read_only named",
+                granted(&["*", looks], &["shell", "file_read"]),
+                vec![looks],
+            ),
+            (
+                "wildcard with file_read denied and file_search named",
+                granted(&["*", "file_search"], &["shell", "file_read"]),
+                vec![looks],
+            ),
+            (
                 "no shell",
                 granted(&["*"], &["shell", looks, lists]),
                 vec![],
@@ -795,6 +810,246 @@ async fn the_rest_of_a_long_result_is_read_with_a_tool_the_agent_has() {
                 assert!(rest.contains(in_the_middle), "{what}: {rest}");
             }
         }
+    })
+    .await;
+}
+
+/// On a machine that runs Swage's held ripgrep, ignore files outside the
+/// permitted folders or inside a listing-only folder neither hide results nor
+/// emit diagnostics, and a closed folder inside a granted one can still be
+/// listed on both Landlock and held-program routes.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_ripgrep_ignores_only_readable_rules_and_lists_closed_folders() {
+    journey(async {
+        let files = Files::new();
+        let project = files.project();
+        // A parent .gitignore outside the permitted workspace that would hide
+        // everything in the project if read, plus invalid syntax that would
+        // emit a diagnostic if read.
+        std::fs::write(files.root.path().join(".gitignore"), "*.rs\n[invalid\n").unwrap();
+        // A .gitignore inside the project with a rule hiding src/one.rs and an
+        // invalid pattern line: readable under shell_read_only, unreadable
+        // under shell_list_only.
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::write(project.join(".gitignore"), "two.txt\n").unwrap();
+        // A symlinked .ignore inside the project pointing outside it: never readable.
+        std::fs::write(files.elsewhere().join("outside.ignore"), "one.rs\n[bad\n").unwrap();
+        std::os::unix::fs::symlink(
+            files.elsewhere().join("outside.ignore"),
+            project.join(".ignore"),
+        )
+        .unwrap();
+        // A private (closed-to-reading) folder inside the workspace.
+        let closed = project.join("private");
+        std::fs::create_dir_all(&closed).unwrap();
+        std::fs::write(closed.join("secret.txt"), "top_secret_token\n").unwrap();
+        std::fs::write(closed.join(".gitignore"), "secret.txt\n[closed_bad\n").unwrap();
+
+        let with_closed = |allow: &[&str]| {
+            let mut config = granted(allow, &[]);
+            config.waits_for_yes.0 = vec![format!("folder:{}", closed.display()).parse().unwrap()];
+            config
+        };
+
+        // 1. Listing under shell_list_only (held-program route):
+        //    neither parent .gitignore nor project .gitignore nor symlinked .ignore
+        //    nor closed/.gitignore is read, so one.rs, two.txt and private/secret.txt
+        //    all appear with no ignore diagnostics.
+        let config = with_closed(&["file_list"]);
+        let requests = turn_with(
+            on_a_system_that_holds_no_command(&config),
+            config,
+            &project,
+            &[
+                ("shell_list_only", json!({ "command": "rg --files" })),
+                ("shell_list_only", json!({ "command": "ls private" })),
+            ],
+        )
+        .await;
+        let listed = returned(&requests, 0)["output"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            listed.contains("src/one.rs"),
+            "parent/symlink ignore leaked: {listed}"
+        );
+        assert!(
+            listed.contains("src/two.txt"),
+            "project .gitignore read during listing: {listed}"
+        );
+        assert!(
+            listed.contains("private/secret.txt"),
+            "closed folder not listed: {listed}"
+        );
+        assert!(
+            !listed.contains("[invalid")
+                && !listed.contains("[bad")
+                && !listed.contains("[closed_bad"),
+            "diagnostic leaked: {listed}"
+        );
+        let ls_private = returned(&requests, 1)["output"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            ls_private.contains("secret.txt"),
+            "ls private failed: {ls_private}"
+        );
+
+        // 2. Searching under shell_read_only (held-program route):
+        //    project .gitignore IS readable (so two.txt is ignored), while parent
+        //    .gitignore and symlinked .ignore are NOT readable (so one.rs is found
+        //    with no diagnostics), and closed/secret.txt is NOT read, while
+        //    closed folder names ARE still listable on both Landlock and held routes.
+        for holds_commands in [false, true] {
+            let config = with_closed(&["file_read"]);
+            let list_cmd = if holds_commands {
+                "rg --files --no-ignore private"
+            } else {
+                "rg --files private"
+            };
+            let calls = [
+                (
+                    "shell_read_only",
+                    json!({ "command": "rg 'fn |top_secret'" }),
+                ),
+                ("shell_read_only", json!({ "command": list_cmd })),
+            ];
+            let requests =
+                turn_with(tools_of(&config, holds_commands), config, &project, &calls).await;
+            let search = returned(&requests, 0)["output"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                search.contains("first_error"),
+                "holds={holds_commands}: {search}"
+            );
+            assert!(
+                !search.contains("second_error"),
+                "readable .gitignore should ignore two.txt (holds={holds_commands}): {search}"
+            );
+            assert!(
+                !search.contains("top_secret_token"),
+                "closed folder read (holds={holds_commands}): {search}"
+            );
+            if !holds_commands {
+                assert!(
+                    !search.contains("[invalid") && !search.contains("[bad"),
+                    "unreadable ignore diagnostic leaked: {search}"
+                );
+            }
+            let private_list = returned(&requests, 1)["output"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                private_list.contains("secret.txt"),
+                "closed folder should still be listable (holds={holds_commands}): {private_list}"
+            );
+        }
+    })
+    .await;
+}
+
+/// A search in a workspace with a literal `~` directory reports `./~/...`
+/// unambiguously, passing `~/...` while that folder exists is refused before
+/// touching the home folder, and passing `~/...` with HOME unknown fails
+/// clearly without creating a `~` folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_found_in_a_tilde_folder_stays_unambiguous_and_unknown_home_fails() {
+    journey(async {
+        let files = Files::new();
+        let project = files.project();
+        std::fs::create_dir_all(project.join("~")).unwrap();
+        std::fs::write(project.join("~/notes.md"), "workspace tilde notes\n").unwrap();
+
+        // Bundled ripgrep (held route) returns `./~/notes.md`, never `~/notes.md`.
+        let config = granted(&["file_read"], &[]);
+        let requests = turn_with(
+            on_a_system_that_holds_no_command(&config),
+            config,
+            &project,
+            &[
+                ("shell_read_only", json!({ "command": "rg --files" })),
+                ("shell_read_only", json!({ "command": "rg workspace" })),
+            ],
+        )
+        .await;
+        let files_out = returned(&requests, 0)["output"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            files_out.lines().any(|line| line == "./~/notes.md"),
+            "got: {files_out}"
+        );
+        assert!(
+            !files_out.lines().any(|line| line == "~/notes.md"),
+            "ambiguous path: {files_out}"
+        );
+        let search_out = returned(&requests, 1)["output"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(search_out.contains("./~/notes.md"), "got: {search_out}");
+
+        // Giving `./~/notes.md` to file_read opens the workspace file; giving
+        // `~/notes.md` while a literal `~` folder exists is refused clearly.
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = project.clone();
+        let read_tool = swage_gateway::tool::file_read::FileReadTool {
+            max_output_bytes: 10_000,
+        };
+        let ok = read_tool
+            .execute(json!({ "path": "./~/notes.md" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(ok["output"], "workspace tilde notes\n");
+
+        let ambig = read_tool
+            .execute(json!({ "path": "~/notes.md" }), &ctx)
+            .await
+            .unwrap_err();
+        let msg = ambig.to_string();
+        assert!(
+            matches!(
+                &ambig,
+                swage_core::ToolError::BeforeExecution { source }
+                    if matches!(**source, swage_core::ToolError::ExecutionFailed { .. })
+            ),
+            "expected pre-execution ExecutionFailed (not location approval), got: {ambig:?}"
+        );
+        assert!(
+            msg.contains("./~/notes.md"),
+            "should name workspace path: {msg}"
+        );
+
+        // With HOME unset, writing `~/new.md` fails clearly and never creates a `~` folder.
+        let clean = files.root.path().join("clean");
+        std::fs::create_dir_all(&clean).unwrap();
+        let mut clean_ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        clean_ctx.working_directory = clean.clone();
+        let mut env = ProcessEnvGuard::new();
+        env.remove_var("HOME");
+        let write_tool = swage_gateway::tool::file_write::FileWriteTool;
+        let err = write_tool
+            .execute(json!({ "path": "~/new.md", "content": "oops" }), &clean_ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                swage_core::ToolError::BeforeExecution { source }
+                    if matches!(**source, swage_core::ToolError::ExecutionFailed { .. })
+            ),
+            "expected pre-execution ExecutionFailed with HOME unset, got: {err:?}"
+        );
+        assert!(
+            !clean.join("~").exists(),
+            "must not create a literal ~ folder"
+        );
     })
     .await;
 }

@@ -58,7 +58,10 @@ impl Tool for FileReadTool {
                 "max_output_bytes": call_limits::page_schema(),
                 "path": {
                     "type": "string",
-                    "description": "The file to read: relative to the session's working directory, absolute, or in the home folder where the path starts with `~/`. A listing or search made in the working directory can show a file in a folder named `~` there as `~/…`: give that file as `./~/…`. Where reading the file waits for the person's yes, the call itself asks them."
+                    "description": format!(
+                        "The file to read: {} Where reading the file waits for the person's yes, the call itself asks them.",
+                        super::workspace::FILE_PATH_FORMS,
+                    )
                 },
                 "start_line": {
                     "type":"integer", "minimum":1,

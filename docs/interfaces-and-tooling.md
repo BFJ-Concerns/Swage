@@ -3706,9 +3706,12 @@ tools are left out.
 [`administrator_command`](guides/run-administrator-commands.md).
 
 On the gateway, a file path starting with `~/` uses the gateway account’s
-home folder when `HOME` is set. Use `./~/` for a folder named `~` in the
-working directory. For a file on a paired device, give the full path from
-`/`. Swage refuses writes there using `~/`.
+home folder when `HOME` is set. When `HOME` is unset, `~/` fails rather than
+falling back to a relative path. Use `./~/` for a folder named `~` in the
+working directory; if such a folder exists there, `~/` is refused as
+ambiguous until you give `./~/` or the full path from `/`. For a file on a
+paired device, give the full path from `/`. Swage refuses writes there using
+`~/`.
 
 An agent finds files, and text in them, from a shell. `rg`
 ([ripgrep](https://github.com/BurntSushi/ripgrep)) is there in every shell
@@ -3728,23 +3731,34 @@ folder first when the call names it in `needs`, as `folder.read:/path`. An agent
 has `shell` is told of `shell_read_only` only where its `shell` calls wait for
 your yes, so that it can look without asking you.
 
-`shell_list_only` does the same and sees only what files are called, not what
-is in them. It is for an agent that may list files and not read them: one you
-grant `shell_list_only` alone, or one you deny `file_read` or
-`shell_read_only`.
+`shell_list_only` lists what files and folders are called in the turn's
+folders without reading the files inside them. It can still read the
+session's own saved tool output (for example, to continue a long listing or
+another saved result), and on Linux where the kernel holds a full shell it
+can also read the machine's own programs and system files, as in `/usr` and
+`/etc`, so commands can run. It is for an agent that may list files and not
+read them: one you grant `shell_list_only` alone, or one you deny `file_read`
+or `shell_read_only`.
 
-To withhold either, put its name on a deny list. An agent that has
-`shell_read_only` only because you granted it a file tool also loses it where
-you deny `file_read`, or `file_list`, the tool that `shell_list_only`
-replaced. One granted every tool with `*` keeps it, so deny `shell_read_only`
-as well as `file_read` there. Where Swage is to ask you about `file_read`,
-`file_list` or `shell_list_only`, it asks about `shell_read_only` too.
+To withhold either, put its name on a deny list. Denying `file_read`, or
+`file_list` (the tool `shell_list_only` replaced), withholds
+`shell_read_only` as well — including where every tool is granted with `*` —
+unless the rules explicitly allow `file_search` or `shell_read_only`.
+Denying `file_read` alone still leaves `shell_list_only`. Where Swage is to
+ask you about `file_read`, `file_list` or `shell_list_only`, it asks about
+`shell_read_only` too; each tool keeps its own remembered answers, so
+allowing `file_read` does not lift the question on `shell_read_only`.
 
 The Linux kernel holds these limits through Landlock, whether or not the
-sandbox is on. On a system that can't hold a command to them, both tools
-still search and list files: a call is one `rg` or `ls` command, with no pipe
-and no other program. Swage runs its own `rg` and `ls` there, which keep to
-the same folders.
+sandbox is on. A folder closed to reading (such as a private place inside a
+granted folder) can still have its names listed, and cannot be read. On a
+system that can't hold a whole shell to these limits, Swage carries out
+three operations itself with no other shell syntax, pipes or system-file
+reads: listing names (`ls` and `rg --files`, allowed in both
+`shell_list_only` and `shell_read_only`, reading no ignore files in folders
+closed to reading), searching contents (`rg`, allowed only in
+`shell_read_only` on readable folders), and continuing a saved result (the
+`tail` and `head` follow-up command on a saved output file, allowed in both).
 
 Use `file_read` with `start_line` (counting from 1) and `line_count` to read
 a passage around a search hit. The returned text keeps the file’s line

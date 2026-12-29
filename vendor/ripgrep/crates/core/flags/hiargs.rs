@@ -905,6 +905,7 @@ impl HiArgs {
                 }
             }
         }
+        let is_held = crate::held::is_active();
         builder
             .max_depth(self.max_depth)
             .follow_links(self.follow)
@@ -915,15 +916,19 @@ impl HiArgs {
             .overrides(self.globs.clone())
             .types(self.types.clone())
             .hidden(!self.hidden)
-            .parents(!self.no_ignore_parent)
-            .ignore(!self.no_ignore_dot)
-            .git_global(!self.no_ignore_vcs && !self.no_ignore_global)
-            .git_ignore(!self.no_ignore_vcs)
-            .git_exclude(!self.no_ignore_vcs && !self.no_ignore_exclude)
+            .parents(!is_held && !self.no_ignore_parent)
+            .ignore(!is_held && !self.no_ignore_dot)
+            .git_global(
+                !is_held && !self.no_ignore_vcs && !self.no_ignore_global,
+            )
+            .git_ignore(!is_held && !self.no_ignore_vcs)
+            .git_exclude(
+                !is_held && !self.no_ignore_vcs && !self.no_ignore_exclude,
+            )
             .require_git(!self.no_require_git)
             .ignore_case_insensitive(self.ignore_file_case_insensitive)
             .current_dir(&self.cwd);
-        if !self.no_ignore_dot {
+        if !is_held && !self.no_ignore_dot {
             builder.add_custom_ignore_filename(".rgignore");
         }
         // When we want to sort paths lexicographically in ascending order,
@@ -936,7 +941,21 @@ impl HiArgs {
                 builder.sort_by_file_name(|a, b| a.cmp(b));
             }
         }
-        crate::held::walk(&mut builder, &self.paths.paths, self.mode)?;
+        crate::held::walk(
+            &mut builder,
+            &self.paths.paths,
+            self.mode,
+            crate::held::WalkOptions {
+                cwd: self.cwd.clone(),
+                dot: !self.no_ignore_dot,
+                vcs: !self.no_ignore_vcs,
+                exclude: !self.no_ignore_vcs && !self.no_ignore_exclude,
+                parents: !self.no_ignore_parent,
+                require_git: !self.no_require_git,
+                case_insensitive: self.ignore_file_case_insensitive,
+                globs: self.globs.clone(),
+            },
+        )?;
         Ok(builder)
     }
 }
