@@ -152,6 +152,7 @@ swage.provide.tool("whole_demo", () => null);
         None,
         &answers,
         None,
+        None,
     )
     .await;
     assert!(surface.registry.get("whole_demo").is_some());

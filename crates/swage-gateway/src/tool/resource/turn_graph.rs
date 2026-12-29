@@ -11,10 +11,11 @@ pub(super) const TURN_GRAPH: ResourceRoutes = ResourceRoutes {
         (assembling the model's context, summarising history that has grown too long, calling \
         the model, running its tool calls, writing memory, judging a request the session's \
         grants do not cover), and the graph names what serves each one. Swage's own \
-        implementation can serve any of them. An installed plugin can also serve the context \
-        program and the memory curator, and an installed plugin or a saved workflow the \
-        succession step, which does the summarising; the model call, tool dispatch and the \
-        judge are always Swage's own. A step added before or after one of these, which every \
+        implementation can serve any of them. \
+        An installed plugin can serve as the judge, the context program or the memory curator. \
+        An installed plugin or a saved workflow can serve the succession step, which does the \
+        summarising. The model call and tool dispatch are always Swage's own. A step \
+        added before or after one of these, which every \
         one but the judge takes, is a plugin or a saved workflow. It also names the plugin \
         hooks attached at points in a turn, and branches, which run beside a step and are \
         recorded without being served.\n\n\

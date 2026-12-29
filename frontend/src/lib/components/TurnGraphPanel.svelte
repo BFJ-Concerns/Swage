@@ -42,6 +42,7 @@
     { slot: "context_program", label: "Assemble the context" },
     { slot: "succession", label: "Summarise earlier messages" },
     { slot: "curator", label: "Tidy memories" },
+    { slot: "judge", label: "Decide requests for files and sites" },
   ];
   const activeGraph = $derived(revisions.find((revision) => revision.revision === active)?.graph ?? null);
   const fills = $derived(fillable.flatMap(({ slot, label }) => {
@@ -298,7 +299,7 @@
                   value={fillerValue(filler)}
                   onchange={(event) => void choose(slot, event.currentTarget)}
                 >
-                  <option value="builtin">Swage</option>
+                  <option value="builtin">{slot === "judge" ? "Use my rules and ask me" : "Swage"}</option>
                   {#if filler.kind !== "builtin" && !(filler.kind === "plugin" && able.some((plugin) => plugin.name === filler.name))}
                     <option value={fillerValue(filler)}>{fillerLabel(filler)}</option>
                   {/if}
@@ -308,6 +309,9 @@
                   {/each}
                 </select>
               </label>
+              {#if slot === "judge"}
+                <p class="settings-group-lead">A plugin can allow or refuse a file request or a connection through the proxy. Anything on your list still waits for your answer.</p>
+              {/if}
               {#if kept[slot]}
                 {@const choice = kept[slot]}
                 <div class="notice warning kept" role="alert">

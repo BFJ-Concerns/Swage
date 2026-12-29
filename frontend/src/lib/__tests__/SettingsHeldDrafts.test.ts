@@ -82,7 +82,7 @@ describe("SettingsPage: drafts held over changes made elsewhere", () => {
     expect(sent.providers.remote).toBeUndefined();
   });
 
-  /** A Tools page open while an agent sets the archive delay to 30 days and the judge model. */
+  /** A Tools page open while an agent sets the archive delay to 30 days and the context assembly. */
   async function openWhileAnAgentChanges(beforeTheChange: () => void = () => {}) {
     const revision = writable(0);
     const revisionValue = fromStore(revision);
@@ -94,7 +94,7 @@ describe("SettingsPage: drafts held over changes made elsewhere", () => {
     beforeTheChange();
     const live = emptySettings();
     live.sessions.archive_after_days = 30;
-    live.judge = { model: "agent-choice" };
+    live.context.assembly = "agent-choice";
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
     return { announce: async () => { revision.set(1); await flushUi(); } };
   }
@@ -103,7 +103,7 @@ describe("SettingsPage: drafts held over changes made elsewhere", () => {
     const agent = await openWhileAnAgentChanges();
     await agent.announce();
     expect(field("Archive sessions after days").value).toBe("30");
-    expect(field("Judge model").value).toBe("agent-choice");
+    expect(field("Context assembly").value).toBe("agent-choice");
     expect(saveState()).not.toBe("Changes not saved yet");
 
     // Another setting of the section the agent changed goes with its new value.
@@ -111,7 +111,7 @@ describe("SettingsPage: drafts held over changes made elsewhere", () => {
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.sessions).toEqual({ archive_after_days: 30, max_delegation_depth: 6 });
-    expect(payload).not.toHaveProperty("judge");
+    expect(payload).not.toHaveProperty("context");
   });
 
   it("sends an edited section with the section as the page read it, so the gateway changes only what was edited", async () => {
@@ -180,18 +180,18 @@ describe("SettingsPage: drafts held over changes made elsewhere", () => {
   });
 
   it("keeps an unsaved edit when an agent changes another setting", async () => {
-    const agent = await openWhileAnAgentChanges(() => edit("Judge model", "my-choice"));
+    const agent = await openWhileAnAgentChanges(() => edit("Context assembly", "my-choice"));
     await agent.announce();
-    expect(field("Judge model").value).toBe("my-choice");
+    expect(field("Context assembly").value).toBe("my-choice");
     expect(field("Archive sessions after days").value).toBe("30");
     await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].judge).toEqual({ model: "my-choice" });
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].context?.assembly).toBe("my-choice");
   });
 
   it("leaves an agent's change alone when a save goes before the page hears of it", async () => {
     await openWhileAnAgentChanges();
     vi.mocked(settingsApi.saveSettings).mockImplementationOnce(async (payload) => ({
-      ...emptySettings(), judge: { model: "agent-choice" }, sessions: { ...emptySettings().sessions, archive_after_days: 30 },
+      ...emptySettings(), context: { ...emptySettings().context, assembly: "agent-choice" }, sessions: { ...emptySettings().sessions, archive_after_days: 30 },
       memory: payload.memory!,
     }));
     edit("Curate memory after idle minutes", "27");
@@ -200,7 +200,7 @@ describe("SettingsPage: drafts held over changes made elsewhere", () => {
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.memory?.curator_idle_minutes).toBe(27);
     expect(payload).not.toHaveProperty("sessions");
-    expect(payload).not.toHaveProperty("judge");
+    expect(payload).not.toHaveProperty("context");
     // The answer shows the agent's change on the page, and nothing is owed for it.
     expect(field("Archive sessions after days").value).toBe("30");
     await new Promise((resolve) => setTimeout(resolve, 850));

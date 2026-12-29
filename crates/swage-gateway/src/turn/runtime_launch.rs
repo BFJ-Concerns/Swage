@@ -325,9 +325,7 @@ pub(super) async fn launch_turn_runtime(
         .storage(state.storage.clone())
         .tool_dispatcher(dispatcher)
         .approval_registrar(build_approval_registrar(state.approval_channels.clone()))
-        .request_judge(Arc::new(crate::request_judge::GatewayRequestJudge::new(
-            state.clone(),
-        )))
+        .request_judge(access.clone())
         .delegation_handler(Arc::new(
             GatewayDelegationHandler::new(state.clone(), access)
                 .with_stop(admission.authority_stop()),
