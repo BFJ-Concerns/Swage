@@ -343,6 +343,74 @@ fn serialise_optional_dt(value: Option<DateTime<Utc>>) -> Option<String> {
     value.map(|dt| dt.to_rfc3339())
 }
 
+fn no_delivery(tx: &rusqlite::Transaction<'_>, id: Uuid, reason: &str) -> rusqlite::Result<()> {
+    super::delivery::insert_delivery_record(
+        tx,
+        NewDeliveryRecord {
+            session_id: None,
+            run_id: Some(id),
+            turn_id: None,
+            target: serde_json::json!({ "kind": "no_delivery" }),
+            content: String::new(),
+            status: "not_delivered".into(),
+            error: Some(reason.to_owned()),
+        },
+    )?;
+    Ok(())
+}
+
+fn insert_run(
+    tx: &rusqlite::Transaction<'_>,
+    run: NewScheduleRun,
+) -> rusqlite::Result<ScheduleRun> {
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let created_at = now.to_rfc3339();
+    let inserted = tx.query_row(
+        &format!(
+            "INSERT INTO schedule_runs
+             (id, schedule_id, trigger_kind, state, skip_reason, scheduled_for,
+              error_message, created_at, completed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             RETURNING {SCHEDULE_RUN_COLUMNS}"
+        ),
+        params![
+            id.to_string(),
+            run.schedule_id.to_string(),
+            run.trigger.to_string(),
+            run.state.to_string(),
+            run.skip_reason.map(|reason| reason.to_string()),
+            serialise_optional_dt(run.scheduled_for),
+            &run.error_message,
+            &created_at,
+            run.state.is_terminal().then_some(&created_at),
+        ],
+        row_to_schedule_run,
+    )?;
+    if run.skip_reason == Some(crate::SkipReason::Overlap) {
+        let reason = run
+            .error_message
+            .as_deref()
+            .unwrap_or(NewScheduleRun::OVERLAP);
+        super::audit::insert_audit_event_at(
+            tx,
+            crate::NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: None,
+                entity_kind: "schedule_run".into(),
+                entity_id: id.to_string(),
+                event_kind: "overlap_skip".into(),
+                summary: "schedule run skipped: a previous run was still in flight".into(),
+                metadata: serde_json::json!({"schedule_id": run.schedule_id, "cause": reason}),
+            },
+            now,
+        )?;
+        no_delivery(tx, id, reason)?;
+    }
+
+    Ok(inserted)
+}
+
 #[async_trait]
 impl ScheduleStore for SqliteStorage {
     async fn create_schedule(&self, mut schedule: NewSchedule) -> Result<Schedule, StorageError> {
@@ -576,65 +644,61 @@ impl ScheduleStore for SqliteStorage {
         .await
     }
 
+    async fn claim_due_schedule(
+        &self,
+        id: Uuid,
+        expected_updated_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        next: Option<DateTime<Utc>>,
+    ) -> Result<ScheduleRun, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            // Check expiring logins before marking a one-off complete. Its
+            // pending run must already exist when that status becomes visible.
+            super::secret::keep_ends_reached(&tx, Utc::now())?;
+            let Some(mut schedule) = get_schedule_in(&tx, id)? else {
+                return Ok(Err(StorageError::NotFound {
+                    entity: "Schedule".into(), id: id.to_string(),
+                }));
+            };
+            if let Err(error) = schedule.advance_due(expected_updated_at, now, next) {
+                return Ok(Err(error));
+            }
+            tx.execute(
+                "UPDATE schedules SET status = ?2, last_run_at = ?3, next_run_at = ?4, updated_at = ?5
+                 WHERE id = ?1",
+                params![id.to_string(), schedule.status.to_string(), now.to_rfc3339(),
+                    serialise_optional_dt(next), schedule.updated_at.to_rfc3339()],
+            )?;
+            // The write transaction holds the slot. An unrelated constraint
+            // failure on the insert must never be taken for an overlap.
+            let busy = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM schedule_runs
+                 WHERE schedule_id = ?1 AND state IN ('pending', 'running'))",
+                [id.to_string()], |row| row.get(0),
+            )?;
+            let run = insert_run(&tx, NewScheduleRun::due(id, now, busy))?;
+            tx.commit()?;
+            Ok(Ok(run))
+        }).await?
+    }
+
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
         self.with_conn(move |conn| {
-            let id = Uuid::new_v4();
-            let now = Utc::now();
-            let created_at = now.to_rfc3339();
-            let scheduled_for = serialise_optional_dt(run.scheduled_for);
-            let state = run.state.to_string();
-            let skip_reason = run.skip_reason.map(|reason| reason.to_string());
-            // A run born terminal (an overlap skip) is complete the moment it
-            // is recorded; a pending run has not finished.
-            let completed_at = run.state.is_terminal().then(|| now.to_rfc3339());
-
             let tx = conn.unchecked_transaction()?;
-            super::secret::keep_ends_reached(&tx, now)?;
-            tx.execute(
-                "INSERT INTO schedule_runs
-                 (id, schedule_id, trigger_kind, state, skip_reason, scheduled_for,
-                  error_message, created_at, completed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    id.to_string(),
-                    run.schedule_id.to_string(),
-                    run.trigger.to_string(),
-                    &state,
-                    &skip_reason,
-                    &scheduled_for,
-                    &run.error_message,
-                    &created_at,
-                    &completed_at,
-                ],
-            )?;
-
-            // The clock already stamped its due instant before spawning this
-            // run. Run now needs its own stamp that survives history pruning.
-            if run.trigger != crate::ScheduleRunTrigger::Tick {
+            super::secret::keep_ends_reached(&tx, Utc::now())?;
+            let created = insert_run(&tx, run)?;
+            if created.trigger != crate::ScheduleRunTrigger::Tick {
                 tx.execute(
                     "UPDATE schedules SET last_run_at = ?2 WHERE id = ?1",
-                    params![run.schedule_id.to_string(), created_at],
+                    params![
+                        created.schedule_id.to_string(),
+                        created.created_at.to_rfc3339()
+                    ],
                 )?;
             }
             tx.commit()?;
-
-            Ok(ScheduleRun {
-                id,
-                schedule_id: run.schedule_id,
-                trigger: run.trigger,
-                state: run.state,
-                skip_reason: run.skip_reason,
-                scheduled_for: run.scheduled_for,
-                session_id: None,
-                turn_id: None,
-                gate: None,
-                script: None,
-                output_text: None,
-                error_message: run.error_message,
-                created_at: now,
-                started_at: None,
-                completed_at: completed_at.as_deref().map(parse_dt).transpose()?,
-            })
+            Ok(created)
         })
         .await
     }
@@ -993,18 +1057,7 @@ pub(super) fn end_open_runs(
     let now = Utc::now().to_rfc3339();
     for (run_id, accounted) in &open {
         if !accounted {
-            super::delivery::insert_delivery_record(
-                tx,
-                NewDeliveryRecord {
-                    session_id: None,
-                    run_id: Some(parse_uuid(run_id)?),
-                    turn_id: None,
-                    target: serde_json::json!({ "kind": "no_delivery" }),
-                    content: String::new(),
-                    status: "not_delivered".into(),
-                    error: Some(reason.to_owned()),
-                },
-            )?;
+            no_delivery(tx, parse_uuid(run_id)?, reason)?;
         }
         tx.execute(
             &format!(

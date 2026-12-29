@@ -2198,6 +2198,36 @@ impl ChannelLinkStore for MockStorage {
     }
 }
 
+impl InMemoryDb {
+    fn insert_schedule_run(&mut self, run: NewScheduleRun) -> ScheduleRun {
+        let terminal = run.state.is_terminal();
+        let created = ScheduleRun {
+            id: Uuid::new_v4(),
+            schedule_id: run.schedule_id,
+            trigger: run.trigger,
+            state: run.state,
+            skip_reason: run.skip_reason,
+            scheduled_for: run.scheduled_for,
+            session_id: None,
+            turn_id: None,
+            gate: None,
+            script: None,
+            output_text: None,
+            error_message: run.error_message,
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            completed_at: terminal.then(chrono::Utc::now),
+        };
+        if created.trigger != swage_storage::ScheduleRunTrigger::Tick
+            && let Some(schedule) = self.schedules.get_mut(&created.schedule_id)
+        {
+            schedule.last_run_at = Some(created.created_at);
+        }
+        self.schedule_runs.insert(created.id, created.clone());
+        created
+    }
+}
+
 #[async_trait]
 impl ScheduleStore for MockStorage {
     async fn create_schedule(&self, schedule: NewSchedule) -> Result<Schedule, StorageError> {
@@ -2321,33 +2351,30 @@ impl ScheduleStore for MockStorage {
         Ok(self.db.lock().await.schedules.remove(&id).is_some())
     }
 
-    async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
-        let terminal = run.state.is_terminal();
-        let created = ScheduleRun {
-            id: Uuid::new_v4(),
-            schedule_id: run.schedule_id,
-            trigger: run.trigger,
-            state: run.state,
-            skip_reason: run.skip_reason,
-            scheduled_for: run.scheduled_for,
-            session_id: None,
-            turn_id: None,
-            gate: None,
-            script: None,
-            output_text: None,
-            error_message: run.error_message,
-            created_at: chrono::Utc::now(),
-            started_at: None,
-            completed_at: terminal.then(chrono::Utc::now),
-        };
+    async fn claim_due_schedule(
+        &self,
+        id: Uuid,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+        next: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<ScheduleRun, StorageError> {
         let mut db = self.db.lock().await;
-        if created.trigger != swage_storage::ScheduleRunTrigger::Tick
-            && let Some(schedule) = db.schedules.get_mut(&created.schedule_id)
-        {
-            schedule.last_run_at = Some(created.created_at);
-        }
-        db.schedule_runs.insert(created.id, created.clone());
-        Ok(created)
+        db.schedules
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "Schedule".into(),
+                id: id.to_string(),
+            })?
+            .advance_due(expected_updated_at, now, next)?;
+        let busy = db
+            .schedule_runs
+            .values()
+            .any(|run| run.schedule_id == id && !run.state.is_terminal());
+        Ok(db.insert_schedule_run(NewScheduleRun::due(id, now, busy)))
+    }
+
+    async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
+        Ok(self.db.lock().await.insert_schedule_run(run))
     }
 
     async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError> {

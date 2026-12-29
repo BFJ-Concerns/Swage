@@ -1431,10 +1431,9 @@ async fn validate_schedule_delivery_targets(
 ///
 /// Each due run is spawned rather than awaited in turn, so a slow run — a
 /// fresh-session schedule waking a frontier model may take minutes — cannot
-/// head-of-line block the other schedules due this instant. The schedule's
-/// status and next fire are still advanced *synchronously, before* the spawn:
-/// a crash mid-run must not re-fire the same due instant, and with the run now
-/// detached the advance can no longer ride inside it.
+/// head-of-line block the other schedules due this instant. Commit the clock
+/// and the run together before spawning. If the process stops here recovery
+/// finds the run, and the next tick cannot take its time again.
 ///
 /// The returned handles are the spawned runs. Each run records its own
 /// outcome on its run row, a panic in its work included, and logs an
@@ -1451,45 +1450,34 @@ pub async fn tick_once(
     let mut handles = Vec::with_capacity(schedules.len());
     for schedule in schedules {
         let parsed = ParsedSpec::parse_stored(schedule.kind, &schedule.expression)?;
-        let next_status = match schedule.kind {
-            ScheduleKind::OneShot => ScheduleStatus::Completed,
-            _ => ScheduleStatus::Active,
-        };
-        let claim = UpdateSchedule {
-            expected_updated_at: Some(schedule.updated_at),
-            status: Some(next_status),
-            last_run_at: Some(Some(now)),
-            next_run_at: Some(parsed.next_run_after(now)),
-            ..Default::default()
-        };
-        match state.storage.update_schedule(schedule.id, claim).await {
-            Ok(_) => notify_schedules_changed(state),
-            // The next tick will pick up any work that is still due.
-            Err(StorageError::Superseded { .. } | StorageError::NotFound { .. }) => continue,
-            Err(error) => return Err(error.into()),
-        }
-
-        // One schedule's bad day must not stall the rest of the tick: the
-        // failure lands on the run record, so the detached task logs it and
-        // the tick moves on. Overlap between a slow run and its own next
-        // occurrence is caught by the pending-run insert's atomic guard.
-        let task_state = state.clone();
-        handles.push(tokio::spawn(async move {
-            let schedule_id = schedule.id;
-            let fired = fire(
-                &task_state,
-                schedule,
-                ScheduleRunTrigger::Tick,
-                Some(now),
-                FiredBy::CLOCK,
+        let run = match state
+            .storage
+            .claim_due_schedule(
+                schedule.id,
+                schedule.updated_at,
+                now,
+                parsed.next_run_after(now),
             )
-            .await;
-            match fired {
-                // An ending that could not be recorded is logged by the firing.
-                Ok(firing) => {
-                    let _ = firing.ended().await;
+            .await
+        {
+            Ok(run) => run,
+            Err(StorageError::Superseded { .. } | StorageError::NotFound { .. }) => continue,
+            Err(error) => {
+                tracing::warn!(schedule_id = %schedule.id, %error, "schedule remains due because its run could not be recorded");
+                continue;
+            }
+        };
+        notify_schedules_changed(state);
+        let state = state.clone();
+        handles.push(tokio::spawn(async move {
+            if !run.state.is_terminal() {
+                let by = FiredBy::CLOCK;
+                let run_id = run.id;
+                if let Err(error) =
+                    carry_run(&state, schedule, run, by.fired_in, by.limits, None).await
+                {
+                    tracing::warn!(%run_id, %error, "a schedule run's ending was not recorded");
                 }
-                Err(error) => tracing::warn!(%schedule_id, %error, "schedule run failed"),
             }
         }));
     }
@@ -1748,8 +1736,16 @@ async fn fire(
             // message — never the raw constraint error — rather than
             // executing over the top.
             Err(swage_core::StorageError::ConstraintViolation(_)) => {
-                let skipped =
-                    record_overlap_skip(&state, &schedule, trigger, scheduled_for).await?;
+                let skipped = state
+                    .storage
+                    .create_schedule_run(NewScheduleRun::skipped_overlap(
+                        schedule.id,
+                        trigger,
+                        scheduled_for,
+                        NewScheduleRun::OVERLAP,
+                    ))
+                    .await?;
+                notify_schedules_changed(&state);
                 record_firing(&state, &by.caller, &schedule, &skipped).await;
                 let _ = recorded_sender.send(skipped.clone());
                 return Ok(skipped);
@@ -1761,7 +1757,7 @@ async fn fire(
         let _ = recorded_sender.send(run.clone());
         let (schedule_id, run_id) = (schedule.id, run.id);
         // Whoever fired it may be gone by now, so it is said here.
-        carry_run(&state, schedule, run, by.fired_in, by.limits, begun_sender)
+        carry_run(&state, schedule, run, by.fired_in, by.limits, Some(begun_sender))
             .await
             .inspect_err(|error| {
                 tracing::warn!(%schedule_id, %run_id, %error, "a schedule run's ending was not recorded");
@@ -1845,7 +1841,7 @@ async fn carry_run(
     run: ScheduleRun,
     fired_in: Behind,
     limits: Limits,
-    begun: oneshot::Sender<ScheduleRun>,
+    begun: Option<oneshot::Sender<ScheduleRun>>,
 ) -> Result<ScheduleRun, GatewayError> {
     let run_id = run.id;
     let opened = Arc::new(OnceLock::new());
@@ -1989,7 +1985,7 @@ async fn run_body(
     run: &ScheduleRun,
     fired_in: Behind,
     limits: Limits,
-    begun: oneshot::Sender<ScheduleRun>,
+    begun: Option<oneshot::Sender<ScheduleRun>>,
     opened: &OnceLock<OpenedTurn>,
 ) -> Result<RunOutcome, RunFailure> {
     let fired_sessions = fired_in.requested().to_vec();
@@ -2219,7 +2215,9 @@ async fn run_body(
         &work.behind,
     )
     .await?;
-    let _ = begun.send(fetch_run(state, run.id).await?);
+    if let Some(begun) = begun {
+        let _ = begun.send(fetch_run(state, run.id).await?);
+    }
 
     // The brief is the platform's, not the person's: the recorded row says so,
     // and an open view of a continued conversation sees it arrive.
@@ -2452,39 +2450,6 @@ async fn finish_scripted_job(
     Ok(RunOutcome::Completed { output })
 }
 
-/// Record a run that never executes because a predecessor still holds the
-/// schedule's one in-flight slot. Inserted straight into its terminal
-/// skipped state with a clean message — never a raw constraint error — plus
-/// an explicit audit event, since no state transition fired the audit
-/// trigger for a row that was born terminal.
-async fn record_overlap_skip(
-    state: &AppState,
-    schedule: &Schedule,
-    trigger: ScheduleRunTrigger,
-    scheduled_for: Option<DateTime<Utc>>,
-) -> Result<ScheduleRun, GatewayError> {
-    const MESSAGE: &str = "a previous run of this schedule was still in flight";
-    let run = state
-        .storage
-        .create_schedule_run(NewScheduleRun::skipped_overlap(
-            schedule.id,
-            trigger,
-            scheduled_for,
-            MESSAGE,
-        ))
-        .await?;
-    notify_schedules_changed(state);
-    record_overlap_audit(state, schedule, run.id, MESSAGE).await?;
-    crate::channel_gateway::record_no_delivery(state, run.id, MESSAGE).await?;
-    tracing::info!(
-        schedule_id = %schedule.id,
-        run_id = %run.id,
-        reason = %SkipReason::Overlap,
-        "schedule run skipped"
-    );
-    fetch_run(state, run.id).await
-}
-
 /// Settle a schedule run against the shared turn that consumed its brief.
 pub(crate) async fn settle_queued_run(
     state: &AppState,
@@ -2711,33 +2676,6 @@ async fn skip_run(
         "schedule run skipped"
     );
     fetch_run(state, run_id).await
-}
-
-/// Overlap skips inserted straight into a terminal state never trip the
-/// audit trigger (which fires on state *transitions*), so they get an
-/// explicit audit event — the same pattern the gate decision uses.
-async fn record_overlap_audit(
-    state: &AppState,
-    schedule: &Schedule,
-    run_id: Uuid,
-    cause: &str,
-) -> Result<(), GatewayError> {
-    state
-        .storage
-        .create_audit_event(NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id: None,
-            entity_kind: "schedule_run".into(),
-            entity_id: run_id.to_string(),
-            event_kind: "overlap_skip".into(),
-            summary: "schedule run skipped: a previous run was still in flight".into(),
-            metadata: serde_json::json!({
-                "schedule_id": schedule.id,
-                "cause": cause,
-            }),
-        })
-        .await?;
-    Ok(())
 }
 
 async fn fetch_run(state: &AppState, run_id: Uuid) -> Result<ScheduleRun, GatewayError> {

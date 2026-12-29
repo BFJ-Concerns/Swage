@@ -307,24 +307,40 @@ async fn pruning_history_tells_open_pages() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tick_that_cannot_record_the_run_still_announces_the_next_time() {
+async fn a_tick_that_cannot_record_the_run_leaves_it_due() {
     let (state, id, _, storage) = interval().await;
+    let before = get_schedule(&state, id).await.unwrap();
     storage.with_conn(|conn| conn.execute_batch(
         "CREATE TRIGGER interrupted BEFORE INSERT ON schedule_runs BEGIN SELECT RAISE(ABORT, 'no'); END;"
     )).await.unwrap();
-    let mut signals = state.broadcast.subscribe();
     let now = Utc::now() + Duration::hours(2);
     for task in tick_once(&state, now).await.unwrap() {
         task.await.unwrap();
     }
+    let saved = get_schedule(&state, id).await.unwrap();
+    assert_eq!(saved.next_run_at, before.next_run_at);
+    assert_eq!(saved.last_run_at, None);
+    assert_eq!(saved.updated_at, before.updated_at);
+    assert!(
+        state
+            .storage
+            .list_schedule_runs(id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER interrupted"))
+        .await
+        .unwrap();
+    for task in tick_once(&state, now).await.unwrap() {
+        task.await.unwrap();
+    }
+    assert_eq!(state.storage.list_schedule_runs(id).await.unwrap().len(), 1);
     assert_eq!(
         get_schedule(&state, id).await.unwrap().next_run_at,
         Some(now + Duration::hours(1))
     );
-    assert!(matches!(
-        signals.try_recv(),
-        Ok(swage_protocol::client::websocket::ServerEvent::SchedulesChanged)
-    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -365,4 +381,130 @@ async fn an_interrupted_personal_edit_cannot_release_the_agents_limits() {
             .held_by()
             .is_empty()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overlap_without_its_history_cannot_spend_a_one_off() {
+    let (state, id, _, storage) = interval().await;
+    let due = Utc::now() + Duration::hours(1);
+    update_schedule(&state, id, once(due)).await.unwrap();
+    let prior = state
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(
+            id,
+            ScheduleRunTrigger::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
+    storage.with_conn(|conn| conn.execute_batch(
+        "CREATE TRIGGER interrupted BEFORE INSERT ON delivery_records BEGIN SELECT RAISE(ABORT, 'no'); END;"
+    )).await.unwrap();
+    for task in tick_once(&state, due).await.unwrap() {
+        task.await.unwrap();
+    }
+    let saved = get_schedule(&state, id).await.unwrap();
+    assert_eq!(saved.status, ScheduleStatus::Active);
+    assert_eq!(saved.next_run_at, Some(due));
+    assert_eq!(state.storage.list_schedule_runs(id).await.unwrap().len(), 1);
+
+    storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER interrupted"))
+        .await
+        .unwrap();
+    for task in tick_once(&state, due).await.unwrap() {
+        task.await.unwrap();
+    }
+    assert_eq!(
+        get_schedule(&state, id).await.unwrap().status,
+        ScheduleStatus::Completed
+    );
+    let runs = state.storage.list_schedule_runs(id).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    let skip = runs.iter().find(|run| run.id != prior.id).unwrap();
+    assert_eq!(skip.skip_reason, Some(SkipReason::Overlap));
+    assert_eq!(skip.state, ScheduleRunState::Skipped);
+    assert_eq!(
+        fetch_run(&state, prior.id).await.unwrap().state,
+        ScheduleRunState::Pending
+    );
+    let records = state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].run_id, Some(skip.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claimed_one_off_interrupted_before_work_is_on_record_and_never_replayed() {
+    let (state, id, _, _) = interval().await;
+    let due = Utc::now() + Duration::hours(1);
+    update_schedule(&state, id, once(due)).await.unwrap();
+    let schedule = get_schedule(&state, id).await.unwrap();
+    let run = state
+        .storage
+        .claim_due_schedule(id, schedule.updated_at, due, None)
+        .await
+        .unwrap();
+    assert_eq!(run.state, ScheduleRunState::Pending);
+    assert_eq!(run.trigger, ScheduleRunTrigger::Tick);
+    assert_eq!(
+        get_schedule(&state, id).await.unwrap().status,
+        ScheduleStatus::Completed
+    );
+    // No task has started. Run the same recovery as gateway startup, twice.
+    for count in [1, 0] {
+        let recovered = crate::shutdown::recover_orphaned_background_runs(state.storage.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(recovered.schedule_runs_ended, count);
+        assert!(
+            tick_once(&state, due + Duration::hours(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let history = list_schedule_runs(&state, id).await.unwrap().runs;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, run.id);
+    assert_eq!(history[0].state, ScheduleRunState::Failed);
+    assert_eq!(
+        history[0].error_message.as_deref(),
+        Some(crate::shutdown::SCHEDULE_INTERRUPTION_REASON)
+    );
+    assert_eq!(
+        state.storage.list_delivery_records().await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_after_the_claim_keeps_the_claimed_work_and_prevents_the_next_run() {
+    let fixture = script::tests::fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let schedule = create_schedule(
+        state,
+        script::tests::request("printf done", ScriptFollowUp::DeliverOutput),
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    let due = schedule.next_run_at.unwrap();
+    let handles = tick_once(state, due).await.unwrap();
+    pause_schedule(state, schedule.id).await.unwrap();
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    let saved = get_schedule(state, schedule.id).await.unwrap();
+    assert_eq!(saved.status, ScheduleStatus::Paused);
+    assert_eq!(saved.last_run_at, Some(due));
+    assert!(
+        tick_once(state, due + Duration::days(1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let history = list_schedule_runs(state, schedule.id).await.unwrap().runs;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].state, ScheduleRunState::Completed);
+    assert_eq!(history[0].output_text.as_deref(), Some("done"));
 }

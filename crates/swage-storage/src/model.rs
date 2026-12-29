@@ -2829,6 +2829,33 @@ pub struct Schedule {
     pub updated_at: DateTime<Utc>,
 }
 
+impl Schedule {
+    /// Advance only the occurrence still due from the version the clock read.
+    pub fn advance_due(
+        &mut self,
+        expected_updated_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        next: Option<DateTime<Utc>>,
+    ) -> Result<(), StorageError> {
+        if self.status != ScheduleStatus::Active || self.next_run_at.is_none_or(|at| at > now) {
+            return Err(StorageError::Superseded {
+                entity: "schedule".into(),
+            });
+        }
+        self.updated_at = UpdateSchedule {
+            expected_updated_at: Some(expected_updated_at),
+            ..Default::default()
+        }
+        .next_revision(self)?;
+        if self.kind == ScheduleKind::OneShot {
+            self.status = ScheduleStatus::Completed;
+        }
+        self.last_run_at = Some(now);
+        self.next_run_at = next;
+        Ok(())
+    }
+}
+
 /// A recorded execution of a schedule.
 ///
 /// Every due occurrence produces one of these — executed, gated out,
@@ -3531,6 +3558,21 @@ pub struct NewScheduleRun {
 }
 
 impl NewScheduleRun {
+    pub fn due(schedule_id: Uuid, now: DateTime<Utc>, busy: bool) -> Self {
+        if busy {
+            Self::skipped_overlap(
+                schedule_id,
+                ScheduleRunTrigger::Tick,
+                Some(now),
+                Self::OVERLAP,
+            )
+        } else {
+            Self::pending(schedule_id, ScheduleRunTrigger::Tick, Some(now))
+        }
+    }
+
+    pub const OVERLAP: &str = "a previous run of this schedule was still in flight";
+
     /// A run about to execute: created `Pending`, to be advanced through
     /// [`ScheduleRunUpdate`] as it progresses.
     pub fn pending(
