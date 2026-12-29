@@ -101,6 +101,7 @@ fn permissions(allow: &[&str], deny: &[&str]) -> PermissionConfig {
         deny: deny.iter().map(|entry| entry.to_string()).collect(),
         bundles: scheduling_bundle(),
         require_approval: vec![],
+        ..Default::default()
     }
 }
 

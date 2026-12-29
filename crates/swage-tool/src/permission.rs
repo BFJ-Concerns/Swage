@@ -82,6 +82,13 @@ pub struct PermissionConfig {
     /// itself. Bundle names here expand just like in `allow`.
     #[serde(default)]
     pub require_approval: Vec<RequireApprovalEntry>,
+
+    /// Whether `require_approval` already lists every tool gated by a rule,
+    /// including looking shells gated through another tool's work. When true,
+    /// removing one tool's entry after a remembered answer never lifts or
+    /// keeps another tool's review.
+    #[serde(default)]
+    pub resolved_approvals: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -93,6 +100,9 @@ pub const READ_ONLY_SHELL: &str = "shell_read_only";
 
 /// The shell that lists files and does not read them.
 pub const LISTING_SHELL: &str = "shell_list_only";
+
+/// The shells that only look, ordered from wider to narrower.
+pub const LOOKING_SHELLS: [&str; 2] = [READ_ONLY_SHELL, LISTING_SHELL];
 
 /// Tools that are gone, each with the one that does its work now. A rule a
 /// person wrote with the old name holds for the new one.
@@ -111,6 +121,37 @@ pub fn current_name(name: &str) -> &str {
         .iter()
         .find(|(old, _)| *old == name)
         .map_or(name, |(_, new)| new)
+}
+
+/// Whether `name` is not that of a tool that is gone.
+pub fn is_current_name(name: &str) -> bool {
+    current_name(name) == name
+}
+
+/// The tools a configured `name` reaches: a bundle's label reaches its
+/// members (translated to current names), and if `name` itself names a tool —
+/// directly or as a replaced tool such as `file_search` or `file_list` — it
+/// reaches that tool as well.
+pub fn expands_name(
+    name: &str,
+    bundle_members: Option<&[String]>,
+    is_tool: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let Some(members) = bundle_members else {
+        return vec![current_name(name).to_owned()];
+    };
+    let mut reached = Vec::with_capacity(members.len() + 1);
+    for member in members {
+        let current = current_name(member);
+        if !reached.iter().any(|existing| existing == current) {
+            reached.push(current.to_owned());
+        }
+    }
+    let own = current_name(name);
+    if is_tool(own) && !reached.iter().any(|existing| existing == own) {
+        reached.push(own.to_owned());
+    }
+    reached
 }
 
 /// The names of the tools that `tool` replaced.
@@ -201,8 +242,9 @@ pub fn denies_name(
 ///
 /// A denied tool is withheld whatever grants it. So is a tool that does the
 /// work of a denied one, or denying `file_read` would leave an agent a shell
-/// that reads files. The exception is an agent granted it as the tool it
-/// replaced, or by a wildcard: that tool worked beside the denial.
+/// that reads files — including under `*`. The exception is an agent whose
+/// rules explicitly name the tool itself or the tool it replaced (`file_search`
+/// or `shell_read_only`).
 pub fn withholds(
     allow: &[String],
     deny: &[String],
@@ -214,10 +256,49 @@ pub fn withholds(
             .iter()
             .any(|name| denies_name(deny, name, &bundle_contains))
             && !allow.iter().any(|entry| {
-                entry == "*"
-                    || old_names_of(tool_name)
-                        .any(|name| entry == name || bundle_contains(entry, name))
+                names_of(tool_name).any(|name| entry == name || bundle_contains(entry, name))
             }))
+}
+
+/// Whether `tool_name` is permitted by `allow`, `deny` and `bundle_contains`:
+/// granted and not withheld.
+pub fn permits(
+    allow: &[String],
+    deny: &[String],
+    tool_name: &str,
+    bundle_contains: impl Fn(&str, &str) -> bool,
+) -> bool {
+    !withholds(allow, deny, tool_name, &bundle_contains)
+        && grants(allow, deny, tool_name, &bundle_contains)
+}
+
+/// The approval rule gating `tool_name` under `require_approval`, if any.
+///
+/// A rule naming `tool_name` (or an old name it replaced, directly or via a
+/// bundle) takes precedence over one naming a tool whose work `tool_name` also
+/// does. Pass `include_also_does = false` when `require_approval` has already
+/// been expanded per tool.
+pub fn approval_rule<'a>(
+    require_approval: &'a [RequireApprovalEntry],
+    tool_name: &str,
+    bundle_contains: impl Fn(&str, &str) -> bool,
+    include_also_does: bool,
+) -> Option<&'a RequireApprovalEntry> {
+    if let Some(direct) = require_approval.iter().find(|entry| {
+        names_of(tool_name)
+            .any(|name| entry.tool_name == name || bundle_contains(&entry.tool_name, name))
+    }) {
+        return Some(direct);
+    }
+    if !include_also_does {
+        return None;
+    }
+    require_approval.iter().find(|entry| {
+        also_does(tool_name)
+            .iter()
+            .flat_map(|name| [*name, current_name(name)])
+            .any(|name| entry.tool_name == name || bundle_contains(&entry.tool_name, name))
+    })
 }
 
 /// Check whether `tool_name` is permitted by `config`.
@@ -234,8 +315,8 @@ pub fn withholds(
 ///    entries grant the tool, as does one for a tool that brings it
 ///    ([`grants`]). If none match, return `NotAllowed`.
 /// 3. **Require-approval**: if the granted tool matches any `require_approval`
-///    entry (directly or via bundle expansion), or does the work of one that
-///    does, return `RequiresApproval`.
+///    entry (directly or via bundle expansion), or — for unexpanded configs —
+///    does the work of one that does, return `RequiresApproval`.
 /// 4. **Allow**: return `Allowed`.
 pub fn check_permission(
     config: &PermissionConfig,
@@ -262,20 +343,18 @@ pub fn check_permission(
         });
     }
 
-    // Rule 3: require_approval — check direct match and bundle expansion.
-    // The gateway expands these entries before they come here, which leaves
-    // the current name of a tool in place of one that is gone.
-    for entry in &config.require_approval {
-        let work = also_does(tool_name).iter();
-        if names_of(tool_name)
-            .chain(work.flat_map(|name| [*name, current_name(name)]))
-            .any(|name| entry.tool_name == name || in_bundle(&entry.tool_name, name))
-        {
-            return Ok(PermissionCheckResult::RequiresApproval {
-                timeout_secs: entry.timeout_secs,
-                timeout_policy: entry.timeout_policy.clone(),
-            });
-        }
+    // Rule 3: require_approval — direct match takes precedence over a rule on
+    // another tool whose work `tool_name` also does.
+    if let Some(entry) = approval_rule(
+        &config.require_approval,
+        tool_name,
+        in_bundle,
+        !config.resolved_approvals,
+    ) {
+        return Ok(PermissionCheckResult::RequiresApproval {
+            timeout_secs: entry.timeout_secs,
+            timeout_policy: entry.timeout_policy.clone(),
+        });
     }
 
     // Rule 4: granted and not gated.
@@ -312,6 +391,7 @@ mod tests {
             deny: vec![],
             bundles: HashMap::new(),
             require_approval: vec![],
+            ..Default::default()
         };
         let err = check_permission(&cfg, "shell").unwrap_err();
         match err {
@@ -332,6 +412,7 @@ mod tests {
             deny: vec![],
             bundles: HashMap::new(),
             require_approval: vec![],
+            ..Default::default()
         };
         assert!(check_permission(&cfg, "shell").is_ok());
     }
@@ -345,6 +426,7 @@ mod tests {
             deny: vec![],
             bundles: HashMap::new(),
             require_approval: vec![],
+            ..Default::default()
         };
         assert!(check_permission(&cfg, "shell").is_ok());
         assert!(check_permission(&cfg, "web_search").is_ok());
@@ -407,6 +489,7 @@ mod tests {
             deny: vec!["shell".into()],
             bundles: HashMap::new(),
             require_approval: vec![],
+            ..Default::default()
         };
         let err = check_permission(&cfg, "shell").unwrap_err();
         match err {
@@ -428,6 +511,7 @@ mod tests {
             deny: vec!["shell".into()],
             bundles: HashMap::new(),
             require_approval: vec![],
+            ..Default::default()
         };
         let err = check_permission(&cfg, "shell").unwrap_err();
         match err {
@@ -452,6 +536,7 @@ mod tests {
             deny: vec![],
             bundles,
             require_approval: vec![],
+            ..Default::default()
         };
         assert!(check_permission(&cfg, "file_read").is_ok());
         assert!(check_permission(&cfg, "file_write").is_ok());
@@ -472,6 +557,7 @@ mod tests {
             deny: vec!["file_write".into()],
             bundles,
             require_approval: vec![],
+            ..Default::default()
         };
         // file_read is in bundle and not denied.
         assert!(check_permission(&cfg, "file_read").is_ok());
@@ -499,6 +585,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
         assert!(matches!(
             check_permission(&cfg, "shell"),
@@ -520,6 +607,7 @@ mod tests {
                 timeout_secs: Some(120),
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
         let result = check_permission(&cfg, "shell").unwrap();
         match result {
@@ -544,6 +632,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
             }],
+            ..Default::default()
         };
         let result = check_permission(&cfg, "shell").unwrap();
         match result {
@@ -568,6 +657,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
         let err = check_permission(&cfg, "shell").unwrap_err();
         match err {
@@ -595,6 +685,7 @@ mod tests {
                 timeout_secs: Some(60),
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
         let r1 = check_permission(&cfg, "file_read").unwrap();
         let r2 = check_permission(&cfg, "file_write").unwrap();
@@ -637,6 +728,7 @@ mod tests {
                 ("searching".into(), vec!["file_search".into()]),
             ]
             .into(),
+            ..Default::default()
         }
     }
 
@@ -674,8 +766,22 @@ mod tests {
             ),
             (vec!["*"], vec!["file_search"], (true, false)),
             (vec!["*"], vec!["searching"], (true, false)),
-            (vec!["*"], vec!["file_list"], (true, true)),
-            (vec!["*"], vec!["file_read"], (true, true)),
+            (vec!["*"], vec!["file_list"], (false, false)),
+            (vec!["*"], vec!["file_read"], (true, false)),
+            (vec!["*", "file_search"], vec!["file_read"], (true, true)),
+            (
+                vec!["*", "shell_read_only"],
+                vec!["file_read"],
+                (true, true),
+            ),
+            (vec!["*", "searching"], vec!["file_read"], (true, true)),
+            (vec!["shell_read_only"], vec!["file_read"], (true, true)),
+            (vec!["*", "file_search"], vec!["file_list"], (true, true)),
+            (
+                vec!["*", "shell_read_only"],
+                vec!["file_list"],
+                (true, true),
+            ),
             // And of both, or of the one it had, leaves neither.
             (vec!["*"], vec!["file_*"], (false, false)),
             (vec!["*"], vec!["listing", "searching"], (false, false)),

@@ -141,9 +141,12 @@ The install's `deny` list holds for every turn, whatever a topic or an agent
 sets, and each turn's record says the sandbox was off (`sandbox_disabled`).
 
 `shell_read_only` and `shell_list_only`, which look at the turn's own folders
-and change nothing, stay. Where the container's kernel can't hold a command
-to that, each takes one `rg` or `ls` command, which Swage's own program
-carries out, or the command that reads on in a saved result. Add both to the
+and change nothing, stay (`shell_list_only` sees names in those folders,
+saved tool results and, under Landlock, system files such as `/usr` and
+`/etc`, without reading files in the turn's folders). Where the container's
+kernel can't hold a whole shell to that, Swage carries out listing names
+(`ls`, `rg --files`), searching contents (`rg`, in `shell_read_only` alone)
+and continuing a saved result, with no system-file reads. Add both to the
 list for no commands at all.
 
 Do both. With the sandbox off and the tools still granted, ordinary commands can read

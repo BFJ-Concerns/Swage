@@ -898,7 +898,8 @@ impl HiArgs {
         for path in self.paths.paths.iter().skip(1) {
             builder.add(path);
         }
-        if !self.no_ignore_files {
+        let is_held = crate::held::is_active();
+        if !is_held && !self.no_ignore_files {
             for path in self.ignore_file.iter() {
                 if let Some(err) = builder.add_ignore(path) {
                     ignore_message!("{}", crate::messages::stderr_error(err));
@@ -912,18 +913,30 @@ impl HiArgs {
             .threads(self.threads)
             .same_file_system(self.one_file_system)
             .skip_stdout(matches!(self.mode, Mode::Search(_)))
-            .overrides(self.globs.clone())
-            .types(self.types.clone())
-            .hidden(!self.hidden)
-            .parents(!self.no_ignore_parent)
-            .ignore(!self.no_ignore_dot)
-            .git_global(!self.no_ignore_vcs && !self.no_ignore_global)
-            .git_ignore(!self.no_ignore_vcs)
-            .git_exclude(!self.no_ignore_vcs && !self.no_ignore_exclude)
+            .overrides(if is_held {
+                ignore::overrides::Override::empty()
+            } else {
+                self.globs.clone()
+            })
+            .types(if is_held {
+                ignore::types::Types::empty()
+            } else {
+                self.types.clone()
+            })
+            .hidden(!is_held && !self.hidden)
+            .parents(!is_held && !self.no_ignore_parent)
+            .ignore(!is_held && !self.no_ignore_dot)
+            .git_global(
+                !is_held && !self.no_ignore_vcs && !self.no_ignore_global,
+            )
+            .git_ignore(!is_held && !self.no_ignore_vcs)
+            .git_exclude(
+                !is_held && !self.no_ignore_vcs && !self.no_ignore_exclude,
+            )
             .require_git(!self.no_require_git)
             .ignore_case_insensitive(self.ignore_file_case_insensitive)
             .current_dir(&self.cwd);
-        if !self.no_ignore_dot {
+        if !is_held && !self.no_ignore_dot {
             builder.add_custom_ignore_filename(".rgignore");
         }
         // When we want to sort paths lexicographically in ascending order,
@@ -936,7 +949,29 @@ impl HiArgs {
                 builder.sort_by_file_name(|a, b| a.cmp(b));
             }
         }
-        crate::held::walk(&mut builder, &self.paths.paths, self.mode)?;
+        crate::held::walk(
+            &mut builder,
+            &self.paths.paths,
+            self.mode,
+            crate::held::WalkOptions {
+                cwd: self.cwd.clone(),
+                hidden: !self.hidden,
+                dot: !self.no_ignore_dot,
+                vcs: !self.no_ignore_vcs,
+                global: !self.no_ignore_vcs && !self.no_ignore_global,
+                exclude: !self.no_ignore_vcs && !self.no_ignore_exclude,
+                parents: !self.no_ignore_parent,
+                require_git: !self.no_require_git,
+                case_insensitive: self.ignore_file_case_insensitive,
+                globs: self.globs.clone(),
+                types: self.types.clone(),
+                ignore_files: if self.no_ignore_files {
+                    vec![]
+                } else {
+                    self.ignore_file.clone()
+                },
+            },
+        )?;
         Ok(builder)
     }
 }
@@ -1132,6 +1167,11 @@ impl Paths {
         let mut paths = Vec::with_capacity(low.inputs.len());
         for input in low.inputs.drain(..) {
             Self::add_paths_from_input(state, input, &mut paths)?;
+        }
+        for path in &mut paths {
+            if path.is_relative() && path.starts_with("~") {
+                *path = Path::new(".").join(&*path);
+            }
         }
         log::debug!("number of paths given to search: {}", paths.len());
         if !paths.is_empty() {

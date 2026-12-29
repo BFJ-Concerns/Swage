@@ -114,6 +114,184 @@ fn a_review_asked_for_before_the_shells_that_look_holds_for_them() {
     }
 }
 
+/// A bundle that shares a replaced tool's name keeps both its own members and
+/// the replacement tool, in allow rules and in approval rules.
+#[test]
+fn a_bundle_named_for_a_replaced_tool_keeps_its_members_and_the_replacement() {
+    let tools: std::collections::BTreeSet<String> = [
+        "web_search",
+        "shell_read_only",
+        "shell_list_only",
+        "file_read",
+    ]
+    .map(str::to_owned)
+    .into();
+    for (bundle_name, replacement, reads_waits) in [
+        ("file_search", "shell_read_only", true),
+        ("file_list", "shell_list_only", true),
+    ] {
+        let mut config = swage_config::ResolvedConfig::default();
+        let permissions = &mut config.runtime.tools.permissions;
+        permissions.allow = vec![bundle_name.into()];
+        permissions.bundles = [(bundle_name.into(), vec!["web_search".into()])].into();
+        permissions.require_approval =
+            vec![swage_config::model::RequireApprovalEntry::WithOptions(
+                swage_config::model::RequireApprovalOptions {
+                    tool: bundle_name.into(),
+                    timeout: Some(23),
+                    timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+                },
+            )];
+        let built = build_permission_config(
+            &config,
+            &config,
+            &crate::question::SessionAnswers::default(),
+            &swage_tool::registry::ToolRegistry::new(),
+            &tools,
+        );
+        for tool in ["web_search", replacement] {
+            assert_eq!(
+                swage_tool::permission::check_permission(&built, tool).unwrap(),
+                swage_tool::permission::PermissionCheckResult::RequiresApproval {
+                    timeout_secs: Some(23),
+                    timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+                },
+                "bundle {bundle_name} -> {tool}"
+            );
+        }
+        if reads_waits && replacement != "shell_read_only" {
+            // Even without allowing shell_read_only, its review entry keeps the
+            // bundle's wait and expiry when shell_list_only is reviewed.
+            assert!(
+                built
+                    .require_approval
+                    .iter()
+                    .any(|entry| entry.tool_name == "shell_read_only"
+                        && entry.timeout_secs == Some(23)
+                        && entry.timeout_policy
+                            == Some(swage_core::ApprovalTimeoutPolicy::Interrupt)),
+                "bundle {bundle_name} should keep shell_read_only review: {:?}",
+                built.require_approval
+            );
+        }
+    }
+}
+
+/// Remembering a yes for one tool leaves a shell gated by the same rule asking
+/// with the person's wait and expiry, while answering the shell lifts only it.
+#[test]
+fn remembered_yes_applies_to_each_tool_and_looking_shell_separately() {
+    use crate::tool::looking_shell::{LookingShellTool, Sees};
+
+    let place = QuestionPlace {
+        session_id: Uuid::new_v4(),
+        topic_id: None,
+        ..Default::default()
+    };
+    let tool_cfg = swage_config::ToolConfig::default();
+    let dispatcher = ToolDispatcher::allow_all([
+        Arc::new(crate::tool::file_read::FileReadTool {
+            max_output_bytes: 4096,
+        }) as Arc<dyn Tool>,
+        Arc::new(LookingShellTool::new(Sees::Contents, &tool_cfg)),
+        Arc::new(LookingShellTool::new(Sees::Names, &tool_cfg)),
+    ]);
+    let registry = dispatcher.registry();
+    let tool_names: std::collections::BTreeSet<String> =
+        registry.list().into_iter().map(str::to_owned).collect();
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.allow = vec!["file_read".into()];
+    config.runtime.tools.permissions.require_approval =
+        vec![swage_config::model::RequireApprovalEntry::WithOptions(
+            swage_config::model::RequireApprovalOptions {
+                tool: "file_read".into(),
+                timeout: Some(42),
+                timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+            },
+        )];
+    let expected_review = swage_tool::permission::PermissionCheckResult::RequiresApproval {
+        timeout_secs: Some(42),
+        timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+    };
+
+    // Answering file_read leaves shell_read_only asking with the same timer.
+    let answered_file_read = build_permission_config(
+        &config,
+        &config,
+        &answers_at(
+            &place,
+            tool_question("file_read"),
+            RememberedFor::Everywhere,
+        ),
+        registry,
+        &tool_names,
+    );
+    assert_eq!(
+        swage_tool::permission::check_permission(&answered_file_read, "file_read").unwrap(),
+        swage_tool::permission::PermissionCheckResult::Allowed
+    );
+    assert_eq!(
+        swage_tool::permission::check_permission(&answered_file_read, "shell_read_only").unwrap(),
+        expected_review
+    );
+
+    // Answering shell_read_only lifts shell_read_only and leaves file_read asking.
+    let answered_shell = build_permission_config(
+        &config,
+        &config,
+        &answers_at(
+            &place,
+            tool_question("shell_read_only"),
+            RememberedFor::Everywhere,
+        ),
+        registry,
+        &tool_names,
+    );
+    assert_eq!(
+        swage_tool::permission::check_permission(&answered_shell, "shell_read_only").unwrap(),
+        swage_tool::permission::PermissionCheckResult::Allowed
+    );
+    assert_eq!(
+        swage_tool::permission::check_permission(&answered_shell, "file_read").unwrap(),
+        expected_review
+    );
+
+    // Answering shell_list_only under a file_list review leaves shell_read_only asking.
+    let mut list_config = swage_config::ResolvedConfig::default();
+    list_config.runtime.tools.permissions.allow = vec!["file_read".into()];
+    list_config.runtime.tools.permissions.require_approval =
+        vec![swage_config::model::RequireApprovalEntry::WithOptions(
+            swage_config::model::RequireApprovalOptions {
+                tool: "file_list".into(),
+                timeout: Some(19),
+                timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+            },
+        )];
+    let answered_list = build_permission_config(
+        &list_config,
+        &list_config,
+        &answers_at(
+            &place,
+            tool_question("shell_list_only"),
+            RememberedFor::Everywhere,
+        ),
+        registry,
+        &tool_names,
+    );
+    assert_eq!(
+        swage_tool::permission::check_permission(&answered_list, "shell_list_only").unwrap(),
+        swage_tool::permission::PermissionCheckResult::Allowed
+    );
+    assert_eq!(
+        swage_tool::permission::check_permission(&answered_list, "shell_read_only").unwrap(),
+        swage_tool::permission::PermissionCheckResult::RequiresApproval {
+            timeout_secs: Some(19),
+            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+        }
+    );
+}
+
 /// A plugin's tool joins the registry only once a delegated agent's turn has
 /// begun, after the approvals its calls meet are settled.
 #[test]

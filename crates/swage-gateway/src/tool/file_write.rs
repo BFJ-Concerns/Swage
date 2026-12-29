@@ -54,7 +54,11 @@ impl Tool for FileWriteTool {
                 },
                 "path": {
                     "type": "string",
-                    "description": "The file to write: relative to the session's working directory, or absolute."
+                    "description": format!(
+                        "The file to write: {} {}",
+                        super::workspace::FILE_PATH_FORMS,
+                        super::workspace::FILE_WRITE_DEVICE_HOME,
+                    )
                 },
                 "append": {
                     "type": "boolean",
