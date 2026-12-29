@@ -9,7 +9,6 @@ use swage_tool::dispatch::ToolExecutionStrategy;
 use swage_tool::tool::Tool;
 
 use crate::tool::file_read::FileReadTool;
-use crate::tool::file_search::FileSearchTool;
 use crate::tool::program_output::Capture;
 use crate::tool_executor::GatewayExecutionStrategy;
 
@@ -437,24 +436,6 @@ async fn a_passage_of_a_file_that_begins_or_ends_inside_a_value_shows_none_of_it
         let result = machine.call(&tool, params).await;
         assert_eq!(result["output"], shown, "{selection}");
         assert_eq!(result.get("follow_up"), None, "{selection}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn search_results_read_page_by_page_say_all_but_the_value() {
-    let machine = Machine::holding(&[WORD]);
-    machine.write("notes.txt", format!("key one {WORD} end\nkey two {WORD}\n"));
-    let whole = format!("notes.txt:1: key one {MARKER} end\nnotes.txt:2: key two {MARKER}");
-    for limit in 20..80 {
-        let pages = machine
-            .followed(
-                &FileSearchTool {
-                    max_output_bytes: limit,
-                },
-                json!({"pattern": "key", "path": "notes.txt"}),
-            )
-            .await;
-        assert_eq!(pages.concat(), whole, "{limit}");
     }
 }
 

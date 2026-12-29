@@ -19,7 +19,7 @@ use crate::config::SandboxConfig;
 ///
 /// Returns [`SandboxError::Unavailable`] if bubblewrap is not installed.
 pub fn find_bwrap() -> Result<PathBuf, SandboxError> {
-    find_on_path("bwrap").ok_or_else(|| SandboxError::Unavailable {
+    swage_core::program::find_program("bwrap").ok_or_else(|| SandboxError::Unavailable {
         message: "bwrap not found on PATH — install bubblewrap to use full sandbox isolation"
             .into(),
     })
@@ -74,20 +74,6 @@ pub(crate) fn probe_with(bwrap: &Path) -> Result<(), SandboxError> {
             )
         },
     })
-}
-
-/// Searches for an executable name across each directory in `$PATH`.
-///
-/// Returns the first match found, or `None` if no match exists.
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,7 +1118,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // find_bwrap / find_on_path
+    // find_bwrap
     // -----------------------------------------------------------------------
 
     #[test]
@@ -1157,13 +1143,6 @@ mod tests {
         let fake = dir.path().join("bwrap");
         crate::fixtures::write_executable(&fake, "#!/bin/sh\nexit 0\n");
         probe_with(&fake).unwrap();
-    }
-
-    #[test]
-    fn find_on_path_returns_none_for_unknown_executable() {
-        // A name that will never exist on any system.
-        let result = find_on_path("swage_definitely_does_not_exist_xyz_abc_123");
-        assert!(result.is_none());
     }
 
     #[test]

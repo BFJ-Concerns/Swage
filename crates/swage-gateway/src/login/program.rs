@@ -28,9 +28,7 @@ agent runs, while that run goes on.
 
 /// Whether the binary was started as [`PROGRAM`].
 pub fn is_invocation(args: &[OsString]) -> bool {
-    args.first()
-        .and_then(|program| Path::new(program).file_name())
-        .is_some_and(|name| name == PROGRAM)
+    crate::programs::started_as(args, PROGRAM)
 }
 
 /// Run [`PROGRAM`] with `args`, its own name left out, and return its exit

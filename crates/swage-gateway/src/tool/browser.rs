@@ -61,6 +61,15 @@ fn bound_browser(browser: &Option<Arc<BrowserTurn>>) -> Result<&BrowserTurn, Too
     })
 }
 
+/// Whether there is a browser to open. A tool not yet given its turn's browser
+/// goes by the machine's own.
+fn has_a_browser(browser: &Option<Arc<BrowserTurn>>) -> bool {
+    browser.as_deref().map_or_else(
+        || crate::browser::is_installed(None),
+        BrowserTurn::is_installed,
+    )
+}
+
 struct BrowserNavigateTool {
     browser: Option<Arc<BrowserTurn>>,
 }
@@ -82,6 +91,10 @@ impl Tool for BrowserNavigateTool {
         "browser_navigate"
     }
 
+    fn cannot_work_here(&self) -> Option<String> {
+        (!has_a_browser(&self.browser)).then(|| crate::browser::NONE_FOUND.to_owned())
+    }
+
     fn description(&self) -> &str {
         "Open a web page in the platform's browser and return a snapshot of it. A snapshot \
          is a text outline of what the page shows: its elements with their roles, names and \
@@ -101,6 +114,10 @@ impl Tool for BrowserNavigateTool {
          of the page, with an empty `title`, and the page waits until you answer it with \
          `browser_act`. When the current page asks whether to leave, the new address opens \
          only if you choose to leave; staying keeps the page and what was entered in it."
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[crate::tool::FILE_READ_OPENS_IT]
     }
 
     fn parameters(&self) -> Value {
@@ -494,6 +511,10 @@ impl Tool for BrowserSnapshotTool {
         "browser_snapshot"
     }
 
+    fn cannot_work_here(&self) -> Option<String> {
+        (!has_a_browser(&self.browser)).then(|| crate::browser::NONE_FOUND.to_owned())
+    }
+
     fn description(&self) -> &str {
         "Return a new snapshot of the page this session's browser is on, without acting on \
          it: the text outline `browser_navigate` describes, with new refs. It shows what a \
@@ -532,6 +553,10 @@ struct BrowserActTool {
 impl Tool for BrowserActTool {
     fn name(&self) -> &str {
         act_definition::NAME
+    }
+
+    fn cannot_work_here(&self) -> Option<String> {
+        (!has_a_browser(&self.browser)).then(|| crate::browser::NONE_FOUND.to_owned())
     }
 
     fn description(&self) -> &str {
@@ -696,6 +721,10 @@ impl Tool for BrowserHandOverTool {
 
     fn name(&self) -> &str {
         hand_over_definition::NAME
+    }
+
+    fn cannot_work_here(&self) -> Option<String> {
+        (!has_a_browser(&self.browser)).then(|| crate::browser::NONE_FOUND.to_owned())
     }
 
     fn description(&self) -> &str {

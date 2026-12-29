@@ -1418,11 +1418,8 @@ assert swage.read_file("a") == ["file_read", {"path":"a"}]
 assert swage.read_file("a", start_line=3,line_count=2)[1] == {"path":"a","start_line":3,"line_count":2}
 assert swage.write_file("a","b",append=True)[1]["append"]
 for wrapper, args in [(swage.read_file, ("a",)), (swage.write_file, ("a","b")),
-                      (swage.edit_files, ([],)), (swage.list_files, ()),
-                      (swage.search_files, ("X",))]:
+                      (swage.edit_files, ([],))]:
     assert wrapper(*args, justification="why")[1]["justification"] == "why"
-assert swage.list_files(glob="*.rs",offset_bytes=10)[1] == {"path":".","glob":"*.rs","offset_bytes":10}
-assert swage.search_files("X",files_only=True,case_sensitive=False)[1] == {"path":".","pattern":"X","files_only":True,"case_sensitive":False}
 assert swage.web_search("x",page=2,max_results=1)[1]["page"] == 2
 assert swage.fetch_url("https://example.org",offset_bytes=5)[1]["offset_bytes"] == 5
 print("checked")

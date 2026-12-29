@@ -366,8 +366,8 @@ describe("SettingsPage: generation presets", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
     expect(saveState()).toBe("All changes saved");
-    const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
-    type(judge, "haiku");
+    const limit = document.querySelector<HTMLInputElement>('input[aria-label="Shell command time limit in seconds"]')!;
+    type(limit, "45");
     await waitForSaveCall();
     await flushUi();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
@@ -382,8 +382,8 @@ describe("SettingsPage: generation presets", () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
-    const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
-    type(judge, "haiku");
+    const limit = document.querySelector<HTMLInputElement>('input[aria-label="Shell command time limit in seconds"]')!;
+    type(limit, "45");
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.models["proxy:MixedCase-Model"].generation_preset).toBe("missing-preset");

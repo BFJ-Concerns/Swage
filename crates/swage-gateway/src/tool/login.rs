@@ -53,55 +53,56 @@ impl Tool for LoginTool {
     }
 
     fn description(&self) -> &str {
-        "List the stored logins you may use, or ask the person to store one you lack. A login is \
-         a password, an access token, an SSH key or an app's one-time codes, which Swage keeps \
-         under a name. You use it by its name or its reference, and no call shows you its \
-         value.\n\n\
-         When a website or a program has to be signed in to, look in `list` first. Where no \
-         login there fits, `ask` for one if a password, a token, a key or an authenticator app's \
-         setup key is enough to sign in. The person enters it once and it is kept, so it serves \
-         again, in a program or with nobody there. It does not serve where the person has to \
-         take the step themselves: a code sent to their phone, a check that a person is there, a \
-         website that signs in through another provider, or a sign-in they would rather do \
-         themselves and not have kept. On a website, `browser_hand_over` gives them the page for \
-         such a step, while they are there to take it.\n\n\
-         Never have the person tell you a password or a code: what they type or say to you \
-         reaches you and stays in the conversation.\n\n\
-         `list` returns each login you can use or ask to use: its `name`, which is `login:` and \
-         the name it is kept under, its `kind`, its `reference`, its `purpose` and `username` \
-         where it has them, and `only_on`, the one website it is kept for, where there is one. \
-         `standing` is `has` or `can_take` where you may use it now with nobody asked, and \
-         `must_ask` where using it waits for the person's yes. A stored login that is kept from \
-         you is not listed. The person can open it to you in Settings, under Logins.\n\n\
-         To sign in on a website, give the `reference` as the `text` of `browser_act`'s `type`, \
-         which puts any question to the person itself. A login with `only_on` is typed on that \
-         website and used nowhere else. Any other can also be fetched by a program as it runs, \
-         which `shell` describes. One-time codes give the code valid at that moment.\n\n\
-         `ask` returns at once, before anything is stored. The person reads the `name` and \
-         `purpose` you give and enters the login in Swage, where no model sees it. `entered_at` \
-         says where that is, and they may not be looking at it, so tell them. The request waits \
-         until they answer, so it can be made with nobody there. A later message in this \
-         conversation, or in the one that handed you this work, says that the login is stored, \
-         and under what name, or that they chose not to give it to you. A login they store \
-         in Settings or open to you answers the request too, if it has the `name` and `kind` you \
-         gave and can be used on the `site` you gave, or by a program where you gave none. \
-         Meanwhile do other work, or end your turn: repeating the request or listing again \
-         brings the answer no sooner.\n\n\
-         Where a request still waiting has the wrong `site`, `kind` or `username`, put it right: \
-         `ask` again under the same `name`, and what the person is asked for changes to match, \
-         keeping what they have typed. Give `kind` and `site` even where they were right, \
-         because one left out is read as it is in a first request. A `username` left out stays \
-         as it was, and a reworded `purpose` alone changes nothing. A different `name` makes a \
-         second request, and the first goes on waiting. A `name` that a login you may use \
-         already has is refused."
+        "List the stored logins you may use, or ask the person to store one you lack. A \
+         login is a password, an access token, an SSH key or an app's one-time codes, \
+         which Swage keeps under a name. You use it by its name or its reference, and no \
+         call shows you its value.\n\n\
+         When a website or a program has to be signed in to, look in `list` first. Where \
+         nothing there fits, `ask` for a login if a password, a token, a key or an \
+         authenticator app's setup key is enough to sign in: the person enters it once, \
+         and it serves again, in a program or with nobody there. It does not serve where \
+         they have to take the step themselves: a code sent to their phone, a check that a \
+         person is there, a website that signs in through another provider, or a sign-in \
+         they would rather do themselves and not have kept. On a website, \
+         `browser_hand_over` gives them the page for such a step, while they are there to \
+         take it. Never have the person tell you a password or a code: it would reach you \
+         and stay in the conversation.\n\n\
+         In `list`, `standing` is `has` or `can_take` where you may use the login with \
+         nobody asked, and `must_ask` where using it waits for the person's yes. `only_on` \
+         names the one website a login is kept for. A login that is kept from you is not \
+         listed, and the person can open it to you in Settings, under Logins. To sign in \
+         on a website, give the `reference` as the `text` of `browser_act`'s `type`. A \
+         login without `only_on` can also be fetched by a program as it runs, which \
+         `shell` describes. One-time codes give the code valid at that moment.\n\n\
+         `ask` returns before anything is stored. The person enters the login in Swage, \
+         where no model sees it. `entered_at` says where that is, and they may not be \
+         looking at it, so tell them. The request waits until they answer, so it can be \
+         made with nobody there. A later message, in this conversation or in the one that \
+         handed you this work, says under what name the login is stored or that they chose \
+         not to give it. One they store or open to you in Settings answers the request \
+         too, where it has the `name` and `kind` you gave and can be used where you asked. \
+         Meanwhile do other work, or end your turn: asking or listing again brings the \
+         answer no sooner.\n\n\
+         To put right a request that still waits, `ask` again under the same `name`, \
+         giving `kind` and `site` even where they were right. A `username` left out stays \
+         as it was, and a new `purpose` alone changes nothing. Another `name` makes a \
+         second request beside the first, and one that a login you may use already has is \
+         refused."
     }
 
     fn about_other_tools(&self) -> &[AboutOtherTools] {
-        &[AboutOtherTools {
-            tools: &["browser_hand_over"],
-            text: " On a website, `browser_hand_over` gives them the page for such a step, while \
-                   they are there to take it.",
-        }]
+        &[
+            AboutOtherTools {
+                tools: &["browser_hand_over"],
+                text: " On a website, `browser_hand_over` gives them the page for such a step, \
+                    while they are there to take it.",
+            },
+            AboutOtherTools {
+                tools: &["browser_act"],
+                text: " To sign in on a website, give the `reference` as the `text` of \
+                    `browser_act`'s `type`.",
+            },
+        ]
     }
 
     fn parameters(&self) -> Value {

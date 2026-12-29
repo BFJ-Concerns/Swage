@@ -51,7 +51,7 @@ async function followsTheWorkFromPartWay(page: Page, sessionId: string, gate: st
   const live = page.locator(".assistant.streaming");
   const soFar = async () => {
     await expect(live.getByText("Compare the entries", { exact: true })).toBeVisible();
-    await expect(live.getByText("file_list").first()).toBeVisible();
+    await expect(live.getByText("shell_read_only").first()).toBeVisible();
     await expect(live.locator(".preparation")).toHaveCount(0);
   };
   await soFar();

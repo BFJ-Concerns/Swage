@@ -155,6 +155,7 @@ chrono = { version = "0.4", features = ["serde"] }
 rand = "0.10"
 base64 = "0.23"
 sha2 = "0.11"
+shlex = "2"
 hmac = "0.13"
 aes-gcm-siv = "0.12"
 
@@ -197,6 +198,12 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 url = "2"
 percent-encoding = "2"
 
+# The search command every agent's shell has. ripgrep is published as a program
+# alone; vendor/ripgrep is the release named in its Cargo.toml made a library by
+# vendor/ripgrep-as-a-library.patch, and `just vendor-crate ripgrep <version>`
+# makes it afresh from a newer one.
+ripgrep = { path = "vendor/ripgrep" }
+
 # Frontend embedding
 rust-embed = { version = "8", features = ["mime-guess"] }
 mime_guess = "2"
@@ -217,7 +224,7 @@ tempfile = "3"
 # reqwest lets nobody but its own TLS backends secure a connection, and
 # swage-outbound-tls has to dial some servers twice. vendor/reqwest is the
 # release named in vendor/reqwest/Cargo.toml with vendor/reqwest-secure-connect.patch
-# applied; `just vendor-reqwest <version>` makes it afresh from a newer one.
+# applied; `just vendor-crate reqwest <version>` makes it afresh from a newer one.
 [patch.crates-io]
 reqwest = { path = "vendor/reqwest" }
 

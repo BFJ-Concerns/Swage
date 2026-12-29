@@ -77,6 +77,43 @@ fn build_permission_config_for_test(config: &swage_config::ResolvedConfig) -> Pe
     )
 }
 
+/// A shell waits for a yes under each name a person may have asked with for
+/// the work it does, by itself or in a bundle.
+#[test]
+fn a_review_asked_for_before_the_shells_that_look_holds_for_them() {
+    for (ask, reads_waits, lists_waits) in [
+        ("file_list", true, true),
+        ("file_search", true, false),
+        ("file_read", true, false),
+        ("listing", true, true),
+        ("shell_list_only", true, true),
+        ("shell_read_only", true, false),
+        ("file_write", false, false),
+    ] {
+        let mut config = swage_config::ResolvedConfig::default();
+        let permissions = &mut config.runtime.tools.permissions;
+        permissions.allow = ["file_list", "file_search", "file_read"]
+            .map(str::to_owned)
+            .into();
+        permissions.bundles = [("listing".into(), vec!["file_list".into()])].into();
+        permissions.require_approval = vec![swage_config::model::RequireApprovalEntry::Simple(
+            ask.into(),
+        )];
+        let permissions = build_permission_config_for_test(&config);
+        let waits = |tool| {
+            matches!(
+                swage_tool::permission::check_permission(&permissions, tool),
+                Ok(swage_tool::permission::PermissionCheckResult::RequiresApproval { .. })
+            )
+        };
+        assert_eq!(
+            (waits("shell_read_only"), waits("shell_list_only")),
+            (reads_waits, lists_waits),
+            "asked about {ask}"
+        );
+    }
+}
+
 /// A plugin's tool joins the registry only once a delegated agent's turn has
 /// begun, after the approvals its calls meet are settled.
 #[test]

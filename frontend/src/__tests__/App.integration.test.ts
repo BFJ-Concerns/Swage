@@ -317,7 +317,6 @@ function makeSettings(
     display: {},
     sessions: { archive_after_days: 7, max_delegation_depth: 4 },
     memory: { curator: true, curator_idle_minutes: 10 },
-    judge: { model: "" },
     logins: { save_command: "", read_command: "", remove_command: "" },
     attachments: { accepted_schemes: ["https", "data"] },
     connections: { old_servers: [] },

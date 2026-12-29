@@ -453,9 +453,7 @@ async fn run_external_delegate(
         approval_registrar: Some(crate::turn::build_approval_registrar(
             state.approval_channels.clone(),
         )),
-        request_judge: Some(Arc::new(crate::request_judge::GatewayRequestJudge::new(
-            state.clone(),
-        ))),
+        request_judge: Some(dispatcher_build.access.clone()),
         delegation_handler: Some(Arc::new(
             crate::turn::GatewayDelegationHandler::new(state.clone(), dispatcher_build.access)
                 .with_stop(cause.clone()),

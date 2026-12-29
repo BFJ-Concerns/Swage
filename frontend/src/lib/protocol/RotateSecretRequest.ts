@@ -4,7 +4,9 @@ export type RotateSecretRequest = {
 /**
  * The new value, for a `managed` secret and for a login that was saved in
  * the person's own password store. That login's value is saved there
- * again, in an entry of its own, and the secret is read from it.
+ * again, in an entry of its own, and the secret is read from it. A value
+ * that is empty, or that does not suit the secret's kind, is refused and
+ * the stored one stays.
  */
 value?: string | null,
 /**

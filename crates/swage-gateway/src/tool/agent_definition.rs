@@ -524,73 +524,42 @@ impl Tool for AgentDefinitionTool {
 
     fn description(&self) -> &str {
         "Create, update, delete or list agent definitions, and choose which agent new \
-         conversations start with. An agent definition is a durable, named agent a person \
-         can choose when starting a session, with its own instructions, preferred model, tool \
-         limits, skills and output contract. It applies when the person asks for an agent to \
-         be made, changed or removed for later sessions, asks which agents exist, or asks \
-         which agent new conversations should open with. Nothing here changes the session \
-         you are in: a definition governs sessions started under it, a change reaches a \
-         session already running under that definition from its next turn, and the starting \
-         agent matters only when a new conversation is opened. `action` says which of six \
-         things the call does.\n\n\
-         `create` adds a definition and needs `id`, `display_name`, `description` and \
-         `instructions`; `model_id`, `light_work`, `tool_permissions`, `skills`, \
-         `output_schema` and `output_max_retries` are optional. \
-         `update` changes the fields it is given on an \
-         existing definition: a field left out keeps its stored value, and an optional field \
-         given as null is cleared. `delete` removes one. Deleting is permanent, though the \
-         definition can be created again. A session already running under a deleted \
-         definition falls back to the configuration's defaults, except where a topic's \
-         definition is deleted and a global one has the same id: the global one then governs \
-         that session, and stands as the starting agent wherever the deleted one was \
-         chosen. A schedule that ran as the deleted agent stays in place but none of its runs \
-         will start, and a global agent with the same id does not run it in a deleted topic \
-         agent's place. The answer lists each such schedule, \
-         by `id` and `message`, in `schedules_that_no_longer_run`, which is absent where there \
-         are none. Tell the person which they are: each can run again once the agent is created \
-         again where it was deleted, or can be removed and made anew for another agent with \
-         `schedule`. \
-         `list` returns every \
-         definition this session's topic can see, the shipped ones included. Each row's \
-         `selectable` says whether the new-session picker offers it, and `is_default` marks \
-         the one new conversations in this topic start with.\n\n\
-         `set_default` makes the agent named by `id` the one new conversations start with, \
-         and `clear_default` removes that choice. Neither changes a definition. With `scope` \
-         left out or `global`, the choice is the installation's: every topic without a choice \
-         of its own follows it, and it takes a global definition or the built-in assistant. \
-         With `scope` as `topic`, the choice is this session's topic's own, and it takes any \
-         agent `list` shows as `selectable`. Clearing a topic's choice returns the topic to \
-         the installation's, and clearing the installation's leaves the built-in assistant. \
-         Where the chosen agent has since been deleted, with no global definition of the \
-         same id left in its place, or can no longer be selected, new conversations start \
-         with the built-in assistant until another is chosen. A session started afterwards \
-         with no agent named runs under the chosen agent's instructions and tool grants, so \
-         the person may be asked to approve either call.\n\n\
-         A definition is stored for every topic unless `scope` is `topic`, which stores it for \
-         this session's topic alone, where it hides a global definition with the same id. \
-         Every change this tool makes is written to the audit trail with the state before and \
-         after: the whole definition for a create, update or delete, and the starting agent \
-         for a change of default. The stored definition is the one the agent settings list \
-         and, when it is selectable, the one the new-session picker offers. The built-in \
-         assistant agent and the memory curator cannot be changed or deleted. \
-         `tool_permissions` can only narrow what the configuration already grants, never widen \
-         it, and approval requirements are set in configuration, not here. An agent starts with \
-         the tools both the definition and the configuration grant. It can request other \
-         tools by name unless denied. No call to this tool changes the installation's rules \
-         for the calling agent or for any other. Each \
-         definition that `create`, `update` and `list` return carries `tools_without_effect`: \
-         the names in its allow list that give the agent nothing as the installation stands, \
-         each listed once for every rule that has to change before it does. Beside a list \
-         that is not empty, `tools_without_effect_note` says what leaves each name without \
-         effect, where that is changed, and what to tell the person. \
-         A `model_id` must \
-         be one the gateway's model catalogue configures; a refusal names the configured ids. \
-         `light_work` marks the work other agents delegate to this one as light, so that it \
-         runs on the Light work model in this agent's own configuration, where one is chosen: \
-         the installation's, unless the topic or the agent sets another; a \
-         definition that names a `model_id` runs on that model whatever the mark says. \
-         A definition carries no reasoning effort of its own: a model's default effort is \
-         changed with `model_provider`, for every session on that model."
+         conversations start with. A definition is a named agent a person can choose when \
+         starting a session, with its own instructions, model, tool limits, skills and \
+         form of reply. Use it when the person wants an agent made, changed or removed for \
+         later sessions, asks which agents exist, or wants new conversations to open with \
+         another. Nothing here changes the session you are in, unless it runs under the \
+         definition changed, which then applies from its next turn. `action` says which of \
+         these the call does:\n\n\
+         - `create` needs `id`, `display_name`, `description` and `instructions`. It also \
+         takes `model_id`, `light_work`, `tool_permissions`, `skills`, `output_schema` and \
+         `output_max_retries`.\n\
+         - `update` changes the fields it is given, and null clears an optional one. A \
+         text replaces the whole of the stored one, so `list` first to change part of it.\n\
+         - `delete` is permanent. A session running under the agent falls back to the \
+         configuration's defaults, or, where a topic's definition is deleted, to a global \
+         one with the same id. Its schedules stay but no longer run, and are returned in \
+         `schedules_that_no_longer_run`: tell the person which. Each runs again once the \
+         agent is created again where it was, or can be made anew for another agent with \
+         `schedule`.\n\
+         - `list` gives every definition this session's topic sees, shipped ones included. \
+         `selectable` marks one a session can start as, and `is_default` the one new \
+         conversations in this topic start with.\n\
+         - `set_default` makes the agent `id` the one new conversations start with, and \
+         `clear_default` removes that choice. A topic with no choice of its own follows \
+         the installation's, and the installation without one starts with the built-in \
+         assistant, as anywhere does while the agent chosen is deleted or cannot be \
+         selected.\n\n\
+         `scope` is every topic (`global`) unless you give `topic`, for this session's \
+         topic alone. The built-in assistant and the memory curator cannot be changed or \
+         deleted.\n\n\
+         A definition only narrows the tools the configuration grants. Which tools wait \
+         for the person's yes is not set here, and an agent can ask for a tool it does not \
+         start with unless it is denied. `tools_without_effect` in a result names the \
+         allowed tools that give the agent nothing as the installation stands, and the \
+         note beside it says why, where that is changed and what to tell the person. How \
+         much an agent reasons goes by its model's default effort, which is \
+         `model_provider`'s."
     }
 
     fn display_hints(&self) -> ToolDisplayHints {
@@ -608,47 +577,63 @@ impl Tool for AgentDefinitionTool {
                 "action": {
                     "type": "string",
                     "enum": ACTIONS,
-                    "description": "What the call does. `create` adds a definition that does not yet exist at the scope, and is refused if one does. `update` changes fields of one that does, and is refused if none does; to change part of a text, `list` first and give the whole revised text, since a text given replaces all of the stored one. `delete` removes one. `list` returns the definitions this session's topic sees, and reads no other argument. `set_default` makes the agent named by `id` the one new conversations start with, for the installation or for this session's topic as `scope` says. `clear_default` removes that choice at `scope`, so that a topic follows the installation's choice and the installation uses the built-in assistant."
+                    "description": "What the call does, as the tool's description sets out: \
+                        `create`, `update` or `delete` a definition, `list` them, or `set_default` \
+                        or `clear_default` for the starting agent. `create` is refused where the \
+                        definition exists at that scope, and `update` where it does not."
                 },
                 "id": {
                     "type": "string",
-                    "description": "The definition's stable identifier — lowercase ASCII letters, digits and hyphens — used when a session is started under it and in the audit trail. Required for `create`, `update`, `delete` and `set_default`; `list` and `clear_default` do not read it. For `set_default` it is the id as `list` shows it, the built-in assistant's included. People read `display_name`, not this; when the person names an agent and you do not know its id, `list` shows each id beside its display name."
+                    "description": "The definition's lasting identifier, in lowercase ASCII \
+                        letters, digits and hyphens. People know the agent by `display_name`, so \
+                        find the id of one they name with `list`. Every action but `list` and \
+                        `clear_default` needs it."
                 },
                 "scope": {
                     "type": "string",
                     "enum": SCOPES,
-                    "description": "Where the definition lives. `global` (the default when omitted): every topic sees it. `topic`: only this session's topic sees it, and it hides a global definition with the same id there. On update and delete, names which of the two rows to act on. For `set_default` and `clear_default`, says whose starting agent the call sets: the installation's (`global`) or this session's topic's own (`topic`)."
+                    "description": "`global`, the default, or `topic`: where the definition is, or \
+                        whose starting agent is chosen. A topic's definition hides a global one \
+                        with the same id there. The installation's starting agent is a global \
+                        definition or the built-in assistant, and a topic's is any agent `list` \
+                        shows as `selectable`."
                 },
                 "display_name": {
                     "type": "string",
-                    "description": "The name people see in the picker and the agent settings. Required on create; on update, replaces the stored name."
+                    "description": "The name people see when they choose an agent and in the agent settings."
                 },
                 "description": {
                     "type": "string",
-                    "description": "One or two sentences on what the agent is for, shown beside its name in the agent settings. Required on create; on update, replaces the stored text."
+                    "description": "One or two sentences on what the agent is for, shown beside its name in the agent settings."
                 },
                 "instructions": {
                     "type": "string",
-                    "description": "The agent's standing instructions, given to it after the operator's own guidance at the start of every session run under it. Write the complete text as the agent will read it. Required on create; on update, replaces the whole stored text, so include everything that should remain."
+                    "description": "The agent's standing instructions, complete, as it will read them at the start of every session, after the operator's own guidance."
                 },
                 "model_id": {
                     "type": ["string", "null"],
-                    "description": "The id of a model in the gateway's configured catalogue that sessions under this agent run on: a conversation opened under it, unless the person picks another, and a session another agent delegates to it. Left out on create, or cleared, a conversation opened under the agent starts on the default model, and a session delegated to it runs on the model of the conversation that delegated. An id the catalogue does not configure is refused."
+                    "description": "The catalogue id of the model its sessions run on, unless the \
+                        person picks another. Without one, a conversation opened under the agent \
+                        starts on the default model, and work delegated to it runs on the model of \
+                        the conversation that delegated. A refusal names the ids there are."
                 },
                 "light_work": {
                     "type": "boolean",
-                    "description": "Whether the work other agents delegate to this agent is light work: simple enough that a smaller model would do it as well. True runs each session another agent starts under this definition with `delegate` on the Light work model in this agent's own configuration, in place of the model of the conversation that delegated. A `model_id` on the definition wins over the mark: with one set, the mark changes nothing. The Light work model is the installation's, which the person chooses for work of this kind and `model_provider` shows, unless the topic's configuration or the agent's own sets another. With no Light work model chosen, those sessions run as an unmarked agent's would, and none is refused for it. The mark does not change what a conversation the person opens under the agent starts on. Left out on create, false; on update, left out keeps the stored mark and false removes it."
+                    "description": "True where the work other agents delegate to this one is \
+                        simple enough for a smaller model. It then runs on the Light work model, \
+                        where one is chosen and the definition names no `model_id`. A conversation \
+                        the person opens under the agent is not affected."
                 },
                 "tool_permissions": {
                     "type": ["object", "null"],
-                    "description": "The allow list narrows the tools this agent starts with. The deny list keeps tools unavailable throughout the run. The result intersects with what the configuration grants: it can only remove tools, never add them, and a name here that the configuration does not grant gives the agent nothing, which the result reports under `tools_without_effect`. Left out on create, the configuration's grants apply unchanged. Approval requirements cannot be set here.",
+                    "description": "The tools the agent starts with, and those kept from it throughout. Left out on `create`, it has all that the configuration grants.",
                     "properties": {
-                        "allow": string_array(&format!("The tools the agent starts with: tool names, names of bundles defined in `bundles` beside this list, or `*` for the tools the configuration grants. The agent starts with a tool only where this list and the applicable {allow_rules} both reach it and no rule denies it. A bundle defined in the installation's settings is not read here, so its name gives the agent nothing: name the tools wanted from it, or define the bundle in `bundles`.")),
-                        "deny": string_array("Tool names, bundles and patterns withheld even when allowed. A bundle is one defined in `bundles` beside this list or, where none there has the name, one from the installation's settings."),
+                        "allow": string_array(&format!("The tools it starts with: tool names, bundles defined in `bundles` here, or `*` for all that the configuration grants. A tool counts only where the applicable {allow_rules} reach it too. A bundle from the installation's settings is not read here.")),
+                        "deny": string_array("Tool names, bundles and patterns kept from it even where allowed. A bundle not defined in `bundles` is the installation's."),
                         "bundles": {
                             "type": "object",
                             "additionalProperties": {"type": "array", "items": {"type": "string"}},
-                            "description": "Bundle name to the tool names it stands for. Only these bundles apply to `allow`; `deny` can also name one from the installation's settings. The object is empty when none are defined here."
+                            "description": "Each bundle's name with the tools it stands for. Give an empty object where there are none."
                         }
                     },
                     "required": ["allow", "deny", "bundles"],
@@ -657,17 +642,17 @@ impl Tool for AgentDefinitionTool {
                 "skills": {
                     "type": ["array", "null"],
                     "items": {"type": "string"},
-                    "description": "Names of configured skills the agent activates in every session, as the skill catalogue lists them. Left out on create, it activates none."
+                    "description": "The names of the skills the agent has in use in every session, as the skill catalogue lists them."
                 },
                 "output_schema": {
                     "type": ["object", "null"],
-                    "description": "A JSON Schema the agent's final reply must satisfy; a reply that does not is retried. Left out on create, replies are free-form."
+                    "description": "A JSON Schema the agent's final reply must satisfy. One that does not is retried. Without it, replies are free-form."
                 },
                 "output_max_retries": {
                     "type": ["integer", "null"],
                     "minimum": 0,
                     "maximum": u32::MAX,
-                    "description": "How many times a reply failing `output_schema` is retried before the turn fails. Left out on create, or cleared, the configured default applies."
+                    "description": "How many times a reply failing `output_schema` is retried before the turn fails, in place of the configured default."
                 }
             },
             "required": ["action"],

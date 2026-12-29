@@ -4537,7 +4537,7 @@ impl Agent {
 
         let reach = crate::judge::RequestedReach::Location {
             path: path.clone(),
-            access: access.to_string(),
+            access,
         };
         // A judge the operator has not switched on is no judge: the person
         // is asked, and a turn nobody attends leaves the question with them.
@@ -4843,7 +4843,7 @@ impl Agent {
                     "tool": call.name,
                     "call_id": call.call_id,
                     "arguments": call.arguments,
-                    "reach": reach.record(),
+                    "reach": reach,
                     "justification": justification,
                     "verdict": judgement.verdict.as_str(),
                     "reason": judgement.reason,
@@ -7623,7 +7623,7 @@ mod judge_seam_tests {
                 asked[0].reach,
                 RequestedReach::Location {
                     path: OUTSIDE.into(),
-                    access: "read".into()
+                    access: swage_protocol::client::question::LocationAccess::Read
                 }
             );
         }

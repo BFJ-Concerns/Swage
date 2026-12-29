@@ -125,6 +125,9 @@ impl SearchProvider for SearxNgProvider {
 // Tool implementation
 // ---------------------------------------------------------------------------
 
+const NOT_CONFIGURED: &str =
+    "Web search is not configured. Set [tools.search] in your topic config.";
+
 fn search_failure(message: String) -> ToolError {
     ToolError::ExecutionFailed {
         name: "web_search".into(),
@@ -174,13 +177,18 @@ impl Tool for WebSearchTool {
         }
     }
 
+    fn cannot_work_here(&self) -> Option<String> {
+        self.provider_config
+            .is_none()
+            .then(|| NOT_CONFIGURED.to_owned())
+    }
+
     fn description(&self) -> &str {
-        "Search the web and return the results as text in `output`: for each, its title, its \
-         address and a short excerpt. The results come from the search service the operator \
-         has configured, and where none is configured the call fails saying so. An excerpt \
-         is the search service's own and seldom the whole of what a page says; `url_fetch` \
-         reads a result's page. Request a later page with `page`. For a cut page, `follow_up` \
-         repeats the request to read the next part."
+        "Search the web and return the results as text in `output`: for each, its title, \
+         its address and a short excerpt. An excerpt is the search service's own and \
+         seldom the whole of what a page says; `url_fetch` reads a result's page. Request \
+         a later page with `page`. For a cut page, `follow_up` repeats the request to read \
+         the next part."
     }
 
     fn parameters(&self) -> Value {
@@ -240,8 +248,7 @@ impl Tool for WebSearchTool {
         let config = self.provider_config.as_ref().ok_or_else(|| {
             ToolError::ExecutionFailed {
                 name: self.name().to_owned(),
-                message: "Web search is not configured. Set [tools.search] in your topic config."
-                    .to_owned(),
+                message: NOT_CONFIGURED.to_owned(),
             }
             .before_execution()
         })?;

@@ -361,55 +361,49 @@ impl Tool for WorkflowRunStatusTool {
     }
 
     fn description(&self) -> &str {
-        "Check workflow runs in this session's topic for progress and decisions waiting \
-         for you. Each run shows its state and up to five summaries in `pending_events`, \
-         newest first. `pending_event_count` is the total. Only small payloads from \
-         the script's `decision.needed` events appear inline. Other summaries show \
-         `payload_omitted: true`. To read the script's latest unanswered question even \
-         outside this page, pass `latest_decision_seq` as `event_seq`. Reading leaves \
-         events pending. Use `run_event_post` when the script asks for an event.\n\n\
-         `holds` previews up to five open holds per run. `open_hold_count` is the total. \
-         Large holds show only `id` and `details_omitted: true`. Use `workflow_hold` with \
-         `action: \"list\"` for full details of all open holds in this topic or `action: \"answer\"` \
-         to answer as yourself.\n\n\
-         `event_seq`, `before_event_seq`, `worker_id` and `before_worker_seq` each require \
-         `run_id`. Give at most one per call.\n\n\
-         By default, `runs[].workers` shows up to five recent workers in ascending journal \
-         sequence order. Each summary gives `id`, `seq`, `label`, `status`, `agent_definition_id` \
-         and `liveness`, without instructions or output. `worker_count` and `active_worker_count` \
-         cover the whole run. For older summaries, pass `next_before_worker_seq` as \
-         `before_worker_seq`. For one worker's full journal entry, pass its `id` as \
-         `worker_id`. `oldest_active_worker_id` identifies the earliest worker still at work \
-         even outside this page.\n\n\
-         Every response includes `ended_runs`, up to 100 endings this session has yet to \
-         acknowledge. Reading leaves them there. `more_ended_runs` says whether more \
-         remain beyond this batch.\n\n\
-         To wait when starting a run, use `workflow_run` with `wait: true`. It returns \
-         when the run first leaves `running` or after ten minutes, whichever comes first. \
-         Stopping the reply leaves the run going. Its later ending reaches the starting \
-         conversation like a delegated result, without a new user message or an automatic \
-         turn. No need to poll for an ending. An open decision still needs an answer."
+        "Check the workflow runs in this session's topic: how each is getting on, and what \
+         waits for an answer from you.\n\n\
+         A run waits for an answer in two ways:\n\
+         - An open hold is in `holds`. `workflow_hold` answers it, as yourself, and shows \
+         in full one given here with `details_omitted`.\n\
+         - A question of the script's own is a `decision.needed` event in \
+         `pending_events`. `run_event_post` answers it, and sends any other event the \
+         script asks for. Give `latest_decision_seq` as `event_seq` to read the latest \
+         unanswered one whole.\n\
+         `workflow` stops a run when the person asks, or resumes an interrupted one. These \
+         three may not be among your tools. To have one, name it, as in \
+         `tool:workflow_hold`, in the `needs` of a call that takes it, such as one of \
+         `shell`, and then call it. The person can also answer on the run's page.\n\n\
+         Each run shows its five newest pending events, up to five open holds and its five \
+         most recent workers, with the whole numbers in `pending_event_count`, \
+         `open_hold_count`, `worker_count` and `active_worker_count`. Reading changes none \
+         of them. `event_seq`, `before_event_seq`, `worker_id` and `before_worker_seq` \
+         each need `run_id`, and only one can be given in a call.\n\n\
+         `ended_runs` holds up to 100 endings this session has yet to acknowledge, and \
+         `more_ended_runs` says whether there are more. An ending also reaches the \
+         conversation that started the run by itself, so there is no need to poll for one. \
+         An open decision still needs its answer."
     }
 
     fn parameters(&self) -> Value {
         let mut schema = swage_protocol::client::workflow::WorkflowRunStatusRequest::json_schema();
         schema["properties"]["run_id"]["description"] = json!(
-            "One run in any state, by UUID (the id from workflow_run or run_id from a listing). Omit or leave blank for all running, parked and interrupted runs. A run outside this topic reads as missing."
+            "One run in any state, by the `id` `workflow_run` gave or the `run_id` of a listing. Leave out for every running, parked and interrupted run. A run in another topic reads as missing."
         );
         schema["properties"]["event_seq"]["description"] = json!(
-            "Optional integer. Requires run_id. Give pending_events[].seq or latest_decision_seq to return only that complete event in pending_events. A missing or already delivered event returns an error."
+            "The `seq` of a pending event, or `latest_decision_seq`, to read that event alone and whole, as where a summary has `payload_omitted`. One already delivered returns an error."
         );
         schema["properties"]["before_event_seq"]["description"] = json!(
-            "Optional integer. Requires run_id. Pass the run's next_before_event_seq unchanged to read older summaries in pending_events. A null next_before_event_seq on a summary page means there are no older summaries."
+            "The run's `next_before_event_seq`, to read older pending events. Null there means there are none."
         );
         schema["properties"]["before_worker_seq"]["description"] = json!(
-            "Optional integer. Requires run_id. Pass the run's next_before_worker_seq unchanged to read older summaries in workers. A null next_before_worker_seq on a summary page means there are no older workers."
+            "The run's `next_before_worker_seq`, to read older workers. Null there means there are none."
         );
         schema["properties"]["worker_id"]["description"] = json!(
-            "Requires run_id. Give a UUID from that run's workers[].id or oldest_active_worker_id to return only that worker's full journal entry in workers, including the request and any result. A missing worker returns an error."
+            "The `id` of one of the run's `workers`, or its `oldest_active_worker_id`, to read that worker's full journal entry, with its request and any result."
         );
         schema["properties"]["acknowledge_run_ids"]["description"] = json!(
-            "Up to 100 run_id values from ended_runs that you have dealt with. Removes those notices from this session's list, including in this response. The runs remain readable by run_id."
+            "Up to 100 `run_id` values from `ended_runs` that you have dealt with, to take off that list from this response on. The runs can still be read by `run_id`."
         );
         schema
     }

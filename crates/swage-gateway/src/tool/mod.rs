@@ -11,15 +11,14 @@ mod call_limits;
 pub(crate) mod cut_edges;
 pub mod docs_read;
 mod exact_text_replacement;
-mod file_discovery;
 pub mod file_edit;
-pub mod file_list;
 pub mod file_read;
-pub mod file_search;
 pub mod file_write;
 pub mod hold;
 pub mod knowledge;
 pub mod login;
+pub(crate) mod lone_command;
+pub mod looking_shell;
 pub mod material;
 pub mod memory;
 pub mod model_list;
@@ -89,6 +88,13 @@ fn attend_program(
 
     Ok(attended)
 }
+
+/// The stretch a description says of a saved file, for an agent that has the
+/// tool it names.
+const FILE_READ_OPENS_IT: swage_tool::tool::AboutOtherTools = swage_tool::tool::AboutOtherTools {
+    tools: &["file_read"],
+    text: ", which `file_read` opens",
+};
 
 async fn program_stop(
     stop: &mut Option<swage_tool::call_stop::AttendedStop>,

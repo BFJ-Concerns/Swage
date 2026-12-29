@@ -1,6 +1,14 @@
 ---
 name: Workflow Authoring
 description: Write and run a workflow — a JavaScript script that dispatches agent workers and combines their results, on an engine that records every call and resumes an interrupted run. Use when a task wants several workers at once, a staged pipeline over many items, a check by a worker that did not do the work, or a run that outlives the conversation. Not for handing one task to one child agent, which is delegation.
+tools:
+  - workflow
+  - workflow_list
+  - workflow_save
+  - workflow_hold
+  - workflow_question
+  - workflow_run_account
+  - run_event_post
 ---
 
 # Writing and running workflows

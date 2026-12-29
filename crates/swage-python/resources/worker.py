@@ -87,15 +87,6 @@ def _make_python_execute_module(connection, reader, request_id):
         "file_write", justification=justification, path=path, content=content, append=append
     )
     module.edit_files = lambda changes, *, justification=None: call("file_edit", justification=justification, changes=changes)
-    module.list_files = lambda path=".", *, glob=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None, justification=None: call(
-        "file_list", justification=justification, path=path, glob=glob, offset_bytes=offset_bytes,
-        max_output_bytes=max_output_bytes, timeout_secs=timeout_secs
-    )
-    module.search_files = lambda pattern, path=".", *, glob=None, case_sensitive=None, files_only=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None, justification=None: call(
-        "file_search", justification=justification, pattern=pattern, path=path, glob=glob,
-        case_sensitive=case_sensitive, files_only=files_only, offset_bytes=offset_bytes,
-        max_output_bytes=max_output_bytes, timeout_secs=timeout_secs
-    )
     module.web_search = lambda query, *, max_results=None, page=None, max_output_bytes=None, timeout_secs=None, offset_bytes=None: call(
         "web_search", query=query, max_results=max_results, page=page,
         max_output_bytes=max_output_bytes, timeout_secs=timeout_secs, offset_bytes=offset_bytes

@@ -27,6 +27,8 @@ mod integration;
 mod inter_agent_messaging_integration;
 #[path = "integration/login_fetch_integration.rs"]
 mod login_fetch_integration;
+#[path = "integration/looking_shell_integration.rs"]
+mod looking_shell_integration;
 #[path = "integration/material_management_integration.rs"]
 mod material_management_integration;
 #[path = "integration/memory_curation_start_integration.rs"]

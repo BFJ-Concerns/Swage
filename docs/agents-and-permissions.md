@@ -88,8 +88,7 @@ Definitions can be created and edited through two surfaces.
 future sessions. For example:
 
 > Create a global agent called Researcher, id researcher, to find information
-> in files and on the web. Start it with file_read, file_list, file_search,
-> url_fetch and web_search.
+> in files and on the web. Start it with file_read, url_fetch and web_search.
 
 To edit it, ask “Change Researcher's instructions to cite the file path or
 web address for each finding, keeping its other settings.”
@@ -171,7 +170,7 @@ a topic's own, deletes one. A complete request to `POST`:
   "description": "Finds information in files and on the web.",
   "instructions": "Cite the file path or web address for each finding.",
   "tool_permissions": {
-    "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "file_list", "file_search", "url_fetch", "web_search"],
+    "allow": ["knowledge_search", "knowledge_orient", "docs_read", "file_read", "url_fetch", "web_search"],
     "deny": ["file_write", "file_edit", "shell", "python_execute", "configuration", "memory-authoring", "surfaces-write", "knowledge-write", "scheduling", "browser_actions"],
     "bundles": {}
   }
@@ -240,7 +239,7 @@ anything** still applies with either choice.
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images, whether it takes tools, whether it can make several tool calls in one reply, and which reasoning control it has. For each value in force it says where it comes from: the model's own setting, the provider's settings, the provider's model listing, what Swage found by asking the model, or the protocol's default. It says so where asking the model settled nothing. It refuses replay changes for Codex, Antigravity, Claude subscription and plugin providers, and a new or changed default effort that no request to the model would carry. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
 | `security_settings` | The installation or topic security settings, including the preset for new sessions, the sandbox and the list of what waits for your yes. It can change those settings and clear overrides so they inherit again, and a session that asks about limits asks about each change. It reads the permission preset of the session it runs in; `conversation` changes that. The gateway token check is installation-wide. |
-| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait, to the model that judges requests or to whether Claude Code may run turns on whatever it is set up with follows the same rules as a change to security settings. A change to the default model, to the voice, or to what the model that answers you depends on is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait or to whether Claude Code may run turns on whatever it is set up with follows the same rules as a change to security settings. A change to the default model, to the voice, or to what the model that answers you depends on is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
 | `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used and where each leads, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. In a session that reviews actions you are asked before it issues one, because a code lets a messaging account talk to an agent as you do. |
 | `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service; either is refused where the graph has changed since the agent read it. In a session that reviews actions you are asked before either, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
@@ -726,7 +725,8 @@ fields; `base_url` names your SearxNG instance. Unsupported provider types and
 unrecognised keys are refused when configuration loads and when settings are
 saved. To set it in the web UI, open **Settings → Tools**, switch on **Enable
 web search** under **Web search** and give the **Base URL**. Saved changes
-apply to new turns.
+apply to new turns. Until one is configured, no agent is offered
+`web_search`.
 
 ## Tool permission model
 
@@ -1088,11 +1088,10 @@ that rule. To go on being asked about its tools, list each of them in the rule
 in place of the bundle, then rename it.
 
 The other settings that name something the installation holds work the same
-way: the judge's model, the context assembly, the voice provider and its two
+way: the context assembly, the voice provider and its two
 models, and the schemes an image reference may arrive under. Each takes a name
 its list does not hold, except that a context assembly nobody has written is
-refused. A judge's model that is not among your models is saved but judges
-nothing. Text typed into one of these fields is taken when you press Enter or
+refused. Text typed into one of these fields is taken when you press Enter or
 leave the field.
 
 ### Tools it does not start with
@@ -1405,16 +1404,13 @@ confines it, for the install or a topic, in `config.toml` or under
 | `proxy` | only the gateway's recording proxy |
 
 Under `proxy`, every destination is recorded in the audit trail as an
-`egress_connection` event. A host matching `sandbox.egress_hosts` (an exact
-host, or `*.suffix` for a host and every name beneath it) is reached. Any
-other host is put to the request judge, a model you name to decide such
-requests, and without its yes the connection is refused. The judge is off
-until you name one (see [Requests beyond the
-grants](#requests-beyond-the-grants)), and with none only the listed hosts are
-reachable. Work an agent handed on reaches a listed host only where that agent
-could have it without asking; any other is put to the judge. A host you take off the list is like any other from the next turn,
-for a command, a Python run and a plugin's process: the judge, if you have
-one, is asked about it. No connection made before that stays open: a command
+`egress_connection` event. The proxy allows sites the run has, including
+hosts in `sandbox.egress_hosts` (an exact host, or `*.suffix` for a host and
+every name beneath it), subject to your list and any limits passed on with
+the work. Other connections are refused unless a [plugin you
+chose](#requests-beyond-the-grants) allows them. An agent can ask for a site
+by naming it with the command. Removing a host from `sandbox.egress_hosts`
+takes effect from the next turn. No connection made before that stays open: a command
 and a Python run end with their turn, and a plugin's process that is kept for
 later calls loses its connections when the turn that called it ends. The
 browser an agent drives has a list of sites of its own, and also opens a host
@@ -1544,7 +1540,7 @@ config options govern sandbox behaviour:
 | `sandbox.enabled` | `true` | Whether to set up sandbox isolation for each turn |
 | `sandbox.allow_degraded_execution` | `false` | Whether to allow unsandboxed execution after sandbox setup fails |
 | `sandbox.network` | `open` | What a sandboxed command reaches on the network (see *Network*) |
-| `sandbox.egress_hosts` | `[]` | Under `network = "proxy"`, the hosts reached without the judge: **Hosts reached without asking** under **Settings → Security**, shown there only with that network |
+| `sandbox.egress_hosts` | `[]` | Under `network = "proxy"`, the hosts open to a run subject to its limits: **Hosts reached without asking** under **Settings → Security**, shown there only with that network |
 | `sandbox.local_sockets` | `[]` | Local sockets, or folders of them, a command may also connect to (see *What a command cannot do as you*) |
 | `sandbox.environment_passthrough` | `[]` | Names of the gateway's environment variables a command is also given |
 
@@ -1648,8 +1644,8 @@ however it was allowed. A delegation's records belong to the conversation
 and turn that delegated, so they appear when you look at that
 conversation.
 
-`python_execute` is offered on every machine, and a program runs where the
-turn's commands do:
+`python_execute` is offered wherever a Python runtime is found, and a program
+runs where the turn's commands do:
 
 - **Run without isolation after the sandbox could not start** (the question
   allowed, or `allow_degraded_execution`): the shell and Python run on the
@@ -1926,8 +1922,8 @@ A tool call that asks for a location outside the session's granted locations
 is decided before it runs. An attended session asks you, as above. A turn
 nobody attends (one started by a script, a schedule, a workflow, a delegation,
 another conversation's agent or a message in a linked chat) leaves its
-question with you and goes on without the answer. With a judge configured, the
-judge decides there instead, and the agent is told why it refused.
+question with you and goes on without the answer. You can answer later in
+Activity.
 
 Swage's own data root — its database, memory pages and secret store — and the
 places in your home that hold keys and credentials (`~/.ssh`, `~/.gnupg`,
@@ -1938,28 +1934,19 @@ sandboxed command does not see them either: they are masked out of its view.
 Only an answer naming the private place itself opens it (see [How far an
 answer reaches](#how-far-an-answer-reaches)).
 
-A judge is a model that decides such requests, off by default. Choose one
-under **Settings → Tools**, as the **Judge model** under **Questions an agent
-asks you**, or in the install's `config.toml`; a topic's or an agent's file
-does not set it:
+You can give a plugin permission to decide individual file requests and
+connections through the proxy. Enable a plugin that provides the `judge`
+slot, then choose it under **Settings → Turn graph → Decide requests for
+files and sites**. Choose **Use my rules and ask me** to stop using it.
+Swage supplies no judging model. An old `[judge]` table has no effect.
 
-```toml
-[judge]
-model = "claude-haiku"   # a model catalogue key or alias
-```
-
-Given the tool, its arguments, the agent's stated justification and the task
-the turn is doing, the judge answers yes or no with a reason. In an unattended
-session it decides alone, and anything but a clear yes — a no, an unreadable
-reply, a judge that could not be reached — refuses. In an attended session a
-confident yes or no settles the request, and otherwise the person is asked. A
-file call a Python program makes never goes to the judge: an attended session
-asks the person, and an unattended one refuses it. A yes lets that one request
-through and adds nothing to the session's grants. Every judgement is recorded
-as a `request_judged` audit event with the tool, the arguments, the
-justification, the verdict and the reason. Under `sandbox.network = "proxy"`
-the same judge decides a host the listed hosts do not cover. The judge's
-instruction is the `prompts.request_judge` experiment location.
+The plugin sees the task, the request and any reason the agent gave.
+Things on your list still wait for you. For an attended file request the
+plugin can decide when confident. Otherwise you are asked. For an
+unattended file request or a proxy connection the plugin has to give a
+clear yes for the request to go through. A yes applies once. Each
+decision is recorded as a `request_judged` event. File calls made inside
+a Python program do not go to the plugin.
 
 ## Context configuration
 
@@ -2095,7 +2082,6 @@ The shipped locations:
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
 | `prompts.memory_curator` | The memory curator's instructions | `default` |
 | `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
-| `prompts.request_judge` | The request judge's instruction | `default`, `reach-tiers` |
 | `prompts.model_check` | What a model is told in the requests that [find out what it does](interfaces-and-tooling.md#what-swage-finds-out-by-asking-a-model), chosen for each check | `authored` |
 | `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
 | `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
@@ -2115,10 +2101,6 @@ the plugins that share the function and, for a slot, the filler the turn graph
 names. A web action also has the built-in choice `built_in`, which serves
 when the location is absent. The same `enabled` and
 `forced_variant` keys control them.
-
-The request judge is configured at install scope. Set
-`prompts.request_judge` in the install's experimentation settings. Topic
-and agent settings do not affect this location.
 
 ### Alternatives
 

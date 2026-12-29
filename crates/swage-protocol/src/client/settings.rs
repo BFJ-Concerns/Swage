@@ -1223,9 +1223,9 @@ pub struct SandboxConfig {
     /// What a sandboxed command can reach on the network.
     pub network: SandboxNetwork,
     /// Under the recorded proxy, the hosts a sandboxed command reaches
-    /// without the judge being asked: an exact host, or `*.suffix` for a
-    /// host and every name beneath it. Any other host goes to the request
-    /// judge and fails closed without its yes. Read only when `network` is
+    /// without asking: an exact host, or `*.suffix` for a
+    /// host and every name beneath it. Other hosts outside the run’s grants
+    /// need a yes from a plugin the person chose. Read only when `network` is
     /// `proxy`.
     pub egress_hosts: Vec<String>,
     /// Names of the gateway's environment variables a command started for
@@ -1256,8 +1256,8 @@ pub enum SandboxNetwork {
     /// No network at all.
     None,
     /// Only through the gateway's recording proxy: every destination is
-    /// recorded, a listed host is reached, and any other host is put to the
-    /// request judge.
+    /// recorded, and a host outside the run’s grants is refused unless a
+    /// plugin the person chose allows it.
     Proxy,
 }
 
@@ -1315,15 +1315,14 @@ super::settings_section::settings_choice! {
 
 pub use super::runtime_settings::{
     ACCEPTED_SCHEME_PATTERN, AttachmentsConfig, CommunicationConfig, ContextConfig,
-    ContextTransferConfig, ContextTransferTargetConfig, HitlConfig, JudgeConfig,
-    MAX_ARCHIVE_AFTER_DAYS, MAX_CURATOR_IDLE_MINUTES, MemoryConfig, ModelPricing,
-    ObservabilityConfig, PartialAttachmentsConfig, PartialCommunicationConfig,
-    PartialContextConfig, PartialContextTransferConfig, PartialContextTransferTargetConfig,
-    PartialHitlConfig, PartialJudgeConfig, PartialMemoryConfig, PartialModelPricing,
-    PartialObservabilityConfig, PartialPricingConfig, PartialQuestionTimerConfig,
-    PartialSessionsConfig, PartialToolConfig, PartialVoiceConfig, PricingConfig,
-    QuestionTimerConfig, RuntimeSettings, RuntimeSettingsUpdate, SessionsConfig, ToolConfig,
-    ToolConfigUpdate, VoiceConfig,
+    ContextTransferConfig, ContextTransferTargetConfig, HitlConfig, MAX_ARCHIVE_AFTER_DAYS,
+    MAX_CURATOR_IDLE_MINUTES, MemoryConfig, ModelPricing, ObservabilityConfig,
+    PartialAttachmentsConfig, PartialCommunicationConfig, PartialContextConfig,
+    PartialContextTransferConfig, PartialContextTransferTargetConfig, PartialHitlConfig,
+    PartialMemoryConfig, PartialModelPricing, PartialObservabilityConfig, PartialPricingConfig,
+    PartialQuestionTimerConfig, PartialSessionsConfig, PartialToolConfig, PartialVoiceConfig,
+    PricingConfig, QuestionTimerConfig, RuntimeSettings, RuntimeSettingsUpdate, SessionsConfig,
+    ToolConfig, ToolConfigUpdate, VoiceConfig,
 };
 pub use super::runtime_settings::{
     BrowserScreenshotPolicy, BrowserToolConfig, MAX_IDENTICAL_FAILURES, PythonExecuteToolConfig,
@@ -1519,6 +1518,20 @@ pub struct SaveSettingsRequest {
 /// not name stays as it stands, read when the change is applied, so a
 /// change made meanwhile by someone else is kept. The changed document is
 /// checked, saved and applied as a save of the whole is.
+///
+/// An address reads as its origin alone, so a change names one only to set it.
+/// An agent gives a provider or the search backend a public address, or one the
+/// person has already given such a service. A provider's key is given as
+/// `api_key` in its entry, is stored as a secret and never reads back. Choosing
+/// `default_model` makes the provider that serves it the default provider too.
+/// A choice in `display` that is unset leaves each browser to its own.
+///
+/// Some settings are the person's alone, on the Providers page or in
+/// `config.toml`: attaching a stored secret to a provider, naming the
+/// environment variable that holds its key, a provider's program and sign-in
+/// directory, and the Python interpreter and browser executable the gateway
+/// runs. A provider holding a stored or an environment key keeps its endpoint
+/// and its `plaintext_credentials` policy unless the person changes them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsChangeRequest {

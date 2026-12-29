@@ -20,6 +20,7 @@ pub mod message_rendering;
 pub mod messaging;
 pub mod model_images;
 pub mod output_limit;
+pub mod program;
 pub mod quoted_text;
 pub mod request;
 pub mod runtime;

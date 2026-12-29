@@ -115,7 +115,8 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
             "email",
             "maestro",
             "project-docs",
-            "shakedown"
+            "shakedown",
+            "workflow-authoring"
         ]
     );
 

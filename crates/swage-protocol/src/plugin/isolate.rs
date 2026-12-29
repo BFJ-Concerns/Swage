@@ -298,6 +298,71 @@ pub struct SuccessionSummary {
     pub summary: String,
 }
 
+/// The reach a request asks for beyond the session's grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RequestedReach {
+    /// A filesystem location outside the session's granted locations.
+    Location {
+        path: String,
+        /// `read` or `write`, as the tool reported it.
+        access: crate::client::question::LocationAccess,
+    },
+    /// A network host a sandboxed command asked to reach that no standing
+    /// list allows.
+    NetworkHost { host: String, port: u16 },
+}
+
+impl RequestedReach {
+    /// The reach in a few words for an audit summary: `read /srv/data`,
+    /// `connect example.org:443`.
+    pub fn summary(&self) -> String {
+        match self {
+            RequestedReach::Location { path, access } => format!("{access} {path}"),
+            RequestedReach::NetworkHost { host, port } => format!("connect {host}:{port}"),
+        }
+    }
+}
+
+/// Everything the judge is given about one request.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct JudgeRequest {
+    pub session_id: Uuid,
+    pub turn_id: Uuid,
+    pub agent_id: String,
+    pub tool_name: String,
+    /// The call's arguments as the model sent them.
+    #[ts(type = "unknown")]
+    pub arguments: serde_json::Value,
+    /// The agent's stated reason for the request, when it gave one.
+    pub justification: Option<String>,
+    /// The task the turn was given — a person's, a schedule's or a
+    /// delegating agent's own words, as the turn's record holds them — the
+    /// one thing the judge reads that this agent did not write, which is why
+    /// it says what the request is for and never that it is permitted;
+    /// `None` when the record has none.
+    pub task: Option<String>,
+    pub reach: RequestedReach,
+}
+
+/// A decision on this request alone. An attended file request goes to
+/// the person when the plugin is unsure.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct JudgeReply {
+    pub decision: JudgeDecision,
+    pub confident: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeDecision {
+    Allow,
+    Refuse,
+}
+
 /// What a curation pass starts from, handed to each step before the pass
 /// and to the slot's body. The host composes the brief from an attended
 /// conversation or an operator instruction.
@@ -361,6 +426,8 @@ pub struct PluginIsolateSurface {
     /// The result returned to the model. The host retains the call identity,
     /// execution status and audit record when an after step edits the text.
     tool_dispatch_output: ToolResult,
+    judge_request: JudgeRequest,
+    judge_reply: JudgeReply,
     curator_input: CuratorInput,
     curator_output: CuratorOutput,
 }
