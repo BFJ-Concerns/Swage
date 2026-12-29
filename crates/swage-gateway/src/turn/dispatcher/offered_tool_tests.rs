@@ -279,6 +279,37 @@ async fn a_tool_that_cannot_work_here_is_not_offered() {
     }
 }
 
+/// A browser or a Python that is there and may not be run is as good as none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_whose_program_may_not_be_run_is_not_offered() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let browser = root.path().join("chromium");
+    let python = root.path().join("python/bin/python3");
+    std::fs::create_dir_all(root.path().join("python/lib")).unwrap();
+    std::fs::create_dir(python.parent().unwrap()).unwrap();
+    for (mode, is_offered) in [(0o644, false), (0o755, true)] {
+        for program in [&browser, &python] {
+            std::fs::write(program, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let mut config = allowing(&["*"]);
+        config.runtime.tools.browser.binary_path = Some(browser.display().to_string());
+        config.runtime.tools.python_execute.runtime_path =
+            Some(root.path().join("python").display().to_string());
+        let told = told_of(config, &[]).await;
+        for tool in [
+            "browser_navigate",
+            "browser_snapshot",
+            "browser_act",
+            "browser_hand_over",
+            "python_execute",
+        ] {
+            assert_eq!(told.iter().any(|name| name == tool), is_offered, "{tool}");
+        }
+    }
+}
+
 /// Most people run workflows and few write them, so the tools for writing and
 /// tending one are sent with the skill that explains them, or to an agent set
 /// up with them.

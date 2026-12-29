@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use swage_core::SandboxError;
+use swage_core::program::find_program_on;
 
 /// ripgrep, which every agent with a shell can count on.
 pub(crate) const SEARCH: &str = "rg";
@@ -95,5 +96,5 @@ impl Drop for ProgramLinks {
 /// Whether `path` finds a ripgrep of the machine's own, which is then the one
 /// commands use: the person may have built theirs with more in it.
 pub(crate) fn has_own_search(path: Option<&str>) -> bool {
-    path.is_some_and(|path| std::env::split_paths(path).any(|folder| folder.join(SEARCH).is_file()))
+    path.is_some_and(|path| find_program_on(path.as_ref(), SEARCH).is_some())
 }

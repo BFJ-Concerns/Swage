@@ -313,6 +313,33 @@ async fn an_agent_searches_inside_files_from_either_shell() {
     .await;
 }
 
+/// A file called `rg` that may not be run does not take the place of Swage's
+/// own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_program_that_cannot_run_is_passed_over() {
+    let files = Files::new();
+    let programs = files.root.path().join("programs");
+    std::fs::create_dir(&programs).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", programs.join("sh")).unwrap();
+    std::fs::write(programs.join("rg"), "not a program").unwrap();
+    let mut env = ProcessEnvGuard::new();
+    env.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
+    env.set_var("PATH", programs.to_str().unwrap());
+    let mut context = swage_tool::context::MockToolContext::new("agent", "session");
+    context.working_directory = files.project();
+    for environment in [ShellEnvironment::Inherited, ShellEnvironment::Constructed] {
+        let shell = swage_gateway::tool::shell::ShellTool::new(
+            &ResolvedConfig::default().runtime.tools,
+            environment,
+        );
+        let result = shell
+            .execute(json!({ "command": "rg --files -g '*.rs'" }), &context)
+            .await
+            .unwrap();
+        assert_eq!(result["output"], "src/one.rs\n", "{result}");
+    }
+}
+
 /// The shell of an agent that may only look reads its folder and nothing
 /// else of the person's, and leaves everything as it was.
 #[tokio::test(flavor = "multi_thread")]

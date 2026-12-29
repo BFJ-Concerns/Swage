@@ -722,13 +722,6 @@ fn temporary_directory(roots: &PolicyRoots, writable: &[PathBuf]) -> Option<Path
     .then_some(directory)
 }
 
-/// Whether a command is installed: an executable of that name on `PATH`.
-fn on_path(command: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|directory| directory.join(command).is_file())
-    })
-}
-
 /// Where a workspace's git metadata lives when it is not under the
 /// workspace: a linked worktree's `.git` is a file naming its gitdir, whose
 /// `commondir` names the repository the worktree belongs to, and a
@@ -960,7 +953,9 @@ pub(super) fn build_sandbox_config_with_placement(
         .map(|(path, _)| path.to_path_buf())
         .collect();
     writable_for_discovery.extend(write_roots.iter().cloned());
-    let caches = shared_caches(roots, &writable_for_discovery, on_path);
+    let caches = shared_caches(roots, &writable_for_discovery, |command| {
+        swage_core::program::find_program(command).is_some()
+    });
     writable_for_discovery.extend(caches.iter().cloned());
     let shared = caches
         .into_iter()
@@ -3845,7 +3840,7 @@ mod tests {
             eprintln!("skipping: bwrap is not installed");
             return;
         };
-        if !on_path("ssh") {
+        if swage_core::program::find_program("ssh").is_none() {
             eprintln!("skipping: ssh is not installed");
             return;
         }
