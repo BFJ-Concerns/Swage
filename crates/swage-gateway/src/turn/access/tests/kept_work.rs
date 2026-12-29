@@ -420,3 +420,60 @@ async fn a_saved_workflow_has_each_answer_where_it_applies() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// What a workflow's worker saves for later has what only an answer gave the
+/// workflow's maker for as long as that answer stands, though the worker's
+/// own agent needs no answer for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_a_workflows_worker_makes_loses_what_the_person_forgets() {
+    let mail = tool_named("mail");
+    let Some(mut turn) = Box::pin(turn_with(
+        PermissionPreset::Workspace,
+        None,
+        None,
+        |config| {
+            config.runtime.tools.permissions.allow = vec!["shell".into(), "file_read".into()];
+        },
+    ))
+    .await
+    else {
+        return;
+    };
+    let state = turn.state.clone();
+    remember_for_test(
+        &state,
+        QuestionSubject::for_resource(&mail),
+        RememberedFor::Everywhere,
+    )
+    .await;
+    let maker = turn.reach.as_ref().unwrap().access().hand_on().await;
+    let Saved::Workflow(script) = Box::pin(save(&turn, Change::CreateWorkflow, maker)).await else {
+        unreachable!()
+    };
+    let run = run_saved(&state, script).await;
+    let place = QuestionPlace {
+        session_id: turn.ctx.session_id().parse().unwrap(),
+        agent_id: Some("gateway".into()),
+        ..Default::default()
+    };
+    // The worker's own agent has mail in its settings, where the maker had it
+    // by the answer alone.
+    let own = &mut turn.config.runtime.tools.permissions.allow;
+    own.push("mail".into());
+    turn.handed_on = Limits::from_stored(run.limits_handed_on.as_ref())
+        .unwrap()
+        .for_worker(&state, &place)
+        .await
+        .unwrap()
+        .hold(&mut turn.config);
+    let worker = turn.next().await;
+    let limits = worker.reach.as_ref().unwrap().access().hand_on().await;
+    let schedule = Box::pin(save(&worker, Change::CreateSchedule, limits)).await;
+
+    let (allowed, _) = Box::pin(schedule.start(&worker)).await;
+    assert_eq!(allowed.standing(&mail), Standing::Has);
+    forget_what_is_remembered(&state).await;
+    let (forgotten, _) = Box::pin(schedule.start(&worker)).await;
+    assert_eq!(forgotten.standing(&mail), Standing::MustAsk);
+    worker.end().await;
+}

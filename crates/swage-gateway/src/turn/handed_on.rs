@@ -309,7 +309,8 @@ impl Limits {
         if live.is_empty() {
             return Ok(self);
         }
-        let base = access.clone();
+        // A workflow's run may have taken up answers before its worker does.
+        let base = access.clone().without_answers();
         for subject in live {
             let Some(resource) = subject.resource() else {
                 access.answers.push(subject);
@@ -325,7 +326,7 @@ impl Limits {
             }
             access.held.push(resource);
         }
-        access.keep_independent(*base);
+        access.keep_independent(base);
         Ok(self)
     }
 
