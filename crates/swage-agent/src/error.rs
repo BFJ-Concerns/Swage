@@ -94,8 +94,19 @@ impl AgentError {
             ProviderError::Auth {
                 provider,
                 model: sent,
+            }
+            | ProviderError::KeyRefusedBefore {
+                provider,
+                model: sent,
             } => (Some(provider.clone()), sent.as_deref().unwrap_or(model)),
-            ProviderError::KeyUnavailable { .. } => (provider_id.map(str::to_owned), model),
+            ProviderError::KeyUnavailable {
+                provider,
+                model: wanted,
+                ..
+            } => (
+                provider.as_deref().or(provider_id).map(str::to_owned),
+                wanted.as_deref().unwrap_or(model),
+            ),
             _ => return None,
         };
         Some(swage_protocol::client::conversation::ProviderFailure {

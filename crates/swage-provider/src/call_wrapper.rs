@@ -66,6 +66,7 @@ pub mod connection;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
@@ -184,6 +185,9 @@ pub trait ReplyReader: Send {
 pub struct CallStopped {
     pub provider: String,
     pub reason: String,
+    /// The address itself is refused, for this call and every other
+    /// ([`crate::endpoint_reach`]).
+    pub address_refused: bool,
 }
 
 impl From<CallStopped> for ProviderError {
@@ -192,6 +196,7 @@ impl From<CallStopped> for ProviderError {
             provider: stopped.provider,
             reason: stopped.reason,
             sent: true,
+            address_refused: stopped.address_refused,
         }
     }
 }
@@ -201,6 +206,9 @@ impl From<CallStopped> for ProviderError {
 pub enum SendError {
     /// A wrapper stopped the call.
     Stopped(CallStopped),
+    /// The key was refused earlier in the same piece of work, so the
+    /// request was held back ([`ProviderError::KeyRefusedBefore`]).
+    KeyRefused(ProviderError),
     /// The wrapper stopped the reply at its head.
     ReplyStopped(CallStopped),
     /// The endpoint replied with a redirect that the wrapped call cannot follow.
@@ -218,6 +226,19 @@ pub enum SendError {
     Connection(ConnectionError),
 }
 
+/// The longest the read of a provider's models waits for a connection. It
+/// is short of the read's own limit, so that an endpoint nothing connects
+/// to is told from one that connected and then gave no list.
+pub const LISTING_CONNECTION_TIME_LIMIT: Duration = Duration::from_secs(10);
+
+/// The longest a call for `purpose` waits for its connection.
+fn opening_limit(purpose: ProviderCallPurpose) -> Duration {
+    match purpose {
+        ProviderCallPurpose::Listing => LISTING_CONNECTION_TIME_LIMIT,
+        _ => connection::OPENING_TIME_LIMIT,
+    }
+}
+
 impl From<SendError> for ProviderError {
     fn from(error: SendError) -> Self {
         match error {
@@ -225,7 +246,9 @@ impl From<SendError> for ProviderError {
                 provider: stopped.provider,
                 reason: stopped.reason,
                 sent: false,
+                address_refused: stopped.address_refused,
             },
+            SendError::KeyRefused(refusal) => refusal,
             SendError::ReplyStopped(stopped) => stopped.into(),
             SendError::Withdrawn { provider, sent } => Self::CallStopped {
                 provider,
@@ -236,6 +259,7 @@ impl From<SendError> for ProviderError {
                 }
                 .into(),
                 sent,
+                address_refused: false,
             },
             SendError::Redirect { provider, status } => Self::Redirect { provider, status },
             SendError::AfterRedirect(reason) => Self::AfterRedirect(reason),
@@ -247,6 +271,15 @@ impl From<SendError> for ProviderError {
                         to.unwrap_or_default()
                     ))
                 }
+                // Given up on while it was being made, which no connector
+                // put in words.
+                None if error.is_connect() => Self::NotConnected(format!(
+                    "the connection{} was not made in time",
+                    error
+                        .url()
+                        .map(|url| format!(" to {url}"))
+                        .unwrap_or_default()
+                )),
                 None => Self::StreamError(error.to_string()),
             },
             SendError::Connection(error) if error.stage == ConnectionStage::Opening => {
@@ -290,16 +323,9 @@ pub async fn send_observed(
         provider: provider.to_owned(),
         sent: false,
     };
-    let prior_refusal = || {
-        crate::live_work::LiveWork::current()?
-            .refusal()
-            .map(|error| CallStopped {
-                provider: provider.to_owned(),
-                reason: error.to_string(),
-            })
-    };
-    if let Some(stop) = prior_refusal() {
-        return Err(SendError::Stopped(stop));
+    let prior_refusal = || crate::live_work::LiveWork::current()?.refusal();
+    if let Some(refusal) = prior_refusal() {
+        return Err(SendError::KeyRefused(refusal));
     }
     let Some(wrapper) = wrapper else {
         if is_withdrawn() {
@@ -315,6 +341,7 @@ pub async fn send_observed(
     let stopped = |reason: &str| CallStopped {
         provider: provider.to_owned(),
         reason: reason.to_owned(),
+        address_refused: false,
     };
     // Under a wrapper the client the request was built with sends nothing.
     let (_, request) = request.build_split();
@@ -337,7 +364,7 @@ pub async fn send_observed(
     let trust = wrapper.peer_trust();
     let connection = unless_withdrawn(
         withdrawn.as_ref(),
-        HeldConnection::open(request.url(), &trust),
+        HeldConnection::open(request.url(), &trust, opening_limit(purpose)),
     )
     .await
     .ok_or_else(withdrawal)?
@@ -417,9 +444,9 @@ pub async fn send_observed(
         watched.over(EndCause::Released).await;
         return Err(withdrawal());
     }
-    if let Some(stop) = prior_refusal() {
-        watched.over(EndCause::Stopped(stop.reason.clone())).await;
-        return Err(SendError::Stopped(stop));
+    if let Some(refusal) = prior_refusal() {
+        watched.over(EndCause::Stopped(refusal.to_string())).await;
+        return Err(SendError::KeyRefused(refusal));
     }
     let departure = Departure::new(replacement, sent);
     watched.dispatching(Arc::clone(&departure.connecting));
@@ -1601,6 +1628,7 @@ async fn read_body_part(
             provider: provider.to_owned(),
             reason: "the wrapper tried to rewrite a reply part containing masked credentials"
                 .into(),
+            address_refused: false,
         }));
     }
     reader.part_accepted().await.map_err(Halt::Stopped)?;
@@ -1678,6 +1706,7 @@ mod tests {
                 return Err(CallStopped {
                     provider: call.provider,
                     reason: "The request asked to stop.".to_owned(),
+                    address_refused: false,
                 });
             }
             let mut headers = HeaderMap::new();
@@ -1779,6 +1808,7 @@ mod tests {
             Err(CallStopped {
                 provider: self.0.clone(),
                 reason: "The reply was not sealed.".to_owned(),
+                address_refused: false,
             })
         }
         async fn end(&mut self) -> Result<Bytes, CallStopped> {
@@ -1805,6 +1835,7 @@ mod tests {
             Some(CallStopped {
                 provider: "hosted".to_owned(),
                 reason: "The reply was not sealed.".to_owned(),
+                address_refused: false,
             })
         );
     }
@@ -1833,7 +1864,7 @@ mod tests {
         );
         let error = ProviderError::from(error);
         assert!(
-            matches!(&error, ProviderError::CallStopped { provider, reason, sent: false }
+            matches!(&error, ProviderError::CallStopped { provider, reason, sent: false, .. }
                 if provider == "hosted" && reason == "The request asked to stop."),
             "{error}"
         );

@@ -352,9 +352,22 @@ use crate::turn_graph::steps::StepFailure;
 /// model reply its notes rest on was cut, refused or filtered. The pass
 /// keeps the second as its own kind; a step around the pass reads both
 /// as the step's failure.
-enum SummaryStepFailure {
+pub(crate) enum SummaryStepFailure {
     Plugin(StepFailure),
     Unusable(SuccessionError),
+}
+
+impl SummaryStepFailure {
+    /// The key a model call of the step's was refused or could not read,
+    /// which ends the turn whatever the step itself did about it.
+    pub(crate) fn key_failure(&self) -> Option<&swage_core::ProviderError> {
+        match self {
+            Self::Unusable(SuccessionError::Provider(error)) if error.is_key_failure() => {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl From<SummaryStepFailure> for SuccessionError {
@@ -541,13 +554,12 @@ impl PluginSlot {
         input: &Value,
         model: Option<String>,
         calls: &mut Vec<SuccessionCall>,
-    ) -> Result<Value, StepFailure> {
+    ) -> Result<Value, SummaryStepFailure> {
         let host = self
             .summary_host(function)
-            .map_err(|error| StepFailure::host(error.to_string()))?;
+            .map_err(|error| SummaryStepFailure::Plugin(StepFailure::host(error.to_string())))?;
         self.invoke_summary_step(function, input, model, calls, host)
             .await
-            .map_err(StepFailure::from)
     }
 
     /// An added step's transform at a site other than succession: the

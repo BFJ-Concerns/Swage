@@ -122,6 +122,7 @@ impl AttemptWatch for Watch {
             return Err(CallStopped {
                 provider: self.provider.clone(),
                 reason: UNRECORDED.to_owned(),
+                address_refused: false,
             });
         }
         Ok(())
@@ -147,6 +148,7 @@ impl ReplyReader for Unsealed {
         Err(CallStopped {
             provider: self.0.clone(),
             reason: UNSEALED.to_owned(),
+            address_refused: false,
         })
     }
     async fn end(&mut self) -> Result<Bytes, CallStopped> {
@@ -570,7 +572,13 @@ async fn a_refusal_while_a_wrapper_prepares_a_shared_request_prevents_dispatch()
     })
     .await
     .expect("the refusal stops dispatch");
-    assert!(matches!(outcome, Err(SendError::Stopped(_))));
+    assert!(
+        matches!(
+            &outcome,
+            Err(SendError::KeyRefused(refusal)) if refusal.is_key_failure() && refusal.never_sent()
+        ),
+        "{outcome:?}"
+    );
     assert_eq!(endpoint.received(1).await, b"");
     assert!(
         first.refusal().is_none(),

@@ -3855,10 +3855,14 @@ needed** with no key), **Key unavailable**, **Cannot connect**. It is held in
 memory for the provider's address and key (`provider_standing.rs`), noted by
 listing reads and completions, each trouble apart from the others. A listing
 read clears all but a refusal a completion met, which an answered completion or
-a replaced key clears. A listing that times out, is stopped by a provider
-wrapper or answers 403 notes nothing, but for a key whose completions are
-forbidden too. A 401 to a listing counts for nothing once a completion is
-answered in spite of it, until a listing is read.
+a replaced key clears. What a listing found is held with the mark of the key it
+was sent, and goes once a save or an hourly read finds another key in force. A
+listing that connects and then times out, is stopped by a provider wrapper or
+answers 403 notes nothing, but for a key whose completions are forbidden too;
+one not connected to within ten seconds is `not_reached`. A 403 to a completion
+whose body gives no reason is `key_refused` until that key has been answered. A
+401 to a listing counts for nothing once a completion is answered in spite of
+it, until a listing is read or the key is replaced.
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -4212,6 +4216,10 @@ Swage finds what neither a person nor a listing says by asking the model.
   the model or endpoint takes none (`image_refusal.rs`); any other is "could
   not tell". A turn's own Responses requests carry `parallel_tool_calls: false`;
   its Chat Completions requests do not carry the field.
+- **Key.** A check asks with the key in force as it starts, however long it was
+  queued, and keeps to that one until it is done. Findings of a key no longer in
+  force by then are not kept. A request held back because its key was refused earlier in the same turn
+  is not sent, counted or kept as a failure of the model's.
 - **Reply.** `ModelCheckResponse` gives `requests`, how many were sent, and
   `failures`, why each that failed did, masked of stored secrets.
 - **Record.** Each request is a `completion` event and a model call with purpose

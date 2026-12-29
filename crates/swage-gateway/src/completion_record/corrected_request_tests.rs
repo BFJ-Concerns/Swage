@@ -229,6 +229,7 @@ impl CallWrapper for StopsTheCorrection {
         Err(swage_provider::CallStopped {
             provider: "fixture".into(),
             reason: "one request is enough".into(),
+            address_refused: false,
         })
     }
 }

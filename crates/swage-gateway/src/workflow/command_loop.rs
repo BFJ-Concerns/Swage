@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
 use swage_protocol::client::workflow::WorkflowBudget;
+use swage_provider::live_work::carried;
 use swage_storage::{NewWorkflowJournalIntent, NewWorkflowRunHold, WorkflowJournalRecord};
 use swage_workflow::{
     AgentCallResult, HeldWorkerOpen, ResolvedWorkerPlacement, WorkflowHostError, journal_args_hash,
@@ -1280,7 +1281,7 @@ async fn run_host_commands_inner(
                 // The channel is the deterministic boundary. Assigning sequence
                 // numbers inside spawned tasks would make scheduler timing part of
                 // the journal, which is an especially unhelpful kind of experiment.
-                host_tasks.spawn(async move {
+                host_tasks.spawn(carried(async move {
                     let permit = match semaphore.acquire().await {
                         Ok(permit) => permit,
                         Err(_) => {
@@ -1403,7 +1404,7 @@ async fn run_host_commands_inner(
                     drop(accounting);
                     drop(permit);
                     answering.give(work, reply, result).await;
-                });
+                }));
             }
             HostCommand::Workflow {
                 request,
@@ -2638,7 +2639,7 @@ async fn run_host_commands_inner(
                 let answering = answering(current_seq);
                 // Spawned like agent calls: a model evaluation must not block
                 // log records and timer arms.
-                host_tasks.spawn(async move {
+                host_tasks.spawn(carried(async move {
                     let result = match existing {
                         Some(entry) if entry.args_hash != hash => {
                             Err("NondeterministicReplayError".into())
@@ -2690,7 +2691,7 @@ async fn run_host_commands_inner(
                         }
                     };
                     answering.give(work, reply, result).await;
-                });
+                }));
             }
             HostCommand::Deliver {
                 payload,
