@@ -824,6 +824,67 @@ impl ApprovalStore for SqliteStorage {
             .await
     }
 
+    async fn reopen_approval_carrying_digest(
+        &self,
+        approval: NewApprovalRequest,
+        from_approval_id: Uuid,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        let already_redacted = approval
+            .tool_name
+            .as_deref()
+            .is_some_and(|name| name.contains(swage_core::REDACTED_SECRET))
+            || approval
+                .tool_arguments
+                .as_ref()
+                .is_some_and(json_contains_redacted);
+        let fresh_digest = (!already_redacted)
+            .then(|| {
+                call_digest(
+                    approval.tool_name.as_deref(),
+                    approval.tool_arguments.as_ref(),
+                )
+            })
+            .flatten();
+        let mut approval = self.masked_question(approval);
+        self.with_conn(move |conn| {
+            let source: Option<(Option<String>, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT call_digest, tool_name, tool_arguments
+                     FROM approval_requests WHERE id = ?1",
+                    params![from_approval_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let digest = if approval.tool_name.is_some() {
+                match source {
+                    Some((Some(stored_digest), _, _)) => Some(stored_digest),
+                    Some((None, source_tool, source_args))
+                        if source_tool
+                            .as_deref()
+                            .is_some_and(|n| n.contains(swage_core::REDACTED_SECRET))
+                            || source_args
+                                .as_deref()
+                                .is_some_and(|a| a.contains(swage_core::REDACTED_SECRET)) =>
+                    {
+                        // Upgraded masked row whose unmasked call was never
+                        // hashed: never hash the redacted text and never offer
+                        // an unusable one-time scope.
+                        approval.offered.retain(|scope| !scope.is_once());
+                        None
+                    }
+                    _ => fresh_digest,
+                }
+            } else {
+                None
+            };
+            if approval.offered.is_empty() {
+                return Ok(None);
+            }
+            insert_question(conn, Uuid::new_v4(), &approval, digest.as_deref()).map(Some)
+        })
+        .await
+    }
+
     async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError> {
         self.with_conn(move |conn| {
             conn.query_row(
@@ -1197,12 +1258,35 @@ impl ApprovalStore for SqliteStorage {
                      WHERE state = 'approved' AND used_at IS NULL AND owner_session_id = ?1
                      ORDER BY created_at ASC"
                 ))?;
-                let mut unused = Vec::new();
+                let mut unused: Vec<(ApprovalRequest, Option<String>)> = Vec::new();
                 for session in &sessions {
                     for row in stmt.query_map(params![session.to_string()], |row| {
                         Ok((row_to_approval(row)?, row.get::<_, Option<String>>(20)?))
                     })? {
-                        unused.push(row?);
+                        let (answer, digest) = row?;
+                        if !unused.iter().any(|(existing, _)| existing.id == answer.id) {
+                            unused.push((answer, digest));
+                        }
+                    }
+                }
+                if let Some(sched_id) = schedule_id {
+                    // A schedule's reopened or left-waiting question may sit in
+                    // its maker, continuation or notice conversation rather than
+                    // a fresh run's own session; match any unused approved answer
+                    // placed for this schedule.
+                    let mut sched_stmt = tx.prepare(&format!(
+                        "SELECT {APPROVAL_COLUMNS}, call_digest FROM session_questions
+                         WHERE state = 'approved' AND used_at IS NULL
+                           AND json_extract(place, '$.schedule_id') = ?1
+                         ORDER BY created_at ASC"
+                    ))?;
+                    for row in sched_stmt.query_map(params![sched_id.to_string()], |row| {
+                        Ok((row_to_approval(row)?, row.get::<_, Option<String>>(20)?))
+                    })? {
+                        let (answer, digest) = row?;
+                        if !unused.iter().any(|(existing, _)| existing.id == answer.id) {
+                            unused.push((answer, digest));
+                        }
                     }
                 }
                 unused
@@ -1210,7 +1294,6 @@ impl ApprovalStore for SqliteStorage {
             let mut matched = None;
             for (answer, stored_digest) in unused {
                 let masked_without_digest = stored_digest.is_none()
-                    && answer.subject.is_about_the_call()
                     && (answer
                         .tool_name
                         .as_deref()
@@ -1322,6 +1405,27 @@ impl ApprovalStore for SqliteStorage {
                     status.as_str(),
                     external_message_id,
                 ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn remove_chat_delivery(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+    ) -> Result<(), StorageError> {
+        let integration = integration.to_owned();
+        let account = account.to_owned();
+        let conversation = conversation.to_owned();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM approval_chat_deliveries
+                 WHERE approval_id = ?1 AND integration = ?2 AND account = ?3 AND conversation = ?4",
+                params![approval_id.to_string(), integration, account, conversation],
             )?;
             Ok(())
         })

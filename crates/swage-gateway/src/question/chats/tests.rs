@@ -1167,3 +1167,155 @@ async fn same_second_platform_timestamp_without_message_id_cannot_answer() {
     .unwrap();
     assert!(matches!(next_second, Some(Reply::Answer(_))));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn in_flight_and_uncertain_delivery_blocks_unqualified_reply_to_earlier_question() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let subject_a = QuestionSubject::for_resource(&Resource::here(ResourceItem::Site {
+        host: "first.example".into(),
+    }));
+    let subject_b = QuestionSubject::for_resource(&Resource::here(ResourceItem::Site {
+        host: "second.example".into(),
+    }));
+    let place = crate::question::question_place(&gateway.state, gateway.session_id)
+        .await
+        .unwrap();
+    let q_a = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: subject_a.offered_scopes(&place),
+            subject: subject_a,
+            tool_name: None,
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow first.example?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place.clone()),
+        })
+        .await
+        .unwrap();
+    let q_b = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: subject_b.offered_scopes(&place),
+            subject: subject_b,
+            tool_name: None,
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow second.example?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+
+    let t0 = Utc::now() - chrono::Duration::seconds(20);
+    // Question A finished cleanly at t0 with external message id 100.
+    gateway
+        .state
+        .storage
+        .record_chat_delivery_outcome(
+            q_a.id,
+            "dev_dm",
+            "local",
+            "own",
+            t0,
+            swage_storage::ChatDeliveryStatus::Delivered,
+            Some(100),
+        )
+        .await
+        .unwrap();
+    // Question B started sending at t0 + 2s (recorded Uncertain before sending,
+    // remaining Uncertain at started_at while part 2 is still in flight or
+    // after it times out at t0 + 10s).
+    let b_started = t0 + chrono::Duration::seconds(2);
+    gateway
+        .state
+        .storage
+        .record_chat_delivery_outcome(
+            q_b.id,
+            "dev_dm",
+            "local",
+            "own",
+            b_started,
+            swage_storage::ChatDeliveryStatus::Uncertain,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Reply sent at t0 + 3s (after B started and before B finishes/times out):
+    // must NOT silently answer A.
+    let during_b = answer_with_origin_meta(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        t0 + chrono::Duration::seconds(4),
+        Some(t0 + chrono::Duration::seconds(3)),
+        Some(102),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(during_b, Some(Reply::Notice(_))),
+        "unqualified reply during or after uncertain delivery of B must not answer A"
+    );
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .get_approval(q_a.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
+
+    // A reply sent strictly before B started sending still answers A.
+    let before_b = answer_with_origin_meta(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        t0 + chrono::Duration::seconds(1),
+        Some(t0 + chrono::Duration::seconds(1)),
+        Some(101),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(before_b, Some(Reply::Answer(_))));
+
+    // If B failed cleanly before anything went out, removing its provisional
+    // record lets a subsequent reply answer A.
+    gateway
+        .state
+        .storage
+        .remove_chat_delivery(q_b.id, "dev_dm", "local", "own")
+        .await
+        .unwrap();
+    let after_clean_fail = answer_with_origin_meta(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        t0 + chrono::Duration::seconds(5),
+        Some(t0 + chrono::Duration::seconds(5)),
+        Some(103),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(after_clean_fail, Some(Reply::Answer(_))));
+}

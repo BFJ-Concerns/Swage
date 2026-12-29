@@ -31,7 +31,9 @@ import {
   type ConversationCreation,
   type KeptSend,
 } from "../stores/streaming";
-import type { MessageView, ServerEvent } from "../types";
+import { createConnectionStore } from "../stores/connection";
+import type { WebSocketClient } from "../api/websocket";
+import type { ConnectionStatus, MessageView, ServerEvent } from "../types";
 import { drawingOf, type MessagePart } from "../message-parts";
 
 // ---------------------------------------------------------------------------
@@ -2266,13 +2268,47 @@ describe("approval card", () => {
   });
 
   it("keeps the card shown at Send across reload and Send again even when a different question appears", () => {
+    function makeMockWs(): {
+      ws: WebSocketClient;
+      triggerStatus: (s: ConnectionStatus) => void;
+      sentFrames: () => Record<string, unknown>[];
+    } {
+      let statusHandler: ((s: ConnectionStatus) => void) | null = null;
+      const frames: Record<string, unknown>[] = [];
+      const ws: WebSocketClient = {
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        send: vi.fn((event) => {
+          frames.push(JSON.parse(JSON.stringify(event)) as Record<string, unknown>);
+          return true;
+        }),
+        onEvent: vi.fn(),
+        onStatusChange: vi.fn((handler) => {
+          statusHandler = handler;
+        }),
+        hasWaitingFrames: vi.fn(() => false),
+        onWaitingOver: vi.fn(),
+        onMissing: vi.fn(),
+        takeBackMessages: vi.fn(),
+      };
+      return {
+        ws,
+        triggerStatus: (s) => statusHandler?.(s),
+        sentFrames: () => [...frames],
+      };
+    }
+
     for (const initialCard of [null, "card-a"] as const) {
       const shelf = new Map<string, KeptSend>();
       const storage = {
         put: (send: KeptSend) => { shelf.set(send.client_id, send); },
         remove: (clientId: string) => { shelf.delete(clientId); },
       };
-      const conn1 = createMockConnectionStore();
+
+      const firstWire = makeMockWs();
+      const conn1 = createConnectionStore({ wsClientFactory: () => firstWire.ws });
+      conn1.connectTo("test-conversation");
+      firstWire.triggerStatus("connected");
       const conv1 = createMockConversationStore();
       const store1 = createStreamingStore({
         connectionStore: conn1,
@@ -2283,14 +2319,26 @@ describe("approval card", () => {
         store1.handleServerEvent(actionQuestion(initialCard, "reply"), "test-conversation");
       }
       store1.startTurn("allow");
-      expect(conn1.sendMessage.mock.lastCall?.[6]).toBe(initialCard);
-      const originalId = conn1.sendMessage.mock.lastCall?.[5] as string;
-      expect(shelf.get(originalId)?.answering_approval_id).toBe(initialCard);
+
+      const firstFrames = firstWire.sentFrames().filter((f) => f.type === "send_message");
+      expect(firstFrames).toHaveLength(1);
+      const originalId = firstFrames[0].client_id as string;
+      expect(typeof originalId).toBe("string");
+      if (initialCard) {
+        expect(firstFrames[0].answering_approval_id).toBe(initialCard);
+        expect(firstFrames[0].no_question_shown).toBeUndefined();
+      } else {
+        expect(firstFrames[0].answering_approval_id).toBeUndefined();
+        expect(firstFrames[0].no_question_shown).toBe(true);
+      }
 
       // Simulate page reload: restore from the browser shelf, find the message
       // absent from the conversation record so it becomes unconfirmed, then a
       // brand-new question card arrives before the person clicks Send again.
-      const conn2 = createMockConnectionStore();
+      const secondWire = makeMockWs();
+      const conn2 = createConnectionStore({ wsClientFactory: () => secondWire.ws });
+      conn2.connectTo("test-conversation");
+      secondWire.triggerStatus("connected");
       const conv2 = createMockConversationStore();
       const store2 = createStreamingStore({
         connectionStore: conn2,
@@ -2302,8 +2350,16 @@ describe("approval card", () => {
       store2.handleServerEvent(actionQuestion("card-b", "reply"), "test-conversation");
 
       store2.startTurn("allow", null, null, null, undefined, { replaces: originalId });
-      expect(conn2.sendMessage).toHaveBeenCalledTimes(1);
-      expect(conn2.sendMessage.mock.lastCall?.[6]).toBe(initialCard);
+
+      const retryFrames = secondWire.sentFrames().filter((f) => f.type === "send_message");
+      expect(retryFrames).toHaveLength(1);
+      if (initialCard) {
+        expect(retryFrames[0].answering_approval_id).toBe(initialCard);
+        expect(retryFrames[0].no_question_shown).toBeUndefined();
+      } else {
+        expect(retryFrames[0].answering_approval_id).toBeUndefined();
+        expect(retryFrames[0].no_question_shown).toBe(true);
+      }
     }
   });
 });

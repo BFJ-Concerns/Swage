@@ -297,9 +297,49 @@ fn single_quoted_words_are_not_taken_as_an_answer() {
     assert!(read("don’t allow").is_some());
 }
 
+#[test]
+fn unspaced_question_marks_after_paths_urls_or_before_assignments_are_recognised() {
+    for question in [
+        "Continue?I can wait.",
+        "Continue?👍",
+        "続けますか？①",
+        "Continue?https://example.org",
+        "Continue?https://example.org/?q=1",
+        "Read /home/ben?I can wait.",
+        "Should I open https://example.org?I can wait.",
+        "Continue?A=1 is the default.",
+        "Should I open https://example.org/doc?a=1?",
+        "Should I open https://example.org/doc?a=1?I can wait.",
+    ] {
+        assert!(
+            asks_something(question),
+            "expected {question:?} to be recognised as asking a question"
+        );
+    }
+    for non_question in [
+        "See https://example.org/doc?a=1 and let me know.",
+        "Open /search?q=1 when ready.",
+        "Check index.html?x=2 next.",
+        "Visit www.example.org?a=1&b=2#top now.",
+        "See https://example.org/doc?a=1, okay.",
+    ] {
+        assert!(
+            !asks_something(non_question),
+            "expected URL/path query string {non_question:?} not to be treated as a question"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn non_latin_question_mark_in_agent_reply_claims_bare_yes() {
-    for reply in ["続けてもいいですか？", "هل أستمر؟", "¿Continuamos?"] {
+    for reply in [
+        "続けてもいいですか？",
+        "هل أستمر؟",
+        "¿Continuamos?",
+        "Read /home/ben?I can wait.",
+        "Should I open https://example.org?I can wait.",
+        "Continue?A=1 is the default.",
+    ] {
         let gateway = started().await;
         let (main, _) = gateway.branched().await;
         let question = left(&gateway, "example.org", None).await;

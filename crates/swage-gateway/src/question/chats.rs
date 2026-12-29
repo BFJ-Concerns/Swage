@@ -124,28 +124,12 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
         ) {
             return;
         }
-        let outcome =
-            deliver_question_to_chat(state, session_id, attribution, &chat.home_target(), &text)
-                .await;
-        // Record when delivery finished rather than started so a reply sent
-        // while delivery was still in flight cannot pass the ordering check.
-        let delivered_at = Utc::now();
-        let (status, external_message_id) = match outcome {
-            QuestionChatDelivery::Delivered {
-                external_message_id,
-            } => (ChatDeliveryStatus::Delivered, external_message_id),
-            QuestionChatDelivery::Uncertain => {
-                tracing::warn!(
-                    approval_id = %question.id,
-                    "a question's delivery to a linked chat could not be confirmed"
-                );
-                (ChatDeliveryStatus::Uncertain, None)
-            }
-            QuestionChatDelivery::Failed(error) => {
-                tracing::warn!(approval_id = %question.id, %error, "a question could not be sent to a linked chat");
-                continue;
-            }
-        };
+        // Record an in-flight/uncertain delivery before sending so that a reply
+        // arriving while a single-part or multipart send is still in flight
+        // (or after a partial send times out) already sees this question as
+        // uncertain from the start of sending and cannot silently answer an
+        // earlier question instead.
+        let started_at = Utc::now();
         if let Err(error) = state
             .storage
             .record_chat_delivery_outcome(
@@ -153,13 +137,69 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
                 chat.integration.as_metadata_value(),
                 &chat.account,
                 &chat.conversation,
-                delivered_at,
-                status,
-                external_message_id,
+                started_at,
+                ChatDeliveryStatus::Uncertain,
+                None,
             )
             .await
         {
-            tracing::warn!(approval_id = %question.id, %error, "could not record chat delivery of question");
+            tracing::warn!(approval_id = %question.id, %error, "could not record in-flight chat delivery of question");
+        }
+        let outcome =
+            deliver_question_to_chat(state, session_id, attribution, &chat.home_target(), &text)
+                .await;
+        match outcome {
+            QuestionChatDelivery::Delivered {
+                external_message_id,
+            } => {
+                // Record when delivery finished rather than started so a reply
+                // sent while delivery was still in flight cannot pass the
+                // ordering check for a confirmed delivery.
+                let delivered_at = Utc::now();
+                if let Err(error) = state
+                    .storage
+                    .record_chat_delivery_outcome(
+                        question.id,
+                        chat.integration.as_metadata_value(),
+                        &chat.account,
+                        &chat.conversation,
+                        delivered_at,
+                        ChatDeliveryStatus::Delivered,
+                        external_message_id,
+                    )
+                    .await
+                {
+                    tracing::warn!(approval_id = %question.id, %error, "could not record confirmed chat delivery of question");
+                }
+            }
+            QuestionChatDelivery::Uncertain => {
+                // Keep the Uncertain record anchored at `started_at` so a reply
+                // sent between parts before timeout still sees this question as
+                // ambiguous alongside any earlier question.
+                tracing::warn!(
+                    approval_id = %question.id,
+                    "a question's delivery to a linked chat could not be confirmed"
+                );
+            }
+            QuestionChatDelivery::Failed(error) => {
+                tracing::warn!(approval_id = %question.id, %error, "a question could not be sent to a linked chat");
+                if let Err(remove_error) = state
+                    .storage
+                    .remove_chat_delivery(
+                        question.id,
+                        chat.integration.as_metadata_value(),
+                        &chat.account,
+                        &chat.conversation,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        approval_id = %question.id,
+                        error = %remove_error,
+                        "could not remove failed chat delivery record"
+                    );
+                }
+            }
         }
     }
 }
@@ -505,13 +545,25 @@ const DELIVERY_UNCERTAIN: &str = "That question’s delivery to this chat could 
      so your answer changed nothing. Answer it in Swage.";
 
 /// Whether an inbound message with `(received_at, sent_at, external_message_id)`
-/// was sent strictly after `delivery` completed on the chat.
+/// may be replying to `delivery`:
+/// - For a confirmed (`Delivered`) question, the reply must have been sent
+///   strictly after delivery finished.
+/// - For an in-flight or `Uncertain` delivery (whose `sent_at` marks when
+///   sending started), any reply sent at or after sending started could be
+///   answering a delivered part and therefore counts as visible (blocking
+///   unqualified replies from landing on another question).
 fn reply_after_delivery(
     delivery: &ChatQuestionDelivery,
     received_at: DateTime<Utc>,
     sent_at: Option<DateTime<Utc>>,
     external_message_id: Option<i64>,
 ) -> bool {
+    if delivery.status == ChatDeliveryStatus::Uncertain {
+        return match sent_at {
+            Some(platform_sent_at) => platform_sent_at.timestamp() >= delivery.sent_at.timestamp(),
+            None => delivery.sent_at <= received_at,
+        };
+    }
     if let (Some(delivery_msg_id), Some(inbound_msg_id)) =
         (delivery.external_message_id, external_message_id)
     {

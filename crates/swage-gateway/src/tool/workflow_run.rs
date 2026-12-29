@@ -25,40 +25,86 @@ impl VersionReview for WorkflowRunTool {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Option<ReviewedVersion>, ToolError> {
-        let Some(name) = params
+        let name = params
             .get("name")
             .and_then(Value::as_str)
-            .filter(|name| !name.trim().is_empty())
-        else {
+            .filter(|name| !name.trim().is_empty());
+        let source = params
+            .get("source")
+            .and_then(Value::as_str)
+            .filter(|source| !source.trim().is_empty());
+        if name.is_some() && source.is_some() {
+            return Err(ToolError::InvalidParameters {
+                name: self.name().into(),
+                message: "provide either `name` or `source`, not both".into(),
+            });
+        }
+        let Some(name) = name else {
             return Ok(None);
         };
-        let Ok(session_id) = Uuid::parse_str(ctx.session_id()) else {
-            return Ok(None);
-        };
-        let Ok(gateway) =
-            super::require_gateway_context(ctx, self.name(), "workflow_run requires gateway")
-        else {
-            return Ok(None);
-        };
-        let Some(state) = gateway.app_state() else {
-            return Ok(None);
-        };
-        let Ok(Some(session)) = state.storage.get_session(session_id).await else {
-            return Ok(None);
-        };
-        let Ok(skills) = crate::skill::discover_available_for_session(state, session_id).await
-        else {
-            return Ok(None);
-        };
-        let Ok(Some(script)) = crate::workflow::resolution::resolve_workflow_by_name(
+        let session_id =
+            Uuid::parse_str(ctx.session_id()).map_err(|error| ToolError::InvalidParameters {
+                name: self.name().into(),
+                message: error.to_string(),
+            })?;
+        let gateway = super::require_gateway_context(
+            ctx,
+            self.name(),
+            "workflow_run requires gateway execution",
+        )?;
+        let state = gateway
+            .app_state()
+            .ok_or_else(|| ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: "workflow gateway state is unavailable".into(),
+            })?;
+        let session = state
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(|error| ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: error.to_string(),
+            })?
+            .ok_or_else(|| ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: format!("session {session_id} was not found"),
+            })?;
+        let skills = crate::skill::discover_available_for_session(state, session_id)
+            .await
+            .map_err(|error| ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: error.to_string(),
+            })?;
+        let script = crate::workflow::resolution::resolve_workflow_by_name(
             state,
             session.topic_id,
             name,
             &skills,
         )
         .await
-        else {
-            return Ok(None);
+        .map_err(|error| ToolError::ExecutionFailed {
+            name: self.name().into(),
+            message: error.to_string(),
+        })?;
+        let Some(script) = script else {
+            let catalogue =
+                workflows_for_session(state, session_id)
+                    .await
+                    .map_err(|listing_error| ToolError::ExecutionFailed {
+                        name: self.name().into(),
+                        message: format!(
+                            "workflow script {name:?} was not found; additionally failed to list available workflows: {listing_error}"
+                        ),
+                    })?;
+            return Err(ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: workflow_catalogue_error_summary(
+                    name,
+                    &catalogue,
+                    swage_agent::agent::MAX_MODEL_TOOL_ERROR_DETAIL_CHARS,
+                ),
+            });
         };
         let identity = json!({
             "name": name,
@@ -565,6 +611,68 @@ mod tests {
         assert!(
             !model_visible.contains("..."),
             "the production error must reach the model without silent truncation: {model_visible}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn version_review_fails_when_named_workflow_is_absent() {
+        let root = tempfile::tempdir().expect("test root");
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let topic = storage.general_scope().await.expect("topic");
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .expect("session");
+        let config = swage_config::ResolvedConfig::default();
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_path_buf(),
+        );
+        let base = MockToolContext::new("current-agent", session.id.to_string());
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let context =
+            GatewayToolContext::new(&base, ws_tx, Arc::clone(&storage) as Arc<dyn Storage>)
+                .with_app_state(Some(state));
+
+        let err = match WorkflowRunTool
+            .inspect(&json!({"name": "created-later"}), &context)
+            .await
+        {
+            Ok(_) => panic!(
+                "absent named workflow must fail version inspection rather than return Ok(None)"
+            ),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ToolError::ExecutionFailed { .. }), "{err}");
+
+        // Once saved under that name, inspection succeeds and binds the script.
+        let source = r#"export const meta = { name: "created-later" }; return 42;"#;
+        storage
+            .create_workflow_script(swage_storage::NewWorkflowScript {
+                topic_id: topic.id,
+                name: "created-later".into(),
+                description: "Created later".into(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: Default::default(),
+                authoring_session_id: Some(session.id),
+                limits_handed_on: None,
+                held_by: None,
+            })
+            .await
+            .expect("save workflow");
+        let reviewed = WorkflowRunTool
+            .inspect(&json!({"name": "created-later"}), &context)
+            .await
+            .expect("inspect should succeed once saved");
+        assert!(
+            reviewed.is_some(),
+            "named workflow must produce a ReviewedVersion"
         );
     }
 }

@@ -360,12 +360,35 @@ pub(crate) async fn keep_through_restart(
 }
 
 /// The sessions whose questions are those of the work in `session_id`: its
-/// own, and the conversation's it was handed on from.
-async fn asked_from(state: &AppState, session_id: Uuid) -> Result<Vec<Uuid>, GatewayError> {
+/// own, the conversation it was handed on from, and (for a schedule run) the
+/// schedule's maker and notice conversations where reopened or left-waiting
+/// questions for that schedule sit.
+async fn asked_from(
+    state: &AppState,
+    session_id: Uuid,
+    schedule_id: Option<Uuid>,
+) -> Result<Vec<Uuid>, GatewayError> {
     let mut sessions = vec![session_id];
     let conversation = conversation_of(state, session_id).await?;
-    if conversation != session_id {
+    if !sessions.contains(&conversation) {
         sessions.push(conversation);
+    }
+    let effective_schedule_id = match schedule_id {
+        Some(id) => Some(id),
+        None => match state.storage.get_session(session_id).await? {
+            Some(session) => match session.origin {
+                swage_storage::SessionOrigin::ScheduleRun { schedule_id } => Some(schedule_id),
+                _ => None,
+            },
+            None => None,
+        },
+    };
+    if let Some(schedule_id) = effective_schedule_id {
+        for notice_conv in super::notice::conversations_for_schedule(state, schedule_id).await? {
+            if !sessions.contains(&notice_conv) {
+                sessions.push(notice_conv);
+            }
+        }
     }
     Ok(sessions)
 }
@@ -407,7 +430,7 @@ pub(crate) async fn use_answer_for_change(
     also_opens: &[AlsoOpens],
     expected_change_digest: Option<&str>,
 ) -> Result<Option<TakenYes>, GatewayError> {
-    let sessions = asked_from(state, session_id).await?;
+    let sessions = asked_from(state, session_id, schedule_id).await?;
     let login_marks = super::login_marks(state, asked).await?;
     Ok(state
         .storage
@@ -437,7 +460,7 @@ pub(crate) async fn is_open(
     call: Option<&(String, serde_json::Value)>,
     expected_change_digest: Option<&str>,
 ) -> Result<bool, GatewayError> {
-    for session_id in asked_from(state, session_id).await? {
+    for session_id in asked_from(state, session_id, schedule_id).await? {
         let pending = state.storage.list_pending_by_session(session_id).await?;
         let pending = deadline::pending_questions(state, pending)
             .await

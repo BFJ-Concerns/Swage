@@ -740,3 +740,142 @@ async fn shutdown_during_unsandboxed_approval_reports_gateway_shutdown() {
     assert_eq!(recorded.state, TurnState::Interrupted);
     assert_eq!(recorded.failure_message.as_deref(), Some(message.as_str()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_another_message_during_sandbox_approval_lets_turn_go_on() {
+    let mut config = sandboxed_turn_config();
+    config.runtime.hitl.timeout = Some(60);
+    config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "Handled the follow-up message.".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (state, session_id) = make_state_with_config(chunks, config).await;
+    // Fail only the first dispatcher build so turn 1 asks for unsandboxed
+    // approval while the follow-up turn's dispatcher succeeds normally.
+    state.fail_next_dispatcher_builds(1);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+
+    let turn_state = state.clone();
+    let first_turn = tokio::spawn(async move {
+        process_person_turn(
+            &turn_state,
+            session_id,
+            None,
+            TurnInput::text("first message waiting on sandbox"),
+        )
+        .await
+    });
+
+    let (approval_id, waiting_turn_id) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let ServerEvent::ApprovalRequired {
+                    subject: QuestionSubject::Unsandboxed,
+                    approval_id,
+                    owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
+                    ..
+                } = events.recv().await.expect("session event")
+                {
+                    break (approval_id, turn_id);
+                }
+            }
+        })
+        .await
+        .expect("the sandbox question reached the client");
+
+    // Simulate a second message arriving while turn 1 waits on the sandbox
+    // question: queue it and let_go the holding turn, as websocket dispatch does.
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    crate::turn_queue::queue_input(
+        &state,
+        session_id,
+        thread.id,
+        TurnInput::text("second message"),
+        Some(waiting_turn_id),
+    )
+    .await
+    .unwrap();
+    crate::question::waiting::let_go(&state, session_id, waiting_turn_id)
+        .await
+        .unwrap();
+
+    first_turn
+        .await
+        .expect("turn task should join")
+        .expect("superseding a sandbox wait must not fail the waiting turn");
+
+    let recorded = state
+        .storage
+        .get_turn(waiting_turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recorded.state,
+        TurnState::Completed,
+        "superseded sandbox wait should settle cleanly rather than Failed or Interrupted"
+    );
+    let question = state
+        .storage
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(question.state, swage_storage::ApprovalState::Expired);
+    assert_eq!(
+        question.decision_reason.as_deref(),
+        Some(swage_agent::approval::SUPERSEDED_BY_MESSAGE)
+    );
+
+    // Wait for the drained follow-up turn to finish and inspect all events.
+    let mut saw_first_complete = false;
+    let mut saw_second_complete = false;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(saw_first_complete && saw_second_complete) {
+            match events.recv().await.expect("session event") {
+                ServerEvent::TurnFailed {
+                    turn_id, message, ..
+                } => {
+                    panic!("superseded turn must not fail: turn={turn_id}, message={message}");
+                }
+                ServerEvent::TurnInterrupted {
+                    turn_id, message, ..
+                } => {
+                    panic!("superseded turn must not interrupt: turn={turn_id}, message={message}");
+                }
+                ServerEvent::TurnComplete { turn_id, .. } => {
+                    if turn_id == waiting_turn_id {
+                        saw_first_complete = true;
+                    } else {
+                        saw_second_complete = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("both the superseded turn and the queued follow-up turn should complete");
+
+    assert!(
+        state
+            .storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "nothing may run outside the sandbox without an affirmative yes"
+    );
+}

@@ -629,11 +629,58 @@ fn is_question_mark(character: char) -> bool {
     )
 }
 
+/// Whether `before` looks like a URL or file/route path that could carry a
+/// query string after `?`.
+fn looks_like_url_or_path(before: &str) -> bool {
+    if before.contains("://")
+        || before.starts_with('/')
+        || before.starts_with("www.")
+        || before.starts_with("mailto:")
+    {
+        return true;
+    }
+    (before.contains('.') || before.contains('/'))
+        && !before.ends_with('.')
+        && before.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '~' | '%' | ':')
+        })
+}
+
+/// Whether `after` looks like a URL query string (such as `q=1`,
+/// `a=1&b=2#top`) rather than ordinary prose starting immediately after `?`.
+fn looks_like_query_string(after: &str) -> bool {
+    let trimmed = after.trim_end_matches(['.', ',', ';', ':']);
+    let query = trimmed.split_once('#').map_or(trimmed, |(q, _)| q);
+    if query.is_empty()
+        || !trimmed.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '=' | '&' | '_' | '-' | '.' | '%' | '+' | '/' | ':' | '~' | '#' | '[' | ']'
+                )
+        })
+    {
+        return false;
+    }
+    let Some((first_param, _)) = query.split_once('&').or(Some((query, ""))) else {
+        return false;
+    };
+    let Some((key, _)) = first_param.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '%' | '[' | ']'))
+}
+
 /// Whether a whitespace-delimited token carries a sentence-ending question
 /// mark (at its end or mid-token in an unspaced line such as
-/// `Continue?I can wait.`, `Continue?👍`, `続けますか？①`, or
-/// `Continue?https://example.org`), ignoring `?` inside URLs and query strings
-/// (`https://example.org/?q=1`, `/search?q=1`, `page.html?x=1`).
+/// `Continue?I can wait.`, `Continue?👍`, `続けますか？①`,
+/// `Continue?https://example.org`, `Read /home/ben?I can wait.`, or
+/// `Continue?A=1 is the default.`), ignoring `?` that separates a URL or path
+/// from a genuine query string (`https://example.org/?q=1`, `/search?q=1`,
+/// `page.html?x=1`).
 fn token_asks_something(word: &str) -> bool {
     let trimmed = word.trim_end_matches([
         '*', '_', ')', ']', '"', '”', '\'', '’', '」', '』', '）', '》',
@@ -657,29 +704,8 @@ fn token_asks_something(word: &str) -> bool {
         if before.is_empty() && ch != '¿' {
             continue;
         }
-        if ch == '?' {
-            // Skip `?` belonging to a URL or path that began before it.
-            if before.contains("://")
-                || before.starts_with('/')
-                || before.starts_with("www.")
-                || before.starts_with("mailto:")
-            {
-                continue;
-            }
-            // Skip query strings on relative files/paths like `index.html?x=2`
-            // or `search?q=1`, while keeping sentence `?` followed by a URL
-            // (`Continue?https://example.org/?q=1`).
-            if let Some((key, _)) = after.split_once('=')
-                && !key.is_empty()
-                && key
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '%'))
-                && before.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '~' | '%')
-                })
-            {
-                continue;
-            }
+        if ch == '?' && looks_like_url_or_path(before) && looks_like_query_string(after) {
+            continue;
         }
         return true;
     }

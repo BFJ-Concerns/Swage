@@ -393,7 +393,77 @@ async fn upgraded_masked_once_answer_without_digest_is_not_reused() {
         .unwrap();
     assert!(
         taken.is_none(),
-        "a 0.4.0 masked row without call_digest must never match a call with another secret"
+        "upgraded masked ToolCall answer without call_digest must not match another secret"
+    );
+
+    // Same gap for a non-call subject (e.g. Location) raised by a shell call
+    // containing a stored secret.
+    let folder = QuestionSubject::for_resource(&Resource::here(
+        swage_protocol::client::resource::ResourceItem::Folder {
+            path: "/tmp/upgraded-secret-folder".into(),
+            access: swage_protocol::client::question::LocationAccess::Read,
+        },
+    ));
+    let folder_approved = gateway
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            subject: folder.clone(),
+            offered: vec![AnswerScope::Once],
+            tool_name: Some("shell".into()),
+            tool_arguments: Some(json!({"command": format!("curl -H '{secret_a}'")})),
+            hook_name: None,
+            prompt: "Allow reading folder?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: None,
+        })
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .decide_session_question(
+            gateway.session_id,
+            folder_approved.id,
+            SessionQuestionDecision::Allow {
+                scope: AnswerScope::Once,
+                remember: Vec::new(),
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE approval_requests SET call_digest = NULL WHERE id = ?1",
+                rusqlite::params![folder_approved.id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let folder_taken = gateway
+        .storage
+        .use_answer(
+            vec![gateway.session_id],
+            None,
+            None,
+            folder,
+            Some((
+                "shell".into(),
+                json!({"command": format!("curl -H '{secret_b}'")}),
+            )),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        folder_taken.is_none(),
+        "upgraded masked Location answer without call_digest must not match another secret"
     );
 }
 
@@ -879,7 +949,9 @@ async fn reopened_schedule_question_shows_full_long_script_and_check_and_keeps_c
     assert_eq!(reopened.tool_name.as_deref(), Some("shell"));
     assert_eq!(reopened.tool_arguments.as_ref(), Some(&call_args));
 
-    // Approving the reopened question Once must actually allow that call via use_answer.
+    // Approving the reopened question Once must actually allow that call from
+    // a subsequent fresh schedule run session (not only from the notice
+    // conversation that owns the reopened card).
     crate::approval_scope::decide_approval(
         &gateway.state,
         reopened,
@@ -891,20 +963,204 @@ async fn reopened_schedule_question_shows_full_long_script_and_check_and_keeps_c
     )
     .await
     .unwrap();
-    let used = gateway
+    let topic_id = gateway.storage.general_scope().await.unwrap().id;
+    let fresh_run_session = gateway
         .storage
-        .use_answer(
-            vec![reopened.session_id.unwrap()],
-            None,
-            Some(schedule.id),
-            subject,
-            Some(("shell".into(), call_args)),
-            vec![],
+        .create_session(swage_storage::NewSession {
+            topic_id,
+            agent_id: gateway.agent_id.clone(),
+            origin: swage_storage::SessionOrigin::ScheduleRun {
+                schedule_id: schedule.id,
+            },
+            ..swage_storage::fixtures::new_session(topic_id)
+        })
+        .await
+        .unwrap();
+    assert_ne!(Some(fresh_run_session.id), reopened.session_id);
+    let used = crate::question::waiting::use_answer(
+        &gateway.state,
+        fresh_run_session.id,
+        None,
+        Some(schedule.id),
+        &subject,
+        Some(("shell".into(), call_args)),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        used.is_some(),
+        "a real subsequent fresh schedule run must be able to take up a reopened Once answer"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopened_schedule_question_preserves_also_opens_wording_and_masked_call_digest() {
+    use swage_protocol::client::question::{AlsoOpens, LocationAccess};
+
+    let gateway = started().await;
+    let schedule = make_schedule(&gateway.state, "Secret & folder job").await;
+    let secret_a = "reopened-secret-alpha-1111";
+    let secret_b = "reopened-secret-beta-2222";
+    gateway
+        .storage
+        .registered_secret_values()
+        .keep_given(secret_a);
+    gateway
+        .storage
+        .registered_secret_values()
+        .keep_given(secret_b);
+
+    let extra_folder = Resource::here(swage_protocol::client::resource::ResourceItem::Folder {
+        path: "/tmp/extra-reopened-folder".into(),
+        access: LocationAccess::Read,
+    });
+    let also_opens = vec![AlsoOpens {
+        resource: extra_folder.clone(),
+        words: "reading /tmp/extra-reopened-folder".into(),
+        note: None,
+        times_marked: None,
+    }];
+    let place = schedule_place(gateway.session_id, schedule.id);
+    let subject = QuestionSubject::ToolCall {
+        tool: "shell".into(),
+        action: None,
+    };
+    let mut ctx = swage_storage::model::with_schedule_work(None, &schedule).unwrap();
+    ctx.as_object_mut().unwrap().insert(
+        "also_opens".into(),
+        serde_json::to_value(&also_opens).unwrap(),
+    );
+
+    let refused = gateway
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            subject: subject.clone(),
+            offered: vec![AnswerScope::Once, AnswerScope::Schedule],
+            tool_name: Some("shell".into()),
+            tool_arguments: Some(json!({"command": format!("curl -H '{secret_a}'")})),
+            hook_name: None,
+            prompt: AlsoOpens::said_with(&also_opens, "Allow shell?".into()),
+            context: Some(ctx),
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .decide_session_question(
+            gateway.session_id,
+            refused.id,
+            SessionQuestionDecision::Reject { reason: None },
         )
         .await
         .unwrap();
+    let refused = gateway
+        .storage
+        .get_approval(refused.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Edit schedule and reopen the refused question.
+    crate::schedule::update_schedule(
+        &gateway.state,
+        schedule.id,
+        UpdateScheduleRequest {
+            message: Some("Updated instructions".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let currency = check_schedule_currency(&gateway.state, gateway.session_id, &refused, true)
+        .await
+        .unwrap();
+    assert_eq!(currency, ScheduleCurrency::StaleReasked);
+
+    let reopened = gateway
+        .storage
+        .list_all_pending()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|q| q.subject == subject)
+        .expect("reopened question should be pending");
     assert!(
-        used.is_some(),
-        "reopened schedule ToolCall question approved Once must be usable by the matching call"
+        reopened
+            .prompt
+            .contains("reading /tmp/extra-reopened-folder"),
+        "reopened schedule question must keep also_opens in its wording: {}",
+        reopened.prompt
+    );
+    assert_eq!(AlsoOpens::told_in(reopened.context.as_ref()), also_opens);
+
+    // Approve Once and verify the carried call_digest rejects a different
+    // secret value and accepts the original secret value on a fresh run.
+    crate::approval_scope::decide_approval(
+        &gateway.state,
+        &reopened,
+        ApprovalDecision {
+            decision: ApprovalDecisionValue::Approved,
+            scope: AnswerScope::Once,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let topic_id = gateway.storage.general_scope().await.unwrap().id;
+    let fresh_run = gateway
+        .storage
+        .create_session(swage_storage::NewSession {
+            topic_id,
+            agent_id: gateway.agent_id.clone(),
+            origin: swage_storage::SessionOrigin::ScheduleRun {
+                schedule_id: schedule.id,
+            },
+            ..swage_storage::fixtures::new_session(topic_id)
+        })
+        .await
+        .unwrap();
+
+    let wrong_secret = crate::question::waiting::use_answer(
+        &gateway.state,
+        fresh_run.id,
+        None,
+        Some(schedule.id),
+        &subject,
+        Some((
+            "shell".into(),
+            json!({"command": format!("curl -H '{secret_b}'")}),
+        )),
+        &also_opens,
+    )
+    .await
+    .unwrap();
+    assert!(
+        wrong_secret.is_none(),
+        "reopened masked call must reject a call carrying a different secret"
+    );
+
+    let same_secret = crate::question::waiting::use_answer(
+        &gateway.state,
+        fresh_run.id,
+        None,
+        Some(schedule.id),
+        &subject,
+        Some((
+            "shell".into(),
+            json!({"command": format!("curl -H '{secret_a}'")}),
+        )),
+        &also_opens,
+    )
+    .await
+    .unwrap();
+    assert!(
+        same_secret.is_some(),
+        "reopened masked call must still match the original unmasked call"
     );
 }

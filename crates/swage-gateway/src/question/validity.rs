@@ -226,23 +226,33 @@ pub(crate) async fn check_schedule_currency(
                     serde_json::to_value(&also_opens).unwrap_or_default(),
                 );
             }
-            let reopened = state
+            let prompt = AlsoOpens::said_with(
+                &also_opens,
+                wording::reopened_schedule_question(&schedule, subject),
+            );
+            let Some(reopened) = state
                 .storage
-                .create_approval(NewApprovalRequest {
-                    owner: QuestionOwner::Session(target_conversation),
-                    agent_id: question.agent_id.clone(),
-                    subject: subject.clone(),
-                    offered,
-                    tool_name: question.tool_name.clone(),
-                    tool_arguments: question.tool_arguments.clone(),
-                    hook_name: question.hook_name.clone(),
-                    prompt: wording::reopened_schedule_question(&schedule, subject),
-                    context,
-                    timeout_at: None,
-                    timeout_policy: Default::default(),
-                    place: Some(place),
-                })
-                .await?;
+                .reopen_approval_carrying_digest(
+                    NewApprovalRequest {
+                        owner: QuestionOwner::Session(target_conversation),
+                        agent_id: question.agent_id.clone(),
+                        subject: subject.clone(),
+                        offered,
+                        tool_name: question.tool_name.clone(),
+                        tool_arguments: question.tool_arguments.clone(),
+                        hook_name: question.hook_name.clone(),
+                        prompt,
+                        context,
+                        timeout_at: None,
+                        timeout_policy: Default::default(),
+                        place: Some(place),
+                    },
+                    question.id,
+                )
+                .await?
+            else {
+                return Ok(ScheduleCurrency::StaleRefused);
+            };
             waiting::put(state, &reopened).await;
             Ok(ScheduleCurrency::StaleReasked)
         }

@@ -2041,6 +2041,22 @@ pub trait ApprovalStore: Send + Sync {
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError>;
 
+    /// Persist a reopened copy of `from_approval_id`, carrying forward its
+    /// unmasked call digest when one was stored so a call containing a masked
+    /// secret still matches on retry. If the source was an upgraded masked
+    /// row with no digest, one-time scope is stripped; returns `None` if no
+    /// answer scope remains to offer.
+    async fn reopen_approval_carrying_digest(
+        &self,
+        approval: NewApprovalRequest,
+        _from_approval_id: Uuid,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        if approval.offered.is_empty() {
+            return Ok(None);
+        }
+        self.create_approval(approval).await.map(Some)
+    }
+
     /// Fetch a single approval request by id. Returns `None` if not found.
     async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError>;
 
@@ -2300,6 +2316,18 @@ pub trait ApprovalStore: Send + Sync {
         _account: &str,
         _conversation: &str,
         _sent_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Remove a provisional chat delivery row after a clean pre-send failure
+    /// where nothing reached the chat.
+    async fn remove_chat_delivery(
+        &self,
+        _approval_id: Uuid,
+        _integration: &str,
+        _account: &str,
+        _conversation: &str,
     ) -> Result<(), StorageError> {
         Ok(())
     }
