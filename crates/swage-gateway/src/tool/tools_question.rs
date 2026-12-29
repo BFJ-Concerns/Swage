@@ -300,4 +300,37 @@ mod tests {
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].to_lowercase().contains("heron"), "{told:?}");
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_limits_reports_an_agent_made_again_for_the_conversations_it_left() {
+        let gateway = started().await;
+        let ctx = gateway.context().with_call_policy(Some(unrestricted()));
+        let left = gateway
+            .state
+            .storage
+            .get_session(gateway.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        gateway
+            .state
+            .storage
+            .create_session(swage_storage::NewSession {
+                agent_id: "heron".into(),
+                ..swage_storage::fixtures::new_session(left.topic_id)
+            })
+            .await
+            .unwrap();
+        let create = json!({
+            "action": "create", "id": "heron", "display_name": "Heron",
+            "description": "Watches the pond.", "instructions": "Watch the pond.",
+            "tool_permissions": {"allow": ["memory_read"], "deny": [], "bundles": {}}
+        });
+        AgentDefinitionTool.execute(create, &ctx).await.unwrap();
+        let told = gateway.told().await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        for part in ["Heron", "memory_read"] {
+            assert!(told[0].contains(part), "{told:?}");
+        }
+    }
 }

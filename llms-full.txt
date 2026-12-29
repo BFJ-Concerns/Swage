@@ -1133,11 +1133,14 @@ When the turn reviews calls, three things make a call wait, whoever attends:
 - `Tool::changes_limits`: the call changes what holds an agent. It asks
   each time (`Resource::is_the_limits`) and offers `once` alone. A resource
   tool names such operations in its `limits`. Where only what is stored tells
-  whether a call does so, the tool asks as it runs: `agent_definition` does
-  for a `create` or `delete` that changes the tools an existing agent of that
-  id may call (`changed_tools`), and `task_definition` for an `upsert` of a task
-  that exists. A session that asks before changes asks about such a call as it
-  does about any change, and then about the limits.
+  whether a call does so, the review looks (`tools_question::changed_by`):
+  `agent_definition` does so with a `create` or `delete` that changes the
+  tools an existing agent of that id may call, or the tools of the
+  conversations a deleted one left behind (`changed_tools`), and
+  `task_definition` with an `upsert` of a task that exists. Such a call raises
+  one question, in a session that asks before changes too, and its yes covers
+  the change that the question named. If what is stored has changed by the time
+  the call runs, so that it would leave other tools, the tool asks again.
 - The list `waits_for_yes` (install, topic; `WaitsForYes` in
   `swage-protocol/src/client/resource.rs`): resources by their
   [`Resource`] name, or `private` for the private places together. Shipped:

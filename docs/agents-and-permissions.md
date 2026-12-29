@@ -112,7 +112,10 @@ limit it to the conversation's topic; the tool cannot target another topic. In
 a conversation without a topic, this option limits it to the general scope. A
 topic-specific definition hides a global definition with the same id there.
 Say which scope you mean when editing or deleting one. Deleting is permanent,
-though the definition can be recreated. The
+though the definition can be recreated. The conversations a deleted agent
+leaves behind take up an agent made again with its id, so where making it
+changes the tools they have, Swage asks you first, or tells you under **No
+limits**. The
 [schedules](interfaces-and-tooling.md#schedules) that run as a deleted agent
 stop running until it is restored where it was; the agent that deletes it
 tells you which.

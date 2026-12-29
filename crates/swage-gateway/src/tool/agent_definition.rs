@@ -207,8 +207,10 @@ fn scope_phrase(topic_id: Option<Uuid>) -> &'static str {
 /// `session_id`, has added or removed a definition of it, where that is not
 /// what it may call now. A topic's definition stands in front of the general
 /// one of the same id, so adding or removing one can put other tools in the
-/// hands of conversations under way with nothing said about tools. An
-/// `update` says so itself ([`Tool::changes_limits`]).
+/// hands of conversations under way with nothing said about tools. So can
+/// making an agent again under the id of a deleted one, whose conversations
+/// have gone on with what the settings alone allow. An `update` says so
+/// itself ([`Tool::changes_limits`]).
 pub(crate) async fn changed_tools(
     state: &AppState,
     session_id: Uuid,
@@ -236,17 +238,55 @@ pub(crate) async fn changed_tools(
     }
     .map(|definition| definition.tool_permissions);
     let (now, then) = match (params["action"].as_str(), here) {
-        // With no definition to stand in front of there is no agent yet.
-        (Some("create"), None) => match general {
-            Some(now) => (now, params.get("tool_permissions").cloned()),
-            None => return Ok(None),
-        },
+        (Some("create"), None) => {
+            let now = match general {
+                Some(now) => now,
+                None if left_behind(state, id, topic_id).await? => None,
+                // With nothing to stand in front of and no conversation of
+                // its own there is no agent yet.
+                None => return Ok(None),
+            };
+            (now, params.get("tool_permissions").cloned())
+        }
         // With none left, the settings alone decide.
         (Some("delete"), Some(here)) => (here.tool_permissions, general.flatten()),
         _ => return Ok(None),
     };
     let then = then.filter(|tools| !tools.is_null());
     Ok((now != then).then_some(DefinedTools(then)))
+}
+
+/// Whether a session goes on under `id` with no definition of it, which one
+/// stored at `topic_id` would govern: the topic's, or, for a general one,
+/// those of every topic with no definition of its own.
+async fn left_behind(
+    state: &AppState,
+    id: &str,
+    topic_id: Option<Uuid>,
+) -> Result<bool, ToolError> {
+    // The built-in agents run under their ids without a stored definition,
+    // and none can be stored for them.
+    if service::is_built_in(id) {
+        return Ok(false);
+    }
+    let sessions = state
+        .storage
+        .list_sessions_by_agent_id(id)
+        .await
+        .map_err(failed)?;
+    let topics: std::collections::BTreeSet<Uuid> = sessions
+        .into_iter()
+        .map(|session| session.topic_id)
+        .collect();
+    if let Some(topic_id) = topic_id {
+        return Ok(topics.contains(&topic_id));
+    }
+    for topic in topics {
+        if stored(state, id, Some(topic)).await?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What the call made in `ctx` changes of what an agent that exists may call
@@ -1418,6 +1458,73 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(asked(&refusing), 3);
+    }
+
+    /// The conversations a deleted agent leaves go on with the tools the
+    /// settings allow, so making it again with a list of its own changes
+    /// theirs: the person is asked, or told where nothing is asked. An agent
+    /// that has none, or whose tools stay as they are, is nobody's to allow.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_made_again_asks_where_its_old_conversations_change_tools() {
+        use crate::tool::tools_question::fixture::Person;
+        use swage_protocol::client::{question::QuestionSubject, resource::Resource};
+
+        for scope in [None, Some("topic")] {
+            let (ctx, _state, storage, topic_id) = session_ctx().await;
+            let tool = AgentDefinitionTool;
+            let refusing = Person::who(false);
+            let allowing = Person::who(true);
+            let refused_by = ctx.clone().with_questions(Some(refusing.clone()));
+            let allowed_by = ctx.with_questions(Some(allowing.clone()));
+            let mut narrowed = heron(scope);
+            narrowed["tool_permissions"] =
+                json!({"allow": ["memory_read"], "deny": [], "bundles": {}});
+            let there = async || {
+                let topic = scope.map(|_| topic_id);
+                !storage
+                    .list_agent_definitions(topic)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            };
+            let delete = {
+                let mut call = json!({"action": "delete", "id": "heron"});
+                call["scope"] = json!(scope.unwrap_or("global"));
+                call
+            };
+
+            tool.execute(narrowed.clone(), &refused_by).await.unwrap();
+            assert!(refusing.asked().is_empty(), "nobody has talked to it yet");
+            storage
+                .create_session(NewSession {
+                    topic_id,
+                    agent_id: "heron".into(),
+                    origin: SessionOrigin::Direct,
+                    metadata: None,
+                    active_workspace_attachment_id: None,
+                })
+                .await
+                .unwrap();
+            tool.execute(delete.clone(), &allowed_by).await.unwrap();
+            assert_eq!(allowing.asked().len(), 1);
+
+            tool.execute(narrowed.clone(), &refused_by)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refusing.asked(),
+                [QuestionSubject::for_resource(&Resource::the_limits())]
+            );
+            assert!(!there().await);
+            tool.execute(narrowed, &allowed_by).await.unwrap();
+            assert_eq!(allowing.asked().len(), 2);
+            assert!(there().await);
+
+            // With no list of its own it leaves them what they have.
+            tool.execute(delete, &allowed_by).await.unwrap();
+            tool.execute(heron(scope), &refused_by).await.unwrap();
+            assert_eq!(refusing.asked().len(), 1);
+        }
     }
 
     /// The service's refusals reach the agent as parameter errors it can act
