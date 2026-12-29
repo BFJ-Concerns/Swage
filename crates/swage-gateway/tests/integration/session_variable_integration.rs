@@ -72,6 +72,7 @@ fn dispatcher() -> ToolDispatcher {
             deny: vec![],
             bundles: HashMap::from([("session-authoring".into(), vec!["session_values".into()])]),
             require_approval: vec![],
+            ..Default::default()
         },
         Arc::new(RateLimiter::new()),
         RateLimitConfig::default(),

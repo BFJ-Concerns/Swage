@@ -265,7 +265,7 @@ async fn tools_of_skills_not_in_use(
         .collect();
     let rules = &config.runtime.tools.permissions;
     let named = super::expanded_names(rules.allow.clone(), &rules.bundles, &state.tool_names());
-    serving.retain(|name| !named.contains(name));
+    serving.retain(|name| !swage_tool::operation::of_tool(name).any(|key| named.contains(key)));
     let Some(topic_id) = topic_id.filter(|_| !serving.is_empty()) else {
         return serving;
     };
@@ -276,7 +276,14 @@ async fn tools_of_skills_not_in_use(
         .await
     {
         Ok(skills) => {
-            serving.retain(|name| !skills.iter().any(|skill| skill.tools.contains(name)));
+            serving.retain(|name| {
+                !swage_tool::operation::of_tool(name).any(|key| {
+                    skills
+                        .iter()
+                        .flat_map(|skill| &skill.tools)
+                        .any(|entry| swage_tool::operation::matches(entry, key))
+                })
+            });
         }
         Err(error) => tracing::warn!(%error, "cannot tell which tools the skills in use need"),
     }
@@ -2490,7 +2497,8 @@ fn tool_permission_offers(
     permissions: &swage_tool::permission::PermissionConfig,
     name: &str,
 ) -> bool {
-    swage_tool::permission::check_permission(permissions, name).is_ok()
+    swage_tool::operation::of_tool(name)
+        .any(|key| swage_tool::permission::check_permission(permissions, key).is_ok())
 }
 
 /// Build a dispatcher for a turn nobody attends — a delegated child — whose

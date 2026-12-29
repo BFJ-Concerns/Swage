@@ -19,6 +19,7 @@ pub mod filesystem_authority;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 pub mod normalisation;
+pub mod operation;
 pub mod output;
 pub mod params;
 pub mod permission;

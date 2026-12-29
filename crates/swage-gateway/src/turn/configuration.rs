@@ -976,10 +976,7 @@ pub(super) fn expanded_names(
 }
 
 /// Only a top-level star grants every ordinary tool. A bundle contains
-/// literal names, even when someone typed a star in its member list. A name
-/// of a tool that is gone stays beside the one that does its work now, since
-/// what is granted by it is withheld by less
-/// (`swage_tool::permission::withholds`).
+/// literal names, even when someone typed a star in its member list.
 pub(super) fn expanded_grants(
     names: impl IntoIterator<Item = String>,
     bundles: &std::collections::BTreeMap<String, Vec<String>>,
@@ -991,13 +988,8 @@ pub(super) fn expanded_grants(
             if name == "*" {
                 return vec![name];
             }
-            let written = bundles
-                .get(&name)
-                .cloned()
-                .unwrap_or_else(|| vec![name.clone()]);
             let mut members = super::expanded_name(name, bundles, |name| tools.contains(name));
             members.retain(|member| member != "*");
-            members.extend(written.into_iter().filter(|name| !is_current(name)));
             members
         })
         .collect()
@@ -1005,7 +997,7 @@ pub(super) fn expanded_grants(
 
 /// Whether `name` is not that of a tool that is gone.
 fn is_current(name: &str) -> bool {
-    swage_tool::permission::current_name(name) == name
+    swage_tool::permission::is_current_name(name)
 }
 
 /// Resolve each denial where it was written. Keep the original name as
@@ -1065,32 +1057,77 @@ pub(super) fn expanded_approval_entries(
     permissions: &swage_config::model::ToolPermissionConfig,
     tools: &std::collections::BTreeSet<String>,
 ) -> Vec<swage_config::model::RequireApprovalEntry> {
-    permissions
-        .require_approval
+    let mut expanded: Vec<swage_config::model::RequireApprovalEntry> = Vec::new();
+    for entry in &permissions.require_approval {
+        for tool in expanded_names([entry.tool_name().to_string()], &permissions.bundles, tools) {
+            if expanded.iter().any(|existing| existing.tool_name() == tool) {
+                continue;
+            }
+            expanded.push(match entry {
+                swage_config::model::RequireApprovalEntry::Simple(_) => {
+                    swage_config::model::RequireApprovalEntry::Simple(tool)
+                }
+                swage_config::model::RequireApprovalEntry::WithOptions(
+                    swage_config::model::RequireApprovalOptions {
+                        timeout,
+                        timeout_policy,
+                        ..
+                    },
+                ) => swage_config::model::RequireApprovalEntry::WithOptions(
+                    swage_config::model::RequireApprovalOptions {
+                        tool,
+                        timeout: *timeout,
+                        timeout_policy: timeout_policy.clone(),
+                    },
+                ),
+            });
+        }
+    }
+    let as_rules: Vec<swage_tool::permission::RequireApprovalEntry> = expanded
         .iter()
-        .flat_map(|entry| {
-            expanded_names([entry.tool_name().to_string()], &permissions.bundles, tools)
-                .into_iter()
-                .map(|tool| match entry {
-                    swage_config::model::RequireApprovalEntry::Simple(_) => {
-                        swage_config::model::RequireApprovalEntry::Simple(tool)
-                    }
+        .map(|entry| match entry {
+            swage_config::model::RequireApprovalEntry::Simple(tool_name) => {
+                swage_tool::permission::RequireApprovalEntry {
+                    tool_name: tool_name.clone(),
+                    ..Default::default()
+                }
+            }
+            swage_config::model::RequireApprovalEntry::WithOptions(options) => {
+                swage_tool::permission::RequireApprovalEntry {
+                    tool_name: options.tool.clone(),
+                    timeout_secs: options.timeout,
+                    timeout_policy: options.timeout_policy.clone(),
+                }
+            }
+        })
+        .collect();
+    for shell in swage_tool::permission::LOOKING_SHELLS {
+        if (!tools.is_empty() && !tools.contains(shell))
+            || expanded
+                .iter()
+                .any(|existing| existing.tool_name() == shell)
+        {
+            continue;
+        }
+        if let Some(rule) =
+            swage_tool::permission::approval_rule(&as_rules, shell, |_, _| false, true)
+        {
+            expanded.push(
+                if rule.timeout_secs.is_none() && rule.timeout_policy.is_none() {
+                    swage_config::model::RequireApprovalEntry::Simple(shell.to_owned())
+                } else {
                     swage_config::model::RequireApprovalEntry::WithOptions(
                         swage_config::model::RequireApprovalOptions {
-                            timeout,
-                            timeout_policy,
-                            ..
+                            tool: shell.to_owned(),
+                            timeout: rule.timeout_secs,
+                            timeout_policy: rule.timeout_policy.clone(),
                         },
-                    ) => swage_config::model::RequireApprovalEntry::WithOptions(
-                        swage_config::model::RequireApprovalOptions {
-                            tool,
-                            timeout: *timeout,
-                            timeout_policy: timeout_policy.clone(),
-                        },
-                    ),
-                })
-        })
-        .collect()
+                    )
+                },
+            );
+        }
+    }
+    expanded
 }
 
 /// What a turn's tools may do: the tools its model is `sent`, the tools its
@@ -1111,8 +1148,12 @@ pub(crate) fn effective_tool_permissions_record(
     sources: &ToolRuleSources,
     tools: &swage_tool::registry::ToolRegistry,
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
-    let tools: std::collections::BTreeSet<String> =
-        tools.list().into_iter().map(str::to_owned).collect();
+    let tools: std::collections::BTreeSet<String> = tools
+        .list()
+        .into_iter()
+        .flat_map(swage_tool::operation::of_tool)
+        .map(str::to_owned)
+        .collect();
     let allow = if permissions.allow.iter().any(|tool| tool == "*") {
         // A dispatcher with no tools leaves only the wildcard itself to hold
         // against the denials.
@@ -1120,12 +1161,16 @@ pub(crate) fn effective_tool_permissions_record(
         if stands_for.is_empty() {
             stands_for.push("*");
         }
-        let reaches_something = stands_for
+        // A star alone cannot explain an explicit-only grant.
+        let (named, ordinary): (Vec<_>, Vec<_>) = stands_for
             .into_iter()
-            .any(|tool| swage_tool::permission::check_permission(permissions, tool).is_ok());
-        reaches_something
-            .then(|| "*".to_string())
+            .filter(|tool| swage_tool::permission::check_permission(permissions, tool).is_ok())
+            .partition(|tool| swage_tool::operation::named_only(tool));
+        (!ordinary.is_empty())
+            .then_some("*")
             .into_iter()
+            .chain(named)
+            .map(str::to_owned)
             .collect()
     } else {
         let bundles = permissions.bundles.clone().into_iter().collect();
@@ -1297,50 +1342,85 @@ fn narrow_permissions(
     config.original_denials.extend(denials);
     let worker = &mut config.runtime.tools.permissions;
     let bound_allow = expanded_allow(bound, tools);
-    if bound_allow.is_none() && bound.deny.is_empty() && bound.require_approval.is_empty() {
+    // A star stands for every ordinary grant. It cannot supply an
+    // explicit name missing on either side, even when both have a star.
+    let named_only = |rules: &swage_config::ToolPermissionConfig| {
+        expanded_grants(rules.allow.clone(), &rules.bundles, tools)
+            .into_iter()
+            .filter(|name| swage_tool::operation::named_only(name))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let own_named = named_only(worker);
+    let bound_named = named_only(bound);
+    if bound_allow.is_none()
+        && bound.deny.is_empty()
+        && bound.require_approval.is_empty()
+        && own_named.is_subset(&bound_named)
+    {
         return config;
     }
 
     // Resolve each side's bundles before combining the rules. A tool's
     // name may itself be a bundle label on the other side.
-    let allow = match (expanded_allow(worker, tools), bound_allow) {
+    let mut denied = joined_denials(worker, bound);
+    let mut allow = match (expanded_allow(worker, tools), bound_allow) {
         (Some(own), Some(other)) => {
-            use swage_tool::permission::brings;
             // What one side names, the other may bring with a tool it names.
             let on_both = |tool: &str| {
                 (own.contains(tool) || grants_tool(worker, tool))
                     && (other.contains(tool) || grants_tool(bound, tool))
             };
-            let mut shared: Vec<String> = own
-                .union(&other)
+            own.union(&other)
                 .filter(|tool| on_both(tool))
                 .cloned()
-                .collect();
-            // The sides may bring the same tool with two different ones,
-            // neither of which is left here to bring it.
-            for tool in own.iter().flat_map(|named| brings(named)) {
-                let is_there = shared
-                    .iter()
-                    .any(|kept| kept == tool || brings(kept).contains(tool));
-                if !is_there && on_both(tool) {
-                    shared.push((*tool).to_owned());
-                }
-            }
-            shared
+                .collect()
         }
         (Some(names), None) | (None, Some(names)) => names.into_iter().collect(),
         (None, None) => vec!["*".into()],
     };
-    let denied = joined_denials(worker, bound);
+    allow.retain(|name| !own_named.contains(name) && !bound_named.contains(name));
+    allow.extend(own_named.intersection(&bound_named).cloned());
+    // Decide each looking shell once from what both sides actually permit:
+    // keep what both sides still allow after combined denials, and withhold
+    // what either side withholds (for instance `*` denying `file_read`).
+    let side_permits = |rules: &swage_config::model::ToolPermissionConfig, tool: &str| {
+        swage_tool::permission::permits(&rules.allow, &rules.deny, tool, |entry, name| {
+            rules
+                .bundles
+                .get(entry)
+                .is_some_and(|members| members.iter().any(|member| member == name))
+        })
+    };
+    let side_withholds = |rules: &swage_config::model::ToolPermissionConfig, tool: &str| {
+        swage_tool::permission::withholds(&rules.allow, &rules.deny, tool, |entry, name| {
+            rules
+                .bundles
+                .get(entry)
+                .is_some_and(|members| members.iter().any(|member| member == name))
+        })
+    };
+    for shell in swage_tool::permission::LOOKING_SHELLS {
+        let both_permit = side_permits(worker, shell) && side_permits(bound, shell);
+        let narrowed_permits =
+            swage_tool::permission::permits(&allow, &denied, shell, |_, _| false);
+        if both_permit && !narrowed_permits {
+            allow.push(shell.to_owned());
+        } else if !both_permit && narrowed_permits {
+            allow.retain(|entry| swage_tool::permission::current_name(entry) != shell);
+            if (side_withholds(worker, shell)
+                || side_withholds(bound, shell)
+                || swage_tool::permission::permits(&allow, &denied, shell, |_, _| false))
+                && !denied.iter().any(|entry| entry == shell)
+            {
+                denied.push(shell.to_owned());
+            }
+        }
+    }
     let mut reviews = expanded_approval_entries(worker, tools);
-    let mut carried = expanded_names(
-        bound
-            .require_approval
-            .iter()
-            .map(|entry| entry.tool_name().to_owned()),
-        &bound.bundles,
-        tools,
-    );
+    let mut carried: std::collections::BTreeSet<String> = expanded_approval_entries(bound, tools)
+        .into_iter()
+        .map(|entry| entry.tool_name().to_owned())
+        .collect();
     // Keep the worker's timers. For a new review the worker's defaults apply.
     for entry in &reviews {
         carried.remove(entry.tool_name());
@@ -2055,7 +2135,7 @@ mod tests {
         let shown = record(&applied, Some(reviewing(&applied)), &[]);
         assert_eq!(
             shown["require_approval"],
-            serde_json::json!(["file_read", "web_search"])
+            serde_json::json!(["file_read", "shell_read_only", "web_search"])
         );
         assert_eq!(applied.output.schema, definition.output_schema);
         assert_eq!(applied.output.max_retries, 4);
@@ -3120,6 +3200,7 @@ mod tests {
                     timeout_policy: None,
                 })
                 .collect(),
+            ..Default::default()
         };
         assert!(matches!(
             swage_tool::permission::check_permission(&permissions, "shell"),
@@ -3230,6 +3311,50 @@ mod tests {
                 assert!(!has("file_read") && !has("file_write") && !has("file_edit"));
             }
         }
+    }
+
+    /// Narrowing keeps shells both sides still permit even when a common file
+    /// tool is removed by the combined denials, and never lets a shell survive
+    /// a wildcard side that withholds it.
+    #[test]
+    fn narrowing_decides_looking_shells_after_combined_denials() {
+        let names = tool_names(&[
+            "file_read",
+            "file_write",
+            "file_edit",
+            "shell",
+            "shell_read_only",
+            "shell_list_only",
+        ]);
+        // Both sides allow file_read, and each also brings shells through a
+        // different surviving file tool; the bound denies file_read.
+        let mut bound = allowing(&["file_read", "file_edit"]);
+        bound.runtime.tools.permissions.deny = vec!["file_read".into()];
+        let confined = apply_dispatch_bound(allowing(&["file_read", "file_write"]), &bound, &names);
+        let built = super::super::workspace::build_permission_config(
+            &confined,
+            &confined,
+            &crate::question::SessionAnswers::default(),
+            &swage_tool::registry::ToolRegistry::new(),
+            &names,
+        );
+        assert!(swage_tool::permission::check_permission(&built, "file_read").is_err());
+        assert!(swage_tool::permission::check_permission(&built, "shell_read_only").is_err());
+        assert!(swage_tool::permission::check_permission(&built, "shell_list_only").is_ok());
+
+        // A worker naming file_search bounded by `*` denying file_read loses
+        // shell_read_only because the bound withholds it.
+        let mut wildcard_bound = allowing(&["*"]);
+        wildcard_bound.runtime.tools.permissions.deny = vec!["file_read".into()];
+        let confined = apply_dispatch_bound(allowing(&["file_search"]), &wildcard_bound, &names);
+        let built = super::super::workspace::build_permission_config(
+            &confined,
+            &confined,
+            &crate::question::SessionAnswers::default(),
+            &swage_tool::registry::ToolRegistry::new(),
+            &names,
+        );
+        assert!(swage_tool::permission::check_permission(&built, "shell_read_only").is_err());
     }
 
     #[test]

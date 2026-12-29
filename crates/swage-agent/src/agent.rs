@@ -1404,6 +1404,7 @@ mod approval_tests {
                         deny: vec![],
                         bundles: std::collections::HashMap::new(),
                         require_approval: vec![],
+                        ..Default::default()
                     },
                     Arc::new(swage_tool::rate_limit::RateLimiter::new()),
                     swage_tool::rate_limit::RateLimitConfig::default(),
@@ -1506,6 +1507,7 @@ mod approval_tests {
                     timeout_secs: Some(5),
                     timeout_policy: None,
                 }],
+                ..Default::default()
             },
             Arc::new(swage_tool::rate_limit::RateLimiter::new()),
             swage_tool::rate_limit::RateLimitConfig::default(),
@@ -6791,6 +6793,7 @@ mod judge_seam_tests {
                 deny: vec![],
                 bundles: std::collections::HashMap::new(),
                 require_approval: vec![],
+                ..Default::default()
             },
             Arc::new(swage_tool::rate_limit::RateLimiter::new()),
             swage_tool::rate_limit::RateLimitConfig::default(),
@@ -7267,6 +7270,7 @@ mod judge_seam_tests {
                         timeout_secs: None,
                         timeout_policy: None,
                     }],
+                    ..Default::default()
                 },
                 Arc::new(swage_tool::rate_limit::RateLimiter::new()),
                 swage_tool::rate_limit::RateLimitConfig::default(),
@@ -7404,6 +7408,7 @@ mod judge_seam_tests {
                     deny: vec![],
                     bundles: std::collections::HashMap::new(),
                     require_approval: vec![],
+                    ..Default::default()
                 },
                 Arc::new(swage_tool::rate_limit::RateLimiter::new()),
                 swage_tool::rate_limit::RateLimitConfig::default(),
