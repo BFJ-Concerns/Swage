@@ -178,10 +178,30 @@ a topic's own, deletes one. A complete request to `POST`:
 }
 ```
 
-`allow` sets only the tools the agent starts with: under every way of running
-except **Only what you gave it**, an agent can name and take any other tool
-that is not denied. Put writing and execution tools (or their bundles) in
-`deny` to keep an agent read-only under every preset.
+The `deny` list above withholds only the tools and bundles it names — it is an
+example blocklist, not a guarantee that the agent stays read-only. Other tools
+that write or act (such as `plugin_package`, `plugin_settings`,
+`workflow_save`, `workflow_run`, `conversation`, `secret`, `task_definition`,
+the `knowledge-curation` and `knowledge-citation` bundles, and any tools
+plugins add later) stay in reach unless you deny them too.
+
+Getting a tool by name is separate from permission to make the call. `allow`
+sets only the tools the agent starts with: under **Only what you gave it**
+with questions enabled, Swage asks before the agent gets a non-denied tool
+outside `allow`; under **Gets what it needs**, **No limits, but asks about the
+short list**, **No limits** or [skipping questions](#skipping-questions), the
+agent gets any non-denied tool by name without asking (unless that tool is on
+**What waits for your yes**, which still waits under **Gets what it needs**
+and **No limits, but asks about the short list**). Once the agent has the
+tool, making the call still waits when the tool is on **What waits for your
+yes** or `require_approval` (in any session that reviews calls), or whenever
+**Ask me before it changes anything** is on. **No limits** and skipping
+questions pass over **What waits for your yes** and `require_approval`, while
+`deny` and **Ask me before it changes anything** still hold under every
+preset. To keep an agent read-only as tools are added, run it under **Only
+what you gave it** with questions enabled and/or turn on **Ask me before it
+changes anything**, alongside any specific `deny` rules you want enforced
+everywhere.
 
 `description` is required. `topic_id` scopes the definition to one topic; omit
 it for a global definition. The `tool_permissions` object carries `allow`,
@@ -1120,15 +1140,26 @@ An approval rule tells Swage when to ask. It never overrides a denial.
 
 With the default installation rule `*`, an agent with
 `allow: ["knowledge_search", "knowledge_orient"]` starts with just those
-two tools. With `allow: []` it starts with none. It can still name another
-tool. **Only what you gave it** asks before it gets that tool. The other
-three ways, and [skipping questions](#skipping-questions), let it get the
-tool without asking. The call itself can still need approval, for example
-if you select **Ask me before it changes anything**.
+two tools. With `allow: []` it starts with none. Getting another tool by name
+is separate from permission to make the call. Under **Only what you gave it**
+with questions enabled, Swage asks before the agent gets a non-denied tool
+outside `allow`. Under **Gets what it needs**, **No limits, but asks about the
+short list**, **No limits** or [skipping questions](#skipping-questions), the
+agent gets any non-denied tool by name without asking (unless that tool is on
+**What waits for your yes**, which still waits under **Gets what it needs**
+and **No limits, but asks about the short list**). Once the agent has the
+tool, making the call still waits if the tool is on **What waits for your
+yes** or `require_approval` and the session reviews calls, or whenever **Ask
+me before it changes anything** is on. **No limits** and skipping questions
+pass over **What waits for your yes** and `require_approval`, while `deny` and
+**Ask me before it changes anything** still hold under every preset.
 
-To keep a tool from an agent however it runs, add it to the agent's
-`deny` list. To withhold it from all agents, add it to **Settings → Tools →
-Tool deny rules**.
+To keep a specific tool or bundle from an agent however it runs, add it to the
+agent's `deny` list (or **Settings → Tools → Tool deny rules** for all
+agents). Because new tools and plugins can be added later, a `deny` list
+withholds only what it names; use **Only what you gave it** with questions
+enabled and/or **Ask me before it changes anything** when you want every
+unlisted write or action to wait.
 
 ## Dispatch-bound grant intersection
 
