@@ -1,5 +1,6 @@
 use swage_core::StreamChunk;
 use swage_protocol::client::question::{QuestionPlace, RememberedFor};
+use swage_protocol::client::resource::Resource;
 use swage_provider::LlmProvider;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewThread, NewTopic};
@@ -307,20 +308,27 @@ async fn tools_for_writing_workflows_come_with_the_skill_or_by_name() {
 }
 
 /// What a call may name as its needs is long, and the same for every tool that
-/// takes it, so one of those a request lists explains it and the others say
-/// which. It stays with that one while the request still lists it.
+/// takes it, so one of those a request lists explains it and each of the
+/// others says which.
 #[test]
 fn what_a_call_may_need_is_explained_once_in_a_request() {
     use swage_tool::permission::PermissionConfig;
 
+    const OF_A_TOOL: &str = "/properties/needs/description";
     let config = swage_config::ResolvedConfig::default();
-    let explanations = |allowed: &[&str], also_listed: &[&str]| -> Vec<(String, String)> {
-        let tools = crate::startup::workspace_tools(
-            &config,
-            crate::tool::shell::ShellEnvironment::Constructed,
-        );
+    let tools =
+        crate::startup::workspace_tools(&config, crate::tool::shell::ShellEnvironment::Constructed);
+    let explanation = |parameters: &serde_json::Value| {
+        let said = parameters.pointer(OF_A_TOOL)?.as_str()?;
+        Some(said.to_owned())
+    };
+    let taking_needs: Vec<(String, String)> = tools
+        .iter()
+        .filter_map(|tool| Some((tool.name().to_owned(), explanation(&tool.parameters())?)))
+        .collect();
+    let explained = |allowed: &[&str], also_listed: &[&str]| -> Vec<(String, String)> {
         ToolDispatcher::new(
-            Arc::clone(ToolDispatcher::allow_all(tools).registry()),
+            Arc::clone(ToolDispatcher::allow_all(tools.clone()).registry()),
             PermissionConfig {
                 allow: allowed.iter().map(|&name| name.into()).collect(),
                 ..Default::default()
@@ -333,35 +341,62 @@ fn what_a_call_may_need_is_explained_once_in_a_request() {
         .definitions_beside(|name| also_listed.contains(&name))
         .iter()
         .filter_map(|definition| {
-            let said = definition["parameters"]["properties"]["needs"]["description"].as_str()?;
-            Some((definition["name"].as_str()?.to_owned(), said.to_owned()))
+            Some((
+                definition["name"].as_str()?.to_owned(),
+                explanation(&definition["parameters"])?,
+            ))
         })
         .collect()
     };
-    let in_full = |said: &str| said.contains("folder.read:");
 
-    let alone = explanations(&["shell"], &[]);
-    assert!(in_full(&alone[0].1));
-    for (allowed, also_listed, explained_by) in [
-        (&["shell", "file_edit", "file_write"][..], &[][..], "shell"),
-        (&["file_edit", "file_write"], &["shell"], "shell"),
-    ] {
-        for (tool, said) in explanations(allowed, also_listed) {
-            if tool == explained_by {
-                assert!(in_full(&said), "{tool}");
-            } else {
-                assert!(!in_full(&said) && said.contains(explained_by), "{tool}");
-            }
+    // Down to each kind of thing that a call can name.
+    let kinds = [
+        "folder:/srv/data",
+        "folder.read:/srv/data",
+        "site:example.org",
+        "service:/run/a.sock",
+        "tool:shell",
+        "login:mail",
+        "unconfined",
+    ];
+    for (tool, in_full) in &taking_needs {
+        for kind in kinds {
+            assert!(kind.parse::<Resource>().is_ok(), "{kind}");
+            let name = kind.split_inclusive(':').next().unwrap();
+            assert!(in_full.contains(name), "{tool}: {name}");
         }
     }
-    let without = explanations(&["file_edit", "file_write"], &[]);
-    let full: Vec<_> = without.iter().filter(|(_, said)| in_full(said)).collect();
-    assert_eq!(full.len(), 1);
-    assert!(
-        without
+
+    // One listed tool explains it, and the others lead to that one.
+    let names: Vec<&str> = taking_needs.iter().map(|(name, _)| name.as_str()).collect();
+    for allowed in [
+        &names[..],
+        &["shell", "file_edit"],
+        &["file_edit", "file_write"],
+    ] {
+        let said = explained(allowed, &[]);
+        let (full, short): (Vec<_>, Vec<_>) =
+            said.iter().partition(|entry| taking_needs.contains(entry));
+        assert_eq!(full.len(), 1, "{allowed:?}: {said:?}");
+        for (tool, said) in short {
+            assert!(said.contains(&full[0].0), "{tool}: {said}");
+        }
+
+        // A tool taken later explains it again or leads to one that does.
+        let carrier = full[0].0.as_str();
+        let later: Vec<&str> = names
             .iter()
-            .all(|(_, said)| in_full(said) || said.contains(&full[0].0))
-    );
+            .copied()
+            .filter(|&name| name != carrier)
+            .collect();
+        let said = explained(&later, &[carrier]);
+        let (full, short): (Vec<_>, Vec<_>) =
+            said.iter().partition(|entry| taking_needs.contains(entry));
+        for (tool, said) in short {
+            let mut explaining = full.iter().map(|(name, _)| name.as_str()).chain([carrier]);
+            assert!(explaining.any(|name| said.contains(name)), "{tool}: {said}");
+        }
+    }
 }
 
 /// A turn on a model that takes no tools is offered none, so the context
