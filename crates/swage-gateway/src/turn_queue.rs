@@ -914,6 +914,7 @@ mod tests {
                         external_id: "one".into(),
                         sender: "person".into(),
                         content: "channel message".into(),
+                        ..Default::default()
                     }],
                     "dev_dm",
                     "bot",

@@ -323,7 +323,11 @@ impl TelegramClient {
         format!("{}/bot{}/{}", self.base_url, token.value, method)
     }
 
-    pub async fn send_message(&self, chat_id: &str, content: &str) -> Result<(), TelegramError> {
+    pub async fn send_message(
+        &self,
+        chat_id: &str,
+        content: &str,
+    ) -> Result<Option<i64>, TelegramError> {
         let (_, token) = self.current_bot(Wanted::Message).await?;
         self.send(&token, chat_id, content).await
     }
@@ -333,7 +337,7 @@ impl TelegramClient {
         account: &str,
         chat_id: &str,
         content: &str,
-    ) -> Result<(), TelegramError> {
+    ) -> Result<Option<i64>, TelegramError> {
         let (id, token) = self.current_bot(Wanted::Message).await?;
         if id != account {
             return Err(TelegramError {
@@ -350,7 +354,8 @@ impl TelegramClient {
         token: &BotToken,
         chat_id: &str,
         content: &str,
-    ) -> Result<(), TelegramError> {
+    ) -> Result<Option<i64>, TelegramError> {
+        let mut last_message_id = None;
         for (confirmed_parts, chunk) in split_telegram_message(content).into_iter().enumerate() {
             let request = SendMessageRequest {
                 chat_id,
@@ -361,18 +366,28 @@ impl TelegramClient {
                 self.answered(token, "sendMessage", Some(&request)).await
             }
             .await;
-            if let Err(mut error) = sent {
-                error.confirmed_parts = confirmed_parts;
-                if confirmed_parts > 0 {
-                    error.words = format!(
-                        "Telegram confirmed the reply up to part {confirmed_parts}. {}",
-                        error.words
-                    );
+            match sent {
+                Ok(response) => {
+                    if let Ok(body) = response.json::<TelegramResponse<SentMessageResult>>().await
+                        && let Some(result) = body.result
+                        && result.message_id.is_some()
+                    {
+                        last_message_id = result.message_id;
+                    }
                 }
-                return Err(error);
+                Err(mut error) => {
+                    error.confirmed_parts = confirmed_parts;
+                    if confirmed_parts > 0 {
+                        error.words = format!(
+                            "Telegram confirmed the reply up to part {confirmed_parts}. {}",
+                            error.words
+                        );
+                    }
+                    return Err(error);
+                }
             }
         }
-        Ok(())
+        Ok(last_message_id)
     }
 
     async fn poll(
@@ -622,8 +637,18 @@ struct TelegramUpdate {
     message: Option<TelegramMessage>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SentMessageResult {
+    #[serde(default)]
+    message_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TelegramMessage {
+    #[serde(default)]
+    message_id: Option<i64>,
+    #[serde(default)]
+    date: Option<i64>,
     chat: TelegramChat,
     from: Option<TelegramUser>,
     text: Option<String>,
@@ -765,6 +790,10 @@ async fn ingest_updates(
                 .map(|from| from.id.to_string())
                 .unwrap_or_else(|| message.chat.id.to_string()),
             content: text,
+            sent_at: message
+                .date
+                .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0)),
+            external_message_id: message.message_id,
         });
     }
 
@@ -1229,6 +1258,8 @@ mod tests {
             self.updates.lock().unwrap().push(TelegramUpdate {
                 update_id,
                 message: Some(TelegramMessage {
+                    message_id: Some(update_id),
+                    date: Some(chrono::Utc::now().timestamp()),
                     chat: TelegramChat {
                         id: chat_id,
                         kind: "private".into(),
@@ -1243,6 +1274,8 @@ mod tests {
             self.updates.lock().unwrap().push(TelegramUpdate {
                 update_id,
                 message: Some(TelegramMessage {
+                    message_id: Some(update_id),
+                    date: Some(chrono::Utc::now().timestamp()),
                     chat: TelegramChat {
                         id: chat_id,
                         kind: "group".into(),
@@ -1257,6 +1290,8 @@ mod tests {
             self.updates.lock().unwrap().push(TelegramUpdate {
                 update_id,
                 message: Some(TelegramMessage {
+                    message_id: Some(update_id),
+                    date: Some(chrono::Utc::now().timestamp()),
                     chat: TelegramChat {
                         id: chat_id,
                         kind: "private".into(),
@@ -2158,6 +2193,7 @@ mod tests {
                     external_id: update_id.clone(),
                     sender: chat_id.clone(),
                     content: format!("/link {code}"),
+                    ..Default::default()
                 }],
                 "telegram",
                 &bot_id,

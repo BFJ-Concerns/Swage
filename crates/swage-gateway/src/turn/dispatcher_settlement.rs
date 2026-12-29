@@ -162,11 +162,16 @@ pub(super) async fn settle_turn_dispatcher(
                     .await?;
                 }
                 outcome @ (SandboxDegradationApproval::Rejected
-                | SandboxDegradationApproval::Expired) => {
-                    let why = if outcome == SandboxDegradationApproval::Expired {
-                        "the question whether to run without it expired unanswered"
-                    } else {
-                        "running without the sandbox was declined"
+                | SandboxDegradationApproval::Expired
+                | SandboxDegradationApproval::Superseded) => {
+                    let why = match outcome {
+                        SandboxDegradationApproval::Superseded => {
+                            "another message was sent before deciding whether to run without it"
+                        }
+                        SandboxDegradationApproval::Expired => {
+                            "the question whether to run without it expired unanswered"
+                        }
+                        _ => "running without the sandbox was declined",
                     };
                     record_failed_state(
                         state,

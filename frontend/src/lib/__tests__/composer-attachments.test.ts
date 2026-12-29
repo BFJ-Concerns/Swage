@@ -181,7 +181,7 @@ describe("composer attachments", () => {
     const [url] = await previews(1);
     expect(url).toBe(`data:image/png;base64,${btoa("selected picture")}`);
     send();
-    expect(sendMessage).toHaveBeenCalledWith("session-one", "", null, [{ kind: "image_url", url }], null, expect.any(String));
+    expect(sendMessage).toHaveBeenCalledWith("session-one", "", null, [{ kind: "image_url", url }], null, expect.any(String), null);
     expect(previewImages()).toHaveLength(0);
   });
 
@@ -206,7 +206,7 @@ describe("composer attachments", () => {
     expect(queue?.disabled).toBe(false);
     flushSync(() => queue!.click());
     expect(sendMessage).toHaveBeenCalledTimes(2);
-    expect(sendMessage).toHaveBeenLastCalledWith("session-one", "", null, [{ kind: "image_url", url }], null, expect.any(String));
+    expect(sendMessage).toHaveBeenLastCalledWith("session-one", "", null, [{ kind: "image_url", url }], null, expect.any(String), null);
     expect(previewImages()).toHaveLength(0);
     expect(queueButton()).toBeUndefined();
   });
@@ -440,7 +440,7 @@ describe("composer attachments", () => {
     paste(new File(["second"], "second.png", { type: "image/png" }));
     const [, second] = await previews(2);
     await finish();
-    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith("session-created", "the first", null, [{ kind: "image_url", url: first }], null, expect.any(String)));
+    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith("session-created", "the first", null, [{ kind: "image_url", url: first }], null, expect.any(String), null));
     expect(await previews(1)).toEqual([second]);
     expect(createConversation).toHaveBeenCalledTimes(1);
   });

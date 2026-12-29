@@ -439,6 +439,7 @@ describe("startTurn", () => {
       undefined,
       null,
       expect.any(String),
+      null,
     );
   });
 
@@ -513,6 +514,7 @@ describe("startTurn", () => {
       undefined,
       "branch-1",
       expect.any(String),
+      null,
     );
   });
 
@@ -643,6 +645,7 @@ describe("turn_complete", () => {
       undefined,
       null,
       expect.any(String),
+      null,
     );
   });
 
@@ -1674,6 +1677,7 @@ describe("withConversationAutoCreate", () => {
       undefined,
       null,
       expect.any(String),
+      null,
     );
   });
 
@@ -1696,6 +1700,7 @@ describe("withConversationAutoCreate", () => {
         undefined,
         null,
         expect.any(String),
+        null,
       ),
     );
     expect(base.streamFor?.("conv-9").isStreaming).toBe(true);
@@ -2258,6 +2263,48 @@ describe("approval card", () => {
     expect(store.streamFor!("conv").pendingApproval).toBeNull();
     store.handleServerEvent(actionQuestion("still-waiting", "reply"), "conv");
     expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("still-waiting");
+  });
+
+  it("keeps the card shown at Send across reload and Send again even when a different question appears", () => {
+    for (const initialCard of [null, "card-a"] as const) {
+      const shelf = new Map<string, KeptSend>();
+      const storage = {
+        put: (send: KeptSend) => { shelf.set(send.client_id, send); },
+        remove: (clientId: string) => { shelf.delete(clientId); },
+      };
+      const conn1 = createMockConnectionStore();
+      const conv1 = createMockConversationStore();
+      const store1 = createStreamingStore({
+        connectionStore: conn1,
+        conversationStore: conv1,
+        keptSends: storage,
+      });
+      if (initialCard) {
+        store1.handleServerEvent(actionQuestion(initialCard, "reply"), "test-conversation");
+      }
+      store1.startTurn("allow");
+      expect(conn1.sendMessage.mock.lastCall?.[6]).toBe(initialCard);
+      const originalId = conn1.sendMessage.mock.lastCall?.[5] as string;
+      expect(shelf.get(originalId)?.answering_approval_id).toBe(initialCard);
+
+      // Simulate page reload: restore from the browser shelf, find the message
+      // absent from the conversation record so it becomes unconfirmed, then a
+      // brand-new question card arrives before the person clicks Send again.
+      const conn2 = createMockConnectionStore();
+      const conv2 = createMockConversationStore();
+      const store2 = createStreamingStore({
+        connectionStore: conn2,
+        conversationStore: conv2,
+        keptSends: storage,
+      });
+      store2.takeUpKeptSends!([...shelf.values()]);
+      store2.reconcileWaitingSends("test-conversation", null, [], [], new Set([originalId]));
+      store2.handleServerEvent(actionQuestion("card-b", "reply"), "test-conversation");
+
+      store2.startTurn("allow", null, null, null, undefined, { replaces: originalId });
+      expect(conn2.sendMessage).toHaveBeenCalledTimes(1);
+      expect(conn2.sendMessage.mock.lastCall?.[6]).toBe(initialCard);
+    }
   });
 });
 

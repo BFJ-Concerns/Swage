@@ -460,3 +460,113 @@ async fn retry_of_is_never_intercepted_as_a_spoken_answer() {
     );
     assert_eq!(state_of(&gateway, open).await, ApprovalState::Pending);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unspaced_mid_line_question_mark_claims_bare_yes_while_urls_do_not() {
+    for reply in ["Continue?I can wait.", "続けてもいいですか？次へ"] {
+        let gateway = started().await;
+        let (main, _) = gateway.branched().await;
+        let question = left(&gateway, "example.org", None).await;
+        agent_says(&gateway, main, reply).await;
+        sent(&gateway, Some(main), "yes").await;
+        assert_eq!(
+            state_of(&gateway, question).await,
+            ApprovalState::Pending,
+            "bare yes should go to agent after unspaced question mark in {reply:?}"
+        );
+    }
+
+    for reply in [
+        "See https://example.org/doc?a=1 and let me know.",
+        "Open /search?q=1 when ready.",
+        "Check index.html?x=2 next.",
+    ] {
+        let gateway = started().await;
+        let (main, _) = gateway.branched().await;
+        let question = left(&gateway, "example.org", None).await;
+        agent_says(&gateway, main, reply).await;
+        sent(&gateway, Some(main), "yes").await;
+        assert_eq!(
+            state_of(&gateway, question).await,
+            ApprovalState::Approved,
+            "bare yes should still answer the open question when only a URL query string has '?' in {reply:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_question_shown_never_answers_a_question_that_arrived_meanwhile() {
+    let gateway = started().await;
+    let open = left(&gateway, "example.org", None).await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let frame = json!({
+        "type": "send_message",
+        "content": "allow",
+        "no_question_shown": true,
+    });
+    crate::websocket::dispatch_client_message(
+        &frame.to_string(),
+        &gateway.state,
+        gateway.session_id,
+        tx,
+        std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::subscription::SubscriptionState::new(false),
+        )),
+    )
+    .await;
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(serde_json::to_value(event).unwrap());
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["type"] == "message_answered"),
+        "a send recorded with no_question_shown must not answer a later question: {events:?}"
+    );
+    assert_eq!(state_of(&gateway, open).await, ApprovalState::Pending);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdrawn_shown_approval_id_refuses_and_leaves_later_question_pending() {
+    let gateway = started().await;
+    let withdrawn = left(&gateway, "example.org", None).await;
+    let second = left(&gateway, "example.net", None).await;
+    gateway
+        .state
+        .storage
+        .withdraw_session_question(gateway.session_id, withdrawn, "withdrawn")
+        .await
+        .unwrap();
+
+    for shown_id in [withdrawn, Uuid::new_v4()] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let frame = json!({
+            "type": "send_message",
+            "content": "allow",
+            "answering_approval_id": shown_id,
+        });
+        crate::websocket::dispatch_client_message(
+            &frame.to_string(),
+            &gateway.state,
+            gateway.session_id,
+            tx,
+            std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::subscription::SubscriptionState::new(false),
+            )),
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(serde_json::to_value(event).unwrap());
+        }
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "message_refused"),
+            "shown_id={shown_id}: {events:?}"
+        );
+        assert_eq!(state_of(&gateway, second).await, ApprovalState::Pending);
+    }
+}

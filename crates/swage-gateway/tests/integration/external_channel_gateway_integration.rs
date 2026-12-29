@@ -124,6 +124,7 @@ async fn queued_channel_drain_carries_the_created_turn_id_into_the_delivery_reco
                 external_id: "queued-1".into(),
                 sender: "queue-user".into(),
                 content: "drain this queued message".into(),
+                ..Default::default()
             }],
             "dev_dm",
             "queue-account",
@@ -1190,6 +1191,7 @@ async fn busy_channel_messages_join_the_shared_queue_and_deliver_its_single_repl
                     external_id: index.to_string(),
                     sender: "queue-user".into(),
                     content: content.into(),
+                    ..Default::default()
                 })
                 .collect(),
             "dev_dm",
@@ -1397,6 +1399,7 @@ async fn competing_channel_turn_claim_queues_inputs_without_an_in_memory_guard()
                 external_id: "race-1".into(),
                 sender: "queue-user".into(),
                 content: "racing input".into(),
+                ..Default::default()
             }],
             "dev_dm",
             "queue-account",

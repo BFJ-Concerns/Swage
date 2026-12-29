@@ -9,19 +9,26 @@
 
 use chrono::{DateTime, Utc};
 use swage_core::GatewayError;
+use swage_protocol::client::delivery::{DeliveryRoutingRequest, DeliveryTarget};
 use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
 use swage_protocol::client::resource::ResourceItem;
-use swage_storage::{ApprovalRequest, ApprovalState};
+use swage_storage::{ApprovalRequest, ApprovalState, ChatDeliveryStatus, ChatQuestionDelivery};
 use uuid::Uuid;
 
 use super::deadline;
 use super::in_words::{self, Answer, Answered, Said};
 use crate::channel_gateway::{
-    ChannelOrigin, DeliveryAttribution, deliver_to_targets, origin_of_link,
+    ChannelOrigin, DeliveryAttribution, QuestionChatDelivery, deliver_question_to_chat,
+    deliver_to_targets, origin_of_link,
 };
 use crate::state::AppState;
 
 /// The chats `question` is put in.
+///
+/// A question belonging to a schedule with explicit channel delivery
+/// destinations goes only to the linked chats named there; otherwise a
+/// schedule question goes to every linked chat, and a person conversation's
+/// question goes only to chats linked to that conversation.
 pub(crate) async fn chats_for(
     state: &AppState,
     question: &ApprovalRequest,
@@ -29,6 +36,36 @@ pub(crate) async fn chats_for(
     let links = state.storage.list_channel_links().await?;
     if links.is_empty() {
         return Ok(Vec::new());
+    }
+    if let Some(schedule_id) = super::validity::schedule_id_of(question)
+        && let Ok(Some(schedule)) = state.storage.get_schedule(schedule_id).await
+        && let Ok(routing) =
+            serde_json::from_value::<DeliveryRoutingRequest>(schedule.delivery_routing.clone())
+    {
+        let explicit_channels: Vec<ChannelOrigin> = routing
+            .home_target
+            .into_iter()
+            .chain(routing.explicit_targets)
+            .filter_map(|target| match target {
+                DeliveryTarget::Channel {
+                    integration,
+                    account,
+                    conversation,
+                } => Some(ChannelOrigin {
+                    integration,
+                    account,
+                    conversation,
+                }),
+                _ => None,
+            })
+            .collect();
+        if !explicit_channels.is_empty() {
+            return Ok(links
+                .into_iter()
+                .filter_map(|link| origin_of_link(&link).ok())
+                .filter(|origin| explicit_channels.contains(origin))
+                .collect());
+        }
     }
     let conversation = match (question.owner, question.session_id) {
         (QuestionOwner::Session(id), _) => id,
@@ -88,20 +125,35 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
             return;
         }
         let sent_at = Utc::now();
-        if let Err(error) =
-            deliver_to_targets(state, session_id, attribution, &[chat.home_target()], &text).await
-        {
-            tracing::warn!(approval_id = %question.id, %error, "a question could not be sent to a linked chat");
-            continue;
-        }
+        let outcome =
+            deliver_question_to_chat(state, session_id, attribution, &chat.home_target(), &text)
+                .await;
+        let (status, external_message_id) = match outcome {
+            QuestionChatDelivery::Delivered {
+                external_message_id,
+            } => (ChatDeliveryStatus::Delivered, external_message_id),
+            QuestionChatDelivery::Uncertain => {
+                tracing::warn!(
+                    approval_id = %question.id,
+                    "a question's delivery to a linked chat could not be confirmed"
+                );
+                (ChatDeliveryStatus::Uncertain, None)
+            }
+            QuestionChatDelivery::Failed(error) => {
+                tracing::warn!(approval_id = %question.id, %error, "a question could not be sent to a linked chat");
+                continue;
+            }
+        };
         if let Err(error) = state
             .storage
-            .record_chat_delivery(
+            .record_chat_delivery_outcome(
                 question.id,
                 chat.integration.as_metadata_value(),
                 &chat.account,
                 &chat.conversation,
                 sent_at,
+                status,
+                external_message_id,
             )
             .await
         {
@@ -287,10 +339,14 @@ pub(crate) enum Reply {
 }
 
 impl Reply {
-    pub(crate) async fn give(self, state: &AppState) -> Result<String, GatewayError> {
+    pub(crate) async fn give_discarding(
+        self,
+        state: &AppState,
+        discard_inbox_id: Option<Uuid>,
+    ) -> Result<String, GatewayError> {
         match self {
             Self::Notice(text) => Ok(text),
-            Self::Answer(answer) => match answer.give(state).await? {
+            Self::Answer(answer) => match answer.give_discarding(state, discard_inbox_id).await? {
                 Ok(answered) => Ok(taken(&answered)),
                 Err(told) => Ok(told),
             },
@@ -382,6 +438,24 @@ fn which(choices: &[(ApprovalRequest, String)], said: Said, full: bool) -> Reply
                 replies(question, &format!(" #{reference}")),
                 ways_to_allow(question),
             )
+        } else if said.allows()
+            && let Some(scope) = said.scope()
+            && question.offered.contains(&scope)
+        {
+            let mut line = format!(
+                "Reply “allow {} #{reference}” or “don’t allow #{reference}”.",
+                said_for(scope)
+            );
+            let needs_length = question.offered.len() > 1
+                || question
+                    .offered
+                    .first()
+                    .is_some_and(|scope| !scope.is_once());
+            if needs_length {
+                line.push(' ');
+                line.push_str(&ways_to_allow(question));
+            }
+            line
         } else {
             let mut line = replies(question, &format!(" #{reference}"));
             let needs_length = question.offered.len() > 1
@@ -422,16 +496,55 @@ fn closed_just_now(question: &ApprovalRequest, received_at: DateTime<Utc>) -> bo
             .is_some_and(|at| at <= Utc::now() && at >= window_start)
 }
 
+/// What a person is told when they reply to a question whose chat delivery
+/// could not be confirmed (for example after a timeout, redirect or partial
+/// chunk failure).
+const DELIVERY_UNCERTAIN: &str = "That question’s delivery to this chat could not be confirmed, \
+     so your answer changed nothing. Answer it in Swage.";
+
+/// Whether an inbound message with `(received_at, sent_at, external_message_id)`
+/// was sent strictly after `delivery` completed on the chat.
+fn reply_after_delivery(
+    delivery: &ChatQuestionDelivery,
+    received_at: DateTime<Utc>,
+    sent_at: Option<DateTime<Utc>>,
+    external_message_id: Option<i64>,
+) -> bool {
+    if let (Some(delivery_msg_id), Some(inbound_msg_id)) =
+        (delivery.external_message_id, external_message_id)
+    {
+        return inbound_msg_id > delivery_msg_id;
+    }
+    match sent_at {
+        // Platform timestamps such as Telegram `date` have 1-second resolution.
+        Some(platform_sent_at) => platform_sent_at.timestamp() >= delivery.sent_at.timestamp(),
+        None => delivery.sent_at <= received_at,
+    }
+}
+
 /// Only a code at the end of an otherwise complete answer names a question.
 /// A code that has gone away never becomes an answer to the one left.
-/// Only questions actually delivered to `chat` at or before `received_at`
-/// can be answered by this message.
+/// Only questions completely delivered to `chat` before this message was sent,
+/// and still meant for `chat`, can be answered by this message.
+#[cfg(test)]
 pub(crate) async fn answer(
     state: &AppState,
     chat: &ChannelOrigin,
     session_id: Uuid,
     message: &str,
     received_at: DateTime<Utc>,
+) -> Result<Option<Reply>, GatewayError> {
+    answer_with_origin_meta(state, chat, session_id, message, received_at, None, None).await
+}
+
+pub(crate) async fn answer_with_origin_meta(
+    state: &AppState,
+    chat: &ChannelOrigin,
+    session_id: Uuid,
+    message: &str,
+    received_at: DateTime<Utc>,
+    sent_at: Option<DateTime<Utc>>,
+    external_message_id: Option<i64>,
 ) -> Result<Option<Reply>, GatewayError> {
     let (words, reference) = parse_reference(message);
     let Some(said) = in_words::read(words) else {
@@ -440,51 +553,63 @@ pub(crate) async fn answer(
 
     let deliveries = state
         .storage
-        .chat_deliveries_for(
+        .chat_delivery_records_for(
             chat.integration.as_metadata_value(),
             &chat.account,
             &chat.conversation,
         )
         .await?;
-    // Keep only questions delivered to this chat at or before this message
-    // arrived. A chat linked later has no delivery row, and a "yes" sent
-    // before a question was put has `sent_at > received_at`.
-    let mut delivered: Vec<(ApprovalRequest, Option<u64>)> = Vec::new();
-    for (question, chat_code, sent_at) in deliveries {
-        if sent_at <= received_at
-            && !delivered
-                .iter()
-                .any(|(existing, _)| existing.id == question.id)
-        {
-            delivered.push((question, chat_code));
+    // Keep only questions delivered to this chat before this message was sent,
+    // and still meant for this chat (so relinking a chat to another
+    // conversation never lets it answer the old conversation's questions).
+    let mut delivered: Vec<ChatQuestionDelivery> = Vec::new();
+    for delivery in deliveries {
+        if !reply_after_delivery(&delivery, received_at, sent_at, external_message_id) {
+            continue;
         }
+        if delivered
+            .iter()
+            .any(|existing| existing.question.id == delivery.question.id)
+        {
+            continue;
+        }
+        let still_for_chat = chats_for(state, &delivery.question).await?.contains(chat);
+        if !still_for_chat {
+            continue;
+        }
+        delivered.push(delivery);
     }
 
     // Refresh deadlines on any pending delivered questions so ones whose timer
     // has run out are settled before we inspect them.
     let pending: Vec<ApprovalRequest> = delivered
         .iter()
-        .filter(|(q, _)| q.state == ApprovalState::Pending)
-        .map(|(q, _)| q.clone())
+        .filter(|d| d.question.state == ApprovalState::Pending)
+        .map(|d| d.question.clone())
         .collect();
     let still_pending = deadline::pending_questions(state, pending)
         .await
         .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
-    for (question, _) in &mut delivered {
-        if question.state == ApprovalState::Pending
-            && !still_pending.iter().any(|open| open.id == question.id)
+    for delivery in &mut delivered {
+        if delivery.question.state == ApprovalState::Pending
+            && !still_pending
+                .iter()
+                .any(|open| open.id == delivery.question.id)
         {
-            question.state = ApprovalState::Expired;
-            if question.decided_at.is_none() {
-                question.decided_at = question.timeout_at.or_else(|| Some(Utc::now()));
+            delivery.question.state = ApprovalState::Expired;
+            if delivery.question.decided_at.is_none() {
+                delivery.question.decided_at =
+                    delivery.question.timeout_at.or_else(|| Some(Utc::now()));
             }
         }
     }
 
+    let effective_time = sent_at.unwrap_or(received_at);
+
     if let Some(ref_code) = reference {
         let matching: Vec<_> = delivered
             .into_iter()
-            .filter(|(question, chat_code)| ref_matches(&ref_code, question, *chat_code))
+            .filter(|d| ref_matches(&ref_code, &d.question, d.chat_code))
             .collect();
         if matching.is_empty() {
             return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
@@ -492,10 +617,16 @@ pub(crate) async fn answer(
         if matching.len() > 1 {
             let pending_matching: Vec<_> = matching
                 .into_iter()
-                .filter(|(q, _)| q.state == ApprovalState::Pending)
-                .map(|(q, c)| {
-                    let label = c.map(|n| n.to_string()).unwrap_or_else(|| hex_code(&q));
-                    (q, label)
+                .filter(|d| {
+                    d.question.state == ApprovalState::Pending
+                        && d.status == ChatDeliveryStatus::Delivered
+                })
+                .map(|d| {
+                    let label = d
+                        .chat_code
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| hex_code(&d.question));
+                    (d.question, label)
                 })
                 .collect();
             if pending_matching.is_empty() {
@@ -503,11 +634,16 @@ pub(crate) async fn answer(
             }
             return Ok(Some(which(&pending_matching, said, true)));
         }
-        let (question, chat_code) = matching.into_iter().next().expect("single match");
+        let delivery = matching.into_iter().next().expect("single match");
+        if delivery.status == ChatDeliveryStatus::Uncertain {
+            return Ok(Some(Reply::Notice(DELIVERY_UNCERTAIN.into())));
+        }
+        let question = delivery.question;
         if question.state != ApprovalState::Pending {
             return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
         }
-        let label = chat_code
+        let label = delivery
+            .chat_code
             .map(|n| n.to_string())
             .unwrap_or_else(|| hex_code(&question));
         return match said.addressed().to(&question) {
@@ -518,25 +654,33 @@ pub(crate) async fn answer(
         };
     }
 
-    // No explicit code: consider every delivered question that is still open
-    // or closed just before/around this message, so that if two questions were
-    // open and one closed meanwhile, "allow" does not silently answer the other.
-    let mut visible: Vec<(ApprovalRequest, String)> = delivered
+    // No explicit code: consider every delivered (or uncertainly delivered)
+    // question that is still open or closed/withdrawn just before/around this
+    // message, so that if two questions were open and one was withdrawn or
+    // uncertainly delivered, "allow" never silently answers the other.
+    let mut visible: Vec<(ChatQuestionDelivery, String)> = delivered
         .into_iter()
-        .filter(|(q, _)| {
-            q.subject != QuestionSubject::Unrestricted
-                && (q.state == ApprovalState::Pending || closed_just_now(q, received_at))
+        .filter(|d| {
+            d.question.subject != QuestionSubject::Unrestricted
+                && (d.question.state == ApprovalState::Pending
+                    || closed_just_now(&d.question, effective_time))
         })
-        .map(|(q, c)| {
-            let label = c.map(|n| n.to_string()).unwrap_or_else(|| hex_code(&q));
-            (q, label)
+        .map(|d| {
+            let label = d
+                .chat_code
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| hex_code(&d.question));
+            (d, label)
         })
         .collect();
-    visible.sort_by_key(|(q, _)| (q.owner.turn_id().is_none(), q.created_at));
+    visible.sort_by_key(|(d, _)| (d.question.owner.turn_id().is_none(), d.question.created_at));
 
-    let applicable: Vec<(ApprovalRequest, String)> = visible
+    let applicable: Vec<(ChatQuestionDelivery, String)> = visible
         .into_iter()
-        .filter(|(q, _)| said.to(q).is_some())
+        .filter(|(d, _)| {
+            said.to(&d.question).is_some()
+                || (d.question.offered.is_empty() && said.matches_question_kind(&d.question))
+        })
         .collect();
     if applicable.is_empty() {
         return Ok(None);
@@ -547,10 +691,11 @@ pub(crate) async fn answer(
     {
         let mut turn_waiting = Vec::new();
         for item in &applicable {
-            if item.0.state == ApprovalState::Pending
-                && in_words::waits_in(state, &item.0, thread).await?
+            if item.0.question.state == ApprovalState::Pending
+                && item.0.status == ChatDeliveryStatus::Delivered
+                && in_words::waits_in(state, &item.0.question, thread).await?
             {
-                turn_waiting.push(item.clone());
+                turn_waiting.push((item.0.question.clone(), item.1.clone()));
             }
         }
         if turn_waiting.is_empty() {
@@ -565,27 +710,43 @@ pub(crate) async fn answer(
     }
 
     if applicable.len() == 1 {
-        let (question, _) = applicable.into_iter().next().expect("single");
-        if question.state != ApprovalState::Pending {
+        let (delivery, _) = applicable.into_iter().next().expect("single");
+        if delivery.status == ChatDeliveryStatus::Uncertain {
+            return Ok(Some(Reply::Notice(DELIVERY_UNCERTAIN.into())));
+        }
+        if delivery.question.state != ApprovalState::Pending {
             return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
         }
-        let decision = said.to(&question).expect("checked applicable");
+        let Some(decision) = said.to(&delivery.question) else {
+            return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
+        };
         return Ok(Some(Reply::Answer(Box::new(Answer::new(
-            question, decision,
+            delivery.question,
+            decision,
         )))));
     }
 
-    // Two or more questions were open (or one just closed beside another):
-    // ask which one they mean rather than silently answering the remaining one.
-    let pending_only: Vec<_> = applicable
+    // Two or more questions were open (or one just closed/withdrawn or had
+    // uncertain delivery beside another): ask which confirmed question they
+    // mean rather than silently answering the remaining one.
+    let pending_confirmed: Vec<_> = applicable
         .iter()
-        .filter(|(q, _)| q.state == ApprovalState::Pending)
-        .cloned()
+        .filter(|(d, _)| {
+            d.question.state == ApprovalState::Pending && d.status == ChatDeliveryStatus::Delivered
+        })
+        .map(|(d, label)| (d.question.clone(), label.clone()))
         .collect();
-    if pending_only.is_empty() {
-        return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
+    if pending_confirmed.is_empty() {
+        let any_uncertain = applicable
+            .iter()
+            .any(|(d, _)| d.status == ChatDeliveryStatus::Uncertain);
+        return Ok(Some(Reply::Notice(if any_uncertain {
+            DELIVERY_UNCERTAIN.into()
+        } else {
+            in_words::TOO_LATE.into()
+        })));
     }
-    Ok(Some(which(&pending_only, said, false)))
+    Ok(Some(which(&pending_confirmed, said, false)))
 }
 
 /// Say in the chat how its answer was taken.

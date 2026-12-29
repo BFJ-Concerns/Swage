@@ -69,6 +69,7 @@ async fn sent(gateway: &Fixture, content: &str) {
                 external_id: content.into(),
                 sender: "person".into(),
                 content: content.into(),
+                ..Default::default()
             }],
             "dev_dm",
             "local",
@@ -135,7 +136,32 @@ fn reference(text: &str) -> &str {
 async fn a_chat_asks_which_question_and_accepts_only_the_chosen_one() {
     let gateway = started().await;
     linked(&gateway, "own", Some(gateway.session_id)).await;
-    let first = put(&gateway).await;
+    let first_subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Site {
+        host: "example.org".into(),
+    }));
+    let place = crate::question::question_place(&gateway.state, gateway.session_id)
+        .await
+        .unwrap();
+    let first = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: first_subject.offered_scopes(&place),
+            subject: first_subject,
+            tool_name: Some("browser_navigate".into()),
+            tool_arguments: Some(json!({"url": "https://example.org"})),
+            hook_name: None,
+            prompt: "Let the assistant open example.org?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+    crate::question::waiting::put(&gateway.state, &first).await;
     let second = put(&gateway).await;
     for words in ["allow", "yes", "don’t allow"] {
         let choices = reply(&gateway, words).await;
@@ -651,4 +677,309 @@ fn keep_change_refusal_says_when_later_choice_stayed() {
         keep_change_undone: Some(true),
     });
     assert_eq!(undone, "It goes back to how it was.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uncertain_chat_delivery_cannot_be_answered_and_blocks_unqualified_allow() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let confirmed = put(&gateway).await;
+
+    // A second question whose chat delivery ended uncertainly.
+    let subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Site {
+        host: "example.org".into(),
+    }));
+    let place = crate::question::question_place(&gateway.state, gateway.session_id)
+        .await
+        .unwrap();
+    let uncertain = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: subject.offered_scopes(&place),
+            subject,
+            tool_name: Some("browser_navigate".into()),
+            tool_arguments: Some(json!({"url": "https://example.org"})),
+            hook_name: None,
+            prompt: "Open example.org?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+    let uncertain_code = gateway
+        .state
+        .storage
+        .chat_code_of(uncertain.id)
+        .await
+        .unwrap()
+        .unwrap();
+    gateway
+        .state
+        .storage
+        .record_chat_delivery_outcome(
+            uncertain.id,
+            "dev_dm",
+            "local",
+            "own",
+            Utc::now(),
+            swage_storage::ChatDeliveryStatus::Uncertain,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Replying by code to the uncertain question must change nothing and tell why.
+    let by_code = answer(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        &format!("allow #{uncertain_code}"),
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    match by_code {
+        Reply::Notice(notice) => assert!(notice.contains("could not be confirmed"), "{notice}"),
+        Reply::Answer(_) => panic!("uncertain delivery must not be answered by code"),
+    }
+
+    // Unqualified "allow" must NOT silently answer the confirmed question while
+    // an uncertain question might also have reached the chat.
+    let unqualified = answer(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    match unqualified {
+        Reply::Notice(notice) => {
+            assert!(notice.contains("Which question do you mean?"), "{notice}")
+        }
+        Reply::Answer(_) => {
+            panic!("unqualified allow must not skip past an uncertain delivery")
+        }
+    }
+
+    for id in [confirmed.id, uncertain.id] {
+        assert_eq!(
+            gateway
+                .state
+                .storage
+                .get_approval(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Pending
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relinked_chat_cannot_answer_old_conversations_delivered_question() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let question = put(&gateway).await;
+    let code = gateway
+        .state
+        .storage
+        .chat_code_of(question.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Relink the chat to a brand-new conversation.
+    let general = gateway.storage.general_scope().await.unwrap();
+    let other_session = gateway
+        .storage
+        .create_session(swage_storage::fixtures::new_session(general.id))
+        .await
+        .unwrap();
+    linked(&gateway, "own", Some(other_session.id)).await;
+
+    // Neither unqualified "allow" nor the old code answers the old conversation's question.
+    assert!(
+        answer(&gateway.state, &own, other_session.id, "allow", Utc::now())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let by_code = answer(
+        &gateway.state,
+        &own,
+        other_session.id,
+        &format!("allow #{code}"),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !matches!(by_code, Some(Reply::Answer(_))),
+        "relinked chat must not answer old conversation's question"
+    );
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .get_approval(question.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn message_predating_delivery_by_external_id_or_timestamp_cannot_answer() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator));
+    let place = crate::question::question_place(&gateway.state, gateway.session_id)
+        .await
+        .unwrap();
+    let question = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: subject.offered_scopes(&place),
+            subject,
+            tool_name: Some("shell".into()),
+            tool_arguments: Some(json!({"command": "id"})),
+            hook_name: None,
+            prompt: "Run id?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+    let delivered_at = Utc::now();
+    gateway
+        .state
+        .storage
+        .record_chat_delivery_outcome(
+            question.id,
+            "dev_dm",
+            "local",
+            "own",
+            delivered_at,
+            swage_storage::ChatDeliveryStatus::Delivered,
+            Some(100),
+        )
+        .await
+        .unwrap();
+
+    // Arrived after delivery, but its platform message_id (99) predates the delivery's (100).
+    let older_id = answer_with_origin_meta(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        delivered_at + chrono::Duration::seconds(5),
+        Some(delivered_at + chrono::Duration::seconds(5)),
+        Some(99),
+    )
+    .await
+    .unwrap();
+    assert!(older_id.is_none(), "message_id <= delivery must not answer");
+
+    // Platform message_id > delivery's (101) answers cleanly.
+    let newer_id = answer_with_origin_meta(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        delivered_at + chrono::Duration::seconds(5),
+        Some(delivered_at + chrono::Duration::seconds(5)),
+        Some(101),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(newer_id, Some(Reply::Answer(_))),
+        "message_id > delivery should answer"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn which_preserves_requested_scope_and_withdrawn_question_blocks_unqualified_allow() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let first = put(&gateway).await;
+    let second = put(&gateway).await;
+
+    // Two open questions: asking "allow for this conversation" must ask which one,
+    // preserving "for this conversation" in the suggested reply.
+    let disambig = answer(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow for this conversation",
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    match disambig {
+        Reply::Notice(notice) => {
+            assert!(notice.contains("Which question do you mean?"), "{notice}");
+            assert!(
+                notice.contains("for this conversation #"),
+                "disambiguation must keep the requested scope: {notice}"
+            );
+        }
+        Reply::Answer(_) => panic!("two open questions require disambiguation"),
+    }
+
+    // Withdrawing the first question just before an unqualified
+    // "allow" must still refuse to silently answer the second.
+    gateway
+        .state
+        .storage
+        .withdraw_session_question(gateway.session_id, first.id, "withdrawn")
+        .await
+        .unwrap();
+    let after_withdraw = answer(
+        &gateway.state,
+        &own,
+        gateway.session_id,
+        "allow",
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    match after_withdraw {
+        Reply::Notice(notice) => {
+            assert!(notice.contains("Which question do you mean?"), "{notice}")
+        }
+        Reply::Answer(_) => {
+            panic!("unqualified allow must not silently answer after a sibling was withdrawn")
+        }
+    }
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .get_approval(second.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
 }

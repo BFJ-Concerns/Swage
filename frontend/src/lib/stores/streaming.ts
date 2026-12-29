@@ -645,9 +645,14 @@ export function createStreamingStore(
     const clientId = randomUuid();
     const content = typeof prompt === "string" ? prompt : prompt.content;
     const retryOf = typeof prompt === "string" ? undefined : prompt.retry_of;
+    const previous = conversationId && typeof source === "object"
+      ? ledger.get(conversationId, source.replaces)
+      : undefined;
     const answeringApprovalId = retryOf
       ? undefined
-      : nextToAnswer(get(stream.pendingApprovalsStore))?.approval_id;
+      : typeof source === "object"
+        ? (previous?.answering_approval_id ?? null)
+        : (nextToAnswer(get(stream.pendingApprovalsStore))?.approval_id ?? null);
     const timestamp = new Date().toISOString();
     const inView = conversationId === currentConversationId();
     const target = inView ? options?.conversationStore?.activeConversation : undefined;
@@ -656,6 +661,7 @@ export function createStreamingStore(
       client_id: clientId, conversation_id: conversationId, thread_id: threadId, content, timestamp,
       ...(attachments?.length ? { attachments } : {}),
       ...(retryOf ? { retry_of: retryOf } : {}),
+      ...(answeringApprovalId !== undefined ? { answering_approval_id: answeringApprovalId } : {}),
     }, source) : true;
 
     // Do not show the optimistic row, start a turn or write to the
@@ -696,7 +702,7 @@ export function createStreamingStore(
         }
       }
       if (!conversationId) return;
-      const written = answeringApprovalId
+      const written = answeringApprovalId !== undefined
         ? options?.connectionStore?.sendMessage(
           conversationId,
           prompt,

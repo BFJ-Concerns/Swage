@@ -2214,6 +2214,59 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Record that `approval_id` was sent to the linked chat identified by
     /// `(integration, account, conversation)` at `sent_at`.
+    /// Like [`Self::decide_session_question`], also discarding `discard_inbox_id`
+    /// atomically in the same transaction when the decision commits.
+    async fn decide_session_question_discarding(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+        decision: crate::model::SessionQuestionDecision,
+        _discard_inbox_id: Option<Uuid>,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+        self.decide_session_question(session_id, id, decision).await
+    }
+
+    /// Like [`Self::update_approval_state`], also discarding `discard_inbox_id`
+    /// atomically in the same transaction when the update commits.
+    async fn update_approval_state_discarding(
+        &self,
+        id: Uuid,
+        state: ApprovalState,
+        reason: Option<&str>,
+        _discard_inbox_id: Option<Uuid>,
+    ) -> Result<bool, StorageError> {
+        self.update_approval_state(id, state, reason).await
+    }
+
+    /// Like [`Self::approve_and_remember`], also discarding `discard_inbox_id`
+    /// atomically in the same transaction when the decision commits.
+    async fn approve_and_remember_discarding(
+        &self,
+        id: Uuid,
+        reason: Option<&str>,
+        answer: swage_protocol::client::question::RememberedAnswer,
+        login: Option<(Uuid, u32)>,
+        _discard_inbox_id: Option<Uuid>,
+    ) -> Result<Option<bool>, StorageError> {
+        self.approve_and_remember(id, reason, answer, login).await
+    }
+
+    /// Record that `approval_id` was delivered to (or left uncertain on) the
+    /// linked chat identified by `(integration, account, conversation)`.
+    async fn record_chat_delivery_outcome(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+        sent_at: chrono::DateTime<chrono::Utc>,
+        _status: crate::model::ChatDeliveryStatus,
+        _external_message_id: Option<i64>,
+    ) -> Result<(), StorageError> {
+        self.record_chat_delivery(approval_id, integration, account, conversation, sent_at)
+            .await
+    }
+
     async fn record_chat_delivery(
         &self,
         _approval_id: Uuid,
@@ -2223,6 +2276,32 @@ pub trait ApprovalStore: Send + Sync {
         _sent_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), StorageError> {
         Ok(())
+    }
+
+    /// Every question delivery recorded for the linked chat identified by
+    /// `(integration, account, conversation)`, including delivery status and
+    /// external message id.
+    async fn chat_delivery_records_for(
+        &self,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+    ) -> Result<Vec<crate::model::ChatQuestionDelivery>, StorageError> {
+        let rows = self
+            .chat_deliveries_for(integration, account, conversation)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(question, chat_code, sent_at)| crate::model::ChatQuestionDelivery {
+                    question,
+                    chat_code,
+                    sent_at,
+                    status: crate::model::ChatDeliveryStatus::Delivered,
+                    external_message_id: None,
+                },
+            )
+            .collect())
     }
 
     /// Every question that was actually sent to the linked chat identified by

@@ -352,9 +352,13 @@ async fn an_answer_as_a_turn_lets_go_is_followed_once() {
         .await
         .unwrap()
         .unwrap();
-    let_go(&gateway.state, gateway.session_id, None)
-        .await
-        .unwrap();
+    let_go(
+        &gateway.state,
+        gateway.session_id,
+        read.owner.turn_id().unwrap(),
+    )
+    .await
+    .unwrap();
     let decision =
         serde_json::from_value(json!({"decision": "approved", "scope": "once"})).unwrap();
     crate::approval_scope::decide_approval(&gateway.state, &read, decision)
@@ -439,7 +443,17 @@ async fn a_forgotten_answer_allows_nothing_more() {
 async fn a_call_tried_again_while_its_question_is_open_asks_nothing_more() {
     let gateway = started().await;
     let (id, _heard) = gateway.waits_in_a_turn(folder()).await;
-    let_go(&gateway.state, gateway.session_id, None)
+    let turn_id = gateway
+        .state
+        .storage
+        .get_approval(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .owner
+        .turn_id()
+        .unwrap();
+    let_go(&gateway.state, gateway.session_id, turn_id)
         .await
         .unwrap();
     let same_call = ToolQuestion {
@@ -587,7 +601,7 @@ async fn let_go_only_releases_the_holding_turn_and_closes_unsandboxed_and_sign_i
             .unwrap();
 
         // Passing a different holding turn leaves it untouched.
-        let_go(&gateway.state, gateway.session_id, Some(Uuid::new_v4()))
+        let_go(&gateway.state, gateway.session_id, Uuid::new_v4())
             .await
             .unwrap();
         assert_eq!(
@@ -604,9 +618,13 @@ async fn let_go_only_releases_the_holding_turn_and_closes_unsandboxed_and_sign_i
 
         // Passing the question's own turn closes it as superseded by a message so
         // the turn resumes without holding the message behind it.
-        let_go(&gateway.state, gateway.session_id, question.owner.turn_id())
-            .await
-            .unwrap();
+        let_go(
+            &gateway.state,
+            gateway.session_id,
+            question.owner.turn_id().unwrap(),
+        )
+        .await
+        .unwrap();
         assert!(rx.await.is_err());
         let row = gateway
             .state
@@ -832,4 +850,85 @@ async fn a_schedules_pending_or_refused_folder_or_site_is_not_asked_again_for_ot
                 .all(|q| !(q.state == ApprovalState::Pending && q.subject == subject))
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopened_schedule_question_does_not_resume_maker_or_notice_conversation() {
+    use swage_protocol::client::schedule::{CreateScheduleRequest, ScheduleSpec, SessionPolicy};
+    use swage_storage::ScheduleStore;
+    let gateway = started().await;
+    let created = crate::schedule::create_schedule(
+        &gateway.state,
+        CreateScheduleRequest {
+            message: "Daily check".into(),
+            spec: ScheduleSpec::Interval {
+                every: "every 1 hours".into(),
+            },
+            session: SessionPolicy::Fresh {
+                topic_id: None,
+                agent_id: gateway.agent_id.clone(),
+            },
+            routing: None,
+            gate: None,
+            script: None,
+        },
+        swage_storage::ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    let schedule = gateway
+        .storage
+        .get_schedule(created.id)
+        .await
+        .unwrap()
+        .unwrap();
+    // A schedule question whose owner is an ordinary maker/notice conversation
+    // rather than the schedule's run conversation must not queue a follow-up
+    // turn there when decided.
+    let subject = QuestionSubject::ToolCall {
+        tool: "shell".into(),
+        action: None,
+    };
+    let place = swage_protocol::client::question::QuestionPlace {
+        session_id: gateway.session_id,
+        topic_id: None,
+        schedule_id: Some(schedule.id),
+        task_id: None,
+        agent_id: Some(gateway.agent_id.clone()),
+        turn_id: None,
+    };
+    let question = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: vec![AnswerScope::Schedule],
+            subject,
+            tool_name: Some("shell".into()),
+            tool_arguments: Some(json!({"command": "echo ok"})),
+            hook_name: None,
+            prompt: "Allow schedule shell?".into(),
+            context: swage_storage::model::with_schedule_work(None, &schedule),
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+    let decision: ApprovalDecision =
+        serde_json::from_value(json!({"decision": "approved", "scope": "schedule"})).unwrap();
+    crate::approval_scope::decide_approval(&gateway.state, &question, decision)
+        .await
+        .unwrap();
+    let queued = gateway
+        .state
+        .storage
+        .list_queued_turn_inputs(gateway.session_id)
+        .await
+        .unwrap();
+    assert!(
+        queued.is_empty(),
+        "schedule question without a run conversation must not resume the maker conversation: {queued:?}"
+    );
 }

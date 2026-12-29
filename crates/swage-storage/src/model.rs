@@ -626,6 +626,14 @@ pub struct ChannelInboundMessage {
     pub turn_id: Option<Uuid>,
     pub received_at: DateTime<Utc>,
     pub presented_at: Option<DateTime<Utc>>,
+    /// Platform-reported send time (for example Telegram's `message.date`),
+    /// when available.
+    #[serde(default)]
+    pub sent_at: Option<DateTime<Utc>>,
+    /// Platform-reported message sequence ID (for example Telegram's
+    /// `message_id`), when available.
+    #[serde(default)]
+    pub external_message_id: Option<i64>,
 }
 
 /// A pending channel origin that has messages ready to drain.
@@ -637,7 +645,7 @@ pub struct PendingChannelOrigin {
 }
 
 /// Input for inserting a durable inbound channel message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NewChannelInboundMessage {
     pub integration: String,
     pub account: String,
@@ -645,6 +653,42 @@ pub struct NewChannelInboundMessage {
     pub external_id: String,
     pub sender: String,
     pub content: String,
+    pub sent_at: Option<DateTime<Utc>>,
+    pub external_message_id: Option<i64>,
+}
+
+/// Whether delivery of a question to a linked chat was confirmed or left
+/// uncertain (for example after a timeout, redirect or partial chunk failure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatDeliveryStatus {
+    Delivered,
+    Uncertain,
+}
+
+impl ChatDeliveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Uncertain => "uncertain",
+        }
+    }
+
+    pub fn from_column(value: &str) -> Self {
+        match value {
+            "uncertain" => Self::Uncertain,
+            _ => Self::Delivered,
+        }
+    }
+}
+
+/// A recorded question delivery to a linked chat.
+#[derive(Debug, Clone)]
+pub struct ChatQuestionDelivery {
+    pub question: ApprovalRequest,
+    pub chat_code: Option<u64>,
+    pub sent_at: DateTime<Utc>,
+    pub status: ChatDeliveryStatus,
+    pub external_message_id: Option<i64>,
 }
 
 /// A durable audit-trail event for operator inspection.

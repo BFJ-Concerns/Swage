@@ -406,7 +406,7 @@ describe("queued input display", () => {
     const { conversation, streaming, connection } = await openConversation();
     expect(streaming.isStreaming).toBe(false);
     streaming.startTurn("follow up");
-    expect(connection.sendMessage).toHaveBeenCalledWith("conv-1", "follow up", undefined, undefined, null, expect.any(String));
+    expect(connection.sendMessage).toHaveBeenCalledWith("conv-1", "follow up", undefined, undefined, null, expect.any(String), null);
     const queued = { id: "queued-1", client_id: connection.sendMessage.mock.calls[0][5], content: "follow up", origin: "user" as const, attachments: [], thread_id: "root-1", queued_at: "2026-10-04T20:25:00Z" };
     flushSync(() => {
       streaming.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued });

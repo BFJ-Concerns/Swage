@@ -816,6 +816,7 @@ mod tests {
             thread_id: None,
             selected_model_id: None,
             answering_approval_id: None,
+            no_question_shown: false,
         };
         let json = serde_json::to_string(&event).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();

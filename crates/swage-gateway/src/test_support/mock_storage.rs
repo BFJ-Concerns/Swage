@@ -5335,6 +5335,8 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
                     turn_id: None,
                     received_at: chrono::Utc::now(),
                     presented_at: None,
+                    sent_at: message.sent_at,
+                    external_message_id: message.external_message_id,
                 });
         }
         Ok(count)

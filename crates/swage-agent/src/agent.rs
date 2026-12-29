@@ -5953,8 +5953,7 @@ impl Agent {
                     feedback: crate::approval::still_waiting_feedback(),
                 });
             }
-            if matches!(gate_result, GateResult::LetGo)
-                && record.state == ApprovalState::Expired
+            if record.state == ApprovalState::Expired
                 && record.decision_reason.as_deref() == Some(crate::approval::SUPERSEDED_BY_MESSAGE)
             {
                 self.storage

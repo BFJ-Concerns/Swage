@@ -233,27 +233,31 @@ fn outlives_its_turn(question: &ApprovalRequest) -> bool {
         )
 }
 
-/// Let the turn that waits in `session_id` go on without its answer, since
-/// the person has turned to something else. Questions that outlive their turn
-/// stay open in the conversation; turn-only questions (unsandboxed or sign-in)
-/// are closed so the turn resumes without holding the new message behind them.
+/// Let the turn `holding_turn_id` that waits in `session_id` go on without its
+/// answer, since the person has turned to something else. Questions that
+/// outlive their turn stay open in the conversation; turn-only questions
+/// (unsandboxed or sign-in) are closed so the turn resumes without holding the
+/// new message behind them.
 ///
-/// When `holding_turn_id` is `Some`, only questions belonging to that turn are
-/// released — a later turn's question is never released by a queued message
-/// that arrived while an earlier turn held the session.
+/// Only questions belonging to `holding_turn_id` are released — a later turn's
+/// question is never released by a queued message that arrived when no turn or
+/// an earlier turn held the session.
 pub(crate) async fn let_go(
     state: &AppState,
     session_id: Uuid,
-    holding_turn_id: Option<Uuid>,
+    holding_turn_id: Uuid,
 ) -> Result<(), GatewayError> {
     for question in state.storage.list_pending_by_session(session_id).await? {
         let Some(turn_id) = question.owner.turn_id() else {
             continue;
         };
-        if holding_turn_id.is_some_and(|holding| holding != turn_id) {
+        if holding_turn_id != turn_id {
             continue;
         }
-        if question.hook_name.is_some() {
+        // Real unsandboxed requests carry `hook_name: Some("sandbox_degradation")`
+        // and must still be released when the person sends another message.
+        if question.hook_name.is_some() && !matches!(question.subject, QuestionSubject::Unsandboxed)
+        {
             continue;
         }
         // Taken first, so that no answer can be given to the wait while it
@@ -437,16 +441,24 @@ pub(crate) fn allowable_after_all(question: &ApprovalRequest) -> bool {
 /// For a refused `KeepChange` question, returns `Some(true)` if the change
 /// went back or `Some(false)` if the person's later choice stayed in place.
 /// What follows from an answer that was stored is done though its caller goes.
-pub(crate) async fn decide(
+pub(crate) async fn decide_discarding(
     state: &AppState,
     question: &ApprovalRequest,
     decision: ApprovalDecision,
     allow_after_all: bool,
+    discard_inbox_id: Option<Uuid>,
 ) -> Result<Option<bool>, ApiError> {
     let (state, question) = (state.clone(), question.clone());
-    tokio::spawn(
-        async move { decide_and_follow(&state, &question, decision, allow_after_all).await },
-    )
+    tokio::spawn(async move {
+        decide_and_follow(
+            &state,
+            &question,
+            decision,
+            allow_after_all,
+            discard_inbox_id,
+        )
+        .await
+    })
     .await
     .map_err(|error| ApiError::internal(format!("The answer was not finished: {error}")))?
 }
@@ -456,6 +468,7 @@ async fn decide_and_follow(
     question: &ApprovalRequest,
     decision: ApprovalDecision,
     allow_after_all: bool,
+    discard_inbox_id: Option<Uuid>,
 ) -> Result<Option<bool>, ApiError> {
     let storage = |error: swage_core::StorageError| ApiError::internal(error.to_string());
     let approved = decision.is_approved();
@@ -520,7 +533,7 @@ async fn decide_and_follow(
         };
         match state
             .storage
-            .decide_session_question(asked_in, question.id, decided)
+            .decide_session_question_discarding(asked_in, question.id, decided, discard_inbox_id)
             .await
             .map_err(storage)?
         {
@@ -744,13 +757,53 @@ async fn follow_decision(
             (QuestionSubject::KeepChange { .. }, _) => {
                 return super::keep_change::undo(state, question).await;
             }
-            (_, ApprovalState::Approved) => take_up_again(state, conversation, question).await?,
+            (_, ApprovalState::Approved) => {
+                if belongs_to_conversation(state, conversation, question).await? {
+                    take_up_again(state, conversation, question).await?;
+                }
+            }
             (_, ApprovalState::Rejected) => tell_refused(state, conversation, question).await?,
             // Nobody has decided anything, and the work went on without it.
             (_, ApprovalState::Expired | ApprovalState::Pending) => {}
         }
     }
     Ok(None)
+}
+
+/// Whether an approved waiting question actually belongs to work in
+/// `conversation` that should resume there. A schedule question reopened in a
+/// notice or maker conversation has no asking turn there (its next run takes
+/// up the permission), and a question whose `place.session_id` belongs to
+/// another conversation must never resume this one.
+async fn belongs_to_conversation(
+    state: &AppState,
+    conversation: Uuid,
+    question: &ApprovalRequest,
+) -> Result<bool, GatewayError> {
+    if asked_in(question).is_some() {
+        return Ok(true);
+    }
+    if let Some(place) = &question.place {
+        if let Some(schedule_id) = place.schedule_id {
+            let is_schedule_run_session = state
+                .storage
+                .get_session(conversation)
+                .await?
+                .is_some_and(|session| {
+                    session.origin == swage_storage::SessionOrigin::ScheduleRun { schedule_id }
+                });
+            if !is_schedule_run_session {
+                return Ok(false);
+            }
+        }
+        if !place.session_id.is_nil() {
+            let origin_conversation = conversation_of(state, place.session_id).await?;
+            if origin_conversation != conversation {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Start the work again where the question was left, now that it is allowed.

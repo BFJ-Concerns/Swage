@@ -200,7 +200,9 @@ async fn submit_person_turn(
     {
         return send_failed(error);
     }
-    if let Err(error) = crate::question::waiting::let_go(state, session_id, found_holding).await {
+    if let Some(holding) = found_holding
+        && let Err(error) = crate::question::waiting::let_go(state, session_id, holding).await
+    {
         tracing::warn!(%session_id, %error, "a turn waits for an answer still, with a message behind it");
     }
 }
@@ -279,6 +281,7 @@ pub(crate) async fn dispatch_client_message(
             thread_id,
             selected_model_id,
             answering_approval_id,
+            no_question_shown,
         } => {
             if state
                 .turn_shutdown_started
@@ -292,9 +295,10 @@ pub(crate) async fn dispatch_client_message(
                 });
                 return;
             }
-            // Retrying a failed turn ("Try again") repeats that message to the
-            // agent and never answers a pending question.
-            if retry_of.is_none() {
+            // Retrying a failed turn ("Try again") or sending when the view
+            // confirmed no question card was showing repeats or sends that
+            // message to the agent and never answers a pending question.
+            if retry_of.is_none() && !no_question_shown {
                 let answered = answered_in_words(
                     state,
                     session_id,
