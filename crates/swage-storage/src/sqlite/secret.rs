@@ -2052,6 +2052,143 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forgetting_administrator_commands_after_a_rename_ends_only_the_matching_uses() {
+        use crate::model::{NewApprovalRequest, SessionQuestionDecision};
+        use crate::store::{ApprovalStore, SessionStore, TopicStore};
+        use swage_protocol::client::question::{
+            AnswerScope, QuestionOwner, QuestionPlace, RememberedAnswer,
+        };
+        use swage_protocol::client::resource::{AdministratorCommand, Resource};
+
+        let _guard = with_managed_secret_key().await;
+        let storage = SqliteStorage::in_memory().unwrap();
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(crate::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let place = QuestionPlace {
+            session_id: session.id,
+            ..Default::default()
+        };
+        let other = storage
+            .create_secret(login("Other", LoginDetails::default()))
+            .await
+            .unwrap();
+        let lab = storage
+            .create_secret(login("Lab", LoginDetails::default()))
+            .await
+            .unwrap();
+        let mut calls = Vec::new();
+        for (login, host, arg, wider) in [
+            (&lab, "desk", "a", false),
+            (&lab, "desk", "a", false),
+            (&lab, "desk", "b", false),
+            (&lab, "desk", "c", true),
+            (&lab, "desk", "d", true),
+            (&lab, "server", "a", true),
+            (&other, "desk", "a", true),
+        ] {
+            let command = vec!["/bin/echo".to_owned(), arg.to_owned()];
+            let arguments = json!({"machine": host, "login": format!("login:{}", login.name), "command": command});
+            let subject = QuestionSubject::for_resource(&Resource::here(
+                ResourceItem::AdministratorCommand {
+                    call: Box::new(AdministratorCommand {
+                        destination: Some(host.into()),
+                        login: Some(login.name.clone()),
+                        login_id: Some(login.id),
+                        times_marked: Some(login.times_marked),
+                        command,
+                        digest: None,
+                        script: None,
+                    }),
+                },
+            ));
+            let question = storage
+                .create_approval(NewApprovalRequest {
+                    owner: QuestionOwner::Session(session.id),
+                    agent_id: session.agent_id.clone(),
+                    alternatives: subject.alternatives(),
+                    offered: subject.offered_scopes(&place),
+                    subject: subject.clone(),
+                    tool_name: Some("administrator_command".into()),
+                    tool_arguments: Some(arguments),
+                    hook_name: None,
+                    prompt: "Run as administrator?".into(),
+                    context: None,
+                    timeout_at: None,
+                    timeout_policy: Default::default(),
+                    place: Some(place.clone()),
+                })
+                .await
+                .unwrap();
+            let selected = if wider {
+                &question.alternatives[0]
+            } else {
+                &subject
+            };
+            let scope = AnswerScope::Session;
+            let answer = RememberedAnswer::given(selected.clone(), scope, &place).unwrap();
+            storage
+                .decide_session_question(
+                    session.id,
+                    question.id,
+                    SessionQuestionDecision::Allow {
+                        alternative: wider.then_some(0),
+                        scope,
+                        remember: vec![answer],
+                        reason: None,
+                    },
+                )
+                .await
+                .unwrap();
+            calls.push((subject, question.tool_name.zip(question.tool_arguments)));
+        }
+
+        storage
+            .set_secret_details(lab.id, "lab".into(), lab.details, PERSON)
+            .await
+            .unwrap();
+        let kept = storage.remembered_answers(place).await.unwrap();
+        assert_eq!(kept.len(), 5);
+        for answer in kept {
+            let resource = answer.answer.subject.resource().unwrap();
+            let ResourceItem::AdministratorCommand { call } = resource.item else {
+                panic!("expected an administrator permission");
+            };
+            if call.login_id == Some(other.id) {
+                continue;
+            }
+            assert_eq!(call.login.as_deref(), Some("lab"));
+            if call.destination.as_deref() == Some("desk")
+                && (call.allows_any_command() || call.command[1] == "a")
+            {
+                storage
+                    .forget_answer(answer.id, "test", None)
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut taken = Vec::new();
+        for (mut subject, call) in calls {
+            // The original spelling in the tool arguments still resolves
+            // to this login, now shown by its new name.
+            if let QuestionSubject::Resource { resource } = &mut subject
+                && let ResourceItem::AdministratorCommand { call } = &mut resource.item
+                && call.login_id == Some(lab.id)
+            {
+                call.login = Some("lab".into());
+            }
+            let used = storage
+                .use_answer(vec![session.id], None, None, subject, call, vec![])
+                .await
+                .unwrap();
+            taken.push(used.is_some());
+        }
+        assert_eq!(taken, [false, false, true, false, false, true, true]);
+    }
+
     /// A question put before a login was renamed is remembered under the name
     /// it had then, beside an answer that names it as it is now.
     #[tokio::test(flavor = "multi_thread")]

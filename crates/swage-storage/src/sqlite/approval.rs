@@ -426,6 +426,12 @@ fn same_remembered_target(a: &QuestionSubject, b: &QuestionSubject) -> bool {
                 ResourceItem::Login { id: Some(id_a), .. },
                 ResourceItem::Login { id: Some(id_b), .. },
             ) => ra.machine == rb.machine && id_a == id_b,
+            // Forget the same permission, even under a different login
+            // name. A wider answer covers an exact one, but only one way.
+            (
+                ResourceItem::AdministratorCommand { .. },
+                ResourceItem::AdministratorCommand { .. },
+            ) => ra.covers(rb) && rb.covers(ra),
             _ => ra == rb,
         },
         (
