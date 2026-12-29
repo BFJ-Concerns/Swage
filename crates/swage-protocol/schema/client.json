@@ -5222,6 +5222,11 @@
           "type": "string"
         },
         {
+          "const": "save_unconfirmed",
+          "description": "A write may have taken effect. The caller must reconcile with the file.",
+          "type": "string"
+        },
+        {
           "const": "turn_in_progress",
           "description": "The conversation already has a turn in flight; retry once it settles.",
           "type": "string"
