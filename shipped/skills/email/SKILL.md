@@ -45,7 +45,9 @@ needed where none is marked.
 If a command fails because Swage has no such login or is holding it back, the
 result's `refused` names the login. Put that right as the `shell` and `login`
 tools describe, then run the command again. If it is the provider that refuses
-the password, see the end of `references/setup.md`.
+the password, see the end of `references/setup.md`. If an account in your own
+setup can't connect or sign in for any other reason, its setup may never have
+been finished: go over it from *Write the settings* in that file.
 
 ## Find and read
 

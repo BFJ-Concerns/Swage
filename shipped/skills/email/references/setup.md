@@ -12,19 +12,21 @@ using it afterwards doesn't.
 
 ## Install Himalaya
 
-Skip this if `~/.local/share/swage-email/himalaya` is already there.
+Skip this if `~/.local/share/swage-email/himalaya --version` prints a version.
+Otherwise run the block, which also puts right an install left unfinished.
 
 ```sh
 set -e
 mkdir -p ~/.local/share/swage-email
 cd ~/.local/share/swage-email
-curl -sSL https://raw.githubusercontent.com/pimalaya/himalaya/master/install.sh | PREFIX=$PWD sh
+installer=$(curl -fsSL https://raw.githubusercontent.com/pimalaya/himalaya/master/install.sh)
+PREFIX=$PWD sh -c "$installer"
+bin/himalaya --version
 cat > himalaya <<'END'
 #!/bin/sh
 exec ~/.local/share/swage-email/bin/himalaya -c ~/.local/share/swage-email/config.toml "$@"
 END
 chmod +x himalaya
-./himalaya --version
 ```
 
 The `himalaya` this writes runs the installed program with your settings alone,
