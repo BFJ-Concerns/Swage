@@ -52,8 +52,8 @@ async fn store_login(gateway: &Fixture, name: &str, waits_for_yes: bool) -> Uuid
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_schedule_asks_once_for_all_its_runs_need_and_keeps_it_when_reworded() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     store_login(&gateway, "Bank", true).await;
     let made = made(&gateway, &["administrator", "login:Bank", "administrator"]).await;
     assert_eq!(made["asked_for"], json!(["administrator", "login:Bank"]));
@@ -105,8 +105,8 @@ async fn a_schedule_asks_once_for_all_its_runs_need_and_keeps_it_when_reworded()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_schedule_asks_for_nothing_that_waits_for_no_yes() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     store_login(&gateway, "Library", false).await;
     let mut config = gateway.state.runtime_config.write().unwrap().clone();
     config.permission_preset =
@@ -125,8 +125,8 @@ fn id_of(made: &Value) -> Uuid {
 /// open has one question still, which asks for what it needs now.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_schedule_changed_before_the_answer_is_asked_about_once_as_it_now_is() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     store_login(&gateway, "Bank", true).await;
     let made = made(&gateway, &["administrator"]).await;
     let change = json!({
@@ -610,8 +610,8 @@ async fn a_schedule_asks_for_what_its_makers_own_rules_hold_back() {
     use swage_protocol::client::permission::PermissionPreset;
     use swage_protocol::client::resource::WaitsForYes;
 
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     let state = &gateway.state;
     let mut free = state.active_config();
     free.permission_preset = PermissionPreset::TakesWhatItNeeds;

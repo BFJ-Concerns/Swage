@@ -586,8 +586,8 @@ async fn naming_an_old_server_connects_to_it_until_it_is_removed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id, _home) = configured_state().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     crate::settings::apply_settings_change(
         &state,
         crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
@@ -871,8 +871,8 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id, _home) = configured_state().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     let context = context(&state, session_id);
     let stored = state
         .secret_manager

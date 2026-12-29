@@ -1359,8 +1359,8 @@ mod tests {
     /// built with it than by one built since.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_that_reaches_its_end_leaves_the_running_providers() {
-        let _key = crate::secret::tests::with_secret_env().await;
         let (state, _home) = gateway();
+        let _key = crate::secret::tests::with_secret_env().await;
         let until = |hours| swage_storage::LoginDetails {
             kept_until: Some(swage_storage::KeptUntil::Date {
                 at: chrono::Utc::now() + chrono::Duration::hours(hours),

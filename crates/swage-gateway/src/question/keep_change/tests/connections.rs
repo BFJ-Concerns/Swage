@@ -39,9 +39,9 @@ async fn a_new_address_of_the_provider_that_answers_goes_back() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_key_of_the_provider_that_answers_goes_back_to_the_old_one() {
-    let _key = crate::secret::tests::with_secret_env().await;
     for keep in [false, true] {
         let gateway = started().await;
+        let _key = crate::secret::tests::with_secret_env().await;
         let with_key = |key: &str| json!({"providers": {"local": {"api_key": key}}});
         change_settings(&gateway, RouteCaller::PERSON, with_key("the-persons-key")).await;
         change_settings(
