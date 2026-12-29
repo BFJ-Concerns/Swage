@@ -325,6 +325,17 @@ fn canonical_json(value: &serde_json::Value) -> String {
     }
 }
 
+fn json_contains_redacted(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains(swage_core::REDACTED_SECRET),
+        serde_json::Value::Array(items) => items.iter().any(json_contains_redacted),
+        serde_json::Value::Object(map) => map.iter().any(|(key, val)| {
+            key.contains(swage_core::REDACTED_SECRET) || json_contains_redacted(val)
+        }),
+        _ => false,
+    }
+}
+
 /// SHA-384 hex digest of the canonical unmasked `(tool_name, tool_arguments)`,
 /// computed before secret values are redacted so two calls differing only in
 /// which stored secret they hold never compare equal.
@@ -855,6 +866,18 @@ impl ApprovalStore for SqliteStorage {
                             )?;
                             (ApprovalState::Approved, reason)
                         }
+                        SessionQuestionDecision::AllowCovered { scope, reason } => {
+                            if !schedule_matches_in_tx(tx, id)? {
+                                return Ok(false);
+                            }
+                            allowed_for = Some(scope_column(scope)?);
+                            used_at = Some(Utc::now());
+                            tx.execute(
+                                "DELETE FROM unsettled_changes WHERE question_id = ?1",
+                                [id.to_string()],
+                            )?;
+                            (ApprovalState::Approved, reason)
+                        }
                         SessionQuestionDecision::AllowPreset {
                             choice,
                             remember,
@@ -1131,14 +1154,32 @@ impl ApprovalStore for SqliteStorage {
                 }
                 unused
             };
-            let Some((mut answer, _)) = unused.into_iter().find(|(answer, stored_digest)| {
-                let digest_matches = match (stored_digest.as_deref(), incoming_digest.as_deref()) {
-                    (Some(stored), Some(incoming)) => stored == incoming,
-                    _ => true,
-                };
-                digest_matches
+            let mut matched = None;
+            for (answer, stored_digest) in unused {
+                let masked_without_digest = stored_digest.is_none()
+                    && answer.subject.is_about_the_call()
+                    && (answer
+                        .tool_name
+                        .as_deref()
+                        .is_some_and(|name| name.contains(swage_core::REDACTED_SECRET))
+                        || answer
+                            .tool_arguments
+                            .as_ref()
+                            .is_some_and(json_contains_redacted));
+                let digest_matches = !masked_without_digest
+                    && match (stored_digest.as_deref(), incoming_digest.as_deref()) {
+                        (Some(stored), Some(incoming)) => stored == incoming,
+                        _ => true,
+                    };
+                if digest_matches
                     && answer.allows_once(&asked, call.as_ref(), &also_opens, schedule_id)
-            }) else {
+                    && schedule_matches_in_tx(&tx, answer.id)?
+                {
+                    matched = Some(answer);
+                    break;
+                }
+            }
+            let Some(mut answer) = matched else {
                 return Ok(None);
             };
             let now = Utc::now();

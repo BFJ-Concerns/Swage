@@ -146,6 +146,19 @@ pub(crate) fn schedule_needs(schedule: &swage_storage::Schedule, needs: &[Resour
     question
 }
 
+/// Re-asking a specific schedule subject after an edit, showing the
+/// schedule's current work without turning the question into a blanket
+/// schedule-wide grant.
+pub(crate) fn reopened_schedule_question(
+    schedule: &swage_storage::Schedule,
+    subject: &QuestionSubject,
+) -> String {
+    let name = schedule_name(&schedule.message);
+    let mut question = format!("Let the schedule {name} {}?", allowed_words(subject));
+    describe_run(&mut question, schedule);
+    question
+}
+
 /// A question and a notice describe the same work, including the parts of
 /// a script that can change without a single edit to its command.
 fn describe_run(text: &mut String, schedule: &swage_storage::Schedule) {

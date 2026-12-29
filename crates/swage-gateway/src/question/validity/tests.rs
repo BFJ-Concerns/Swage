@@ -1,0 +1,770 @@
+use serde_json::json;
+use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
+use swage_protocol::client::question::{
+    AnswerScope, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject,
+};
+use swage_protocol::client::resource::{Resource, WaitsForYes};
+use swage_protocol::client::schedule::{
+    CreateScheduleRequest, ScheduleSpec, SessionPolicy, UpdateScheduleRequest,
+};
+use swage_protocol::client::security_settings::SettingsScope;
+use swage_storage::model::{
+    NewApprovalRequest, NewScheduleRun, NewSession, NewThread, NewTurn, ScheduleRunUpdate,
+    SessionOrigin,
+};
+use swage_storage::{
+    ApprovalState, ApprovalStore, ScheduleCreator, ScheduleRunState, ScheduleRunTrigger,
+    ScheduleStore, SecretStore, SessionStore, ThreadStore, TopicStore, TurnState, TurnStore,
+};
+use swage_tool::question::{QuestionError, ToolQuestion};
+use uuid::Uuid;
+
+use super::*;
+use crate::question::fixture::started;
+
+async fn make_schedule(state: &AppState, message: &str) -> swage_storage::Schedule {
+    let created = crate::schedule::create_schedule(
+        state,
+        CreateScheduleRequest {
+            message: message.into(),
+            spec: ScheduleSpec::Interval {
+                every: "every 1 hours".into(),
+            },
+            session: SessionPolicy::Fresh {
+                topic_id: None,
+                agent_id: "assistant".into(),
+            },
+            routing: None,
+            gate: None,
+            script: None,
+        },
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    state
+        .storage
+        .get_schedule(created.id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn schedule_place(session_id: Uuid, schedule_id: Uuid) -> QuestionPlace {
+    QuestionPlace {
+        session_id,
+        topic_id: None,
+        schedule_id: Some(schedule_id),
+        task_id: None,
+        agent_id: Some("assistant".into()),
+        turn_id: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_change_on_edited_schedule_never_becomes_schedule_grant_and_refusal_never_suppresses_next()
+ {
+    let gateway = started().await;
+    let schedule = make_schedule(&gateway.state, "Nightly check").await;
+    let place = schedule_place(gateway.session_id, schedule.id);
+    let limits_subject = QuestionSubject::for_resource(&Resource::the_limits());
+
+    // 1. A refused limits-change question on a schedule does not become a
+    //    ScheduleNeeds card when reopened after an edit.
+    let refused = gateway
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            subject: limits_subject.clone(),
+            offered: limits_subject.offered_scopes(&place),
+            tool_name: Some("agent_definition".into()),
+            tool_arguments: Some(json!({"action": "update", "id": "worker"})),
+            hook_name: None,
+            prompt: "Change limits?".into(),
+            context: swage_storage::model::with_schedule_work(None, &schedule),
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place.clone()),
+        })
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .decide_session_question(
+            gateway.session_id,
+            refused.id,
+            SessionQuestionDecision::Reject { reason: None },
+        )
+        .await
+        .unwrap();
+
+    // Edit the schedule so the refused limits question is stale.
+    crate::schedule::update_schedule(
+        &gateway.state,
+        schedule.id,
+        UpdateScheduleRequest {
+            message: Some("Nightly check v2".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let reopened = gateway
+        .storage
+        .get_approval(refused.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let decision = ApprovalDecision {
+        decision: ApprovalDecisionValue::Approved,
+        scope: AnswerScope::Once,
+        reason: None,
+    };
+    let err = crate::approval_scope::decide_approval_with_reopen(
+        &gateway.state,
+        &reopened,
+        decision,
+        true,
+    )
+    .await
+    .expect_err("stale limits question must not be reopened as a schedule grant");
+    assert!(err.to_string().contains("changed"), "{err}");
+    assert!(
+        gateway.waiting().await.is_empty(),
+        "no ScheduleNeeds replacement may be created for a limits change"
+    );
+
+    // 2. Refusing one limits change does NOT auto-reject a later limits change
+    //    on the same schedule: the later run still gets its own question.
+    let topic = gateway.storage.general_scope().await.unwrap();
+    let run_session = gateway
+        .storage
+        .create_session(NewSession {
+            origin: SessionOrigin::ScheduleRun {
+                schedule_id: schedule.id,
+            },
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    let run_thread = ThreadStore::create(
+        gateway.storage.as_ref(),
+        NewThread {
+            session_id: run_session.id,
+            agent_id: run_session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let run_turn = TurnStore::create_turn(
+        gateway.storage.as_ref(),
+        NewTurn {
+            thread_id: run_thread.id,
+            agent_id: run_session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let schedule_run = gateway
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(
+            schedule.id,
+            ScheduleRunTrigger::Tick,
+            None,
+        ))
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .update_schedule_run(
+            schedule_run.id,
+            ScheduleRunUpdate {
+                turn_id: Some(run_turn.id),
+                state: Some(ScheduleRunState::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let outcome = waiting::leave(
+        &gateway.state,
+        run_session.id,
+        &run_session.agent_id,
+        Some(run_turn.id),
+        ToolQuestion {
+            subject: limits_subject.clone(),
+            tool_name: "agent_definition".into(),
+            arguments: json!({"action": "update", "id": "other"}),
+            prompt: "Change other limits?".into(),
+            context: None,
+            timeout_secs: None,
+            timeout_policy: None,
+            hook_name: None,
+            under_way: None,
+            gone: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, QuestionError::Waiting),
+        "a second limits change must ask its own question instead of being auto-rejected: {outcome:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unused_once_answer_cannot_pass_to_edited_schedule() {
+    let gateway = started().await;
+    let schedule = make_schedule(&gateway.state, "Original instructions").await;
+    let place = schedule_place(gateway.session_id, schedule.id);
+    let subject = QuestionSubject::ToolCall {
+        tool: "shell".into(),
+        action: None,
+    };
+    let call = ("shell".to_owned(), json!({"command": "echo hi"}));
+
+    // Create and approve a Once answer tied to the original schedule work.
+    let approved = gateway
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            subject: subject.clone(),
+            offered: vec![AnswerScope::Once, AnswerScope::Schedule],
+            tool_name: Some(call.0.clone()),
+            tool_arguments: Some(call.1.clone()),
+            hook_name: None,
+            prompt: "Run shell?".into(),
+            context: swage_storage::model::with_schedule_work(None, &schedule),
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place.clone()),
+        })
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .decide_session_question(
+            gateway.session_id,
+            approved.id,
+            SessionQuestionDecision::Allow {
+                scope: AnswerScope::Once,
+                remember: Vec::new(),
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Edit the schedule directly in storage (even without `on_schedule_changed`)
+    // to prove `use_answer` itself checks schedule work currency atomically.
+    gateway
+        .storage
+        .update_schedule(
+            schedule.id,
+            swage_storage::UpdateSchedule {
+                message: Some("Different instructions".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let taken = gateway
+        .storage
+        .use_answer(
+            vec![gateway.session_id],
+            None,
+            Some(schedule.id),
+            subject.clone(),
+            Some(call.clone()),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        taken.is_none(),
+        "an unused Once answer for an older schedule version must never be consumed by new work"
+    );
+
+    // Also verify `on_schedule_changed` ends stale unused one-time answers.
+    let updated = gateway
+        .storage
+        .get_schedule(schedule.id)
+        .await
+        .unwrap()
+        .unwrap();
+    on_schedule_changed(&gateway.state, &updated).await.unwrap();
+    let ended = gateway
+        .storage
+        .get_approval(approved.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        ended.used_at.is_some(),
+        "stale unused once answer must be ended on edit"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upgraded_masked_once_answer_without_digest_is_not_reused() {
+    let gateway = started().await;
+    let subject = QuestionSubject::ToolCall {
+        tool: "shell".into(),
+        action: None,
+    };
+    let secret_a = "super-secret-value-alpha-9999";
+    let secret_b = "super-secret-value-beta-8888";
+    gateway
+        .storage
+        .registered_secret_values()
+        .keep_given(secret_a);
+    gateway
+        .storage
+        .registered_secret_values()
+        .keep_given(secret_b);
+
+    let approved = gateway
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            subject: subject.clone(),
+            offered: vec![AnswerScope::Once],
+            tool_name: Some("shell".into()),
+            tool_arguments: Some(json!({"command": format!("curl -H '{secret_a}'")})),
+            hook_name: None,
+            prompt: "Run command?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: None,
+        })
+        .await
+        .unwrap();
+    gateway
+        .storage
+        .decide_session_question(
+            gateway.session_id,
+            approved.id,
+            SessionQuestionDecision::Allow {
+                scope: AnswerScope::Once,
+                remember: Vec::new(),
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Simulate a 0.4.0 upgraded row whose `call_digest` is NULL while its
+    // stored `tool_arguments` carry `[REDACTED_SECRET]`.
+    gateway
+        .storage
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE approval_requests SET call_digest = NULL WHERE id = ?1",
+                rusqlite::params![approved.id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let taken = gateway
+        .storage
+        .use_answer(
+            vec![gateway.session_id],
+            None,
+            None,
+            subject,
+            Some((
+                "shell".into(),
+                json!({"command": format!("curl -H '{secret_b}'")}),
+            )),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        taken.is_none(),
+        "a 0.4.0 masked row without call_digest must never match a call with another secret"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_schedule_closes_pending_run_question_without_fabricating_schedule_needs() {
+    let gateway = started().await;
+    let schedule = make_schedule(&gateway.state, "Read ~/quality and summarise").await;
+    let place = schedule_place(gateway.session_id, schedule.id);
+    let folder = QuestionSubject::Location {
+        path: "/tmp/quality".into(),
+        access: LocationAccess::Read,
+    };
+    let run_question = gateway
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            subject: folder,
+            offered: vec![
+                AnswerScope::Schedule,
+                AnswerScope::Once,
+                AnswerScope::Everywhere,
+            ],
+            tool_name: Some("file_read".into()),
+            tool_arguments: Some(json!({"path": "/tmp/quality/notes.md"})),
+            hook_name: None,
+            prompt: "Let the schedule read /tmp/quality?".into(),
+            context: swage_storage::model::with_schedule_work(None, &schedule),
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+
+    // Edit the schedule to leave ~/quality out.
+    crate::schedule::update_schedule(
+        &gateway.state,
+        schedule.id,
+        UpdateScheduleRequest {
+            message: Some("Summarise today's inbox only".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let after = gateway
+        .storage
+        .get_approval(run_question.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, ApprovalState::Expired);
+    assert!(
+        after.offered.is_empty(),
+        "withdrawn run question offers nothing"
+    );
+    assert!(
+        gateway.waiting().await.is_empty(),
+        "must not fabricate a fresh ScheduleNeeds card asking to allow /tmp/quality every time"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopening_refused_schedule_action_skill_and_secret_preserves_subject_with_current_work() {
+    let gateway = started().await;
+    let schedule = make_schedule(&gateway.state, "First schedule instructions").await;
+    let place = schedule_place(gateway.session_id, schedule.id);
+
+    let subjects = [
+        QuestionSubject::ToolCall {
+            tool: "browser_act".into(),
+            action: Some("click".into()),
+        },
+        QuestionSubject::Skill {
+            name: "mailer".into(),
+            directory: "/skills/mailer".into(),
+            digest: "abc123".into(),
+        },
+        QuestionSubject::Secret {
+            secret_id: Uuid::new_v4(),
+            name: "ops-login".into(),
+            site: "https://ops.example".into(),
+        },
+    ];
+
+    let mut refused_ids = Vec::new();
+    for subject in &subjects {
+        let q = gateway
+            .storage
+            .create_approval(NewApprovalRequest {
+                owner: QuestionOwner::Session(gateway.session_id),
+                agent_id: gateway.agent_id.clone(),
+                subject: subject.clone(),
+                offered: subject.offered_scopes(&place),
+                tool_name: Some("browser_act".into()),
+                tool_arguments: Some(json!({"action": "click"})),
+                hook_name: None,
+                prompt: "Original prompt".into(),
+                context: swage_storage::model::with_schedule_work(None, &schedule),
+                timeout_at: None,
+                timeout_policy: Default::default(),
+                place: Some(place.clone()),
+            })
+            .await
+            .unwrap();
+        gateway
+            .storage
+            .decide_session_question(
+                gateway.session_id,
+                q.id,
+                SessionQuestionDecision::Reject { reason: None },
+            )
+            .await
+            .unwrap();
+        refused_ids.push(q.id);
+    }
+
+    crate::schedule::update_schedule(
+        &gateway.state,
+        schedule.id,
+        UpdateScheduleRequest {
+            message: Some("Updated schedule instructions".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    for (refused_id, expected_subject) in refused_ids.into_iter().zip(&subjects) {
+        let old = gateway
+            .storage
+            .get_approval(refused_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let decision = ApprovalDecision {
+            decision: ApprovalDecisionValue::Approved,
+            scope: AnswerScope::Schedule,
+            reason: None,
+        };
+        let err = crate::approval_scope::decide_approval_with_reopen(
+            &gateway.state,
+            &old,
+            decision,
+            true,
+        )
+        .await
+        .expect_err("reopening after edit must ask afresh with current work");
+        assert!(err.to_string().contains("Review the new question"), "{err}");
+
+        let waiting = gateway.waiting().await;
+        let fresh = waiting
+            .iter()
+            .find(|q| &q.subject == expected_subject)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected fresh pending question with subject {expected_subject:?}, got {waiting:?}"
+                )
+            });
+        assert!(
+            fresh.prompt.contains("Updated schedule instructions"),
+            "fresh prompt must show current work: {}",
+            fresh.prompt
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn separate_restriction_on_child_folder_stays_apart_from_parent_grant() {
+    let gateway = started().await;
+    let parent = "/tmp/swage-parent-test";
+    let private_child = "/tmp/swage-parent-test/private";
+
+    // Put the child folder on waits_for_yes at install scope.
+    crate::turn::access::listed::put_on_the_list(
+        &gateway.state,
+        &SettingsScope::Install,
+        vec![WaitsForYes::Resource(Resource::folder(
+            private_child,
+            LocationAccess::Read,
+        ))],
+        Vec::new(),
+        "test",
+    )
+    .await
+    .unwrap();
+
+    let place_a = QuestionPlace {
+        session_id: gateway.session_id,
+        topic_id: None,
+        schedule_id: None,
+        task_id: None,
+        agent_id: Some(gateway.agent_id.clone()),
+        turn_id: None,
+    };
+
+    let parent_q = gateway
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            subject: QuestionSubject::Location {
+                path: parent.into(),
+                access: LocationAccess::Write,
+            },
+            offered: vec![AnswerScope::Once, AnswerScope::Everywhere],
+            tool_name: None,
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow parent?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place_a.clone()),
+        })
+        .await
+        .unwrap();
+
+    let private_q = gateway
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            subject: QuestionSubject::Location {
+                path: private_child.into(),
+                access: LocationAccess::Read,
+            },
+            offered: vec![AnswerScope::Once, AnswerScope::Everywhere],
+            tool_name: None,
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow private child?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place_a),
+        })
+        .await
+        .unwrap();
+
+    // Allowing the parent Everywhere must NOT settle the separately restricted
+    // child folder's open question.
+    crate::approval_scope::decide_approval_with_reopen(
+        &gateway.state,
+        &parent_q,
+        ApprovalDecision {
+            decision: ApprovalDecisionValue::Approved,
+            scope: AnswerScope::Everywhere,
+            reason: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+
+    let child_after = gateway
+        .storage
+        .get_approval(private_q.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        child_after.state,
+        ApprovalState::Pending,
+        "a separately restricted child folder must remain pending when its parent is allowed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn allowing_first_folder_everywhere_settles_all_four_sibling_questions_and_resumes_work() {
+    let gateway = started().await;
+    let topic = gateway.storage.general_scope().await.unwrap();
+    let folder = QuestionSubject::Location {
+        path: "/tmp/shared-quality".into(),
+        access: LocationAccess::Read,
+    };
+
+    // Simulate four pending folder questions left by two separate worker sessions
+    // (two each), all asking to read the same folder.
+    let mut question_ids = Vec::new();
+    for worker_idx in 0..2 {
+        let worker_session = gateway
+            .storage
+            .create_session(NewSession {
+                origin: SessionOrigin::Direct,
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
+        ThreadStore::create(
+            gateway.storage.as_ref(),
+            NewThread {
+                session_id: worker_session.id,
+                agent_id: worker_session.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let place = QuestionPlace {
+            session_id: worker_session.id,
+            topic_id: None,
+            schedule_id: None,
+            task_id: None,
+            agent_id: Some(worker_session.agent_id.clone()),
+            turn_id: None,
+        };
+        for req_idx in 0..2 {
+            let q = gateway
+                .storage
+                .create_approval(NewApprovalRequest {
+                    owner: QuestionOwner::Session(worker_session.id),
+                    agent_id: worker_session.agent_id.clone(),
+                    subject: folder.clone(),
+                    offered: vec![
+                        AnswerScope::Once,
+                        AnswerScope::Session,
+                        AnswerScope::Everywhere,
+                    ],
+                    tool_name: Some("file_read".into()),
+                    tool_arguments: Some(
+                        json!({"path": format!("/tmp/shared-quality/{worker_idx}-{req_idx}.md")}),
+                    ),
+                    hook_name: None,
+                    prompt: format!("Worker {worker_idx} req {req_idx}: read /tmp/shared-quality?"),
+                    context: None,
+                    timeout_at: None,
+                    timeout_policy: Default::default(),
+                    place: Some(place.clone()),
+                })
+                .await
+                .unwrap();
+            question_ids.push((worker_session.id, q));
+        }
+    }
+
+    assert_eq!(gateway.waiting().await.len(), 4);
+
+    // Allow only the first question Everywhere.
+    crate::approval_scope::decide_approval_with_reopen(
+        &gateway.state,
+        &question_ids[0].1,
+        ApprovalDecision {
+            decision: ApprovalDecisionValue::Approved,
+            scope: AnswerScope::Everywhere,
+            reason: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+
+    // All four questions must now be Approved, none left Pending, and none of
+    // the settled siblings may leave behind an unused one-time slot.
+    assert!(
+        gateway.waiting().await.is_empty(),
+        "all four covered questions must be settled"
+    );
+    for (idx, (_, q)) in question_ids.iter().enumerate() {
+        let settled = gateway.storage.get_approval(q.id).await.unwrap().unwrap();
+        assert_eq!(
+            settled.state,
+            ApprovalState::Approved,
+            "question {idx} must be approved"
+        );
+        if idx > 0 {
+            assert!(
+                settled.used_at.is_some(),
+                "sibling question {idx} settled by a remembered answer must not leave an unused one-time slot"
+            );
+        }
+    }
+}

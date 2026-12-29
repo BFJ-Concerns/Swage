@@ -556,6 +556,24 @@ impl RunAccess {
         }
     }
 
+    /// Whether `grant` covers `asked` in this run's access view.
+    ///
+    /// Changes to limits never cover one another — each needs its own yes.
+    /// Folders, sites, and local services honour separate restrictions in
+    /// `asks` and `apart` so an answer for a parent folder never silently
+    /// covers a separately restricted child folder.
+    pub fn subject_covers(&self, grant: &QuestionSubject, asked: &QuestionSubject) -> bool {
+        if matches!(grant, QuestionSubject::Resource { resource } if resource.is_the_limits())
+            || matches!(asked, QuestionSubject::Resource { resource } if resource.is_the_limits())
+        {
+            return false;
+        }
+        if let (Some(grant_resource), Some(asked_resource)) = (grant.resource(), asked.resource()) {
+            return grant.covers(asked) && self.opened_by(&[grant_resource], &[], &asked_resource);
+        }
+        grant.covers(asked)
+    }
+
     /// Whether `grants` and `workspaces` between them open `asked`.
     fn opened_by(
         &self,

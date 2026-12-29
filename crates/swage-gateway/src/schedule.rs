@@ -408,7 +408,7 @@ pub async fn update_schedule(
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
 ) -> Result<wire::Schedule, GatewayError> {
-    let schedule = update_schedule_change(
+    update_schedule_change(
         state,
         schedule_id,
         request,
@@ -417,10 +417,7 @@ pub async fn update_schedule(
         Limits::NONE,
     )
     .await
-    .map_err(GatewayError::from)?;
-    let changed = get_schedule(state, schedule_id).await?;
-    crate::question::for_schedule::ask_as_it_now_is(state, &changed).await?;
-    Ok(schedule)
+    .map_err(GatewayError::from)
 }
 
 pub(crate) fn validate_schedule_agent_update(has_agent_id: bool) -> Result<(), GatewayError> {
@@ -500,6 +497,9 @@ pub(crate) async fn update_schedule_change(
     .await
     .map_err(ScheduleChangeError::Applied)?;
     let changed = get_schedule(state, schedule_id)
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
+    crate::question::validity::on_schedule_changed(state, &changed)
         .await
         .map_err(ScheduleChangeError::Applied)?;
     crate::question::for_schedule::say_kept(state, session_id, &before, &changed)

@@ -395,20 +395,24 @@ async fn an_answer_being_followed_is_left_to_whoever_began() {
 }
 
 /// Forgetting an answer leaves nothing of it: neither the question it was
-/// given to, nor another given the same answer while it was open.
+/// given to, nor another open question settled by that same remembered answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_answer_allows_nothing_more() {
     let gateway = started().await;
     for command in ["date", "uptime"] {
         asks_to_run(&gateway, command).await;
     }
-    for question in gateway.waiting().await {
-        let decision =
-            serde_json::from_value(json!({"decision": "approved", "scope": "session"})).unwrap();
-        crate::approval_scope::decide_approval(&gateway.state, &question, decision)
-            .await
-            .unwrap();
-    }
+    let waiting = gateway.waiting().await;
+    assert_eq!(waiting.len(), 2);
+    let decision =
+        serde_json::from_value(json!({"decision": "approved", "scope": "session"})).unwrap();
+    crate::approval_scope::decide_approval(&gateway.state, &waiting[0], decision)
+        .await
+        .unwrap();
+    assert!(
+        gateway.waiting().await.is_empty(),
+        "the remembered session answer settles the sibling question too"
+    );
     for stored in gateway
         .state
         .storage

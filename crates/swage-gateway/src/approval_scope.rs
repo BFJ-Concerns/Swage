@@ -328,6 +328,7 @@ async fn settle(
         (None, None)
     };
     let keeping = keep.is_some();
+    let kept_for_siblings = keep.clone();
     // The answer and the scope it was given with are one write, so that a
     // gateway stopping here never leaves a yes with its scope forgotten.
     let written = match keep {
@@ -387,6 +388,14 @@ async fn settle(
     sender.send(decision).map_err(|_| {
         ApiError::conflict("approval request expired; retry the operation".to_string())
     })?;
+    if kept && let Some(remembered) = kept_for_siblings {
+        crate::question::validity::settle_covered_open_questions(
+            state,
+            Some(approval.id),
+            &[remembered],
+        )
+        .await;
+    }
     if let Some(error) = unkept {
         return Err(error);
     }
@@ -396,6 +405,48 @@ async fn settle(
         ));
     }
     Ok(None)
+}
+
+/// Settle a live turn or reply-action waiter whose pending question is already
+/// covered by a newly remembered answer, waking its waiting work immediately.
+pub(crate) async fn settle_covered_waiter(
+    state: &AppState,
+    approval: &ApprovalRequest,
+    scope: AnswerScope,
+) -> Result<(), ApiError> {
+    let waiting_turn = match approval.owner {
+        QuestionOwner::Turn(id) => Some(id),
+        QuestionOwner::ReplyAction(_) => None,
+        QuestionOwner::Session(_) => return Ok(()),
+    };
+    let sender = claim_approval_waiter(state, approval, waiting_turn).await?;
+    let reason = Some("covered by a remembered answer".to_owned());
+    let settled = match state
+        .storage
+        .update_approval_state(
+            approval.id,
+            swage_storage::ApprovalState::Approved,
+            reason.as_deref(),
+        )
+        .await
+    {
+        Ok(settled) => settled,
+        Err(error) => {
+            restore_approval_waiter(state, approval, sender);
+            return Err(ApiError::internal(error.to_string()));
+        }
+    };
+    if !settled {
+        return Ok(());
+    }
+    state.sandbox_grants.changed();
+    let decision = swage_agent::ApprovalDecision {
+        decision: ApprovalDecisionValue::Approved,
+        scope,
+        reason,
+    };
+    let _ = sender.send(decision);
+    Ok(())
 }
 
 /// Unactionable gates may expire only a pending row.

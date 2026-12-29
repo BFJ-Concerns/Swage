@@ -47,6 +47,7 @@ pub(crate) async fn refused(state: &AppState) -> Result<Vec<ApprovalRequest>, Ga
     let mut refused = Vec::new();
     for schedule in schedules {
         let allowed = allowed(state, schedule.id).await?;
+        let access = super::validity::run_access_for_schedule(state, &schedule).await?;
         let mut seen: Vec<QuestionSubject> = Vec::new();
         for question in &asked {
             let about = question.place.as_ref().and_then(|place| place.schedule_id);
@@ -56,9 +57,13 @@ pub(crate) async fn refused(state: &AppState) -> Result<Vec<ApprovalRequest>, Ga
                 continue;
             }
             let wanted = question.subject.allows();
-            let settled_since = wanted
-                .iter()
-                .all(|one| seen.contains(one) || allowed.iter().any(|allowed| allowed.covers(one)));
+            let settled_since = wanted.iter().all(|one| {
+                !super::validity::is_limits_change(one)
+                    && (seen.contains(one)
+                        || allowed
+                            .iter()
+                            .any(|allowed| access.subject_covers(allowed, one)))
+            });
             seen.extend(wanted);
             if !settled_since && waiting::allowable_after_all(question) {
                 refused.push(question.clone());
@@ -198,64 +203,18 @@ impl Asker {
     }
 }
 
-/// A refusal stays a refusal across an edit, and an open run question cannot
-/// silently cover edited schedule work either. If the schedule changed since
-/// the question was asked, put the current work before the person without
-/// counting the old card's yes.
-pub(super) async fn still_current(
+/// Re-ask `ScheduleNeeds` for `schedule` showing its current work, in place
+/// of any earlier pending `ScheduleNeeds` question.
+pub(super) async fn reask_schedule_needs(
     state: &AppState,
     conversation: Uuid,
+    schedule: &Schedule,
     question: &ApprovalRequest,
-) -> Result<bool, GatewayError> {
-    let schedule_id = match &question.subject {
-        QuestionSubject::ScheduleNeeds { schedule_id, .. } => Some(*schedule_id),
-        QuestionSubject::ToolCall { .. }
-        | QuestionSubject::ToolVersion { .. }
-        | QuestionSubject::Skill { .. }
-        | QuestionSubject::Location { .. }
-        | QuestionSubject::Site { .. }
-        | QuestionSubject::Secret { .. }
-        | QuestionSubject::Resource { .. } => {
-            question.place.as_ref().and_then(|place| place.schedule_id)
-        }
-        QuestionSubject::SignIn { .. }
-        | QuestionSubject::Unsandboxed
-        | QuestionSubject::Unrestricted
-        | QuestionSubject::KeepChange { .. } => None,
-    };
-    let Some(schedule_id) = schedule_id else {
-        return Ok(true);
-    };
-    let Some(schedule) = state.storage.get_schedule(schedule_id).await? else {
-        return Ok(false);
-    };
-    let recorded = question
-        .context
-        .as_ref()
-        .and_then(|context| context.get(swage_storage::model::SCHEDULE_WORK_KEY));
-    if recorded == Some(&swage_storage::model::schedule_work_digest(&schedule)) {
-        return Ok(true);
-    }
-    if question.state == swage_storage::ApprovalState::Pending
-        && let Some(asked_in) = question.session_id
-        && state
-            .storage
-            .withdraw_session_question(asked_in, question.id, CHANGED)
-            .await?
-    {
-        super::deadline::announce_closed(state, asked_in, question).await;
-    }
-    let needs: Vec<Resource> = match &question.subject {
-        QuestionSubject::ScheduleNeeds { needs, .. } => needs.clone(),
-        other => other.resource().into_iter().collect(),
-    };
-    if !needs.is_empty() {
-        let conversation =
-            super::notice::conversation(state, Some(conversation), Some(&schedule)).await?;
-        let asker = Asker::from_question(conversation, question);
-        put_together(state, &schedule, &needs, Some(asker)).await?;
-    }
-    Ok(false)
+    needs: &[Resource],
+) -> Result<(), GatewayError> {
+    let asker = Asker::from_question(conversation, question);
+    put_together(state, schedule, needs, Some(asker)).await?;
+    Ok(())
 }
 
 /// Put one question for everything `schedule` waits for, `more` included, in
@@ -288,10 +247,15 @@ async fn put_together(
                 subject => by_themselves.push(subject.clone()),
             }
         }
+        let access = super::validity::run_access_for_schedule(state, schedule).await?;
         let before = needs.len();
         for need in more {
             let subject = QuestionSubject::for_resource(need);
-            if !needs.contains(need) && !by_themselves.iter().any(|asked| asked.covers(&subject)) {
+            if !needs.contains(need)
+                && !by_themselves
+                    .iter()
+                    .any(|asked| access.subject_covers(asked, &subject))
+            {
                 needs.push(need.clone());
             }
         }

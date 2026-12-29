@@ -104,46 +104,59 @@ pub(crate) async fn leave(
     let call = (question.tool_name, question.arguments);
     let also_opens = AlsoOpens::told_in(question.context.as_ref());
     let earlier = match place.schedule_id {
-        Some(schedule_id) => state
-            .storage
-            .list_approvals()
-            .await?
-            .into_iter()
-            .filter(|asked| {
-                asked
-                    .place
-                    .as_ref()
-                    .is_some_and(|place| place.schedule_id == Some(schedule_id))
-            })
-            .find(|asked| {
-                let refused = asked.state == ApprovalState::Rejected;
-                let pending = asked.state == ApprovalState::Pending
-                    && matches!(asked.owner, QuestionOwner::Session(_));
-                if !refused && !pending {
-                    return false;
+        Some(schedule_id) if !super::validity::is_limits_change(&question.subject) => {
+            let schedule_access = match state.storage.get_schedule(schedule_id).await? {
+                Some(schedule) => {
+                    Some(super::validity::run_access_for_schedule(state, &schedule).await?)
                 }
-                match &asked.subject {
-                    together @ QuestionSubject::ScheduleNeeds { .. } => {
-                        together.allows().iter().any(|part| {
-                            part.covers(&question.subject)
-                                || (refused && takes_in(part, &question.subject))
-                        })
+                None => None,
+            };
+            let covers = |grant: &QuestionSubject, asked: &QuestionSubject| match &schedule_access {
+                Some(access) => access.subject_covers(grant, asked),
+                None => !super::validity::is_limits_change(grant) && grant.covers(asked),
+            };
+            state
+                .storage
+                .list_approvals()
+                .await?
+                .into_iter()
+                .filter(|asked| {
+                    asked
+                        .place
+                        .as_ref()
+                        .is_some_and(|place| place.schedule_id == Some(schedule_id))
+                })
+                .find(|asked| {
+                    let refused = asked.state == ApprovalState::Rejected;
+                    let pending = asked.state == ApprovalState::Pending
+                        && matches!(asked.owner, QuestionOwner::Session(_));
+                    if !refused && !pending {
+                        return false;
                     }
-                    subject => {
-                        let matches_subject = subject.covers(&question.subject)
-                            || (refused && takes_in(subject, &question.subject));
-                        if !matches_subject {
-                            return false;
+                    match &asked.subject {
+                        together @ QuestionSubject::ScheduleNeeds { .. } => {
+                            together.allows().iter().any(|part| {
+                                covers(part, &question.subject)
+                                    || (refused && takes_in(part, &question.subject))
+                            })
                         }
-                        refused || {
-                            let told = AlsoOpens::told_in(asked.context.as_ref());
-                            also_opens
-                                .iter()
-                                .all(|needed| told.iter().any(|opens| opens.allows(needed)))
+                        subject => {
+                            let matches_subject = covers(subject, &question.subject)
+                                || (refused && takes_in(subject, &question.subject));
+                            if !matches_subject {
+                                return false;
+                            }
+                            refused || {
+                                let told = AlsoOpens::told_in(asked.context.as_ref());
+                                also_opens
+                                    .iter()
+                                    .all(|needed| told.iter().any(|opens| opens.allows(needed)))
+                            }
                         }
                     }
-                }
-            }),
+                })
+        }
+        Some(_) => None,
         None => state
             .storage
             .list_pending_by_session(conversation)
@@ -455,15 +468,33 @@ async fn decide_and_follow(
         .session_id
         .ok_or_else(|| ApiError::not_found("question owner", question.id))?;
     let conversation = conversation_of(state, asked_in).await?;
-    let schedule_changed = || {
-        ApiError::conflict(
-            "This schedule changed. Nothing was allowed. Review the new question in the conversation that asked."
-                .into(),
-        )
+    let schedule_changed = |currency: super::validity::ScheduleCurrency| {
+        let message = match currency {
+            super::validity::ScheduleCurrency::StaleWithdrawn => {
+                "This schedule changed, so this older question is closed and nothing was allowed. \
+                 The next run will ask for what it needs."
+            }
+            super::validity::ScheduleCurrency::StaleReasked => {
+                "This schedule changed. Nothing was allowed. Review the new question in the \
+                 conversation that asked."
+            }
+            super::validity::ScheduleCurrency::StaleRefused
+            | super::validity::ScheduleCurrency::Current => {
+                "This schedule changed. Nothing was allowed."
+            }
+        };
+        ApiError::conflict(message.into())
     };
     if approved {
-        if !super::for_schedule::still_current(state, conversation, question).await? {
-            return Err(schedule_changed());
+        let currency = super::validity::check_schedule_currency(
+            state,
+            conversation,
+            question,
+            allow_after_all,
+        )
+        .await?;
+        if currency != super::validity::ScheduleCurrency::Current {
+            return Err(schedule_changed(currency));
         }
         super::login_at_answer(state, &question.subject).await?;
     }
@@ -472,6 +503,7 @@ async fn decide_and_follow(
     } else {
         Vec::new()
     };
+    let remembered_for_siblings = remember.clone();
     let closed =
         || ApiError::conflict("this question is already closed; ask again to go on".to_string());
     if question.state == ApprovalState::Pending {
@@ -498,12 +530,19 @@ async fn decide_and_follow(
                 return Err(closed());
             }
             SessionQuestionResult::Closed => {
-                // The schedule may have changed between `still_current` and
-                // the atomic transaction check in storage.
-                if approved
-                    && !super::for_schedule::still_current(state, conversation, question).await?
-                {
-                    return Err(schedule_changed());
+                // The schedule may have changed between `check_schedule_currency`
+                // and the atomic transaction check in storage.
+                if approved {
+                    let currency = super::validity::check_schedule_currency(
+                        state,
+                        conversation,
+                        question,
+                        allow_after_all,
+                    )
+                    .await?;
+                    if currency != super::validity::ScheduleCurrency::Current {
+                        return Err(schedule_changed(currency));
+                    }
                 }
                 return Err(closed());
             }
@@ -518,11 +557,17 @@ async fn decide_and_follow(
                 .await
                 .map_err(storage)?;
         if !allowed {
-            if allow_after_all
-                && approved
-                && !super::for_schedule::still_current(state, conversation, question).await?
-            {
-                return Err(schedule_changed());
+            if allow_after_all && approved {
+                let currency = super::validity::check_schedule_currency(
+                    state,
+                    conversation,
+                    question,
+                    allow_after_all,
+                )
+                .await?;
+                if currency != super::validity::ScheduleCurrency::Current {
+                    return Err(schedule_changed(currency));
+                }
             }
             return Err(closed());
         }
@@ -552,6 +597,14 @@ async fn decide_and_follow(
         crate::service::announce_session_updated(&state.broadcast, helper_session);
     }
     let keep_change_undone = follow_up_with_outcome(state, question.id).await;
+    if approved && !remembered_for_siblings.is_empty() {
+        super::validity::settle_covered_open_questions(
+            state,
+            Some(question.id),
+            &remembered_for_siblings,
+        )
+        .await;
+    }
     Ok(keep_change_undone)
 }
 

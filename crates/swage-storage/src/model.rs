@@ -2924,6 +2924,13 @@ pub enum SessionQuestionDecision {
         remember: Vec<swage_protocol::client::question::RememberedAnswer>,
         reason: Option<String>,
     },
+    /// Allowed because a remembered answer already covers this question.
+    /// Consumes the single-use slot immediately so no stray one-time grant
+    /// remains, while scheduling follow-up so held work resumes.
+    AllowCovered {
+        scope: AnswerScope,
+        reason: Option<String>,
+    },
     AllowPreset {
         choice: swage_protocol::client::permission::PermissionChoice,
         remember: Option<swage_protocol::client::question::RememberedAnswer>,
