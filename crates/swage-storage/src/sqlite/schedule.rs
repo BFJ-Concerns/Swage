@@ -534,17 +534,14 @@ impl ScheduleStore for SqliteStorage {
         // stale lifecycle values over a scheduler tick that landed between
         // the read and this statement.
         let message_set = update.message.is_some();
-        let status_set = update.status.is_some();
         let kind_set = update.kind.is_some();
         let expression_set = update.expression.is_some();
         let delivery_set = update.delivery_routing.is_some();
         let gate_set = update.gate.is_some();
         let script_set = update.script.is_some();
-        let next_run_set = update.next_run_at.is_some();
         let last_run_set = update.last_run_at.is_some();
 
         let message = update.message.take();
-        let status = update.status.map(|status| status.to_string());
         let kind = update.kind.map(|kind| kind.to_string());
         let expression = update.expression.take();
         let delivery_json = update
@@ -560,7 +557,6 @@ impl ScheduleStore for SqliteStorage {
             Some(LimitsChange::Lift) | None => None,
         };
         let script_json = json_column(update.script.take().flatten().as_ref())?;
-        let next_run_at = update.next_run_at.map(serialise_optional_dt);
         let last_run_at = update.last_run_at.map(serialise_optional_dt);
         let id_text = id.to_string();
 
@@ -577,6 +573,11 @@ impl ScheduleStore for SqliteStorage {
                 Ok(at) => at,
                 Err(error) => return Ok(Err(error)),
             };
+            update.apply_resume();
+            let status_set = update.status.is_some();
+            let next_run_set = update.next_run_at.is_some();
+            let status = update.status.map(|status| status.to_string());
+            let next_run_at = update.next_run_at.map(serialise_optional_dt);
             tx.execute(
                 "UPDATE schedules
                  SET message = CASE WHEN ?1 THEN ?2 ELSE message END,

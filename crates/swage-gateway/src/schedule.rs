@@ -485,7 +485,10 @@ fn does_the_same(intended: &NewSchedule, now: &Schedule) -> bool {
         && intended.next_run_at == now.next_run_at
         && intended.message == now.message
         && intended.kind == now.kind
-        && intended.expression == now.expression
+        && (intended.expression == now.expression
+            || (now.kind == ScheduleKind::Interval
+                && matches!((parse_interval(&intended.expression), parse_interval(&now.expression)),
+                    (Ok(a), Ok(b)) if a == b)))
         && intended.delivery_routing == now.delivery_routing
         && intended.gate == now.gate
         && intended.script == now.script
@@ -569,6 +572,7 @@ async fn resolve_update_schedule(
         next_run_at: armed.map(|(_, next)| next),
         last_run_at: None,
         beside: None,
+        resume: None,
     };
     let intended = NewSchedule {
         message: update.message.as_ref().unwrap_or(&existing.message).clone(),
@@ -664,14 +668,12 @@ pub(crate) async fn resume_schedule_change(
     let session_id = asked_in.map(|asked_in| asked_in.session_id);
     let before = read_for_change(state, schedule_id).await?;
     let parsed = ParsedSpec::parse_stored(before.kind, &before.expression)?;
-    let mut intended = new_schedule_from_existing(before.clone());
-    (intended.status, intended.next_run_at) = parsed.arm(Utc::now());
+    let intended = new_schedule_from_existing(before.clone());
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
     let resume = UpdateSchedule {
-        status: Some(intended.status),
-        next_run_at: Some(intended.next_run_at),
+        resume: Some(Box::new(move |now| parsed.arm(now))),
         limits_handed_on: if limits == Limits::NONE {
             None
         } else {

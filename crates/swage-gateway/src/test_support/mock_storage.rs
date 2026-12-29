@@ -2291,7 +2291,7 @@ impl ScheduleStore for MockStorage {
     async fn update_schedule(
         &self,
         id: Uuid,
-        update: UpdateSchedule,
+        mut update: UpdateSchedule,
     ) -> Result<Schedule, StorageError> {
         let mut db = self.db.lock().await;
         let before = db
@@ -2303,6 +2303,7 @@ impl ScheduleStore for MockStorage {
             })?;
         let mut schedule = before.clone();
         let updated_at = update.next_revision(before)?;
+        update.apply_resume();
         match update.limits_handed_on {
             None => {}
             Some(LimitsChange::Lift) => schedule.limits_handed_on = None,

@@ -344,6 +344,35 @@ async fn a_tick_that_cannot_record_the_run_leaves_it_due() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn changing_only_the_interval_units_keeps_the_agents_limits() {
+    let (state, id, session, _) = interval().await;
+    agent_edit(&state, id, session).await.unwrap();
+    pause_schedule(&state, id).await.unwrap();
+    update_schedule(
+        &state,
+        id,
+        wire::UpdateScheduleRequest {
+            spec: Some(wire::ScheduleSpec::Interval {
+                every: "every 60 minutes".into(),
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(held(&state, id, session).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_interval_starts_when_the_change_takes_effect() {
+    let (state, id, _, _) = interval().await;
+    pause_schedule(&state, id).await.unwrap();
+    resume_schedule(&state, id).await.unwrap();
+    let saved = get_schedule(&state, id).await.unwrap();
+    assert!(saved.next_run_at.unwrap() >= saved.updated_at + Duration::hours(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_personal_edit_cannot_release_the_agents_limits() {
     let (state, id, session, storage) = interval().await;
     agent_edit(&state, id, session).await.unwrap();
