@@ -21,14 +21,13 @@ use crate::plugin::slot::{ServingTurn, SlotDraw, slot_context, slot_for_draw, sl
 use crate::turn_graph::ActiveGraph;
 use crate::turn_graph::steps::StepSecrets;
 
-#[derive(Clone)]
 pub(in crate::turn) struct JudgeSlot {
     named: String,
     graph_revision: u32,
     grants: BTreeMap<String, Arc<JudgeGrant>>,
     execution: CancellationToken,
     work: LiveWork,
-    draw: Arc<OnceCell<SlotDraw>>,
+    draw: OnceCell<SlotDraw>,
 }
 
 impl JudgeSlot {
@@ -37,19 +36,19 @@ impl JudgeSlot {
         topic: Option<Uuid>,
         graph: &ActiveGraph,
         stop: &TurnStop,
-    ) -> Option<Self> {
+    ) -> Option<Arc<Self>> {
         let StepFiller::Plugin { name } = graph.graph.filler_for(TurnSlot::Judge) else {
             return None;
         };
         let grants = state.plugins.judges(&name, topic, &stop.withdrawal)?;
-        Some(Self {
+        Some(Arc::new(Self {
             named: name,
             graph_revision: graph.revision,
             grants,
             execution: stop.execution.clone(),
             work: LiveWork::current().unwrap_or_default(),
-            draw: Arc::default(),
-        })
+            draw: OnceCell::new(),
+        }))
     }
 
     fn active(&self) -> bool {
@@ -105,8 +104,8 @@ pub(super) fn may_decide_folder(access: &RunAccess, folder: &Resource) -> bool {
 impl TurnAccess {
     fn judge_slot(&self) -> Option<&JudgeSlot> {
         match self.delegated_session.get() {
-            Some(child) => child.judge.as_ref(),
-            None => self.taken.judge.as_ref(),
+            Some(child) => child.judge.as_deref(),
+            None => self.taken.judge.as_deref(),
         }
     }
 

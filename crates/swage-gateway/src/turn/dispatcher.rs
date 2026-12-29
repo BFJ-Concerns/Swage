@@ -148,7 +148,7 @@ pub(crate) async fn record_turn_isolation(
 
 #[derive(Clone)]
 pub(crate) struct SessionToolSurface {
-    judge: Option<JudgeSlot>,
+    judge: Option<Arc<JudgeSlot>>,
     pub(super) skill_files: crate::skill::TurnSkillFiles,
     pub(super) registry: Arc<swage_tool::registry::ToolRegistry>,
     pub(super) device: Option<crate::device::RegisteredDevice>,
@@ -166,7 +166,7 @@ pub(super) async fn session_tool_surface(
     conversation_position: Option<ConversationPosition>,
     remembered_answers: &crate::question::SessionAnswers,
     browser: Option<Arc<crate::browser::BrowserTurn>>,
-    judge: Option<JudgeSlot>,
+    judge: Option<Arc<JudgeSlot>>,
 ) -> SessionToolSurface {
     let device = crate::device::resolve_device(state, session_metadata).await;
     let active = state.active_config();

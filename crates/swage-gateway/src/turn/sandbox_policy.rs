@@ -494,7 +494,7 @@ pub(super) struct DelegatedTurn {
     pub(super) session_id: Uuid,
     pub(super) turn_id: Uuid,
     stop: CancellationToken,
-    pub(super) judge: Option<super::access::JudgeSlot>,
+    pub(super) judge: Option<Arc<super::access::JudgeSlot>>,
 }
 
 impl DelegatedTurn {
