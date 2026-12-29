@@ -632,6 +632,37 @@ pub(crate) fn resource_words(resource: &Resource) -> String {
                 home_as_tilde(path)
             )
         }
+        ResourceItem::AdministratorCommand { call } => {
+            let swage_protocol::client::resource::AdministratorCommand {
+                destination,
+                login,
+                command,
+                script,
+                digest,
+                ..
+            } = call.as_ref();
+            let target = destination.as_ref().map_or_else(
+                || "this computer".to_owned(),
+                |host| format!("{} over SSH", quoted(host)),
+            );
+            let with = login.as_ref().map_or_else(
+                || "without a password".to_owned(),
+                |name| format!("with the password from {}", quoted(name)),
+            );
+            let mut action = match script {
+                Some(path) => format!("the shell script {path:?}"),
+                None if command.is_empty() => "any command".to_owned(),
+                None => command
+                    .iter()
+                    .map(|arg| format!("{arg:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            };
+            if let Some(version) = digest {
+                action = format!("{action} (script version {version})");
+            }
+            format!("run {action} as administrator on {target} {with}")
+        }
         ResourceItem::Administrator => "use administrator rights".to_owned(),
         ResourceItem::Unconfined => "run things outside Swage’s limits".to_owned(),
     };

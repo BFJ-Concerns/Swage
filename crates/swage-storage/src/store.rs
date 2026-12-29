@@ -2204,6 +2204,7 @@ pub trait ApprovalStore: Send + Sync {
         id: Uuid,
         session_id: Uuid,
         scope: swage_protocol::client::question::AnswerScope,
+        alternative: Option<u32>,
         remember: Vec<RememberedAnswer>,
     ) -> Result<bool, StorageError>;
 
@@ -2282,15 +2283,18 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Like [`Self::approve_and_remember`], also discarding `discard_inbox_id`
     /// atomically in the same transaction when the decision commits.
+    #[allow(clippy::too_many_arguments)]
     async fn approve_and_remember_discarding(
         &self,
         id: Uuid,
         reason: Option<&str>,
+        alternative: Option<u32>,
         answer: swage_protocol::client::question::RememberedAnswer,
         login: Option<(Uuid, u32)>,
         _discard_inbox_id: Option<Uuid>,
     ) -> Result<Option<bool>, StorageError> {
-        self.approve_and_remember(id, reason, answer, login).await
+        self.approve_and_remember(id, reason, alternative, answer, login)
+            .await
     }
 
     /// Record that `approval_id` was delivered to (or left uncertain on) the
@@ -2476,6 +2480,7 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         id: Uuid,
         reason: Option<&str>,
+        alternative: Option<u32>,
         answer: RememberedAnswer,
         login: Option<(Uuid, u32)>,
     ) -> Result<Option<bool>, StorageError>;
@@ -2926,18 +2931,21 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         wake_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), StorageError>;
-    /// Atomically park a running event waiter only if none of the kinds it
-    /// awaits is pending. `false` means a matching event arrived first or the
-    /// run changed state.
-    async fn park_workflow_run_if_no_matching_events(
+    /// Park only if the run still runs, every decision is open and none
+    /// of the events the script awaits is pending. Any one can wake it.
+    async fn park_waiting_workflow_run(
         &self,
         id: Uuid,
-        wake_at: chrono::DateTime<chrono::Utc>,
+        timer: Option<chrono::DateTime<chrono::Utc>>,
         kinds: &[String],
-    ) -> Result<bool, StorageError>;
-    /// Atomically make a parked run due now. False means cancellation or
-    /// another waker moved it first.
-    async fn make_parked_workflow_run_due(&self, id: Uuid) -> Result<bool, StorageError>;
+        holds: &[Uuid],
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError>;
+    /// Accept an external event and make a parked run due in one write.
+    /// Returns the event and whether the run was woken, or None if it ended.
+    async fn post_external_workflow_run_event(
+        &self,
+        event: NewWorkflowRunEvent,
+    ) -> Result<Option<(WorkflowRunEventRecord, bool)>, StorageError>;
     /// Parked runs whose `wake_at` has arrived, oldest due first.
     async fn list_due_parked_workflow_runs(
         &self,
@@ -3032,14 +3040,6 @@ pub trait WorkflowStore: Send + Sync {
         &self,
         hold_id: Uuid,
     ) -> Result<Vec<WorkflowRunHoldRejectionRecord>, StorageError>;
-    /// Atomically park a running hold waiter only if its hold is still open.
-    /// `false` means an answer landed first or the run changed state.
-    async fn park_workflow_run_if_hold_open(
-        &self,
-        id: Uuid,
-        wake_at: chrono::DateTime<chrono::Utc>,
-        hold_id: Uuid,
-    ) -> Result<bool, StorageError>;
     async fn create_workflow_journal_intent(
         &self,
         intent: NewWorkflowJournalIntent,
@@ -5174,6 +5174,7 @@ mod tests {
             _: Uuid,
             _: Uuid,
             _: swage_protocol::client::question::AnswerScope,
+            _: Option<u32>,
             _: Vec<RememberedAnswer>,
         ) -> Result<bool, StorageError> {
             unimplemented!()
@@ -5284,6 +5285,7 @@ mod tests {
             &self,
             _: Uuid,
             _: Option<&str>,
+            _: Option<u32>,
             _: RememberedAnswer,
             _: Option<(Uuid, u32)>,
         ) -> Result<Option<bool>, StorageError> {
@@ -5600,16 +5602,20 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn park_workflow_run_if_no_matching_events(
+        async fn park_waiting_workflow_run(
             &self,
             _: Uuid,
-            _: chrono::DateTime<chrono::Utc>,
+            _: Option<chrono::DateTime<chrono::Utc>>,
             _: &[String],
-        ) -> Result<bool, StorageError> {
+            _: &[Uuid],
+        ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError> {
             unimplemented!()
         }
-        async fn make_parked_workflow_run_due(&self, _: Uuid) -> Result<bool, StorageError> {
-            Ok(false)
+        async fn post_external_workflow_run_event(
+            &self,
+            _: NewWorkflowRunEvent,
+        ) -> Result<Option<(WorkflowRunEventRecord, bool)>, StorageError> {
+            Ok(None)
         }
         async fn list_due_parked_workflow_runs(
             &self,
@@ -5704,14 +5710,6 @@ mod tests {
             _: Uuid,
         ) -> Result<Vec<WorkflowRunHoldRejectionRecord>, StorageError> {
             Ok(Vec::new())
-        }
-        async fn park_workflow_run_if_hold_open(
-            &self,
-            _: Uuid,
-            _: chrono::DateTime<chrono::Utc>,
-            _: Uuid,
-        ) -> Result<bool, StorageError> {
-            unimplemented!()
         }
         async fn create_workflow_journal_intent(
             &self,

@@ -435,6 +435,7 @@ pub(crate) async fn dispatch_client_message(
             approval_id,
             decision,
             scope,
+            alternative,
             reason,
             allow_after_all,
         } => {
@@ -489,6 +490,7 @@ pub(crate) async fn dispatch_client_message(
                 state,
                 &approval,
                 swage_agent::ApprovalDecision {
+                    alternative,
                     decision: decision_value,
                     scope,
                     reason: reason.clone(),

@@ -652,6 +652,11 @@ CREATE TABLE approval_requests (
     -- asks for nothing any more offers none, so it cannot be allowed later.
     subject         TEXT NOT NULL,
     offered         TEXT NOT NULL,
+    -- Freeze the other subjects offered for a remembered yes in the order
+    -- shown. Questions carried from earlier releases offered none.
+    alternatives    TEXT NOT NULL DEFAULT '[]' CHECK (json_type(alternatives) = 'array'),
+    alternative     INTEGER CHECK (alternative IS NULL OR
+                    (state = 'approved' AND alternative >= 0 AND alternative < json_array_length(alternatives))),
     tool_name       TEXT,
     tool_arguments  TEXT,
     hook_name       TEXT,
@@ -936,6 +941,7 @@ CREATE TRIGGER trg_approval_asked_audit
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
                 'offered', json(NEW.offered),
+                'alternatives', json(NEW.alternatives),
                 'tool_name', NEW.tool_name,
                 'tool_arguments', json(NEW.tool_arguments),
                 'hook_name', NEW.hook_name,
@@ -972,6 +978,7 @@ CREATE TRIGGER trg_approval_state_audit
                 ),
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
+                'alternative', NEW.alternative,
                 'decision_reason', COALESCE(NEW.decision_reason, '')
             ),
             strftime('%Y-%m-%dT%H:%M:%fZ','now')

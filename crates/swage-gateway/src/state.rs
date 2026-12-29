@@ -449,6 +449,10 @@ pub struct GatewayState {
     /// Detached workflow runs addressable by run id for cancellation.
     pub(crate) active_workflow_runs:
         Arc<AsyncMutex<HashMap<Uuid, crate::workflow::ActiveWorkflowRun>>>,
+    /// A run started by a turn shares its provider work across engine
+    /// generations. A child uses the parent's entry. A standalone run
+    /// has none, so each worker starts independently.
+    pub(crate) workflow_work: Arc<Mutex<HashMap<Uuid, swage_provider::live_work::LiveWork>>>,
     /// Fired once when graceful shutdown begins. Every run's engine halt is
     /// a child of it, so the gateway stopping halts each engine at once and
     /// leaves the run, and the journal entries it caught in flight, for the
@@ -841,6 +845,7 @@ impl AppState {
             sending_runs: Default::default(),
             effort_changes: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
+            workflow_work: Arc::default(),
             workflow_shutdown: CancellationToken::new(),
             active_workflow_workers: Arc::new(Mutex::new(HashMap::new())),
             view_holds: crate::websocket::ViewHolds::default(),
@@ -1575,6 +1580,7 @@ mod tests {
             .expect("sender should be present");
         sender
             .send(ApprovalDecision {
+                alternative: None,
                 decision: ApprovalDecisionValue::Approved,
                 scope: swage_agent::approval::AnswerScope::Once,
                 reason: None,

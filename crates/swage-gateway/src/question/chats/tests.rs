@@ -38,6 +38,7 @@ async fn put_for(gateway: &Fixture, session_id: Uuid) -> ApprovalRequest {
         .state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: QuestionOwner::Session(session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject.offered_scopes(&place),
@@ -130,6 +131,73 @@ fn decision(reply: Reply) -> Answer {
 fn reference(text: &str) -> &str {
     let start = text.find('#').expect("a choice to send back");
     text[start..].split_whitespace().next().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_can_choose_other_commands_for_one_schedule_by_code() {
+    use crate::tool::Tool;
+    use crate::tool::schedule::ScheduleTool;
+
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    let other = linked(&gateway, "other", None).await;
+    let made = ScheduleTool
+        .execute(
+            json!({
+                "action": "create",
+                "message": "Weekly checks",
+                "timing": "every",
+                "every": "every 7 days",
+                "session": "fresh",
+                "agent_id": gateway.agent_id,
+                "administrator_commands": [
+                    {"machine": "desk.invalid", "command": ["/usr/bin/id"]},
+                    {"machine": "nas.invalid", "command": ["/usr/bin/id"]}
+                ]
+            }),
+            &gateway.context(),
+        )
+        .await
+        .unwrap();
+    let [schedule] = gateway.waiting().await.try_into().unwrap();
+    let text = text_of(&gateway.state, &schedule).await;
+    let words = "allow any administrator command for this schedule";
+    assert!(text.contains(words), "{text}");
+    let named = format!("{words} {}", reference(&text));
+    let elsewhere = answer(&gateway.state, &other, Uuid::new_v4(), &named, Utc::now())
+        .await
+        .unwrap();
+    assert!(matches!(elsewhere, Some(Reply::Notice(_))));
+
+    let unrelated = put(&gateway).await;
+    let choices = reply(&gateway, words).await;
+    assert!(choices.contains(&named), "{choices}");
+    assert_eq!(gateway.waiting().await.len(), 2);
+    let confirmation = reply(&gateway, &named).await;
+    let receipt = confirmation
+        .strip_suffix(&schedule.prompt)
+        .unwrap_or(&confirmation);
+    for detail in [
+        "for this schedule",
+        "any command",
+        "desk.invalid",
+        "nas.invalid",
+    ] {
+        assert!(receipt.contains(detail), "{confirmation}");
+    }
+    let [waiting] = gateway.waiting().await.try_into().unwrap();
+    assert_eq!(waiting.id, unrelated.id);
+    let id = serde_json::from_value(made["schedule"]["id"].clone()).unwrap();
+    let kept = crate::question::for_schedule::allowed(&gateway.state, id)
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 2);
+    for machine in ["desk.invalid", "nas.invalid"] {
+        assert!(kept.iter().any(|subject| matches!(
+            subject.resource().map(|resource| resource.item),
+            Some(ResourceItem::AdministratorCommand { call }) if call.destination.as_deref() == Some(machine) && call.login_id.is_none() && call.allows_any_command()
+        )));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -609,6 +677,7 @@ async fn allow_just_this_once_with_a_schedule_question_explains_what_it_offers()
         .state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: vec![AnswerScope::Schedule],
@@ -639,6 +708,8 @@ async fn allow_just_this_once_with_a_schedule_question_explains_what_it_offers()
 #[test]
 fn keep_change_refusal_says_when_later_choice_stayed() {
     let question = ApprovalRequest {
+        alternatives: Vec::new(),
+        alternative: None,
         id: Uuid::new_v4(),
         owner: QuestionOwner::Session(Uuid::new_v4()),
         session_id: Some(Uuid::new_v4()),
@@ -663,6 +734,7 @@ fn keep_change_refusal_says_when_later_choice_stayed() {
         used_at: None,
     };
     let stayed = taken(&Answered {
+        alternative: None,
         question: question.clone(),
         allowed: false,
         scope: AnswerScope::Once,
@@ -671,6 +743,7 @@ fn keep_change_refusal_says_when_later_choice_stayed() {
     assert!(stayed.contains("Nothing was changed back"), "{stayed}");
 
     let undone = taken(&Answered {
+        alternative: None,
         question,
         allowed: false,
         scope: AnswerScope::Once,

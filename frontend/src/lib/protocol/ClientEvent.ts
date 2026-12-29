@@ -45,6 +45,11 @@ decision: string,
  */
 scope?: AnswerScope,
 /**
+ * Zero-based index into the question's alternatives for a
+ * remembered yes. Omit to allow the subject as asked.
+ */
+alternative?: number | null,
+/**
  * Optional explanation from the human reviewer.
  */
 reason?: string | null,

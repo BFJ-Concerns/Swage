@@ -1392,6 +1392,7 @@ async fn pending_approval_re_emitted_on_connect() {
 
         storage
             .create_approval(NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
@@ -1496,6 +1497,7 @@ async fn approvals_for_other_session_not_re_emitted_on_connect() {
 
         storage
             .create_approval(NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {

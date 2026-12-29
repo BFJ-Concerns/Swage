@@ -91,7 +91,7 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(catalogue["skills"].as_array().unwrap().len(), 7);
+    assert_eq!(catalogue["skills"].as_array().unwrap().len(), 8);
     assert!(
         catalogue["skills"]
             .as_array()
@@ -99,7 +99,7 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
             .iter()
             .all(|skill| skill["shipped"] == true)
     );
-    // A fresh install leaves the skills for keeping a code repository off.
+    // A fresh install leaves off what serves only some people.
     let switched_off = catalogue["skills"]
         .as_array()
         .unwrap()
@@ -112,6 +112,7 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
         [
             "assembly",
             "commission",
+            "email",
             "maestro",
             "project-docs",
             "shakedown"

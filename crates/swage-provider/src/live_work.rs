@@ -91,7 +91,9 @@ impl LiveWork {
 
     /// Only a refusal from the server belongs to every caller. A local
     /// refusal to resend must never spread to another participant.
-    pub fn refused(&self, error: &ProviderError) {
+    /// Return whether the server refused this account, so that only
+    /// that event can stop other pending requests on the account.
+    pub fn refused(&self, error: &ProviderError) -> bool {
         if let Some(account) = &self.account
             && let ProviderError::Auth { provider, model } = error
         {
@@ -105,6 +107,9 @@ impl LiveWork {
                         model: model.clone(),
                     });
             }
+            true
+        } else {
+            false
         }
     }
 

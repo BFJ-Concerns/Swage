@@ -1045,6 +1045,7 @@ impl InvocationEffect for QuestionWait {
             .create_approval_as(
                 approval_id,
                 NewApprovalRequest {
+                    alternatives: self.subject.alternatives(),
                     owner: QuestionOwner::ReplyAction(self.owner),
                     agent_id: self.agent_id.clone(),
                     subject: self.subject.clone(),
@@ -1070,6 +1071,7 @@ impl InvocationEffect for QuestionWait {
                     owner: approval.owner,
                     agent_id: approval.agent_id.clone(),
                     subject: approval.subject.clone(),
+                    alternatives: approval.alternatives.clone(),
                     offered: approval.offered.clone(),
                     tool_name: approval.tool_name.clone(),
                     tool_arguments: approval.tool_arguments.clone(),

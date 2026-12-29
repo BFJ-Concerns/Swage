@@ -10,7 +10,7 @@
   import { cancelWorkflowRun } from "../api/workflow-runs";
   import { stopConversationTurn } from "../api/conversations";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
-  import { approvePendingAction, fetchOperatorOverview, rejectPendingAction, stopScheduleScript } from "../api/operator";
+  import { approvePendingAction, fetchOperatorOverview, rejectPendingAction, stopScheduleScript, type ApprovalChoice } from "../api/operator";
   import { channelName } from "../channel-names";
   import { messagePreview } from "../message-preview";
   import { takeSessionPage } from "../browser-page";
@@ -19,7 +19,6 @@
   import { workedRun } from "../session-origin-label";
   import { runningWork, type RunningWork } from "../running-work";
   import { relativeTime } from "../utils/relative-time";
-  import type { AnswerScope } from "../protocol/AnswerScope";
   import type { ApprovalSummary } from "../protocol/ApprovalSummary";
   import type { SessionWorkflowWorker } from "../protocol/SessionWorkflowWorker";
   import type { OperatorSessionSummary } from "../protocol/OperatorSessionSummary";
@@ -130,10 +129,10 @@
   }
 
   /** Allow what is asked, or go and do it where only the person can. */
-  async function allow(approval: ApprovalSummary, scope: AnswerScope): Promise<void> {
+  async function allow(approval: ApprovalSummary, ...choice: ApprovalChoice): Promise<void> {
     const { subject } = approval;
     if (subject.kind === "sign_in") onNavigate?.(await takeSessionPage(subject.session_id, subject.site));
-    else await approvePendingAction(approval.id, "allowed from the activity page", scope);
+    else await approvePendingAction(approval.id, "allowed from the activity page", ...choice);
   }
 
   function actionBusy(actionKey: string): boolean {
@@ -543,11 +542,12 @@
                 <QuestionAnswers
                   small
                   subject={approval.subject}
+                  alternatives={approval.alternatives}
                   offered={approval.offered}
                   forAction={"reply_action" in approval}
                   busy={actionBusy(`approve-${approval.id}`) ? "allow" : actionBusy(`reject-${approval.id}`) ? "deny" : null}
                   disabled={activeActionKey !== null}
-                  onAllow={(scope) => runAction(`approve-${approval.id}`, () => allow(approval, scope))}
+                  onAllow={(...choice) => runAction(`approve-${approval.id}`, () => allow(approval, ...choice))}
                   onDeny={() => runAction(`reject-${approval.id}`, () => rejectPendingAction(approval.id, "denied from the activity page"))}
                 />
               </li>
@@ -712,9 +712,10 @@
 
   .question-prompt {
     max-width: var(--measure);
+    overflow-wrap: anywhere;
     color: var(--ink);
     line-height: 1.5;
-    white-space: pre-line;
+    white-space: pre-wrap;
   }
 
   .call summary {

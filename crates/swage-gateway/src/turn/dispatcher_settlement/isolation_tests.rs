@@ -160,6 +160,7 @@ async fn approved_sandbox_fallback_build_failure_clears_active_turn() {
         .remove(&approval_id)
         .expect("approval channel should be registered")
         .send(swage_agent::ApprovalDecision {
+            alternative: None,
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
             scope: swage_agent::approval::AnswerScope::Once,
             reason: None,
@@ -268,6 +269,7 @@ async fn approved_sandbox_degradation_resumes_to_tool_approval_and_completion() 
                     .remove(&approval_id)
                     .expect("degradation approval channel should be registered")
                     .send(swage_agent::ApprovalDecision {
+                        alternative: None,
                         decision: swage_agent::approval::ApprovalDecisionValue::Approved,
                         scope: swage_agent::approval::AnswerScope::Once,
                         reason: None,
@@ -293,6 +295,7 @@ async fn approved_sandbox_degradation_resumes_to_tool_approval_and_completion() 
                     .remove(&approval_id)
                     .expect("tool approval channel should be registered")
                     .send(swage_agent::ApprovalDecision {
+                        alternative: None,
                         decision: swage_agent::approval::ApprovalDecisionValue::Approved,
                         scope: swage_agent::approval::AnswerScope::Once,
                         reason: None,
@@ -445,6 +448,7 @@ async fn check_a_declined_unsandboxed_start(
         .remove(&approval_id)
         .expect("approval channel should be registered")
         .send(swage_agent::ApprovalDecision {
+            alternative: None,
             decision: swage_agent::approval::ApprovalDecisionValue::Rejected,
             scope: swage_agent::approval::AnswerScope::Once,
             reason: None,

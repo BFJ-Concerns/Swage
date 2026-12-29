@@ -124,20 +124,6 @@ impl Questions {
     pub(super) fn any(self) -> bool {
         self != Self::default()
     }
-
-    /// Each question answered "not known", as a check that could not reach
-    /// the model leaves it.
-    pub(super) fn all_failed(self) -> CheckedCapabilities {
-        let failed = |asked: bool| asked.then(|| Finding::Failed.checked());
-        CheckedCapabilities {
-            accepts_supplied_reasoning: failed(self.accepts_supplied_reasoning),
-            drops_earlier_reasoning: failed(self.drops_earlier_reasoning),
-            reads_images: failed(self.reads_images),
-            supports_tools: failed(self.tools),
-            several_tool_calls: failed(self.tools),
-            ..CheckedCapabilities::default()
-        }
-    }
 }
 
 /// What one question came to.
@@ -166,8 +152,8 @@ impl Finding {
 /// Why a request brought no reply.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Miss {
-    /// No other API or capability request can fix a failed key.
-    Key(ProviderError),
+    /// A key refusal or a request stopped before sending ends the check.
+    Stopped(ProviderError),
     /// The endpoint will not take the request as it was made.
     Refused {
         status: u16,
@@ -210,7 +196,7 @@ impl Miss {
             ProviderError::InvalidResponse(words)
             | ProviderError::ProviderAnomaly(words)
             | ProviderError::ModelError { message: words, .. } => Self::broken(words),
-            error if error.is_key_failure() => Self::Key(error),
+            error if error.is_key_failure() || error.never_sent() => Self::Stopped(error),
             other => Self::Unreached(shortened(&other.to_string())),
         }
     }
@@ -222,17 +208,17 @@ impl Miss {
         }
     }
 
-    /// The refusal another request met, for which this one was held back.
+    /// A local failure says nothing about the model or its API.
     pub(super) fn held_back(&self) -> Option<ProviderError> {
         match self {
-            Self::Key(error @ ProviderError::KeyRefusedBefore { .. }) => Some(error.clone()),
+            Self::Stopped(error) if error.never_sent() => Some(error.clone()),
             _ => None,
         }
     }
 
     pub(super) fn words(&self) -> String {
         match self {
-            Self::Key(error) => error.to_string(),
+            Self::Stopped(error) => error.to_string(),
             Self::Refused { words, .. } | Self::Broken { words, .. } | Self::Unreached(words) => {
                 words.clone()
             }
@@ -443,22 +429,21 @@ impl<'a> Subject<'a> {
         most: Duration,
         call: impl Future<Output = Result<T, ProviderError>>,
     ) -> Result<T, Miss> {
-        let answered = tokio::time::timeout(most, call).await;
-        if !matches!(&answered, Ok(Err(error)) if error.never_sent()) {
-            self.sent.change(|made| made.sent += 1);
-        }
-        match answered {
+        let result = match tokio::time::timeout(most, call).await {
+            Ok(Err(error)) if error.never_sent() => return Err(Miss::of(error)),
             Ok(answered) => answered.map_err(Miss::of),
             Err(_) => Err(Miss::Unreached(format!(
                 "the provider did not answer within {} seconds",
                 most.as_secs()
             ))),
-        }
-        .inspect_err(|miss| {
-            if miss.held_back().is_none() {
-                self.sent.change(|made| made.failures.push(miss.words()));
+        };
+        self.sent.change(|made| {
+            made.sent += 1;
+            if let Err(miss) = &result {
+                made.failures.push(miss.words());
             }
-        })
+        });
+        result
     }
 
     /// Ask for the shortest reply there is. The cap goes where an endpoint
@@ -552,7 +537,7 @@ pub(super) async fn which_api(
         {
             Ok(greeted) => return Ok(ApiAnswered { api, greeted }),
             // The other API would meet the same, so nothing more is asked.
-            Err(miss @ (Miss::Unreached(_) | Miss::Key(_))) => return Err(miss),
+            Err(miss @ (Miss::Unreached(_) | Miss::Stopped(_))) => return Err(miss),
             Err(miss) => {
                 first_miss.get_or_insert(miss);
             }
@@ -611,20 +596,52 @@ impl<'a> Examination<'a> {
         questions: Questions,
         found: &mut CheckedCapabilities,
     ) -> Result<(), Miss> {
+        // A real refusal belongs to the question that met it. A local
+        // stop and the remaining questions leave no finding at all.
+        fn record<T>(result: Result<T, Miss>, failed: T, keep: impl FnOnce(T)) -> Result<(), Miss> {
+            match result {
+                Ok(answer) => keep(answer),
+                Err(miss) => {
+                    if miss.held_back().is_none() {
+                        keep(failed);
+                    }
+                    return Err(miss);
+                }
+            }
+            Ok(())
+        }
         if questions.drops_earlier_reasoning {
-            found.drops_earlier_reasoning = Some(self.drops_earlier_reasoning().await?.checked());
+            record(
+                self.drops_earlier_reasoning().await,
+                Finding::Failed,
+                |answer| {
+                    found.drops_earlier_reasoning = Some(answer.checked());
+                },
+            )?;
         }
         if questions.accepts_supplied_reasoning {
-            found.accepts_supplied_reasoning =
-                Some(self.accepts_supplied_reasoning().await?.checked());
+            record(
+                self.accepts_supplied_reasoning().await,
+                Finding::Failed,
+                |answer| {
+                    found.accepts_supplied_reasoning = Some(answer.checked());
+                },
+            )?;
         }
         if questions.reads_images {
-            found.reads_images = Some(self.reads_images().await?.checked());
+            record(self.reads_images().await, Finding::Failed, |answer| {
+                found.reads_images = Some(answer.checked());
+            })?;
         }
         if questions.tools {
-            let (takes_tools, several) = self.takes_tools().await?;
-            found.supports_tools = Some(takes_tools.checked());
-            found.several_tool_calls = Some(several.checked());
+            record(
+                self.takes_tools().await,
+                (Finding::Failed, Finding::Failed),
+                |(takes, several)| {
+                    found.supports_tools = Some(takes.checked());
+                    found.several_tool_calls = Some(several.checked());
+                },
+            )?;
         }
         Ok(())
     }
@@ -741,7 +758,7 @@ impl<'a> Examination<'a> {
         {
             Ok((reasoning, _)) if reasoning.is_empty() => return Ok(Finding::CannotTell),
             Ok(reasoned) => reasoned,
-            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(stop @ Miss::Stopped(_)) => return Err(stop),
             Err(_) => return Ok(Finding::Failed),
         };
         let asked_after = |reasoning: Vec<NativeReasoning>| {
@@ -849,7 +866,7 @@ impl<'a> Examination<'a> {
             // An HTTP refusal identifies no upstream.
             Err(Miss::Refused { .. }) if self.upstream.is_some() => return Ok(Reached::CannotTell),
             Err(Miss::Refused { .. }) => None,
-            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(stop @ Miss::Stopped(_)) => return Err(stop),
             Err(_) => return Ok(Reached::Failed),
         };
         let without = match self
@@ -860,7 +877,7 @@ impl<'a> Examination<'a> {
             Ok(reply) => reply,
             // The endpoint takes no such conversation, whatever it holds.
             Err(Miss::Refused { .. }) => return Ok(Reached::CannotTell),
-            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(stop @ Miss::Stopped(_)) => return Err(stop),
             Err(_) => return Ok(Reached::Failed),
         };
         let Some(with) = with else {
@@ -906,7 +923,7 @@ impl<'a> Examination<'a> {
                 None
             }
             Err(Miss::Refused { .. }) => return Ok(Finding::CannotTell),
-            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(stop @ Miss::Stopped(_)) => return Err(stop),
             Err(_) => return Ok(Finding::Failed),
         };
         let unshown = Ask::new(vec![ChatMessage::new_parts(
@@ -919,7 +936,7 @@ impl<'a> Examination<'a> {
             Ok(reply) if !self.is_from_this_upstream(&reply) => return Ok(Finding::CannotTell),
             Ok(reply) => reply,
             Err(Miss::Refused { .. }) => return Ok(Finding::CannotTell),
-            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(stop @ Miss::Stopped(_)) => return Err(stop),
             Err(_) => return Ok(Finding::Failed),
         };
         let Some(shown) = shown else {
@@ -968,7 +985,7 @@ impl<'a> Examination<'a> {
                 return Ok(both(Finding::CannotTell));
             }
             Err(Miss::Refused { .. }) => {}
-            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(stop @ Miss::Stopped(_)) => return Err(stop),
             Err(_) => return Ok(both(Finding::Failed)),
         }
         // The Responses API is told whether several calls are allowed, and
@@ -982,7 +999,7 @@ impl<'a> Examination<'a> {
                 }
                 Ok(_) => return Ok(both(Finding::CannotTell)),
                 Err(Miss::Refused { .. }) => {}
-                Err(key @ Miss::Key(_)) => return Err(key),
+                Err(stop @ Miss::Stopped(_)) => return Err(stop),
                 Err(_) => return Ok(both(Finding::Failed)),
             }
         }
@@ -990,7 +1007,7 @@ impl<'a> Examination<'a> {
             match self.ask_for_calls(self.chat.as_ref(), plain()).await {
                 Ok(reply) if self.is_from_this_upstream(&reply) => both(Finding::Found(false)),
                 Ok(_) | Err(Miss::Refused { .. }) => both(Finding::CannotTell),
-                Err(key @ Miss::Key(_)) => return Err(key),
+                Err(stop @ Miss::Stopped(_)) => return Err(stop),
                 Err(_) => both(Finding::Failed),
             },
         )
@@ -1122,7 +1139,7 @@ mod tests {
                 model: None,
                 provider: "p".to_owned()
             }),
-            Miss::Key(ProviderError::Auth { .. })
+            Miss::Stopped(ProviderError::Auth { .. })
         ));
     }
 }

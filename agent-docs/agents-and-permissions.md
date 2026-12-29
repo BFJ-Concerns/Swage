@@ -1920,11 +1920,11 @@ argument is then a subject of its own, under the same registered name.
 nested runtime and a plugin's reply action ask about that subject; a
 pre-tool hook's request, which precedes dispatch, takes it from
 `ToolDispatcher::review_subject`. Either route can narrow the subject to a
-`secret`, `skill` or `tool_version`. For `tool_version`, the note beneath
-the question comes from the same inspection as the digest. Only the
-internal `swage_hook::HookOutcome::RequestApproval` can request that
-review. A plugin's `tool_call` hook can continue, rewrite or veto the call
-(`CallHookDecision` in `swage-tool/src/dispatch.rs`).
+`secret`, `skill` or `tool_version`. The tool’s `approval_note` appears beneath
+the hook’s prompt. For `tool_version`, the note and digest come from the same
+inspection. Only the internal `swage_hook::HookOutcome::RequestApproval`
+can request that review. A plugin’s `tool_call` hook can continue, rewrite
+or veto the call (`CallHookDecision` in `swage-tool/src/dispatch.rs`).
 
 The scopes are `once`, `session`, `schedule`, `task`, `topic`, `agent` and
 `everywhere`. `schedule`, `task` and `topic` are offered only where the work

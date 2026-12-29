@@ -228,6 +228,7 @@ impl GatewayWebSocket {
         reason: Option<String>,
     ) -> Result<(), ClientError> {
         self.send(ClientEvent::ApprovalDecision {
+            alternative: None,
             approval_id,
             decision,
             scope: AnswerScope::Once,
@@ -246,6 +247,7 @@ impl GatewayWebSocket {
         reason: Option<String>,
     ) -> Result<(), ClientError> {
         self.send(ClientEvent::ApprovalDecision {
+            alternative: None,
             approval_id,
             decision,
             scope,
@@ -723,6 +725,7 @@ mod tests {
             owner: swage_protocol::client::question::QuestionOwner::Turn(parsed_turn_id),
             agent_id,
             subject,
+            alternatives: _,
             offered,
             tool_name,
             tool_arguments,
@@ -877,6 +880,7 @@ mod tests {
     fn approval_decision_serialises() {
         let approval_id = Uuid::new_v4();
         let event = ClientEvent::ApprovalDecision {
+            alternative: None,
             approval_id,
             decision: "approved".to_string(),
             scope: AnswerScope::Session,
@@ -895,6 +899,7 @@ mod tests {
     #[test]
     fn approval_decision_omits_none_reason() {
         let event = ClientEvent::ApprovalDecision {
+            alternative: None,
             approval_id: Uuid::new_v4(),
             decision: "rejected".to_string(),
             scope: AnswerScope::Once,

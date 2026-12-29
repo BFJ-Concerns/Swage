@@ -395,6 +395,7 @@ impl Gateway {
                 &self.state,
                 &question,
                 ApprovalDecision {
+                    alternative: None,
                     decision: ApprovalDecisionValue::Approved,
                     scope: AnswerScope::Once,
                     reason: None,

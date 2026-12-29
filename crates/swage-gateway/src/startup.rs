@@ -1770,6 +1770,9 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(SessionVariableTool),
         Arc::new(crate::tool::session_effort::SessionEffortTool),
         Arc::new(crate::tool::login::LoginTool),
+        Arc::new(crate::tool::administrator::AdministratorTool::new(
+            &config.runtime.tools,
+        )),
         // Knowledge-base tools: the topic's gathered external evidence.
         // Host-only; read, capture authoring, and curation authoring are
         // separately grantable.
@@ -2594,6 +2597,7 @@ async fn recorded_completion_adapter(
         model,
     } = route;
     let serving = EntryServing::of(model_key, model, endpoint);
+    let mut standing = watch.standings.of(provider_id, endpoint);
     let mut pending = None;
     let provider = match provider_config {
         Ok(provider_config) => {
@@ -2605,6 +2609,7 @@ async fn recorded_completion_adapter(
                 .map(|key| crate::model_connection::key_mark(key.expose_secret()));
             let connection = swage_config::ModelConnection::of(endpoint, model, key)
                 .over(swage_config::CheckApi::of(&serving.protocol));
+            standing = standing.for_account(connection.account.clone());
             pending = Some(PendingChecks::new(
                 &watch.checks,
                 connection.account.clone(),
@@ -2641,7 +2646,7 @@ async fn recorded_completion_adapter(
         secret_manager.clone(),
     )
     .with_provider_id(provider_id)
-    .with_standing(watch.standings.of(provider_id, endpoint))
+    .with_standing(standing)
     .refusing_supplied_reasoning(serving.refused_reasoning);
     Box::new(match pending {
         Some(checks) => recording.with_pending_checks(checks),
