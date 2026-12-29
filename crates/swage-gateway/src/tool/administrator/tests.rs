@@ -83,8 +83,8 @@ async fn call(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refusal_shows_the_command_and_destination_without_giving_out_the_password() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     login(&gateway, "Workshop", "a-private-password").await;
     let person = Arc::new(Person::default());
     let arguments = json!({
@@ -218,8 +218,8 @@ async fn remember(gateway: &Fixture, subject: QuestionSubject) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn permission_to_use_sudo_never_gives_the_login_to_another_program() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     login(&gateway, "Workshop", "private-password").await;
     let access = TurnAccess::for_tests(
         &gateway.state,
