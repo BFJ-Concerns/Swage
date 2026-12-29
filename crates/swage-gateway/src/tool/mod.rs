@@ -16,6 +16,7 @@ pub mod file_write;
 pub mod hold;
 pub mod knowledge;
 pub mod login;
+pub mod looking_shell;
 pub mod material;
 pub mod memory;
 pub mod model_list;
@@ -35,7 +36,6 @@ pub mod security_settings;
 pub mod session_effort;
 pub mod session_variable;
 pub mod shell;
-pub mod shell_read_only;
 pub mod skill_activate;
 pub mod surface;
 pub mod task_definition;
@@ -70,6 +70,13 @@ fn program_outcome(
         ToolExecution::succeeded()
     }
 }
+
+/// The stretch a description says of a saved file, for an agent that has the
+/// tool it names.
+const FILE_READ_OPENS_IT: swage_tool::tool::AboutOtherTools = swage_tool::tool::AboutOtherTools {
+    tools: &["file_read"],
+    text: ", which `file_read` opens",
+};
 
 async fn program_stop(
     stop: &mut Option<swage_tool::call_stop::AttendedStop>,

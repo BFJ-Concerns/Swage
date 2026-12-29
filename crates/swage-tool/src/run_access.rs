@@ -908,9 +908,10 @@ const NEEDS_DESCRIPTION: &str = "What this call needs that you do not have yet, 
 
 /// The tools that take [`NEEDS`], in the order in which one of those a request
 /// lists is given all of [`NEEDS_DESCRIPTION`] to carry. The rest point to it.
-const NEEDS_EXPLAINED_BY: [&str; 5] = [
+const NEEDS_EXPLAINED_BY: [&str; 6] = [
     "shell",
     crate::permission::READ_ONLY_SHELL,
+    crate::permission::LISTING_SHELL,
     "python_execute",
     "file_edit",
     "file_write",

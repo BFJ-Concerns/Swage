@@ -9,7 +9,7 @@ use serde_json::Value;
 use swage_config::ToolPermissionConfig as Rules;
 use swage_core::ScopeLocation;
 use swage_protocol::client::runtime_settings::PartialToolPermissionConfig;
-use swage_tool::permission::{allows_name, denies_name};
+use swage_tool::permission::{denies_name, grants};
 
 use super::{choices, scope_files};
 use crate::error::ApiError;
@@ -493,7 +493,7 @@ impl Save<'_> {
                 .chain(next.bundles.get(name))
                 .flatten();
             for tool in members.chain(self.tools.get(name)) {
-                let allows = |list: &[String]| allows_name(list, tool, |_, _| false);
+                let allows = |list: &[String]| grants(list, &[], tool, |_, _| false);
                 let denies = |list: &[String]| denies_name(list, tool, |_, _| false);
                 allow |= allows(&prior.allow) != allows(&after.allow);
                 match (denies(&prior.deny), denies(&after.deny)) {

@@ -107,8 +107,11 @@ pub struct SandboxPolicy {
 pub struct LookOnly {
     /// The files and folders it reads, each with everything in it.
     pub places: Vec<PathBuf>,
-    /// The files and folders inside those that it does not read, but for a
-    /// place named above. The names in such a folder can still be listed.
+    /// The folders whose files it can list and not read, each with every
+    /// folder in it.
+    pub listed: Vec<PathBuf>,
+    /// The files and folders inside those that it does not read, but for one
+    /// of `places`. The names in such a folder can still be listed.
     pub closed: Vec<PathBuf>,
 }
 

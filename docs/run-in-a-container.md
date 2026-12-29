@@ -139,9 +139,10 @@ deny = ["shell", "python_execute"]
 The install's `deny` list holds for every turn, whatever a topic or an agent
 sets, and each turn's record says the sandbox was off (`sandbox_disabled`).
 
-`shell_read_only`, a shell that can look at the turn's own folders and change
-nothing, stays where the container's kernel can hold it to that. Add it to
-the list for no commands at all.
+`shell_read_only` and `shell_list_only`, which look at the turn's own folders
+and change nothing, stay. Where the container's kernel can't hold a command
+to that, each runs a search with `rg` and nothing else. Add both to the list
+for no commands at all.
 
 Do both. With the sandbox off and the tools still granted, commands can read
 and change everything in the data root, and by default nothing asks before

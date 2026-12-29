@@ -116,6 +116,10 @@ impl Tool for BrowserNavigateTool {
          only if you choose to leave; staying keeps the page and what was entered in it."
     }
 
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[crate::tool::FILE_READ_OPENS_IT]
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",

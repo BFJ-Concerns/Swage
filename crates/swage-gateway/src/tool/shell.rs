@@ -61,8 +61,33 @@ pub(super) fn shell_command<'a>(params: &'a Value, name: &str) -> Result<&'a str
         })
 }
 
+/// The arguments with which a shell reads what a call of `tool` with
+/// `arguments` would, up to `cap` bytes of it: the part of a saved file that
+/// `file_read` starts at an offset.
+pub(super) fn reading_as(tool: &str, arguments: &Value, cap: usize) -> Option<Value> {
+    if tool != "file_read" {
+        return None;
+    }
+    let mut from = 0;
+    let mut path = None;
+    for (name, value) in arguments.as_object()? {
+        match name.as_str() {
+            "path" => path = value.as_str(),
+            "offset_bytes" => from = value.as_u64()?,
+            _ => return None,
+        }
+    }
+    let path = shlex::try_quote(path?).ok()?;
+    let from = from + 1;
+    Some(json!({ "command": format!("tail -c +{from} -- {path} | head -c {cap}") }))
+}
+
 #[async_trait]
 impl Tool for ShellTool {
+    fn stands_in_for(&self, tool: &str, arguments: &Value) -> Option<Value> {
+        reading_as(tool, arguments, self.max_output_bytes)
+    }
+
     fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Run
     }
@@ -98,7 +123,7 @@ impl Tool for ShellTool {
          cut in the middle, and one that is not UTF-8 shows the wrong bytes replaced. Its \
          `stdout_artifact_path` or `stderr_artifact_path` then names a file holding all of \
          it, and where that is text `stdout_follow_up` or `stderr_follow_up` gives the \
-         `file_read` call that reads it: use that to see the rest, not the command again.\n\n\
+         call that reads it: use that to see the rest, not the command again.\n\n\
          A program can fetch a stored login as it runs. `swage-login NAME` prints the \
          password, token or key, or the one-time code valid now, and `swage-login \
          --username NAME` the user name kept with it. NAME is the name `login` lists, with \

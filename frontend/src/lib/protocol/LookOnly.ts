@@ -11,7 +11,12 @@ export type LookOnly = {
  */
 places: Array<string>,
 /**
- * The files and folders inside those that it does not read, but for a
- * place named above. The names in such a folder can still be listed.
+ * The folders whose files it can list and not read, each with every
+ * folder in it.
+ */
+listed: Array<string>,
+/**
+ * The files and folders inside those that it does not read, but for one
+ * of `places`. The names in such a folder can still be listed.
  */
 closed: Array<string>, };

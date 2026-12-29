@@ -52,7 +52,7 @@ PLUGIN_SAYS = "the plugin still runs"
 # Releases up to 0.4.0 listed a folder with a tool of its own. A rule written
 # about it holds for the shell that took its place.
 LISTED_WITH = "file_list"
-LISTS_WITH_NOW = "shell_read_only"
+LISTS_WITH_NOW = "shell_list_only"
 # The memory curator is offered the first and a conversation the others.
 CALLS = {
     "memory_write": {"reference": MEMORY, "summary": "How they upgrade.",

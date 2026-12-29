@@ -4,13 +4,20 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use swage_config::ResolvedConfig;
-use swage_core::{CompletionRequest, StreamChunk};
+use swage_core::{
+    CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
+    ToolCompletionResponse, ToolReplayPart,
+};
+use swage_gateway::tool::Tool;
+use swage_gateway::tool::looking_shell::{LookingShellTool, Sees};
 use swage_gateway::tool::shell::ShellEnvironment;
 use swage_gateway::{server::build_router, state::AppState};
+use swage_provider::LlmProvider;
 use swage_storage::SqliteStorage;
 use swage_storage::store::{SessionStore, TopicStore, WorkspaceAttachmentStore};
 
@@ -64,28 +71,68 @@ async fn turn(
     folder: &Path,
     calls: &[(&str, Value)],
 ) -> Vec<CompletionRequest> {
-    let mut env = ProcessEnvGuard::new();
-    env.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
+    let tools = swage_gateway::startup::workspace_tools(&config, ShellEnvironment::Constructed);
+    turn_with(tools, config, folder, calls).await
+}
+
+/// The tools of a system whose kernel can hold no command to looking.
+fn on_a_system_that_holds_no_command(config: &ResolvedConfig) -> Vec<Arc<dyn Tool>> {
+    let looking = [Sees::Contents, Sees::Names].map(|sees| {
+        Arc::new(LookingShellTool {
+            held_by_kernel: false,
+            ..LookingShellTool::new(sees, &config.runtime.tools)
+        }) as Arc<dyn Tool>
+    });
+    swage_gateway::startup::workspace_tools(config, ShellEnvironment::Constructed)
+        .into_iter()
+        .filter(|tool| looking.iter().all(|other| other.name() != tool.name()))
+        .chain(looking.iter().cloned())
+        .collect()
+}
+
+async fn turn_with(
+    tools: Vec<Arc<dyn Tool>>,
+    config: ResolvedConfig,
+    folder: &Path,
+    calls: &[(&str, Value)],
+) -> Vec<CompletionRequest> {
     let mut rounds: Vec<_> = calls
         .iter()
         .enumerate()
-        .map(|(index, (name, arguments))| {
-            vec![
-                StreamChunk::ToolUse {
-                    call_id: format!("call-{index}"),
-                    name: (*name).to_owned(),
-                    arguments: arguments.clone(),
-                },
-                StreamChunk::Done {
-                    finish_reason: None,
-                },
-            ]
-        })
+        .map(|(index, (name, arguments))| call(index, name, arguments.clone()))
         .collect();
     rounds.push(text_round("Done."));
     let (provider, requests) = CapturingProvider::new("looks", rounds);
+    turn_of(provider, &requests, calls.len(), tools, config, folder).await
+}
+
+/// The round in which a model makes its call number `index`.
+fn call(index: usize, name: &str, arguments: Value) -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::ToolUse {
+            call_id: format!("call-{index}"),
+            name: name.to_owned(),
+            arguments,
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]
+}
+
+/// Run one turn of the model behind `provider`, which makes `calls` calls,
+/// and give the requests it was sent.
+async fn turn_of(
+    provider: impl LlmProvider + 'static,
+    requests: &Mutex<Vec<CompletionRequest>>,
+    calls: usize,
+    tools: Vec<Arc<dyn Tool>>,
+    config: ResolvedConfig,
+    folder: &Path,
+) -> Vec<CompletionRequest> {
+    let mut env = ProcessEnvGuard::new();
+    env.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-    let tools = swage_gateway::startup::workspace_tools(&config, ShellEnvironment::Constructed);
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
@@ -126,7 +173,7 @@ async fn turn(
         Some(json!({ "conversation_id": conversation, "message": "Look through the project." })),
     )
     .await;
-    while requests.lock().unwrap().len() <= calls.len() {
+    while requests.lock().unwrap().len() <= calls {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     requests.lock().unwrap().clone()
@@ -143,6 +190,21 @@ fn answer(requests: &[CompletionRequest], index: usize) -> String {
         .find(|message| message.answered_call_ids().any(|id| id == call))
         .map(|message| format!("{message:?}"))
         .unwrap()
+}
+
+/// What call number `index` returned, as the tool gave it.
+fn returned(requests: &[CompletionRequest], index: usize) -> Value {
+    let call = format!("call-{index}");
+    let content = (requests.last().unwrap().messages.iter())
+        .flat_map(|message| message.tool_replay().unwrap_or_default())
+        .find_map(|part| match part {
+            ToolReplayPart::ToolResult {
+                call_id, content, ..
+            } if *call_id == call => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap();
+    serde_json::from_str(&content).unwrap_or(Value::String(content))
 }
 
 fn told_of(request: &CompletionRequest) -> Vec<&str> {
@@ -243,7 +305,7 @@ async fn a_shell_that_only_looks_changes_nothing_and_stays_in_its_folders() {
 async fn an_agent_is_told_of_the_shell_that_serves_it() {
     journey(async {
         let files = Files::new();
-        let looks = "shell_read_only";
+        let (looks, lists) = ("shell_read_only", "shell_list_only");
         let asks = || {
             let mut config = granted(&["*"], &[]);
             config.runtime.tools.permissions.require_approval =
@@ -252,17 +314,31 @@ async fn an_agent_is_told_of_the_shell_that_serves_it() {
                 )];
             config
         };
-        for (what, config, shells) in [
+        for (what, config, shells) in vec![
             ("reads files", granted(&["file_read"], &[]), vec![looks]),
-            ("set up before", granted(&["file_list"], &[]), vec![looks]),
+            ("set up before", granted(&["file_list"], &[]), vec![lists]),
             ("set up before", granted(&["file_search"], &[]), vec![looks]),
             ("everything", granted(&["*"], &[]), vec!["shell"]),
             ("shell waits for a yes", asks(), vec!["shell", looks]),
             ("shell denied", granted(&["*"], &["shell"]), vec![looks]),
-            ("no shell", granted(&["*"], &["shell", looks]), vec![]),
+            (
+                "no shell",
+                granted(&["*"], &["shell", looks, lists]),
+                vec![],
+            ),
             (
                 "searching denied before",
                 granted(&["file_read"], &["file_search"]),
+                vec![lists],
+            ),
+            (
+                "reading denied before",
+                granted(&["file_search"], &["file_read"]),
+                vec![looks],
+            ),
+            (
+                "both denied before",
+                granted(&["file_read"], &["file_list", "file_search"]),
                 vec![],
             ),
         ] {
@@ -294,6 +370,204 @@ async fn naming_a_tool_the_agent_was_not_told_of_has_it_told() {
         .await;
         assert!(!told_of(&requests[0]).contains(&"shell_read_only"));
         assert!(told_of(&requests[1]).contains(&"shell_read_only"));
+    })
+    .await;
+}
+
+/// An agent that may list files and not read them finds them by name, and
+/// gets at nothing that is in them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_that_lists_shows_names_and_not_contents() {
+    journey(async {
+        let files = Files::new();
+        let commands = [
+            ("find . -name '*.rs'", true),
+            ("ls src", true),
+            ("rg --files --no-ignore", true),
+            ("cat src/one.rs", false),
+            ("rg first_error", false),
+            ("echo new > src/new.rs", false),
+        ];
+        let calls: Vec<_> = commands
+            .iter()
+            .map(|(command, _)| ("shell_list_only", json!({ "command": command })))
+            .collect();
+        let requests = turn(granted(&["file_list"], &[]), &files.project(), &calls).await;
+        for (index, (command, lists)) in commands.iter().enumerate() {
+            let told = answer(&requests, index);
+            let output = returned(&requests, index)["output"].clone();
+            let found = output
+                .as_str()
+                .is_some_and(|output| output.lines().any(|line| line.ends_with("one.rs")));
+            assert_eq!(found, *lists, "{command}: {told}");
+            assert!(!told.contains("fn first_error"), "{command}: {told}");
+        }
+        assert!(!files.project().join("src/new.rs").exists());
+    })
+    .await;
+}
+
+/// Where the system can hold no command to looking, an agent still searches
+/// inside files and lists them, within the same folders, and is told when it
+/// asks for more than that.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_searches_where_no_command_can_be_held_to_looking() {
+    journey(async {
+        let files = Files::new();
+        let outside = files.elsewhere();
+        std::os::unix::fs::symlink(&outside, files.project().join("away")).unwrap();
+        let (reads, lists) = ("shell_read_only", "shell_list_only");
+        let program = files.project().join("program");
+        for (allow, shell, command, found) in [
+            (
+                "file_read",
+                reads,
+                "rg 'fn \\w+_error'".to_owned(),
+                Some("second_error"),
+            ),
+            (
+                "file_read",
+                reads,
+                "rg --files -g '*.rs'".to_owned(),
+                Some("one.rs"),
+            ),
+            (
+                "file_read",
+                reads,
+                "rg fine src/one.rs".to_owned(),
+                Some("fn fine"),
+            ),
+            (
+                "file_search",
+                reads,
+                "rg \"fine\\(\"".to_owned(),
+                Some("fn fine"),
+            ),
+            ("file_list", lists, "rg --files".to_owned(), Some("one.rs")),
+            ("file_list", lists, "rg fine".to_owned(), None),
+            (
+                "file_read",
+                reads,
+                format!("rg kept '{}'", outside.display()),
+                None,
+            ),
+            ("file_read", reads, "rg --follow -uu kept".to_owned(), None),
+            (
+                "file_read",
+                reads,
+                format!("rg --pre '{}' fine", program.display()),
+                None,
+            ),
+            (
+                "file_read",
+                reads,
+                format!("rg -f '{}/notes.txt' .", outside.display()),
+                None,
+            ),
+            ("file_read", reads, "cat src/one.rs".to_owned(), None),
+            ("file_read", reads, "rg fine; touch new".to_owned(), None),
+            ("file_read", reads, "rg fine > new".to_owned(), None),
+            ("file_read", reads, "rg \"$(touch new)\"".to_owned(), None),
+        ] {
+            let config = granted(&[allow], &[]);
+            let requests = turn_with(
+                on_a_system_that_holds_no_command(&config),
+                config,
+                &files.project(),
+                &[(shell, json!({ "command": command }))],
+            )
+            .await;
+            assert!(told_of(&requests[0]).contains(&shell), "{command}");
+            let told = answer(&requests, 0);
+            match found {
+                Some(text) => assert!(told.contains(text), "{command}: {told}"),
+                None => {
+                    for text in ["kept elsewhere", "fn fine"] {
+                        assert!(!told.contains(text), "{command}: {told}");
+                    }
+                }
+            }
+            assert!(!files.project().join("new").exists(), "{command}");
+        }
+    })
+    .await;
+}
+
+/// A model that makes one call, and then the call that its result says reads
+/// the rest.
+struct ReadsOn {
+    first: (&'static str, Value),
+    requests: Arc<Mutex<Vec<CompletionRequest>>>,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for ReadsOn {
+    fn model_id(&self) -> &str {
+        "reads-on"
+    }
+
+    async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("it streams")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("it streams")
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        let mut requests = self.requests.lock().unwrap();
+        let round = match requests.len() {
+            0 => call(0, self.first.0, self.first.1.clone()),
+            1 => {
+                let next = &returned(std::slice::from_ref(&request), 0)["stdout_follow_up"];
+                let tool = next["tool"].as_str().unwrap_or("none was named");
+                call(1, tool, next["arguments"].clone())
+            }
+            _ => text_round("Done."),
+        };
+        requests.push(request);
+        Box::pin(futures::stream::iter(round))
+    }
+}
+
+/// Output too long to return comes with the call that reads the rest, which
+/// is one the agent can make whatever it was allowed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rest_of_a_long_result_is_read_with_a_tool_the_agent_has() {
+    journey(async {
+        let files = Files::new();
+        for number in 0..400 {
+            std::fs::write(files.project().join(format!("{number:04}-a-file")), "x").unwrap();
+        }
+        // It lies where the first result is cut.
+        let in_the_middle = "0180-a-file";
+        for (allow, deny, shell) in [
+            (vec!["file_list"], vec![], "shell_list_only"),
+            (vec!["file_search"], vec![], "shell_read_only"),
+            (vec!["file_read"], vec![], "shell_read_only"),
+            (vec!["shell"], vec![], "shell"),
+            (vec!["*"], vec!["file_read"], "shell"),
+        ] {
+            let mut config = granted(&allow, &deny);
+            config.runtime.tools.max_output_bytes = 3000;
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let model = ReadsOn {
+                first: (shell, json!({ "command": "ls" })),
+                requests: Arc::clone(&requests),
+            };
+            let tools =
+                swage_gateway::startup::workspace_tools(&config, ShellEnvironment::Constructed);
+            let requests = turn_of(model, &requests, 2, tools, config, &files.project()).await;
+            let (cut, rest) = (answer(&requests, 0), answer(&requests, 1));
+            assert!(!cut.contains(in_the_middle), "{allow:?}: {cut}");
+            assert!(rest.contains(in_the_middle), "{allow:?}: {rest}");
+        }
     })
     .await;
 }

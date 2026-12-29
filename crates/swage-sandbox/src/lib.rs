@@ -19,6 +19,7 @@ mod fallback;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 mod held_file;
+mod held_search;
 pub mod ipc;
 mod landlock;
 mod local_sockets;
@@ -127,6 +128,7 @@ pub use environment::{
 };
 pub use fallback::FallbackSandbox;
 pub use held_file::HeldFile;
+pub use held_search::{HeldSearch, held_search};
 pub use landlock::KernelRefusals;
 pub use local_sockets::{refuses_socket, sockets_in, sockets_named_in};
 pub use process::{ChildProcessManager, cleanup_failed_startup_process};

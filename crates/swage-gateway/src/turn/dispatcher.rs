@@ -182,9 +182,7 @@ pub(super) async fn session_tool_surface(
     );
     let mut unlisted =
         tools_of_skills_not_in_use(state, config, agent_id, topic_id, &base_registry).await;
-    if shell_does_without_asking(config, &permissions) {
-        unlisted.push(swage_tool::permission::READ_ONLY_SHELL.to_owned());
-    }
+    unlisted.extend(shells_with_no_use(config, &permissions).map(str::to_owned));
     base_registry.leave_unlisted(unlisted);
     let base_registry = Arc::new(base_registry);
     let runs_here = device
@@ -215,19 +213,27 @@ pub(super) async fn session_tool_surface(
     }
 }
 
-/// Whether the agent has a shell whose commands wait for nobody: it then has
-/// no use for one that only looks. Where they do wait, looking is worth having
-/// without a question.
-fn shell_does_without_asking(
+/// The shells that only look which the agent has no use for, since it has one
+/// that does more and waits for nobody. Where that one does wait, looking is
+/// worth having without a question.
+fn shells_with_no_use(
     config: &swage_config::ResolvedConfig,
     permissions: &swage_tool::permission::PermissionConfig,
-) -> bool {
-    use swage_tool::permission::{PermissionCheckResult, check_permission};
-    !config.ask_before_changes
-        && matches!(
-            check_permission(permissions, "shell"),
+) -> impl Iterator<Item = &'static str> {
+    use swage_tool::permission::{
+        LISTING_SHELL, PermissionCheckResult, READ_ONLY_SHELL, check_permission,
+    };
+    let waits_for_nobody = |tool| {
+        matches!(
+            check_permission(permissions, tool),
             Ok(PermissionCheckResult::Allowed)
         )
+    };
+    let changes = !config.ask_before_changes && waits_for_nobody("shell");
+    let reads = changes || waits_for_nobody(READ_ONLY_SHELL);
+    [(changes, READ_ONLY_SHELL), (reads, LISTING_SHELL)]
+        .into_iter()
+        .filter_map(|(no_use, shell)| no_use.then_some(shell))
 }
 
 /// The tools of `registry` that serve only those who use some skill
@@ -1700,14 +1706,15 @@ fn scoped_builtin_registry(
     if settings.shell_timeout_secs != installed.shell_timeout_secs
         || settings.max_output_bytes != installed.max_output_bytes
     {
+        use crate::tool::looking_shell::{LookingShellTool, Sees};
         use crate::tool::shell::{ShellEnvironment, ShellTool};
         replacements.push(Arc::new(ShellTool::new(
             settings,
             ShellEnvironment::Constructed,
         )));
-        replacements.push(Arc::new(
-            crate::tool::shell_read_only::ReadOnlyShellTool::new(settings),
-        ));
+        for sees in [Sees::Contents, Sees::Names] {
+            replacements.push(Arc::new(LookingShellTool::new(sees, settings)));
+        }
     }
     if settings.max_output_bytes != installed.max_output_bytes {
         replacements.push(Arc::new(crate::tool::file_read::FileReadTool {

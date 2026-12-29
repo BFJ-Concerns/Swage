@@ -38,9 +38,147 @@
  [profile.deb]
  inherits = "release-lto"
  
+--- a/vendor/ripgrep/crates/core/flags/hiargs.rs
++++ b/vendor/ripgrep/crates/core/flags/hiargs.rs
+@@ -936,6 +936,7 @@
+                 builder.sort_by_file_name(|a, b| a.cmp(b));
+             }
+         }
++        crate::held::walk(&mut builder, &self.paths.paths, self.mode)?;
+         Ok(builder)
+     }
+ }
+--- a/vendor/ripgrep/crates/core/flags/mod.rs
++++ b/vendor/ripgrep/crates/core/flags/mod.rs
+@@ -36,7 +36,10 @@
+         },
+     },
+     hiargs::HiArgs,
+-    lowargs::{GenerateMode, Mode, SearchMode, SpecialMode},
++    lowargs::{
++        GenerateMode, InputSource, LowArgs, Mode, PatternSource, SearchMode,
++        SpecialMode,
++    },
+     parse::{ParseResult, parse},
+ };
+ 
+--- a/vendor/ripgrep/crates/core/flags/parse.rs
++++ b/vendor/ripgrep/crates/core/flags/parse.rs
+@@ -47,9 +47,13 @@
+ 
+ /// Parse CLI arguments and convert then to their high level representation.
+ pub(crate) fn parse() -> ParseResult<HiArgs> {
+-    parse_low().and_then(|low| match HiArgs::from_low_args(low) {
+-        Ok(hi) => ParseResult::Ok(hi),
+-        Err(err) => ParseResult::Err(err),
++    parse_low().and_then(|low| {
++        match crate::held::allow(&low)
++            .and_then(|()| HiArgs::from_low_args(low))
++        {
++            Ok(hi) => ParseResult::Ok(hi),
++            Err(err) => ParseResult::Err(err),
++        }
+     })
+ }
+ 
+--- a/vendor/ripgrep/crates/core/held.rs
++++ b/vendor/ripgrep/crates/core/held.rs
+@@ -0,0 +1,88 @@
++/*!
++What a search is held to where whoever runs it says what it may open.
++*/
++
++use std::{
++    path::{Path, PathBuf},
++    sync::OnceLock,
++};
++
++use crate::flags::{InputSource, LowArgs, Mode, PatternSource};
++
++type Allows = Box<dyn Fn(&Path) -> bool + Send + Sync>;
++
++struct Held {
++    lists: Allows,
++    reads: Allows,
++}
++
++static HELD: OnceLock<Held> = OnceLock::new();
++
++pub(crate) fn hold(lists: Allows, reads: Allows) {
++    let _ = HELD.set(Held { lists, reads });
++}
++
++impl Held {
++    fn allows(&self, mode: Mode, path: &Path) -> bool {
++        match mode {
++            Mode::Files => (self.lists)(path),
++            _ => (self.reads)(path),
++        }
++    }
++}
++
++fn refused(path: &Path, mode: Mode) -> anyhow::Error {
++    let open = if matches!(mode, Mode::Files) { "list" } else { "read" };
++    anyhow::anyhow!("{}: this command may not {open} it", path.display())
++}
++
++/// Refuse what starts another program, and the files a flag names that may
++/// not be read.
++pub(crate) fn allow(low: &LowArgs) -> anyhow::Result<()> {
++    let Some(held) = HELD.get() else { return Ok(()) };
++    let starts_a_program = [
++        (low.pre.is_some(), "--pre"),
++        (low.hostname_bin.is_some(), "--hostname-bin"),
++        (low.search_zip, "--search-zip"),
++    ];
++    if let Some((_, flag)) = starts_a_program.iter().find(|(given, _)| *given)
++    {
++        anyhow::bail!(
++            "{flag} is not available: this command starts no other program"
++        );
++    }
++    let patterns = low.patterns.iter().filter_map(|source| match source {
++        PatternSource::File(path) => Some(path),
++        PatternSource::Regexp(_) => None,
++    });
++    let inputs = low.inputs.iter().filter_map(|source| match source {
++        InputSource::LineTerminated(path)
++        | InputSource::NulTerminated(path) => Some(path),
++        InputSource::PositionalArgument(_) => None,
++    });
++    for path in patterns.chain(inputs).chain(&low.ignore_file) {
++        if path != Path::new("-") && path.exists() && !(held.reads)(path) {
++            return Err(refused(path, Mode::default()));
++        }
++    }
++    Ok(())
++}
++
++/// Keep a walk over `paths` to what may be opened.
++pub(crate) fn walk(
++    builder: &mut ignore::WalkBuilder,
++    paths: &[PathBuf],
++    mode: Mode,
++) -> anyhow::Result<()> {
++    let Some(held) = HELD.get() else { return Ok(()) };
++    for path in paths {
++        if path != Path::new("-") && path.exists() && !held.allows(mode, path)
++        {
++            return Err(refused(path, mode));
++        }
++    }
++    builder.filter_entry(move |entry| {
++        entry.is_stdin() || held.allows(mode, entry.path())
++    });
++    Ok(())
++}
 --- a/vendor/ripgrep/crates/core/main.rs
 +++ b/vendor/ripgrep/crates/core/main.rs
-@@ -16,31 +16,8 @@
+@@ -13,34 +13,23 @@
+ 
+ mod flags;
+ mod haystack;
++mod held;
  mod logger;
  mod search;
  
@@ -66,7 +204,17 @@
 -#[cfg(all(target_env = "musl", target_pointer_width = "64"))]
 -#[global_allocator]
 -static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
--
++/// Run as [`main`] does, but open nothing the two do not allow and start no
++/// other program. `lists` is asked about each file and folder that is to be
++/// listed, and `reads` about each that is to be read.
++pub fn main_held(
++    lists: impl Fn(&std::path::Path) -> bool + Send + Sync + 'static,
++    reads: impl Fn(&std::path::Path) -> bool + Send + Sync + 'static,
++) -> ExitCode {
++    held::hold(Box::new(lists), Box::new(reads));
++    main()
++}
+ 
  /// Then, as it was, then again it will be.
 -fn main() -> ExitCode {
 +pub fn main() -> ExitCode {

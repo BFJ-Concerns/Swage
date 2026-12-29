@@ -1576,7 +1576,18 @@ impl TurnAccess {
         account
     }
 
+    /// What the turn's calls of tools are checked against, before a remembered
+    /// answer or how freely the agent runs is counted.
+    fn tool_rules(&self) -> swage_tool::permission::PermissionConfig {
+        super::expanded_permissions(
+            &self.config.runtime.tools.permissions,
+            &self.state.active_config().runtime.tools.permissions,
+            &self.state.tool_names(),
+        )
+    }
+
     fn before_answers(&self, policy: &TrustedWorkspacePolicy) -> RunAccess {
+        use swage_tool::permission::{denies_name, grants, withholds};
         let folder = |path: &Path, access| {
             path_text(&sandbox_path(path)).map(|path| Resource::folder(path, access))
         };
@@ -1620,20 +1631,13 @@ impl TurnAccess {
             )
             .collect();
         let asks = self.asks();
-        let permissions = &self.config.runtime.tools.permissions;
+        let rules = self.tool_rules();
         // One the person asked to be asked about waits, granted or not.
         let (reviewed, granted_tools): (Vec<_>, Vec<_>) = self
             .state
             .tool_names()
             .into_iter()
-            .filter(|name| {
-                swage_tool::permission::allows_name(&permissions.allow, name, |entry, name| {
-                    permissions
-                        .bundles
-                        .get(entry)
-                        .is_some_and(|tools| tools.iter().any(|tool| tool == name))
-                })
-            })
+            .filter(|name| grants(&rules.allow, &rules.deny, name, |_, _| false))
             .map(|name| tool_named(&name))
             .partition(|tool| asks.contains(tool));
         let listed_sites = self
@@ -1710,6 +1714,17 @@ impl TurnAccess {
         refused.extend(refused_by(
             &self.state.active_config().runtime.tools.permissions,
         ));
+        // One that no denial names is withheld with a tool whose work it does.
+        refused.extend(
+            self.state
+                .tool_names()
+                .iter()
+                .filter(|name| {
+                    withholds(&rules.allow, &rules.deny, name, |_, _| false)
+                        && !denies_name(&rules.deny, name, |_, _| false)
+                })
+                .map(|name| tool_named(name)),
+        );
         let confined = super::session_policy(&self.config).requests_sandbox();
         RunAccess {
             agents: vec![self.agent_config.agent_id.clone()],

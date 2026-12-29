@@ -13,8 +13,20 @@ mod messages;
 
 mod flags;
 mod haystack;
+mod held;
 mod logger;
 mod search;
+
+/// Run as [`main`] does, but open nothing the two do not allow and start no
+/// other program. `lists` is asked about each file and folder that is to be
+/// listed, and `reads` about each that is to be read.
+pub fn main_held(
+    lists: impl Fn(&std::path::Path) -> bool + Send + Sync + 'static,
+    reads: impl Fn(&std::path::Path) -> bool + Send + Sync + 'static,
+) -> ExitCode {
+    held::hold(Box::new(lists), Box::new(reads));
+    main()
+}
 
 /// Then, as it was, then again it will be.
 pub fn main() -> ExitCode {

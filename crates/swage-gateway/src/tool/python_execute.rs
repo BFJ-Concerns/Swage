@@ -79,7 +79,7 @@ impl Tool for PythonExecuteTool {
          changed stays changed, so read how far it got before you run it again. A printout \
          too long to return is cut and marked `truncated`, and one that is not UTF-8 shows \
          the wrong bytes replaced. `stdout_artifact_path` then names a file holding all of \
-         it, and where that is text `follow_up` is the `file_read` call that carries on \
+         it, and where that is text `follow_up` is the call that carries on \
          from the cut: use that, and do not run the program again.\n\n\
          The program is held to what a `shell` command is: unless the person has lifted \
          the sandbox, it writes only in the session's own folders and those named in \

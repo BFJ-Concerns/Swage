@@ -23,14 +23,14 @@ which each count the start of a request.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,192 | 2,155 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,196 | 2,155 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 54 tools, or 61, each below | 38,268 | 41,593 |
-| **everything** | | 40,139 | 44,427 |
+| tool definitions | 54 tools, or 61, each below | 38,260 | 41,585 |
+| **everything** | | 40,135 | 44,419 |
 
 ## The tools
 
@@ -45,7 +45,7 @@ which each count the start of a request.
 | `surface` | 1,243 | 1,243 |
 | `pending_question` | 1,147 | 1,147 |
 | `secret` | 1,067 | 1,067 |
-| `shell` | 1,050 | 1,050 |
+| `shell` | 1,046 | 1,046 |
 | `plugin_package` | 1,038 | 1,038 |
 | `login` | 1,022 | 1,022 |
 | `settings` | 989 | 989 |
@@ -62,7 +62,7 @@ which each count the start of a request.
 | `plugin_settings` | 735 | 735 |
 | `surface_write` | 734 | 734 |
 | `workflow_run` | 627 | 627 |
-| `python_execute` | 623 | 623 |
+| `python_execute` | 619 | 619 |
 | `remembered_answer` | 619 | 619 |
 | `channel` | 572 | 572 |
 | `recovery_export` | 572 | 572 |

@@ -327,14 +327,25 @@ pub(crate) fn hidden_from(root: &Path, path: &Path, private: &[PrivatePlace]) ->
 }
 
 /// The places a command that may only look has under `ctx`: those the file
-/// tools read, private places left out as they are from them.
-pub(crate) fn places_to_look(ctx: &dyn ToolContext) -> Result<swage_sandbox::LookOnly, String> {
+/// tools read, private places left out as they are from them. One that sees
+/// names alone still reads what the session's own calls returned.
+pub(crate) fn places_to_look(
+    ctx: &dyn ToolContext,
+    sees: super::looking_shell::Sees,
+) -> Result<swage_sandbox::LookOnly, String> {
+    use super::looking_shell::Sees;
+    let folders = context_roots(ctx, LocationAccess::Read)?;
+    let (places, listed) = match sees {
+        Sees::Contents => (folders, Vec::new()),
+        Sees::Names => (tool_output_read_root(ctx).into_iter().collect(), folders),
+    };
     let closed = private_places(ctx).into_iter().flat_map(|place| {
         let leads_to = place.path.canonicalize().ok();
         std::iter::once(place.path).chain(leads_to)
     });
     Ok(swage_sandbox::LookOnly {
-        places: context_roots(ctx, LocationAccess::Read)?,
+        places,
+        listed,
         closed: closed.collect(),
     })
 }

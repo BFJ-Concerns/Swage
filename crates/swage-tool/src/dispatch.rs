@@ -837,12 +837,7 @@ impl ToolDispatcher {
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
         let granted = self.registry.is_listed(tool_name)
             && check_permission(&self.permissions, tool_name).is_ok();
-        if !granted
-            && !self
-                .execution_strategy
-                .as_ref()
-                .is_some_and(|strategy| strategy.tools_taken().iter().any(|t| t == tool_name))
-        {
+        if !granted && !self.has_taken(tool_name) {
             return None;
         }
         let tool = self.registry.get(tool_name)?;
@@ -1183,7 +1178,7 @@ impl ToolDispatcher {
         // If an execution strategy is set, delegate to it; otherwise call the
         // tool directly.
         let start = Instant::now();
-        let raw_output = match &self.execution_strategy {
+        let mut raw_output = match &self.execution_strategy {
             Some(strategy) => strategy.execute(tool, tool_name, &params, ctx).await,
             None => {
                 ctx.mark_execution_started();
@@ -1191,6 +1186,7 @@ impl ToolDispatcher {
             }
         }
         .map_err(ToolError::execution_uncertain)?;
+        self.point_to_tools_held(&mut raw_output);
         let execution = tool.execution_outcome(&raw_output);
         let duration = start.elapsed();
 
@@ -1217,6 +1213,66 @@ impl ToolDispatcher {
             raw,
         };
         Ok(self.after_run(tool_name, output, ctx).await)
+    }
+
+    /// Have each call that `result` says to make next be one the agent can
+    /// make: of the tool named or, where it has not got that, of one it has
+    /// that does the same (`Tool::stands_in_for`). A call none of its tools can
+    /// make is left out.
+    fn point_to_tools_held(&self, result: &mut Value) {
+        let Some(fields) = result.as_object_mut() else {
+            return;
+        };
+        fields.retain(|field, next| {
+            let Some(tool) = next["tool"].as_str() else {
+                return true;
+            };
+            // What a plugin's result means by such a field is its own affair.
+            if !field.ends_with("follow_up")
+                || !crate::registry::is_built_in_name(tool)
+                || self.held(tool).is_some()
+            {
+                return true;
+            }
+            let stand_in = self
+                .registry
+                .list()
+                .into_iter()
+                .filter_map(|name| {
+                    let (held, waits) = self.held(name)?;
+                    let arguments = held.stands_in_for(tool, &next["arguments"])?;
+                    Some((waits, name, arguments))
+                })
+                .min_by_key(|(waits, ..)| *waits);
+            stand_in
+                .map(|(_, tool, arguments)| {
+                    *next = serde_json::json!({ "tool": tool, "arguments": arguments });
+                })
+                .is_some()
+        });
+    }
+
+    /// The tool `name` where a call of it by this agent would run, and whether
+    /// it waits for a yes first.
+    fn held(&self, name: &str) -> Option<(Arc<dyn Tool>, bool)> {
+        let waits = match check_permission(&self.permissions, name) {
+            Ok(PermissionCheckResult::Allowed) => false,
+            Ok(PermissionCheckResult::RequiresApproval { .. }) => true,
+            Err(_) if self.has_taken(name) => false,
+            Err(_) => return None,
+        };
+        let tool = self.registry.get(name)?;
+        self.advertisement_filter
+            .as_ref()
+            .is_none_or(|filter| filter(tool.as_ref()))
+            .then_some((tool, waits))
+    }
+
+    /// Whether the turn has taken the tool `name` since it began.
+    fn has_taken(&self, name: &str) -> bool {
+        self.execution_strategy
+            .as_ref()
+            .is_some_and(|strategy| strategy.tools_taken().iter().any(|t| t == name))
     }
 
     /// Step 8: the call hook sees the output of a tool that ran.

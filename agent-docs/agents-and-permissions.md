@@ -1423,7 +1423,7 @@ the tool alone.
 
 | Kind | How it is named | What opens it |
 |---|---|---|
-| `folder:` | In `needs`, of `shell`, `shell_read_only` (`folder.read:` alone, as it writes nowhere), `python_execute`, `file_write` and `file_edit`. A file tool that raises a location is answered by `TurnAccess::reach_place`: a folder to write in that was not named is refused with its name, since a path is easily mistaken | The sandbox policy, and `GatewayToolContext::taken_places` for the file tools |
+| `folder:` | In `needs`, of `shell`, `shell_read_only` and `shell_list_only` (`folder.read:` alone, as they write nowhere), `python_execute`, `file_write` and `file_edit`. A file tool that raises a location is answered by `TurnAccess::reach_place`: a folder to write in that was not named is refused with its name, since a path is easily mistaken | The sandbox policy, and `GatewayToolContext::taken_places` for the file tools |
 | `folder.read:` | Nothing to name under `takes_what_it_needs`, where a command reads it anyway; otherwise by the file tool that reads there | The same |
 | `tool:` | By calling it (`ToolExecutionStrategy::have_tool`), or in `needs`. It is offered to the model from the next round | The dispatcher |
 | `site:` | The browser names the site it opens. `url_fetch` names local and private sites and those in `waits_for_yes`, redirects included. A command under `sandbox.network = "proxy"` names it in `needs` | The browser's site gate, `url_fetch`, the egress proxy. The gateway's own address stays shut |

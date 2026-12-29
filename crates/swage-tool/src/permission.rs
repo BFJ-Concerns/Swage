@@ -91,15 +91,18 @@ pub struct PermissionConfig {
 /// The shell that reads files and changes none.
 pub const READ_ONLY_SHELL: &str = "shell_read_only";
 
+/// The shell that lists files and does not read them.
+pub const LISTING_SHELL: &str = "shell_list_only";
+
 /// Tools that are gone, each with the one that does its work now. A rule a
 /// person wrote with the old name holds for the new one.
 const REPLACED: &[(&str, &str)] = &[
-    ("file_list", READ_ONLY_SHELL),
+    ("file_list", LISTING_SHELL),
     ("file_search", READ_ONLY_SHELL),
 ];
 
-/// Tools whose grant brings the read-only shell: whoever works with files can
-/// find them.
+/// Tools whose grant brings the shells that look: whoever works with files
+/// can find them.
 const FILE_TOOLS: &[&str] = &["file_read", "file_write", "file_edit"];
 
 /// The tool that `name` in a rule means now.
@@ -110,56 +113,70 @@ pub fn current_name(name: &str) -> &str {
         .map_or(name, |(_, new)| new)
 }
 
+/// The names of the tools that `tool` replaced.
+fn old_names_of(tool: &str) -> impl Iterator<Item = &str> {
+    REPLACED
+        .iter()
+        .filter(move |(_, new)| *new == tool)
+        .map(|(old, _)| *old)
+}
+
 /// The names that stand for `tool` in a rule: its own, and those of the tools
 /// it replaced.
 fn names_of(tool: &str) -> impl Iterator<Item = &str> {
-    std::iter::once(tool).chain(
-        REPLACED
-            .iter()
-            .filter(move |(_, new)| *new == tool)
-            .map(|(old, _)| *old),
-    )
+    std::iter::once(tool).chain(old_names_of(tool))
 }
 
-/// The tools whose grant brings `tool` with it.
-fn brought_by(tool: &str) -> &'static [&'static str] {
+/// The tools whose work `tool` does besides, under another rule's name.
+fn also_does(tool: &str) -> &'static [&'static str] {
     if tool == READ_ONLY_SHELL {
-        FILE_TOOLS
+        &["file_read", "file_list"]
     } else {
         &[]
     }
 }
 
-/// The names that hold `tool` back in a rule: those that stand for it, and
-/// for the read-only shell the tool that reads files, since a shell would
-/// otherwise read what that one may not.
-fn held_back_by(tool: &str) -> impl Iterator<Item = &str> {
-    names_of(tool).chain((tool == READ_ONLY_SHELL).then_some("file_read"))
+/// The tools that a grant of `tool` brings with it.
+pub fn brings(tool: &str) -> &'static [&'static str] {
+    if FILE_TOOLS.contains(&tool) {
+        &[READ_ONLY_SHELL, LISTING_SHELL]
+    } else {
+        &[]
+    }
 }
 
-/// The tool that a grant of `tool` brings with it.
-pub fn brings(tool: &str) -> Option<&'static str> {
-    FILE_TOOLS.contains(&tool).then_some(READ_ONLY_SHELL)
-}
-
-/// Whether an allow list grants a tool: by its name, by a wildcard, by a
-/// bundle that holds it, or with a tool that brings it. `bundle_contains`
-/// says whether the bundle an entry names holds a tool.
-pub fn allows_name(
+/// Whether an allow list names a tool, by its name, by a wildcard or by a
+/// bundle that holds it. `bundle_contains` says whether the bundle an entry
+/// names holds a tool. [`grants`] says whether an agent has it.
+fn allows_name(
     allow: &[String],
     tool_name: &str,
     bundle_contains: impl Fn(&str, &str) -> bool,
 ) -> bool {
     allow.iter().any(|entry| {
         entry == "*"
-            || names_of(tool_name)
-                .chain(brought_by(tool_name).iter().copied())
-                .any(|name| entry == name || bundle_contains(entry, name))
+            || names_of(tool_name).any(|name| entry == name || bundle_contains(entry, name))
     })
 }
 
-/// Whether a deny list withholds a tool, by its name, by a bundle or by a glob
-/// pattern that matches it.
+/// Whether an allow list gives an agent a tool: it names the tool, or one that
+/// brings it. A tool that `deny` names brings nothing.
+pub fn grants(
+    allow: &[String],
+    deny: &[String],
+    tool_name: &str,
+    bundle_contains: impl Fn(&str, &str) -> bool,
+) -> bool {
+    allows_name(allow, tool_name, &bundle_contains)
+        || FILE_TOOLS.iter().any(|tool| {
+            brings(tool).contains(&tool_name)
+                && allows_name(allow, tool, &bundle_contains)
+                && !denies_name(deny, tool, &bundle_contains)
+        })
+}
+
+/// Whether a deny list names a tool, by its name, by a bundle or by a glob
+/// pattern that matches it. [`withholds`] says whether an agent is without it.
 pub fn denies_name(
     deny: &[String],
     tool_name: &str,
@@ -170,7 +187,7 @@ pub fn denies_name(
             .contains(['*', '?', '['])
             .then(|| glob::Pattern::new(entry).ok())
             .flatten();
-        held_back_by(tool_name).any(|name| {
+        names_of(tool_name).any(|name| {
             entry == name
                 || bundle_contains(entry, name)
                 || pattern
@@ -178,6 +195,29 @@ pub fn denies_name(
                     .is_some_and(|pattern| pattern.matches(name))
         })
     })
+}
+
+/// Whether a deny list keeps `tool_name` from an agent with this allow list.
+///
+/// A denied tool is withheld whatever grants it. So is a tool that does the
+/// work of a denied one, or denying `file_read` would leave an agent a shell
+/// that reads files. The exception is an agent granted it as the tool it
+/// replaced, or by a wildcard: that tool worked beside the denial.
+pub fn withholds(
+    allow: &[String],
+    deny: &[String],
+    tool_name: &str,
+    bundle_contains: impl Fn(&str, &str) -> bool,
+) -> bool {
+    denies_name(deny, tool_name, &bundle_contains)
+        || (also_does(tool_name)
+            .iter()
+            .any(|name| denies_name(deny, name, &bundle_contains))
+            && !allow.iter().any(|entry| {
+                entry == "*"
+                    || old_names_of(tool_name)
+                        .any(|name| entry == name || bundle_contains(entry, name))
+            }))
 }
 
 /// Check whether `tool_name` is permitted by `config`.
@@ -188,12 +228,14 @@ pub fn denies_name(
 ///
 /// Resolution rules (applied in strict order):
 ///
-/// 1. **Deny wins**: a name, bundle or glob pattern matching `tool_name` returns
-///    `ExplicitlyDenied`.
+/// 1. **Deny wins**: a name, bundle or glob pattern that [`withholds`]
+///    `tool_name` returns `ExplicitlyDenied`.
 /// 2. **Establish grant**: wildcard, direct, and bundle-expanded `allow`
-///    entries grant the tool. If none match, return `NotAllowed`.
+///    entries grant the tool, as does one for a tool that brings it
+///    ([`grants`]). If none match, return `NotAllowed`.
 /// 3. **Require-approval**: if the granted tool matches any `require_approval`
-///    entry (directly or via bundle expansion), return `RequiresApproval`.
+///    entry (directly or via bundle expansion), or does the work of one that
+///    does, return `RequiresApproval`.
 /// 4. **Allow**: return `Allowed`.
 pub fn check_permission(
     config: &PermissionConfig,
@@ -205,14 +247,14 @@ pub fn check_permission(
             .get(entry)
             .is_some_and(|members| members.iter().any(|name| name == tool))
     };
-    if denies_name(&config.deny, tool_name, in_bundle) {
+    if withholds(&config.allow, &config.deny, tool_name, in_bundle) {
         return Err(ToolError::PermissionDenied {
             name: tool_name.to_string(),
             reason: PermissionDeniedReason::ExplicitlyDenied,
         });
     }
 
-    let granted = allows_name(&config.allow, tool_name, in_bundle);
+    let granted = grants(&config.allow, &config.deny, tool_name, in_bundle);
     if !granted {
         return Err(ToolError::PermissionDenied {
             name: tool_name.to_string(),
@@ -222,7 +264,8 @@ pub fn check_permission(
 
     // Rule 3: require_approval — check direct match and bundle expansion.
     for entry in &config.require_approval {
-        if held_back_by(tool_name)
+        if names_of(tool_name)
+            .chain(also_does(tool_name).iter().copied())
             .any(|name| entry.tool_name == name || in_bundle(&entry.tool_name, name))
         {
             return Ok(PermissionCheckResult::RequiresApproval {
@@ -572,86 +615,148 @@ mod tests {
 
     // -- Tools that are gone, and tools that come with others -----------------
 
-    /// The tools that listed and searched folders are gone. Whatever an agent
-    /// or an installation says of them by name holds for the read-only shell.
-    #[test]
-    fn a_rule_written_with_a_name_that_is_gone_holds_for_what_replaced_it() {
-        for old in ["file_list", "file_search"] {
-            let mut rules = PermissionConfig {
-                allow: vec![old.into()],
-                ..Default::default()
-            };
-            assert_eq!(
-                check_permission(&rules, "shell_read_only").unwrap(),
-                PermissionCheckResult::Allowed
-            );
-            assert!(check_permission(&rules, "shell").is_err(), "{old}");
+    fn rules(allow: &[&str], deny: &[&str], ask: &[&str]) -> PermissionConfig {
+        let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
+        PermissionConfig {
+            allow: names(allow),
+            deny: names(deny),
+            require_approval: ask
+                .iter()
+                .map(|name| RequireApprovalEntry {
+                    tool_name: (*name).to_owned(),
+                    timeout_secs: Some(9),
+                    timeout_policy: None,
+                })
+                .collect(),
+            // One of each old name, as a person may have grouped them.
+            bundles: [
+                ("listing".into(), vec!["file_list".into()]),
+                ("searching".into(), vec!["file_search".into()]),
+            ]
+            .into(),
+        }
+    }
 
-            rules.require_approval = vec![RequireApprovalEntry {
-                tool_name: old.into(),
-                timeout_secs: Some(9),
-                timeout_policy: None,
-            }];
+    /// Whether an agent under the rules can list files, and search in them.
+    fn lists_and_searches(rules: &PermissionConfig) -> (bool, bool) {
+        let has = |tool| check_permission(rules, tool).is_ok();
+        let searches = has("shell_read_only");
+        (searches || has("shell_list_only"), searches)
+    }
+
+    /// The tools that listed and searched folders are gone. What an agent was
+    /// allowed and denied by their names, it can and cannot do still.
+    #[test]
+    fn an_agent_keeps_the_looking_it_had_under_the_old_names() {
+        for (allow, deny, expected) in [
+            (vec!["file_list"], vec![], (true, false)),
+            (vec!["file_search"], vec![], (true, true)),
+            (vec!["listing"], vec![], (true, false)),
+            (vec!["searching"], vec![], (true, true)),
+            // A denial of one leaves the other.
+            (vec!["file_list"], vec!["file_search"], (true, false)),
+            (vec!["file_list"], vec!["file_read"], (true, false)),
+            (vec!["file_search"], vec!["file_list"], (true, true)),
+            (vec!["file_search"], vec!["file_read"], (true, true)),
+            (vec!["searching"], vec!["file_read"], (true, true)),
+            (
+                vec!["file_list", "file_search"],
+                vec!["file_search"],
+                (true, false),
+            ),
+            (
+                vec!["file_list", "file_search"],
+                vec!["file_list"],
+                (true, true),
+            ),
+            (vec!["*"], vec!["file_search"], (true, false)),
+            (vec!["*"], vec!["searching"], (true, false)),
+            (vec!["*"], vec!["file_list"], (true, true)),
+            (vec!["*"], vec!["file_read"], (true, true)),
+            // And of both, or of the one it had, leaves neither.
+            (vec!["*"], vec!["file_*"], (false, false)),
+            (vec!["*"], vec!["listing", "searching"], (false, false)),
+            (vec!["file_list"], vec!["file_list"], (false, false)),
+            (vec!["file_search"], vec!["file_search"], (false, false)),
+        ] {
+            let rules = rules(&allow, &deny, &[]);
             assert_eq!(
-                check_permission(&rules, "shell_read_only").unwrap(),
+                lists_and_searches(&rules),
+                expected,
+                "{allow:?} without {deny:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_review_asked_for_by_an_old_name_still_happens() {
+        for (allow, ask, tool, waits) in [
+            ("file_list", "file_list", "shell_list_only", true),
+            ("file_search", "file_search", "shell_read_only", true),
+            ("*", "searching", "shell_read_only", true),
+            ("*", "listing", "shell_list_only", true),
+            // What does the work of the tool the person is asked about waits
+            // as that one does.
+            ("file_search", "file_read", "shell_read_only", true),
+            ("file_search", "file_list", "shell_read_only", true),
+            ("file_list", "file_search", "shell_list_only", false),
+            ("file_list", "file_read", "shell_list_only", false),
+        ] {
+            let checked = check_permission(&rules(&[allow], &[], &[ask]), tool).unwrap();
+            let expected = if waits {
                 PermissionCheckResult::RequiresApproval {
                     timeout_secs: Some(9),
                     timeout_policy: None,
                 }
-            );
-
-            for denied in [old, "file_*"] {
-                rules.allow = vec!["*".into()];
-                rules.deny = vec![denied.into()];
-                assert!(
-                    check_permission(&rules, "shell_read_only").is_err(),
-                    "{denied}"
-                );
-            }
-
-            rules.allow = vec!["looking".into()];
-            rules.deny = Vec::new();
-            rules.bundles = [("looking".into(), vec![old.into()])].into();
-            assert!(check_permission(&rules, "shell_read_only").is_ok());
+            } else {
+                PermissionCheckResult::Allowed
+            };
+            assert_eq!(checked, expected, "{tool}, asking about {ask}");
         }
     }
 
     #[test]
     fn an_agent_that_works_with_files_has_a_shell_to_find_them_with() {
         for tool in ["file_read", "file_write", "file_edit"] {
-            let mut rules = PermissionConfig {
-                allow: vec![tool.into()],
-                ..Default::default()
-            };
-            assert!(
-                check_permission(&rules, "shell_read_only").is_ok(),
-                "{tool}"
-            );
-            assert!(check_permission(&rules, "shell").is_err(), "{tool}");
-            // Nothing that keeps an agent from reading files, or has it ask
-            // first, is got round by that shell.
-            for denied in ["shell_*", "file_read"] {
-                rules.deny = vec![denied.into()];
-                assert!(
-                    check_permission(&rules, "shell_read_only").is_err(),
-                    "{tool} {denied}"
+            for (deny, expected) in [
+                (vec![], (true, true)),
+                // It is no way round what the person denied the agent.
+                (vec!["file_search"], (true, false)),
+                (vec!["file_list"], (false, false)),
+                (vec!["shell_*"], (false, false)),
+            ] {
+                let rules = rules(&[tool], &deny, &[]);
+                assert_eq!(
+                    lists_and_searches(&rules),
+                    expected,
+                    "{tool} without {deny:?}"
                 );
+                assert!(check_permission(&rules, "shell").is_err(), "{tool}");
             }
-            rules.deny.clear();
-            rules.require_approval = vec![RequireApprovalEntry {
-                tool_name: "file_read".into(),
-                timeout_secs: None,
-                timeout_policy: None,
-            }];
+            assert_eq!(
+                lists_and_searches(&rules(&[tool], &[tool], &[])),
+                (false, false),
+                "{tool}, which the agent is denied, brings nothing"
+            );
             assert!(matches!(
-                check_permission(&rules, "shell_read_only").unwrap(),
+                check_permission(&rules(&[tool], &[], &["file_read"]), "shell_read_only").unwrap(),
                 PermissionCheckResult::RequiresApproval { .. }
             ));
         }
-        let without_files = PermissionConfig {
-            allow: vec!["url_fetch".into()],
-            ..Default::default()
-        };
-        assert!(check_permission(&without_files, "shell_read_only").is_err());
+        for (allow, deny, expected) in [
+            (vec!["file_write"], vec!["file_read"], (true, false)),
+            (
+                vec!["file_read", "file_edit"],
+                vec!["file_read"],
+                (true, false),
+            ),
+            (vec!["url_fetch"], vec![], (false, false)),
+        ] {
+            assert_eq!(
+                lists_and_searches(&rules(&allow, &deny, &[])),
+                expected,
+                "{allow:?} without {deny:?}"
+            );
+        }
     }
 }

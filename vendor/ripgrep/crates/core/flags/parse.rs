@@ -47,9 +47,13 @@ impl<T> ParseResult<T> {
 
 /// Parse CLI arguments and convert then to their high level representation.
 pub(crate) fn parse() -> ParseResult<HiArgs> {
-    parse_low().and_then(|low| match HiArgs::from_low_args(low) {
-        Ok(hi) => ParseResult::Ok(hi),
-        Err(err) => ParseResult::Err(err),
+    parse_low().and_then(|low| {
+        match crate::held::allow(&low)
+            .and_then(|()| HiArgs::from_low_args(low))
+        {
+            Ok(hi) => ParseResult::Ok(hi),
+            Err(err) => ParseResult::Err(err),
+        }
     })
 }
 

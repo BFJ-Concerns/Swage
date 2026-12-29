@@ -290,7 +290,14 @@
       "description": "What a command that may only look can see: the places named and the folders\nthe machine keeps its programs in. It changes nothing anywhere and opens no\nconnection.",
       "properties": {
         "closed": {
-          "description": "The files and folders inside those that it does not read, but for a\nplace named above. The names in such a folder can still be listed.",
+          "description": "The files and folders inside those that it does not read, but for one\nof `places`. The names in such a folder can still be listed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "listed": {
+          "description": "The folders whose files it can list and not read, each with every\nfolder in it.",
           "items": {
             "type": "string"
           },
@@ -306,6 +313,7 @@
       },
       "required": [
         "places",
+        "listed",
         "closed"
       ],
       "type": "object"

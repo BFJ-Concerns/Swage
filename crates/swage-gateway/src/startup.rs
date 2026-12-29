@@ -1661,13 +1661,16 @@ pub fn workspace_tools(
     shell_environment: crate::tool::shell::ShellEnvironment,
 ) -> Vec<Arc<dyn crate::tool::Tool>> {
     use crate::tool::{
-        file_edit::FileEditTool, file_write::FileWriteTool, shell::ShellTool,
-        shell_read_only::ReadOnlyShellTool,
+        file_edit::FileEditTool,
+        file_write::FileWriteTool,
+        looking_shell::{LookingShellTool, Sees},
+        shell::ShellTool,
     };
 
     vec![
         Arc::new(ShellTool::new(&config.runtime.tools, shell_environment)),
-        Arc::new(ReadOnlyShellTool::new(&config.runtime.tools)),
+        Arc::new(LookingShellTool::new(Sees::Contents, &config.runtime.tools)),
+        Arc::new(LookingShellTool::new(Sees::Names, &config.runtime.tools)),
         Arc::new(FileEditTool),
         Arc::new(FileWriteTool),
         Arc::new(crate::tool::file_read::FileReadTool {

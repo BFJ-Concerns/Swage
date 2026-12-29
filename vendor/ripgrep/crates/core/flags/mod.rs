@@ -36,7 +36,10 @@ pub(crate) use crate::flags::{
         },
     },
     hiargs::HiArgs,
-    lowargs::{GenerateMode, Mode, SearchMode, SpecialMode},
+    lowargs::{
+        GenerateMode, InputSource, LowArgs, Mode, PatternSource, SearchMode,
+        SpecialMode,
+    },
     parse::{ParseResult, parse},
 };
 

@@ -104,6 +104,13 @@ pub trait Tool: Send + Sync {
         &[]
     }
 
+    /// The arguments with which this tool does what a call of `tool` with
+    /// `arguments` would, if it can. A result that names the call to make next
+    /// names this one to an agent that has this tool and not that.
+    fn stands_in_for(&self, _tool: &str, _arguments: &Value) -> Option<Value> {
+        None
+    }
+
     /// The call's arguments in the form this tool reads them in: `params`
     /// without whatever the call's action never reads. The dispatcher calls
     /// this once, after any hook rewrite and before every check, and what it

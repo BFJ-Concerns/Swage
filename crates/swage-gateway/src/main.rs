@@ -98,10 +98,25 @@ fn main() -> std::process::ExitCode {
     // Before anything of Swage's own is set up: the search is a program like
     // any other to whoever runs it.
     if swage_gateway::programs::is_search(&std::env::args_os().collect::<Vec<_>>()) {
-        return ripgrep::main();
+        return search();
     }
     run_swage();
     std::process::ExitCode::SUCCESS
+}
+
+/// Run as ripgrep, within the limits this process was started with.
+fn search() -> std::process::ExitCode {
+    match swage_sandbox::HeldSearch::of_this_process() {
+        Ok(None) => ripgrep::main(),
+        Ok(Some(held)) => {
+            let reads = held.clone();
+            ripgrep::main_held(move |path| held.lists(path), move |path| reads.reads(path))
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::from(2)
+        }
+    }
 }
 
 fn run_swage() {

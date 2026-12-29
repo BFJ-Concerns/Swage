@@ -334,6 +334,7 @@ impl LandlockRuleset {
         for place in look.places.iter().filter(|place| place.exists()) {
             open_all_but(place, &look.closed, &mut read_paths, &mut listed_paths);
         }
+        listed_paths.extend(look.listed.iter().filter(|place| place.exists()).cloned());
         let device_rules = SYSTEM_DEVICE_RULES
             .iter()
             .filter(|(path, _)| *path != "/dev/tty")

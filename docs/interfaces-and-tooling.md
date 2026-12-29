@@ -3647,7 +3647,7 @@ none while the session's folders lie outside the device's workspace; plugin
 tools are left out.
 
 **Filesystem and shell** — `file_read`, `file_write`, `file_edit`, `shell`,
-`shell_read_only` and `python_execute`.
+`shell_read_only`, `shell_list_only` and `python_execute`.
 
 An agent finds files, and text in them, from a shell. `rg`
 ([ripgrep](https://github.com/BurntSushi/ripgrep)) is there in every shell
@@ -3662,12 +3662,27 @@ that isn't granted `shell`. Every agent granted a file tool has it. Its
 commands read the folders the turn may read and the machine's own programs
 and settings. They can't write or delete a file anywhere, change a file's
 permissions, or reach the network or another program. It asks about a further
-folder first when the call names it in `needs`, as `folder.read:/path`. To
-withhold it, put `shell_read_only` or `file_read` on a deny list. The Linux kernel holds
-these limits, whether or not the sandbox is on, through Landlock. On a
-kernel that can't hold them the tool isn't there. An agent that has `shell`
-is told of `shell_read_only` only where its `shell` calls wait for your yes,
-so that it can look without asking you.
+folder first when the call names it in `needs`, as `folder.read:/path`. An agent that
+has `shell` is told of `shell_read_only` only where its `shell` calls wait for
+your yes, so that it can look without asking you.
+
+`shell_list_only` does the same and sees only what files are called, not what
+is in them. It is for an agent that may list files and not read them: one you
+grant `shell_list_only` alone, or one you deny `file_read` or
+`shell_read_only`.
+
+To withhold either, put its name on a deny list. An agent that has
+`shell_read_only` only because you granted it a file tool also loses it where
+you deny `file_read`, or `file_list`, the tool that `shell_list_only`
+replaced. One granted every tool with `*` keeps it, so deny `shell_read_only`
+as well as `file_read` there. Where Swage is to ask you about `file_read`, it
+asks about `shell_read_only` too.
+
+The Linux kernel holds these limits through Landlock, whether or not the
+sandbox is on. On a system that can't hold a command to them, both tools
+still search and list files, with `rg` alone: a call is one `rg` command,
+with no pipe and no other program, and Swage's own `rg` keeps to the same
+folders.
 
 Use `file_read` with `start_line` (counting from 1) and `line_count` to read
 a passage around a search hit. The returned text keeps the file’s line

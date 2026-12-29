@@ -3876,7 +3876,8 @@ turn's grants and installed capabilities.
 | `file_write` | Write `content` at `path`. |
 | `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
 | `shell` | Run `command` under the turn’s execution policy. |
-| `shell_read_only` | Run `command` held to reading the turn's folders (`tool/shell_read_only.rs`). Every grant of a file tool brings it. |
+| `shell_read_only` | Run `command` held to reading the turn's folders (`tool/looking_shell.rs`). Every grant of a file tool brings it. |
+| `shell_list_only` | Run `command` held to listing the turn's folders: names, and no contents but the session's own saved output. Every grant of a file tool brings it. |
 | `python_execute` | Run `code` under the turn’s execution policy. |
 
 Find files, and text in them, from a shell with `rg`: `rg 'pattern'` searches
@@ -3888,17 +3889,29 @@ run by the gateway's own executable under that name (`programs.rs`); a `rg`
 already on the command's `PATH` is used instead. A paired
 device running this release has it too.
 
-`shell_read_only` confines itself, in or out of the sandbox
+`shell_read_only` and `shell_list_only` confine themselves, in or out of the sandbox
 (`SandboxPolicy::looks_only`, `swage_sandbox::looking_shell`): Landlock leaves
-readable the turn's readable places and the machine's program directories,
-writable nothing, and a seccomp filter refuses sockets and changes to a file's
-metadata. Where the kernel lacks what that takes
-(`KernelRefusals::holds_to_looking`) the tool is not registered for a turn.
-Name a further folder in `needs` as `folder.read:<path>`. It is unlisted, and
-still callable, beside a `shell` that runs without asking.
-`permission.rs` reads the names `file_list` and `file_search`, tools of 0.4.0
-and earlier, as `shell_read_only` in every rule: allow, deny, approval and
-bundle. A denial or approval of `file_read` holds for `shell_read_only` too.
+readable `LookOnly::places` and the machine's program directories, listable
+`LookOnly::listed`, writable nothing, and a seccomp filter refuses sockets and
+changes to a file's metadata. Where the kernel lacks what that takes
+(`KernelRefusals::holds_to_looking`) a call takes one `rg` command and no
+shell syntax, run as the bundled ripgrep, which checks each path it opens
+itself (`swage_sandbox::held_search`, `ripgrep::main_held`). `rg --files`
+needs a folder to be listable and a search needs it readable. For a session on
+a paired device, that device's kernel decides.
+Name a further folder in `needs` as `folder.read:<path>`. Each is unlisted, and
+still callable, beside a shell that does more and runs without asking.
+
+`permission.rs` reads `file_list` and `file_search`, tools of 0.4.0 and
+earlier, as `shell_list_only` and `shell_read_only` in every rule: allow,
+deny, approval and bundle. A denial of `file_read` or `file_list` also
+withholds `shell_read_only`, except where `*` or the name `file_search` grants
+it (`permission::withholds`). A review asked for on either holds for
+`shell_read_only` too.
+
+A result's `follow_up` fields name a tool the agent holds: where it lacks
+`file_read`, the dispatcher gives the same read as a command of a shell it
+has (`Tool::stands_in_for`), or leaves the field out where none can.
 
 Python defaults to 300 seconds, web search and URL fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
 Pass `timeout_secs` (1–3,600) to override one of these calls.

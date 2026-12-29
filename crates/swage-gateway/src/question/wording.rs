@@ -24,6 +24,7 @@ use swage_protocol::client::security_settings::{
 };
 use swage_protocol::client::settings_labels::{self, SettingLabels};
 use swage_protocol::client::topic::default_workspace_permissions;
+use swage_tool::permission::{LISTING_SHELL, READ_ONLY_SHELL};
 use uuid::Uuid;
 
 use super::keep_change::{Change, PutBack, Way};
@@ -621,7 +622,7 @@ pub(crate) async fn call_words(
     let text = |key: &str| arguments[key].as_str().filter(|text| !text.is_empty());
     let path = |key: &str| text(key).map(home_as_tilde);
     if let Some(command) =
-        text("command").filter(|_| ["shell", crate::tool::shell_read_only::NAME].contains(&tool))
+        text("command").filter(|_| ["shell", READ_ONLY_SHELL, LISTING_SHELL].contains(&tool))
     {
         return format!("run this command\n\n{command}");
     }

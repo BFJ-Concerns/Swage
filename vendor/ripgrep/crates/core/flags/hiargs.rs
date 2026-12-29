@@ -936,6 +936,7 @@ impl HiArgs {
                 builder.sort_by_file_name(|a, b| a.cmp(b));
             }
         }
+        crate::held::walk(&mut builder, &self.paths.paths, self.mode)?;
         Ok(builder)
     }
 }
