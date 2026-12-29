@@ -886,6 +886,7 @@ impl NestedToolRuntime {
                                 timeout_policy,
                                 hook_name: None,
                                 under_way: None,
+                                gone: None,
                             },
                         )
                         .await
@@ -1050,6 +1051,7 @@ impl NestedToolRuntime {
                         timeout_policy,
                         hook_name: None,
                         under_way: None,
+                        gone: None,
                     },
                 )
                 .await?;

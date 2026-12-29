@@ -4,11 +4,11 @@
   in place of what was there.
 -->
 <script lang="ts">
+  import { fieldName, type BrowserPageField } from "../browser-page-field";
   import type { BrowserPageInput } from "../protocol/BrowserPageInput";
-  import type { BrowserPagePart } from "../protocol/BrowserPagePart";
 
   interface Props {
-    field: Extract<BrowserPagePart, { kind: "field" }>;
+    field: BrowserPageField;
     /** Resolves to what the page did not take, once that is known. */
     onInput: (...inputs: BrowserPageInput[]) => Promise<BrowserPageInput[]>;
   }
@@ -33,7 +33,9 @@
   const secret = $derived(field.secret || hidden);
   const type = $derived(secret ? "password" : KNOWN_TYPES.has(field.input_type) ? field.input_type : "text");
   const shown = $derived(draft ?? field.value ?? "");
-  const name = $derived(field.label || "Unnamed field");
+  const name = $derived(fieldName(field));
+  // Which one the site has moved on to is not told by a name it has not got.
+  const hasCursor = $derived(!field.label && field.focused);
   // A code sent to a phone is offered by the phone's own keyboard. A password
   // is for another website, so Swage's browser has none to offer or to keep.
   const autocomplete = $derived((secret ? "off" : field.autocomplete ?? "off") as "off");
@@ -65,7 +67,7 @@
 </script>
 
 <div class="field">
-  <label for={id}>{name}{#if field.required}<span class="required"> (required)</span>{/if}</label>
+  <label for={id}>{name}{#if field.required}<span class="required">{" (required)"}</span>{/if}{#if hasCursor}<span class="cursor">{" (has the cursor)"}</span>{/if}</label>
   {#if field.multiline}
     <textarea
       {id} class="input" class:secret value={shown} disabled={field.disabled} {autocomplete}
@@ -102,7 +104,8 @@
     -webkit-text-security: disc;
   }
 
-  .required {
+  .required,
+  .cursor {
     color: var(--ink-mute);
     font-weight: 400;
   }

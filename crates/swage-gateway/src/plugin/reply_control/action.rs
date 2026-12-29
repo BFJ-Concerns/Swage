@@ -586,6 +586,8 @@ pub(crate) enum ActionAnswer {
     Allowed(AnswerScope, Option<u32>),
     Refused(String),
     Expired(String),
+    /// What it was about went before the person had answered.
+    Gone(String),
 }
 
 impl ReplyAction {
@@ -794,7 +796,9 @@ impl ReplyAction {
                         }
                     }
                 },
-                ActionAnswer::Refused(reason) | ActionAnswer::Expired(reason) => {
+                ActionAnswer::Refused(reason)
+                | ActionAnswer::Expired(reason)
+                | ActionAnswer::Gone(reason) => {
                     return Err(
                         refuse("ToolError", format!("'{name}' was not run: {reason}")).into(),
                     );
@@ -893,6 +897,7 @@ impl ReplyAction {
                 Some(reason) => format!("the person declined: {reason}"),
                 None => "the person declined".to_owned(),
             }),
+            Waited::Gone(why) => ActionAnswer::Gone(why.to_owned()),
             Waited::Lapsed => {
                 let reason = "the question was not answered in time".to_owned();
                 // Under the interrupt policy a lapsed question ends the whole
@@ -952,7 +957,7 @@ impl AskQuestion for ReplyActionQuestions {
                     prompt: question.prompt,
                     context: question.context,
                     each_time: false,
-                    clock: QuestionClock::new(timer, question.under_way),
+                    clock: QuestionClock::new(timer, question.under_way).until(question.gone),
                 },
             )
             .await
@@ -962,6 +967,7 @@ impl AskQuestion for ReplyActionQuestions {
             ActionAnswer::Allowed(scope, marks) => Ok((scope, marks)),
             ActionAnswer::Refused(_) => Err(QuestionError::Rejected),
             ActionAnswer::Expired(_) => Err(QuestionError::Expired),
+            ActionAnswer::Gone(_) => Err(QuestionError::Gone),
         }
     }
 }
@@ -971,6 +977,8 @@ enum Waited {
     Answered(swage_agent::ApprovalDecision, Option<u32>),
     /// Its timer ran out.
     Lapsed,
+    /// What it was about is gone, for this reason.
+    Gone(&'static str),
 }
 
 /// An action's question, from being stored and offered to its settlement.
@@ -1061,11 +1069,15 @@ impl InvocationEffect for QuestionWait {
         crate::question::chats::tell_of(&state, approval.id);
 
         let mut decision_rx = decision_rx;
-        let decision = loop {
+        // An answer already given comes before what it was about going.
+        let ended = loop {
             tokio::select! {
-                decision = &mut decision_rx => break decision.ok(),
-                change = self.clock.change() => if change == ClockChange::RanOut {
-                    break None;
+                biased;
+                decision = &mut decision_rx => break decision.map_err(|_| None),
+                change = self.clock.change() => match change {
+                    ClockChange::RanOut => break Err(None),
+                    ClockChange::Gone(why) => break Err(Some(why)),
+                    ClockChange::Stopped | ClockChange::Running => {}
                 },
             }
             // An answer is weighed against the stored deadline too.
@@ -1077,10 +1089,10 @@ impl InvocationEffect for QuestionWait {
                 tracing::warn!(approval_id = %approval.id, %error, "could not move a question's deadline");
             }
         };
-        let waited = match decision {
+        let waited = match ended {
             // The decision route settled the row and kept any remembered
             // answer before handing the decision over.
-            Some(decision) => {
+            Ok(decision) => {
                 self.open = None;
                 state
                     .send_to_session(
@@ -1099,13 +1111,13 @@ impl InvocationEffect for QuestionWait {
                     .await;
                 Waited::Answered(decision, registration.login_marks.get().copied())
             }
-            None => {
+            Err(gone) => {
                 state
                     .storage
                     .update_approval_state(
                         approval.id,
                         swage_storage::ApprovalState::Expired,
-                        Some("approval timed out"),
+                        Some(gone.unwrap_or("approval timed out")),
                     )
                     .await
                     .map_err(unrecorded)?;
@@ -1115,11 +1127,15 @@ impl InvocationEffect for QuestionWait {
                         session_id,
                         &ServerEvent::ApprovalExpired {
                             approval_id: approval.id,
-                            timeout_policy: timeout_policy.to_string(),
+                            timeout_policy: if gone.is_some() {
+                                swage_core::ApprovalTimeoutPolicy::Reject.to_string()
+                            } else {
+                                timeout_policy.to_string()
+                            },
                         },
                     )
                     .await;
-                Waited::Lapsed
+                gone.map_or(Waited::Lapsed, Waited::Gone)
             }
         };
         crate::service::announce_session_updated(&state.broadcast, session_id);

@@ -4526,7 +4526,7 @@ impl Agent {
             ApprovalGateOutcome::Rejected { feedback } => {
                 Ok((feedback, true, "rejected".to_string()).into())
             }
-            ApprovalGateOutcome::Expired { feedback } => {
+            ApprovalGateOutcome::Expired { feedback, .. } => {
                 Ok((feedback, true, "expired".to_string()).into())
             }
             ApprovalGateOutcome::Waiting { feedback } => {
@@ -5074,7 +5074,7 @@ impl Agent {
                     ApprovalGateOutcome::Rejected { feedback } => {
                         Ok((feedback, true, "rejected".to_string()).into())
                     }
-                    ApprovalGateOutcome::Expired { feedback } => {
+                    ApprovalGateOutcome::Expired { feedback, .. } => {
                         Ok((feedback, true, "expired".to_string()).into())
                     }
                     ApprovalGateOutcome::Waiting { feedback } => {
@@ -5569,6 +5569,7 @@ impl Agent {
                             timeout_policy: clock.timer.map(|timer| timer.policy),
                             hook_name,
                             under_way: None,
+                            gone: None,
                         },
                         &ctx,
                     )
@@ -5581,6 +5582,7 @@ impl Agent {
                         feedback: crate::approval::user_denied_feedback(),
                     },
                     QuestionError::Expired
+                    | QuestionError::Gone
                     | QuestionError::Unavailable
                     | QuestionError::UnsupportedSubject => ApprovalGateOutcome::NobodyToAsk {
                         feedback: "This needs the user's yes, and they cannot be asked from \
@@ -5689,11 +5691,13 @@ impl Agent {
         });
 
         // 5. Race the oneshot receiver against the clock and cancellation.
-        // Three outcomes: human decision arrives, timeout fires, or the turn
-        // is cooperatively cancelled (e.g. inter-agent Cancel message).
+        // The human decision arrives, the timeout fires, what was asked about
+        // goes away, or the turn is cooperatively cancelled (e.g. inter-agent
+        // Cancel message).
         enum GateResult {
             Decision(crate::approval::ApprovalDecision),
             Timeout,
+            Gone(&'static str),
             /// The sender was dropped with no decision. Where the question is
             /// still the turn's, the request was abandoned, as at a timeout.
             LetGo,
@@ -5708,8 +5712,10 @@ impl Agent {
                     Ok(d) => GateResult::Decision(d),
                     Err(_) => GateResult::LetGo,
                 },
-                change = clock.change() => if change == ClockChange::RanOut {
-                    break GateResult::Timeout;
+                change = clock.change() => match change {
+                    ClockChange::RanOut => break GateResult::Timeout,
+                    ClockChange::Gone(why) => break GateResult::Gone(why),
+                    ClockChange::Stopped | ClockChange::Running => {}
                 },
             }
             // An answer is weighed against the stored deadline too.
@@ -5745,14 +5751,15 @@ impl Agent {
         // polled again; that committed answer owns the gate. A dropped sender
         // has nothing more to deliver, and its receiver cannot be read twice.
         let delivers = !matches!(gate_result, GateResult::LetGo);
-        let gate_result = if matches!(gate_result, GateResult::Timeout | GateResult::LetGo)
+        let unanswered = match gate_result {
+            GateResult::Timeout | GateResult::LetGo => Some("approval timed out"),
+            GateResult::Gone(why) => Some(why),
+            GateResult::Decision(_) | GateResult::Cancelled => None,
+        };
+        let gate_result = if let Some(why) = unanswered
             && !self
                 .storage
-                .update_approval_state(
-                    approval.id,
-                    ApprovalState::Expired,
-                    Some("approval timed out"),
-                )
+                .update_approval_state(approval.id, ApprovalState::Expired, Some(why))
                 .await?
         {
             match self.storage.get_approval(approval.id).await? {
@@ -5792,7 +5799,7 @@ impl Agent {
                         feedback: crate::approval::still_waiting_feedback(),
                     });
                 }
-                _ => GateResult::Timeout,
+                _ => gate_result,
             }
         } else {
             gate_result
@@ -5868,6 +5875,29 @@ impl Agent {
                 );
                 Ok(ApprovalGateOutcome::Rejected { feedback })
             }
+            GateResult::Gone(why) => {
+                // No limit was reached, so the timeout's policy has no say:
+                // the turn goes on.
+                let _ = event_tx.send(AgentEvent::ApprovalExpired {
+                    approval_id: approval.id,
+                    timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+                });
+                if !self
+                    .resume_after_approval_decision(
+                        approval.id,
+                        execution.turn_id,
+                        ApprovalState::Expired,
+                        Some(why),
+                    )
+                    .await?
+                {
+                    return Ok(ApprovalGateOutcome::Interrupted);
+                }
+                Ok(ApprovalGateOutcome::Expired {
+                    feedback: format!("Tool call rejected: {why}"),
+                    gone: true,
+                })
+            }
             GateResult::Timeout | GateResult::LetGo => {
                 // Timeout or channel dropped — apply policy.
                 let _ = event_tx.send(AgentEvent::ApprovalExpired {
@@ -5891,6 +5921,7 @@ impl Agent {
                         }
                         Ok(ApprovalGateOutcome::Expired {
                             feedback: "Tool call rejected: approval timed out".into(),
+                            gone: false,
                         })
                     }
                     swage_core::ApprovalTimeoutPolicy::Interrupt => {
@@ -6732,6 +6763,7 @@ mod judge_seam_tests {
                 timeout_policy: None,
                 hook_name: None,
                 under_way: None,
+                gone: None,
             })
             .await?;
             Ok(json!({ "answered": true }))

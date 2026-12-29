@@ -67,6 +67,7 @@ impl Installation {
             timeout_policy: None,
             hook_name: None,
             under_way: None,
+            gone: None,
         };
         waiting::leave(&self.state, session, "gateway", Some(turn), question)
             .await

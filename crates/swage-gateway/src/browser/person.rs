@@ -19,11 +19,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use reqwest::Url;
 use serde_json::json;
 use swage_core::ToolError;
 use swage_core::secret_masking::mask_record_text;
 use swage_protocol::client::browser_page::BrowserPageSummary;
 use swage_storage::{NewAuditEvent, Storage};
+use swage_tool::question::Gone;
 use tokio::sync::watch;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -39,7 +41,8 @@ use super::{
 };
 use crate::tool::browser::hand_over_definition;
 
-/// How long a page waits for an agent's call that is using it to finish.
+/// How long a page waits for an agent's call that is using it to finish, or
+/// for the person's own last use of it to end.
 const LEND_WAIT: Duration = Duration::from_secs(15);
 /// How long a page nobody is looking at is kept: long enough to go and find a
 /// code or another device.
@@ -62,6 +65,8 @@ pub(crate) enum PersonPageError {
     NothingOpen,
     #[error("The agent is busy with this page. Try again in a moment.")]
     AgentBusy,
+    #[error("You have only just left this page, and it is still closing. Try again in a moment.")]
+    StillClosing,
     #[error("The browser did not start: {0}")]
     NotStarted(String),
     #[error("{0}")]
@@ -101,25 +106,55 @@ impl BrowserHost {
             }
             None => None,
         };
-        let mut pages = self.with_person.lock().await;
-        pages.retain(|_, page| !page.browser_closed());
-        if let Some(page) = pages
-            .values()
-            .find(|page| session_id.is_some() && page.session_id == session_id)
-        {
-            return Ok((Arc::clone(page), Taken::Already));
-        }
         let key = match session_id {
             Some(session_id) => session_id.to_string(),
             None => format!("person-{}", Uuid::new_v4()),
         };
-        let (process, slot) = self.slot_for_person(&key, address.is_some()).await?;
-        let lent = tokio::time::timeout(LEND_WAIT, slot.lend_to_person())
-            .await
-            .map_err(|_| PersonPageError::AgentBusy)?;
+        let until = tokio::time::Instant::now() + LEND_WAIT;
+        // Everybody's pages are found through one lock, so nothing that can
+        // take a while is waited for under it.
+        loop {
+            let mut pages = self.with_person.lock().await;
+            pages.retain(|_, page| !page.browser_closed());
+            if let Some(page) = pages
+                .values()
+                .find(|page| session_id.is_some() && page.session_id == session_id)
+            {
+                return Ok((Arc::clone(page), Taken::Already));
+            }
+            let (process, slot) = self.slot_for_person(&key, address.is_some()).await?;
+            if let Ok(lent) = slot.try_lend_to_person() {
+                let page = self
+                    .begin_person_page(session_id, &key, process, slot, lent, address)
+                    .await?;
+                pages.insert(page.id, Arc::clone(&page));
+                return Ok((page, Taken::Now));
+            }
+            drop(pages);
+            if tokio::time::timeout_at(until, slot.free()).await.is_err() {
+                return Err(if *slot.with_person().borrow() {
+                    PersonPageError::StillClosing
+                } else {
+                    PersonPageError::AgentBusy
+                });
+            }
+        }
+    }
+
+    /// Give the person the page `lent` from `slot`, or else a new one at
+    /// `address`.
+    async fn begin_person_page(
+        &self,
+        session_id: Option<Uuid>,
+        key: &str,
+        process: Arc<BrowserProcess>,
+        slot: PageUse,
+        lent: Option<PageSession>,
+        address: Option<Url>,
+    ) -> Result<Arc<PersonPage>, PersonPageError> {
         let (session, opens) = match (lent, address) {
             (Some(session), _) => (session, None),
-            (None, Some(address)) => match PageSession::open(&process, &key, self).await {
+            (None, Some(address)) => match PageSession::open(&process, key, self).await {
                 Ok(session) => (session, Some(address)),
                 Err(error) => {
                     slot.return_from_person(None, Duration::ZERO).await;
@@ -143,8 +178,7 @@ impl BrowserHost {
         if let Some(address) = opens {
             page.open(address).await;
         }
-        pages.insert(page.id, Arc::clone(&page));
-        Ok((page, Taken::Now))
+        Ok(page)
     }
 
     /// The browser and the slot named `key` in it, both made where `start`
@@ -198,17 +232,6 @@ impl BrowserHost {
         pages
     }
 
-    /// Reserve the underlying page before the close can release its slot.
-    pub(crate) async fn settling_page(
-        &self,
-        id: Uuid,
-        runtime: &super::lifecycle::BrowserRuntime,
-    ) -> Result<Arc<Uuid>, PersonPageError> {
-        let pages = self.with_person.lock().await;
-        let page = pages.get(&id).ok_or(PersonPageError::Closed)?;
-        Ok(runtime.settling_page(page.page_id))
-    }
-
     /// The person is done with a page. `finished` hands a conversation's page
     /// back to its agent, which may then read the site it is on: they gave it
     /// that page. One that cannot be handed back as it stands stays theirs.
@@ -242,21 +265,6 @@ impl BrowserHost {
             .ok_or(PersonPageError::Closed)?;
         let given = |session_id: Uuid, host| self.give_site(&session_id.to_string(), host);
         Ok(page.close(leaving, still, KEPT_FOR_AGENT, given).await)
-    }
-
-    /// A pending sign-in keeps its page reserved, even before the person
-    /// opens it. The slot goes away with that browser.
-    pub(crate) async fn has_sign_in_page(&self, session: Uuid, id: Uuid) -> bool {
-        let slot = self
-            .lifecycle
-            .lock()
-            .await
-            .sessions
-            .running(&session.to_string());
-        match slot {
-            Some(slot) => slot.holds(id).await,
-            None => false,
-        }
     }
 
     /// Close the pages the person left open and has not looked at for
@@ -299,7 +307,15 @@ pub(crate) struct AskedPage {
     pub(crate) unknown_message_site: bool,
     /// Whether the person has it now.
     pub(crate) with_person: watch::Receiver<bool>,
-    _open: PageUse,
+    open: PageUse,
+}
+
+impl AskedPage {
+    /// Ends once the person can no longer hand this page back, with the
+    /// reason.
+    pub(crate) fn gone(&self) -> Gone {
+        Box::pin(self.open.clone().gone(self.id))
+    }
 }
 
 impl BrowserTurn {
@@ -343,7 +359,7 @@ impl BrowserTurn {
             site,
             unknown_message_site,
             with_person: page.with_person(),
-            _open: page,
+            open: page,
         })
     }
 

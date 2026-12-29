@@ -27,6 +27,7 @@ async fn ask_from(gateway: &Fixture, turn_id: Option<Uuid>) -> QuestionError {
         timeout_policy: None,
         hook_name: None,
         under_way: None,
+        gone: None,
     };
     leave(
         &gateway.state,
@@ -251,6 +252,7 @@ async fn asks_to_run(gateway: &Fixture, command: &str) -> QuestionError {
         timeout_policy: None,
         hook_name: None,
         under_way: None,
+        gone: None,
     };
     leave(
         &gateway.state,

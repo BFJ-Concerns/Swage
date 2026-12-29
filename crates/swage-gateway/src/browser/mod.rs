@@ -777,11 +777,14 @@ struct BrowserProcess {
 #[async_trait]
 impl Held for BrowserProcess {
     async fn stop(&self, reason: PluginProcessStopReason) {
-        self.closed.cancel();
-        if let Err(error) = self.browser.write().await.close().await {
-            debug!(%error, ?reason, "browser CDP close failed");
+        // One that ended by itself answers nothing.
+        if !self.closed.is_cancelled() {
+            self.closed.cancel();
+            if let Err(error) = self.browser.write().await.close().await {
+                debug!(%error, ?reason, "browser CDP close failed");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
         self.reap().await;
     }
 }

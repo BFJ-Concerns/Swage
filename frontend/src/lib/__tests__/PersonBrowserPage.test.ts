@@ -16,7 +16,7 @@ vi.mock("../protocol/client", () => ({
 const field = (over: Partial<Extract<BrowserPagePart, { kind: "field" }>>): BrowserPagePart => ({
   kind: "field", reference: "f1", label: "Password", hint: null, value: null, filled: false, secret: true,
   input_type: "password", autocomplete: "current-password", input_mode: null, multiline: false, required: false,
-  disabled: false, invalid: false, focused: false, ...over,
+  disabled: false, invalid: false, focused: false, place: null, ...over,
 });
 const showing = (over: Partial<BrowserPageView>): BrowserPageView => ({
   stamp: "s1", address: "https://example.org/sign-in", title: "Sign in", window: "w1", popup: false,
@@ -130,6 +130,14 @@ describe("a page as controls", () => {
     await vi.waitFor(() => expect(sent()).toEqual([
       { kind: "fill", reference: "f1", text: "correct-horse" }, ENTER,
     ]));
+  });
+
+  it("tells fields the page gives no names by their place, and says which has the cursor", async () => {
+    const box = (number: number, focused = false) => field({ reference: `b${number}`, label: "", secret: false, focused, place: { number, of: 3 } });
+    await open(showing({ parts: [box(1), box(2, true), box(3)] }));
+    const names = () => Array.from(document.querySelectorAll(".field label"), (label) => label.textContent);
+    expect(names()).toEqual(["Unnamed field 1 of 3", "Unnamed field 2 of 3 (has the cursor)", "Unnamed field 3 of 3"]);
+    expect(labelled("Type in “Unnamed field 2 of 3” on the page")).toBeDefined();
   });
 
   it("keeps what is typed where it did not reach the page, and sends it again", async () => {
