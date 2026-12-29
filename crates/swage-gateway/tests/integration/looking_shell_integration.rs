@@ -21,6 +21,7 @@ use swage_provider::LlmProvider;
 use swage_storage::SqliteStorage;
 use swage_storage::store::{SessionStore, TopicStore, WorkspaceAttachmentStore};
 
+use crate::device_integration::{create_secret_ref, dial_device, wait_for_device_state};
 use crate::support::{
     CapturingProvider, LiveTestGateway, ProcessEnvGuard, journey, live_http_json, text_round,
 };
@@ -71,8 +72,7 @@ async fn turn(
     folder: &Path,
     calls: &[(&str, Value)],
 ) -> Vec<CompletionRequest> {
-    let tools = swage_gateway::startup::workspace_tools(&config, ShellEnvironment::Constructed);
-    turn_with(tools, config, folder, calls).await
+    turn_with(tools_of(&config, true), config, folder, calls).await
 }
 
 /// The tools of a system whose kernel can hold no command to looking.
@@ -90,6 +90,15 @@ fn on_a_system_that_holds_no_command(config: &ResolvedConfig) -> Vec<Arc<dyn Too
         .collect()
 }
 
+/// The tools of a system that can hold any command to looking, or none.
+fn tools_of(config: &ResolvedConfig, holds_commands: bool) -> Vec<Arc<dyn Tool>> {
+    if holds_commands {
+        swage_gateway::startup::workspace_tools(config, ShellEnvironment::Constructed)
+    } else {
+        on_a_system_that_holds_no_command(config)
+    }
+}
+
 async fn turn_with(
     tools: Vec<Arc<dyn Tool>>,
     config: ResolvedConfig,
@@ -103,7 +112,16 @@ async fn turn_with(
         .collect();
     rounds.push(text_round("Done."));
     let (provider, requests) = CapturingProvider::new("looks", rounds);
-    turn_of(provider, &requests, calls.len(), tools, config, folder).await
+    turn_of(
+        provider,
+        &requests,
+        calls.len(),
+        tools,
+        None,
+        config,
+        folder,
+    )
+    .await
 }
 
 /// The round in which a model makes its call number `index`.
@@ -121,16 +139,19 @@ fn call(index: usize, name: &str, arguments: Value) -> Vec<StreamChunk> {
 }
 
 /// Run one turn of the model behind `provider`, which makes `calls` calls,
-/// and give the requests it was sent.
+/// and give the requests it was sent. Its tools are the gateway's `tools`, run
+/// there, or on a paired machine where that has `paired`.
 async fn turn_of(
     provider: impl LlmProvider + 'static,
     requests: &Mutex<Vec<CompletionRequest>>,
     calls: usize,
     tools: Vec<Arc<dyn Tool>>,
+    paired: Option<Vec<Arc<dyn Tool>>>,
     config: ResolvedConfig,
     folder: &Path,
 ) -> Vec<CompletionRequest> {
     let mut env = ProcessEnvGuard::new();
+    env.set_managed_secret_key(15);
     env.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let state = AppState::for_test(
@@ -141,7 +162,8 @@ async fn turn_of(
         swage_gateway::tool::ToolDispatcher::allow_all(tools),
         None,
     );
-    let gateway = LiveTestGateway::start(build_router(state), tempfile::tempdir().unwrap()).await;
+    let router = build_router(state.clone());
+    let gateway = LiveTestGateway::start(router, tempfile::tempdir().unwrap()).await;
     let (_, conversation) = live_http_json(
         gateway.address,
         reqwest::Method::POST,
@@ -166,6 +188,16 @@ async fn turn_of(
         .set_session_active_workspace(session_id, Some(workspace.id))
         .await
         .unwrap();
+    let device = match paired {
+        Some(tools) => {
+            storage
+                .set_session_metadata(session_id, Some(json!({ "device_id": "paired" })))
+                .await
+                .unwrap();
+            Some(pair(&state, gateway.address, tools, folder).await)
+        }
+        None => None,
+    };
     live_http_json(
         gateway.address,
         reqwest::Method::POST,
@@ -176,7 +208,41 @@ async fn turn_of(
     while requests.lock().unwrap().len() <= calls {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    if let Some((shutdown, task)) = device {
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+    }
     requests.lock().unwrap().clone()
+}
+
+/// Connect the machine "paired", which runs `tools` in `folder`.
+async fn pair(
+    state: &AppState,
+    gateway: std::net::SocketAddr,
+    tools: Vec<Arc<dyn Tool>>,
+    folder: &Path,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<Result<(), swage_device::DeviceError>>,
+) {
+    let token = "token-of-the-machine";
+    let shared_token_secret_ref = create_secret_ref(state, "paired", token).await;
+    swage_device::DeviceConnection::register(
+        &format!("http://{gateway}"),
+        &swage_device::RegisterDeviceRequest {
+            device_id: "paired".into(),
+            label: None,
+            kind: "attached_device".into(),
+            shared_token_secret_ref,
+            workspace_root: folder.to_string_lossy().into_owned(),
+            workspace_roots: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let running = dial_device(gateway, "paired", token, tools, folder);
+    wait_for_device_state(gateway, "paired", "connected").await;
+    running
 }
 
 /// What the model was told its call number `index` gave.
@@ -465,6 +531,22 @@ async fn an_agent_searches_where_no_command_can_be_held_to_looking() {
                 None,
             ),
             ("file_read", reads, "cat src/one.rs".to_owned(), None),
+            (
+                "file_list",
+                lists,
+                "tail -c +1 -- src/one.rs | head -c 99".to_owned(),
+                None,
+            ),
+            (
+                "file_read",
+                reads,
+                format!(
+                    "tail -c +1 -- '{}/notes.txt' | head -c 99",
+                    outside.display()
+                ),
+                None,
+            ),
+            ("file_read", reads, "ls && touch new".to_owned(), None),
             ("file_read", reads, "rg fine; touch new".to_owned(), None),
             ("file_read", reads, "rg fine > new".to_owned(), None),
             ("file_read", reads, "rg \"$(touch new)\"".to_owned(), None),
@@ -488,6 +570,85 @@ async fn an_agent_searches_where_no_command_can_be_held_to_looking() {
                 }
             }
             assert!(!files.project().join("new").exists(), "{command}");
+        }
+    })
+    .await;
+}
+
+/// An agent that could list a folder before sees as much of it on any system:
+/// folders, empty ones among them, links and the sizes of files. It sees
+/// nothing of a folder outside its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_is_listed_with_all_that_is_in_it_on_any_system() {
+    journey(async {
+        let files = Files::new();
+        let project = files.project();
+        std::fs::create_dir_all(project.join("dist/old/empty")).unwrap();
+        std::fs::write(project.join(".hidden"), "").unwrap();
+        std::os::unix::fs::symlink(files.elsewhere(), project.join("away")).unwrap();
+        let outside = files.elsewhere().display().to_string();
+        let shown = |output: &Value| -> Vec<String> {
+            let lines = output.as_str().unwrap_or_default().lines();
+            lines.map(|line| line.trim().to_owned()).collect()
+        };
+        for (allow, shell) in [
+            ("file_list", "shell_list_only"),
+            ("file_read", "shell_read_only"),
+        ] {
+            for holds_commands in [true, false] {
+                let what = format!("{shell}, any command: {holds_commands}");
+                let config = granted(&[allow], &[]);
+                let calls = [
+                    "ls",
+                    "ls -A",
+                    "ls dist/old",
+                    "ls -R dist",
+                    "ls -l src",
+                    "ls -la",
+                    "ls -d dist src/one.rs",
+                    "ls missing",
+                    &format!("ls '{outside}'"),
+                    "ls away",
+                    "ls -LR",
+                ]
+                .map(|command| (shell, json!({ "command": command })));
+                let requests =
+                    turn_with(tools_of(&config, holds_commands), config, &project, &calls).await;
+                let output = |index| shown(&returned(&requests, index)["output"]);
+                assert_eq!(output(0), ["away", "dist", "src"], "{what}");
+                assert!(output(1).contains(&".hidden".to_owned()), "{what}");
+                assert_eq!(output(2), ["empty"], "{what}");
+                assert_eq!(
+                    output(3),
+                    [
+                        "dist:",
+                        "old",
+                        "",
+                        "dist/old:",
+                        "empty",
+                        "",
+                        "dist/old/empty:"
+                    ],
+                    "{what}"
+                );
+                let size = project.join("src/one.rs").metadata().unwrap().len();
+                let one = output(4)
+                    .into_iter()
+                    .find(|line| line.ends_with(" one.rs"))
+                    .unwrap();
+                assert!(one.contains(&format!(" {size} ")), "{what}: {one}");
+                let long = output(5);
+                let line = |end: &str| long.iter().find(|line| line.ends_with(end)).unwrap();
+                assert!(line(" dist").starts_with('d'), "{what}: {long:?}");
+                let link = line(&format!(" away -> {outside}"));
+                assert!(link.starts_with('l'), "{what}: {long:?}");
+                assert_eq!(output(6), ["dist", "src/one.rs"], "{what}");
+                for index in 7..=10 {
+                    let told = answer(&requests, index);
+                    assert!(told.contains("is_error: true"), "{what}: {told}");
+                    assert!(!told.contains("notes.txt"), "{what}: {told}");
+                }
+            }
         }
     })
     .await;
@@ -537,7 +698,8 @@ impl LlmProvider for ReadsOn {
 }
 
 /// Output too long to return comes with the call that reads the rest, which
-/// is one the agent can make whatever it was allowed.
+/// is one the agent can make whatever it was allowed, and whichever machine
+/// runs it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rest_of_a_long_result_is_read_with_a_tool_the_agent_has() {
     journey(async {
@@ -547,6 +709,16 @@ async fn the_rest_of_a_long_result_is_read_with_a_tool_the_agent_has() {
         }
         // It lies where the first result is cut.
         let in_the_middle = "0180-a-file";
+        // Whether the gateway holds a shell to looking, and the paired
+        // machine where the tools run on one.
+        let machines = [
+            (true, None),
+            (false, None),
+            (true, Some(true)),
+            (true, Some(false)),
+            (false, Some(true)),
+            (false, Some(false)),
+        ];
         for (allow, deny, shell) in [
             (vec!["file_list"], vec![], "shell_list_only"),
             (vec!["file_search"], vec![], "shell_read_only"),
@@ -554,19 +726,40 @@ async fn the_rest_of_a_long_result_is_read_with_a_tool_the_agent_has() {
             (vec!["shell"], vec![], "shell"),
             (vec!["*"], vec!["file_read"], "shell"),
         ] {
-            let mut config = granted(&allow, &deny);
-            config.runtime.tools.max_output_bytes = 3000;
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let model = ReadsOn {
-                first: (shell, json!({ "command": "ls" })),
-                requests: Arc::clone(&requests),
-            };
-            let tools =
-                swage_gateway::startup::workspace_tools(&config, ShellEnvironment::Constructed);
-            let requests = turn_of(model, &requests, 2, tools, config, &files.project()).await;
-            let (cut, rest) = (answer(&requests, 0), answer(&requests, 1));
-            assert!(!cut.contains(in_the_middle), "{allow:?}: {cut}");
-            assert!(rest.contains(in_the_middle), "{allow:?}: {rest}");
+            for (gateway, paired) in machines {
+                // On a paired machine an ordinary command waits for a yes.
+                if shell == "shell" && paired.is_some() {
+                    continue;
+                }
+                let what = format!("{allow:?}, gateway {gateway}, paired {paired:?}");
+                let mut config = granted(&allow, &deny);
+                config.runtime.tools.max_output_bytes = 3000;
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                // What the machine that runs it can do, and no more.
+                let command = if paired.unwrap_or(gateway) {
+                    "ls | sort"
+                } else {
+                    "ls"
+                };
+                let model = ReadsOn {
+                    first: (shell, json!({ "command": command })),
+                    requests: Arc::clone(&requests),
+                };
+                let requests = turn_of(
+                    model,
+                    &requests,
+                    2,
+                    tools_of(&config, gateway),
+                    paired.map(|holds| tools_of(&config, holds)),
+                    config,
+                    &files.project(),
+                )
+                .await;
+                let (cut, rest) = (answer(&requests, 0), answer(&requests, 1));
+                assert!(cut.contains("0000-a-file"), "{what}: {cut}");
+                assert!(!cut.contains(in_the_middle), "{what}: {cut}");
+                assert!(rest.contains(in_the_middle), "{what}: {rest}");
+            }
         }
     })
     .await;

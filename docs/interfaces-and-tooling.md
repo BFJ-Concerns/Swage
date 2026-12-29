@@ -3680,9 +3680,9 @@ asks about `shell_read_only` too.
 
 The Linux kernel holds these limits through Landlock, whether or not the
 sandbox is on. On a system that can't hold a command to them, both tools
-still search and list files, with `rg` alone: a call is one `rg` command,
-with no pipe and no other program, and Swage's own `rg` keeps to the same
-folders.
+still search and list files: a call is one `rg` or `ls` command, with no pipe
+and no other program. Swage runs its own `rg` and `ls` there, which keep to
+the same folders.
 
 Use `file_read` with `start_line` (counting from 1) and `line_count` to read
 a passage around a search hit. The returned text keeps the file’s line

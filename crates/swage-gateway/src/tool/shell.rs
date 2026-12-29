@@ -13,6 +13,7 @@ use swage_tool::tool::AboutOtherTools;
 use tokio::process::{Child, Command};
 
 use super::Tool;
+use super::lone_command::Stretch;
 use super::program_output::{Capture, report_streams};
 use crate::programs::{self, ProgramLinks};
 
@@ -77,9 +78,13 @@ pub(super) fn reading_as(tool: &str, arguments: &Value, cap: usize) -> Option<Va
             _ => return None,
         }
     }
-    let path = shlex::try_quote(path?).ok()?;
-    let from = from + 1;
-    Some(json!({ "command": format!("tail -c +{from} -- {path} | head -c {cap}") }))
+    let command = Stretch {
+        path: path?.to_owned(),
+        from,
+        length: cap as u64,
+    }
+    .command()?;
+    Some(json!({ "command": command }))
 }
 
 #[async_trait]

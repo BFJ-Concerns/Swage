@@ -84,7 +84,7 @@ async fn start_test_server(
     (addr, state)
 }
 
-async fn create_secret_ref(state: &AppState, name: &str, value: &str) -> String {
+pub(crate) async fn create_secret_ref(state: &AppState, name: &str, value: &str) -> String {
     state
         .secret_manager
         .create_secret(CreateSecretRequest {
@@ -106,7 +106,7 @@ async fn create_secret_ref(state: &AppState, name: &str, value: &str) -> String 
 
 /// Start a device process in this test: it dials `addr`, and its run loop
 /// redials whenever the connection drops until the returned token fires.
-fn dial_device(
+pub(crate) fn dial_device(
     addr: SocketAddr,
     device_id: &str,
     shared_token: &str,
@@ -131,7 +131,7 @@ fn dial_device(
 }
 
 /// Wait until the gateway's presence reads the device in `expected` state.
-async fn wait_for_device_state(addr: SocketAddr, device_id: &str, expected: &str) {
+pub(crate) async fn wait_for_device_state(addr: SocketAddr, device_id: &str, expected: &str) {
     let client = GatewayClient::new(&format!("http://{addr}"));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {

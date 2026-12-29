@@ -4,6 +4,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use swage_core::SandboxError;
 
@@ -17,9 +18,18 @@ pub(crate) fn started_as(args: &[OsString], name: &str) -> bool {
         .is_some_and(|program| program == name)
 }
 
-/// Whether the binary was started as ripgrep, which [`ripgrep::main`] runs.
-pub fn is_search(args: &[OsString]) -> bool {
-    started_as(args, SEARCH)
+/// Run as the program this process was started as, where that is ripgrep or
+/// one held to looking.
+pub fn run_own() -> Option<ExitCode> {
+    let args: Vec<_> = std::env::args_os().collect();
+    match swage_sandbox::HeldProgram::of_this_process() {
+        Ok(None) => started_as(&args, SEARCH).then(ripgrep::main),
+        Ok(Some(held)) => Some(crate::tool::lone_command::run(held, &args)),
+        Err(error) => {
+            eprintln!("{error}");
+            Some(ExitCode::from(2))
+        }
+    }
 }
 
 /// A folder that holds commands of Swage's and nothing else, removed when

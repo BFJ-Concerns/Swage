@@ -6700,11 +6700,14 @@ device running this release has it too.
 readable `LookOnly::places` and the machine's program directories, listable
 `LookOnly::listed`, writable nothing, and a seccomp filter refuses sockets and
 changes to a file's metadata. Where the kernel lacks what that takes
-(`KernelRefusals::holds_to_looking`) a call takes one `rg` command and no
-shell syntax, run as the bundled ripgrep, which checks each path it opens
-itself (`swage_sandbox::held_search`, `ripgrep::main_held`). `rg --files`
-needs a folder to be listable and a search needs it readable. For a session on
-a paired device, that device's kernel decides.
+(`KernelRefusals::holds_to_looking`) a call takes one `rg` or `ls` command and
+no shell syntax (`tool/lone_command.rs`). The gateway's own executable runs it
+as the bundled ripgrep or its own listing, and checks each path it opens itself
+(`swage_sandbox::held_program`, `ripgrep::main_held`). `ls` and `rg --files`
+need a folder to be listable and a search needs it readable. The one pipe
+taken is `tail -c +N -- <path> | head -c M`, the command a result's follow-up
+gives, so that a follow-up works on either kind of system. For a session on a
+paired device, that device's kernel decides, and the device checks the command.
 Name a further folder in `needs` as `folder.read:<path>`. Each is unlisted, and
 still callable, beside a shell that does more and runs without asking.
 

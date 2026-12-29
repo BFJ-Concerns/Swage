@@ -3,8 +3,9 @@
 //!
 //! The kernel holds them and not the sandbox the turn runs in, so each is the
 //! same limit whatever the agent's other commands may do, and on a machine
-//! that cannot sandbox. Where the kernel cannot, each runs one search and
-//! nothing else, and Swage's own ripgrep keeps itself to the same files.
+//! that cannot sandbox. Where the kernel cannot, each runs one command of
+//! Swage's own and nothing else, which keeps itself to the same files
+//! ([`LoneCommand`]).
 
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use swage_tool::tool::AboutOtherTools;
 use tokio::process::Command;
 
 use super::Tool;
+use super::lone_command::LoneCommand;
 use super::shell::{run_shell, shell_command};
 use crate::programs::{self, ProgramLinks};
 
@@ -73,59 +75,6 @@ impl LookingShellTool {
     }
 }
 
-/// The arguments of the one search that `command` is. What `sh` would do with
-/// it beyond splitting it into words is refused, since no `sh` runs it.
-fn one_search(command: &str) -> Result<Vec<String>, String> {
-    const ONLY: &str = "This system cannot hold a command to looking, so what runs here is one \
-        `rg` command by itself";
-    let mut quote = None;
-    let mut characters = command.trim().chars().peekable();
-    while let Some(character) = characters.next() {
-        match (quote, character) {
-            (Some(open), _) if character == open => quote = None,
-            (None, '\'' | '"') => quote = Some(character),
-            (None | Some('"'), '\\') => {
-                characters.next();
-            }
-            (None, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '\n') => {
-                return Err(format!(
-                    "{ONLY}, without pipes, redirections or a second command."
-                ));
-            }
-            (None, '*' | '?' | '[' | '~') => {
-                return Err(format!(
-                    "{ONLY}, and no shell expands `{character}`. Put a pattern in quotes, \
-                     choose files with `-g`, and write paths out."
-                ));
-            }
-            (None | Some('"'), '`') => {
-                return Err(format!("{ONLY}, and no shell runs what is in backquotes."));
-            }
-            (None | Some('"'), '$')
-                if characters
-                    .peek()
-                    .is_some_and(|next| next.is_alphanumeric() || "_{(".contains(*next)) =>
-            {
-                return Err(format!(
-                    "{ONLY}, and no shell expands `$`. Put a pattern that has one in single \
-                     quotes."
-                ));
-            }
-            _ => {}
-        }
-    }
-    let mut words = shlex::split(command)
-        .ok_or_else(|| "The command has a quote that is not closed.".to_owned())?;
-    if words
-        .first()
-        .is_none_or(|program| program != programs::SEARCH)
-    {
-        return Err(format!("{ONLY}."));
-    }
-    words.remove(0);
-    Ok(words)
-}
-
 /// What a model is told of the shell that reads files.
 const READS: &str = "Look at files with a command that can read and can change nothing. It runs with \
      `sh -c`, as a fresh shell in the session's working directory with nothing on its \
@@ -144,8 +93,8 @@ const READS: &str = "Look at files with a command that can read and can change n
      changes that, so where one of these is refused, do the work without it. Pipes and \
      `/dev/null` work, so pass data through a pipe where you would have used a \
      temporary file.\n\n\
-     Some systems cannot hold a whole shell to this. A call there is one `rg` command by \
-     itself, without pipes or other shell syntax, and does not see the machine's own \
+     Some systems cannot hold a whole shell to this. A call there is one `rg` or `ls` \
+     command by itself, without pipes or other shell syntax, and does not see the machine's own \
      files. A call that asks for more is refused there and the refusal says why, so write \
      ordinary commands until you meet one.\n\n\
      `output` holds stdout, then stderr under `stderr:`. Check `success`, and where it \
@@ -175,8 +124,8 @@ const LISTS: &str = "Find files by name, with a command that can list the sessio
      `folder.read:<path>` and make the call again. Nothing named in `needs` lets the \
      command read the files there, write anywhere or reach the network, so where one of \
      these is refused, do the work without it.\n\n\
-     Some systems cannot hold a whole shell to this. A call there is one `rg --files` \
-     command by itself, without pipes or other shell syntax, and does not see the \
+     Some systems cannot hold a whole shell to this. A call there is one `ls` or \
+     `rg --files` command by itself, without pipes or other shell syntax, and does not see the \
      machine's own files. A call that asks for more is refused there and the refusal says \
      why, so write ordinary commands until you meet one.\n\n\
      `output` holds stdout, then stderr under `stderr:`. Check `success`, and where it \
@@ -226,9 +175,7 @@ impl Tool for LookingShellTool {
     }
 
     fn stands_in_for(&self, tool: &str, arguments: &Value) -> Option<Value> {
-        self.held_by_kernel
-            .then(|| super::shell::reading_as(tool, arguments, self.max_output_bytes))
-            .flatten()
+        super::shell::reading_as(tool, arguments, self.max_output_bytes)
     }
 
     fn execution_outcome(
@@ -265,13 +212,9 @@ impl Tool for LookingShellTool {
     }
 
     fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
-        let command = shell_command(params, self.name())?;
-        if !self.held_by_kernel {
-            one_search(command).map_err(|message| ToolError::InvalidParameters {
-                name: self.name().to_owned(),
-                message,
-            })?;
-        }
+        // What the kernel can hold is settled as the call runs, which may be
+        // on a paired machine with another kernel than this one's.
+        shell_command(params, self.name())?;
         shell_timeout(params, self.timeout).map(|_| ())
     }
 
@@ -290,8 +233,13 @@ impl Tool for LookingShellTool {
         let (process, _links) = if self.held_by_kernel {
             self.shell(look, command).map_err(failed)?
         } else {
-            let search = one_search(command).map_err(failed)?;
-            let process = swage_sandbox::held_search(&look, &search)
+            let alone =
+                LoneCommand::parse(command).map_err(|message| ToolError::InvalidParameters {
+                    name: self.name().to_owned(),
+                    message,
+                })?;
+            let process = alone
+                .held_to(&look)
                 .map_err(|error| failed(error.to_string()))?;
             (process, None)
         };

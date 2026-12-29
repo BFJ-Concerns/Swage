@@ -16,6 +16,7 @@ pub mod file_write;
 pub mod hold;
 pub mod knowledge;
 pub mod login;
+pub(crate) mod lone_command;
 pub mod looking_shell;
 pub mod material;
 pub mod memory;
