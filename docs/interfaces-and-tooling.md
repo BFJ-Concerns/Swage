@@ -879,11 +879,32 @@ Open the call to read the instructions it returned.
 each is for, those only one agent has included. Choose the topic on the page.
 The switch beside a skill turns it on or off for every topic. A skill switched
 off is offered to no agent, has no slash command, and its workflows do not
-start. Swage ships five switched off: `assembly`, `commission`, `maestro` and
-`shakedown`, which run the phases of one way of commissioning and building
-software, and `project-docs`, which writes and checks a repository's
-documentation. Switch one on there, or ask an agent granted `skill` to. An
-install that had them before keeps them on.
+start. Swage ships six switched off: `email`, described below; `assembly`,
+`commission`, `maestro` and `shakedown`, which run the phases of one way of
+commissioning and building software; and `project-docs`, which writes and
+checks a repository's documentation. Switch one on there, or ask an agent
+granted `skill` to. An install that already had one of the last five keeps it
+on.
+
+### Email
+
+Switch on `email` in **Settings → Skills** and you can ask an agent to find,
+read, answer and send your email in a sentence, as in "what did the plumber
+say about Tuesday?" or "tell Bob that 12:30 is fine". Asked to send, it sends.
+
+The skill has the agent use [Himalaya](https://github.com/pimalaya/himalaya),
+a mail program for the command line. The first time, the agent installs it if
+it is missing, sets it up for your address, and asks you to enter the password
+in Swage. The password is [kept as a login](#logins-in-programs) that Himalaya
+fetches each time, and Himalaya's own settings hold only the login's name. To
+be asked before an agent uses your mail, tick **Ask me before an agent uses
+it** on that login in **Settings → Logins**.
+
+Gmail, iCloud, Fastmail and others want a password made for one program, an
+"app password", and not the one you sign in with; you make it in your account
+there. Outlook.com takes no password from a mail program, so for it, and for
+any other provider that refuses one, the agent uses the provider's website in
+its browser, where you sign in once.
 
 ## Image attachments
 
