@@ -50,7 +50,7 @@ sequences by hand:
   3. **Changelog-entry check** over the entries under `changelog.d/`.
   4. **Documentation-index check** over the generated indexes (`llms-full.txt`
      and the rest, rebuilt with
-     `shipped/skills/project-docs/scripts/doc-indexes.sh`).
+     `scripts/doc-indexes.sh`).
   5. **Format check**
   6. **Frontend type check**
   7. **Frontend design-token check**

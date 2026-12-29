@@ -437,20 +437,22 @@ mod tests {
     async fn unknown_named_workflow_error_lists_the_effective_catalogue() {
         let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
         let topic = storage.general_scope().await.expect("topic");
-        storage
-            .create_workflow_script(swage_storage::NewWorkflowScript {
-                topic_id: topic.id,
-                name: "operator-report".into(),
-                description: "Produce an operator report.".into(),
-                source: "return {};".into(),
-                delivery_grant: None,
-                captured_sources_grant: Default::default(),
-                authoring_session_id: None,
-                limits_handed_on: None,
-                held_by: None,
-            })
-            .await
-            .expect("saved workflow");
+        for number in 1..=14 {
+            storage
+                .create_workflow_script(swage_storage::NewWorkflowScript {
+                    topic_id: topic.id,
+                    name: format!("operator-report-{number:02}"),
+                    description: "Produce an operator report.".into(),
+                    source: "return {};".into(),
+                    delivery_grant: None,
+                    captured_sources_grant: Default::default(),
+                    authoring_session_id: None,
+                    limits_handed_on: None,
+                    held_by: None,
+                })
+                .await
+                .expect("saved workflow");
+        }
         let session = storage
             .create_session(NewSession {
                 ..swage_storage::fixtures::new_session(topic.id)
@@ -465,12 +467,6 @@ mod tests {
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
-        state.skill_switches.switch_on_unrecorded(&[
-            "assembly",
-            "commission",
-            "maestro",
-            "shakedown",
-        ]);
         let base = MockToolContext::new("current-agent", session.id.to_string());
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let context =
@@ -492,9 +488,9 @@ mod tests {
         assert!(model_visible.contains("Showing "));
         assert!(model_visible.contains(" of 15 names"));
         // The preview is character-bounded and alphabetical: the first
-        // carried name always fits, so it is the one that proves names reach
+        // saved name always fits, so it is the one that proves names reach
         // the model at all.
-        assert!(model_visible.contains("blind-rederivation"));
+        assert!(model_visible.contains("operator-report-01"));
         assert!(
             !model_visible.contains("..."),
             "the production error must reach the model without silent truncation: {model_visible}"

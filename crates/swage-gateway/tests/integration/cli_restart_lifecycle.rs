@@ -592,14 +592,12 @@ async fn start_after_sigkill_recovers_without_a_status_call() {
 async fn gateway_start_regenerates_fresh_and_damaged_shipped_skill_projection() {
     GatewayProbe::new()
         .journey(async |probe| {
-            use std::os::unix::fs::PermissionsExt;
             let projected = probe
                 .root
                 .path()
-                .join("generated/shipped-skills/commission/scripts/create-annexe.sh");
+                .join("generated/shipped-skills/email/references/setup.md");
             let projection_root = probe.root.path().join("generated/shipped-skills");
-            let expected =
-                include_str!("../../../../shipped/skills/commission/scripts/create-annexe.sh");
+            let expected = include_str!("../../../../shipped/skills/email/references/setup.md");
 
             probe.start().await;
             assert_eq!(
@@ -610,8 +608,6 @@ async fn gateway_start_regenerates_fresh_and_damaged_shipped_skill_projection() 
             probe.stop().await;
 
             fs::write(&projected, "damaged projection").expect("damage projected skill");
-            fs::set_permissions(&projected, fs::Permissions::from_mode(0o600))
-                .expect("remove projected script execute mode");
             let stray = projection_root.join("stray.txt");
             fs::write(&stray, "stray").expect("write stray projection file");
 
@@ -624,15 +620,6 @@ async fn gateway_start_regenerates_fresh_and_damaged_shipped_skill_projection() 
             assert!(
                 !stray.exists(),
                 "a later gateway startup must replace the complete shipped-skill projection"
-            );
-            assert_eq!(
-                fs::metadata(&projected)
-                    .expect("gateway startup restored projected script metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o755,
-                "a later gateway startup must restore executable projected scripts"
             );
         })
         .await;

@@ -186,11 +186,11 @@ swage.provide.tool("whole_demo", () => null);
     );
 }
 
-/// An install set up as `config`, with each of `skills` switched on, a topic
-/// in it, and `provider` for a model.
+/// An install set up as `config`, with each of `skills` switched as it says,
+/// a topic in it, and `provider` for a model.
 async fn install(
     config: &swage_config::ResolvedConfig,
-    skills: &[&str],
+    skills: &[(&str, bool)],
     provider: impl LlmProvider + 'static,
 ) -> (AppState, swage_storage::model::Topic, tempfile::TempDir) {
     use swage_storage::store::Storage;
@@ -220,13 +220,13 @@ async fn install(
         None,
         root.path().to_owned(),
     );
-    state.skill_switches.switch_on_unrecorded(skills);
+    state.skill_switches.switch_unrecorded(skills);
     (state, topic, root)
 }
 
 /// What an agent of an install set up as `config` is told of, with each of
-/// `skills` switched on.
-async fn told_of(config: swage_config::ResolvedConfig, skills: &[&str]) -> Vec<String> {
+/// `skills` switched as it says.
+async fn told_of(config: swage_config::ResolvedConfig, skills: &[(&str, bool)]) -> Vec<String> {
     use crate::turn::dispatcher::turn_offered_tools;
 
     let (state, topic, root) = install(&config, skills, MockProvider::new(Vec::new())).await;
@@ -297,7 +297,7 @@ async fn a_tool_that_cannot_work_here_is_not_offered() {
 /// instructions, and what each tool says of itself and its parameters.
 async fn opening(
     config: swage_config::ResolvedConfig,
-    skills: &[&str],
+    skills: &[(&str, bool)],
 ) -> (Vec<serde_json::Value>, Vec<String>) {
     fn texts(value: &serde_json::Value, found: &mut Vec<String>) {
         match value {
@@ -388,9 +388,9 @@ async fn nothing_in_an_opening_names_a_tool_left_out_of_it() {
             std::env::current_exe().unwrap().display().to_string()
         });
         let skills: &[_] = if left_out.contains(&3) {
-            &["email"]
+            &[("email", true), ("workflow-authoring", false)]
         } else {
-            &["email", "workflow-authoring"]
+            &[("email", true)]
         };
         Box::pin(opening(config, skills)).await
     };
@@ -486,8 +486,8 @@ async fn a_tool_whose_program_may_not_be_run_is_not_offered() {
     }
 }
 
-/// Most people run workflows and few write them, so the tools for writing and
-/// tending one are sent with the skill that explains them, or to an agent set
+/// The tools for writing and tending a workflow are sent with the skill that
+/// explains them, so switching it off leaves them out, except for an agent set
 /// up with them.
 #[tokio::test(flavor = "multi_thread")]
 async fn tools_for_writing_workflows_come_with_the_skill_or_by_name() {
@@ -500,17 +500,18 @@ async fn tools_for_writing_workflows_come_with_the_skill_or_by_name() {
         "workflow_run_account",
         "run_event_post",
     ];
+    let switched_off = &[("workflow-authoring", false)];
     let told = told_of(allowing(&["*"]), &[]).await;
-    let switched_on = told_of(allowing(&["*"]), &["workflow-authoring"]).await;
-    let named = told_of(allowing(&writing), &[]).await;
+    let without = told_of(allowing(&["*"]), switched_off).await;
+    let named = told_of(allowing(&writing), switched_off).await;
     let has = |told: &[String], tool: &str| told.iter().any(|name| name == tool);
     for tool in writing {
-        assert!(!has(&told, tool), "{tool}");
-        assert!(has(&switched_on, tool), "{tool}");
+        assert!(has(&told, tool), "{tool}");
+        assert!(!has(&without, tool), "{tool}");
         assert!(has(&named, tool), "{tool}");
     }
     for tool in ["workflow_run", "workflow_run_status"] {
-        assert!(has(&told, tool), "{tool}");
+        assert!(has(&without, tool), "{tool}");
     }
 }
 

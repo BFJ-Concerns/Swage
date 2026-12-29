@@ -42,71 +42,9 @@ macro_rules! shipped_workflow_file {
     };
 }
 
-const ASSEMBLY_FILES: &[ShippedFile] = &[
-    shipped_file!("assembly/SKILL.md"),
-    shipped_file!("assembly/references/briefs.md"),
-    shipped_file!("assembly/references/build-ledger.md"),
-    shipped_file!("assembly/references/effort-calibration.md"),
-    shipped_file!("assembly/references/landing.md"),
-    shipped_file!("assembly/references/ledger.md"),
-    shipped_file!("assembly/references/model-selection.md"),
-    shipped_file!("assembly/references/pipelines.md"),
-    shipped_file!("assembly/workflows/build-verify.js"),
-    shipped_file!("assembly/workflows/docs-update.js"),
-    shipped_file!("assembly/workflows/estate-unit.js"),
-    shipped_file!("assembly/workflows/triage-wave.js"),
-];
-
-const COMMISSION_FILES: &[ShippedFile] = &[
-    shipped_file!("commission/SKILL.md"),
-    shipped_file!("commission/references/alignment-handshake.md"),
-    shipped_file!("commission/references/commitment-register.md"),
-    shipped_file!("commission/references/dispatched-agents.md"),
-    shipped_file!("commission/references/effort-calibration.md"),
-    shipped_file!("commission/references/elicitation-moves.md"),
-    shipped_file!("commission/references/ensemble-workflows.md"),
-    shipped_file!("commission/references/friction-signals.md"),
-    shipped_file!("commission/references/held-intent.md"),
-    shipped_file!("commission/references/misconception-moves.md"),
-    shipped_file!("commission/references/model-selection.md"),
-    shipped_file!("commission/references/shedding-workflow.md"),
-    shipped_file!("commission/references/signoff-page.md"),
-    shipped_file!("commission/scripts/create-annexe.sh"),
-    shipped_file!("commission/workflows/blind-rederivation.js"),
-    shipped_file!("commission/workflows/commitment-audit.js"),
-    shipped_file!("commission/workflows/divergent-survey.js"),
-    shipped_file!("commission/workflows/draft-review.js"),
-    shipped_file!("commission/workflows/grounding.js"),
-    shipped_file!("commission/workflows/preservation.js"),
-];
-
 const EMAIL_FILES: &[ShippedFile] = &[
     shipped_file!("email/SKILL.md"),
     shipped_file!("email/references/setup.md"),
-];
-
-const MAESTRO_FILES: &[ShippedFile] = &[
-    shipped_file!("maestro/SKILL.md"),
-    shipped_file!("maestro/references/build-ledger.md"),
-    shipped_file!("maestro/references/effort-calibration.md"),
-    shipped_file!("maestro/references/model-selection.md"),
-    shipped_file!("maestro/references/spine-authoring.md"),
-    shipped_file!("maestro/references/teardown.md"),
-    shipped_file!("maestro/workflows/teardown-audit.js"),
-];
-
-const PROJECT_DOCS_FILES: &[ShippedFile] = &[
-    shipped_file!("project-docs/SKILL.md"),
-    shipped_file!("project-docs/prompts/accuracy-review.md"),
-    shipped_file!("project-docs/prompts/survey-worker.md"),
-    shipped_file!("project-docs/references/document-shapes.md"),
-    shipped_file!("project-docs/references/human-register.md"),
-    shipped_file!("project-docs/references/parallel-sets.md"),
-    shipped_file!("project-docs/references/survey-protocol.md"),
-    shipped_file!("project-docs/references/workflow-refresh.md"),
-    shipped_file!("project-docs/references/workflow-write.md"),
-    shipped_file!("project-docs/scripts/check-doc-links.sh"),
-    shipped_file!("project-docs/scripts/doc-indexes.sh"),
 ];
 
 const RESEARCH_FILES: &[ShippedFile] = &[
@@ -114,51 +52,13 @@ const RESEARCH_FILES: &[ShippedFile] = &[
     shipped_workflow_file!("research/workflows/research-sweep.js", true),
 ];
 
-const SHAKEDOWN_FILES: &[ShippedFile] = &[
-    shipped_file!("shakedown/SKILL.md"),
-    shipped_file!("shakedown/references/build-ledger.md"),
-    shipped_file!("shakedown/references/campaign.md"),
-    shipped_file!("shakedown/references/charters.md"),
-    shipped_file!("shakedown/references/effort-calibration.md"),
-    shipped_file!("shakedown/references/findings.md"),
-    shipped_file!("shakedown/references/instruments.md"),
-    shipped_file!("shakedown/references/model-selection.md"),
-    shipped_file!("shakedown/references/state.md"),
-    shipped_file!("shakedown/workflows/driver-wave.js"),
-    shipped_file!("shakedown/workflows/judgement-wave.js"),
-];
-
 const WORKFLOW_AUTHORING_FILES: &[ShippedFile] = &[shipped_file!("workflow-authoring/SKILL.md")];
 
 pub(crate) const SHIPPED_SKILLS: &[ShippedSkill] = &[
     ShippedSkill {
-        name: "assembly",
-        source: include_str!("../../../shipped/skills/assembly/SKILL.md"),
-        files: ASSEMBLY_FILES,
-        on_by_default: false,
-    },
-    ShippedSkill {
-        name: "commission",
-        source: include_str!("../../../shipped/skills/commission/SKILL.md"),
-        files: COMMISSION_FILES,
-        on_by_default: false,
-    },
-    ShippedSkill {
         name: "email",
         source: include_str!("../../../shipped/skills/email/SKILL.md"),
         files: EMAIL_FILES,
-        on_by_default: false,
-    },
-    ShippedSkill {
-        name: "maestro",
-        source: include_str!("../../../shipped/skills/maestro/SKILL.md"),
-        files: MAESTRO_FILES,
-        on_by_default: false,
-    },
-    ShippedSkill {
-        name: "project-docs",
-        source: include_str!("../../../shipped/skills/project-docs/SKILL.md"),
-        files: PROJECT_DOCS_FILES,
         on_by_default: false,
     },
     ShippedSkill {
@@ -168,16 +68,10 @@ pub(crate) const SHIPPED_SKILLS: &[ShippedSkill] = &[
         on_by_default: true,
     },
     ShippedSkill {
-        name: "shakedown",
-        source: include_str!("../../../shipped/skills/shakedown/SKILL.md"),
-        files: SHAKEDOWN_FILES,
-        on_by_default: false,
-    },
-    ShippedSkill {
         name: "workflow-authoring",
         source: include_str!("../../../shipped/skills/workflow-authoring/SKILL.md"),
         files: WORKFLOW_AUTHORING_FILES,
-        on_by_default: false,
+        on_by_default: true,
     },
 ];
 
@@ -283,27 +177,17 @@ mod tests {
     #[test]
     fn identifiers_are_stable_and_domain_separated() {
         let topic = Uuid::from_u128(1);
-        assert_eq!(id(topic, "assembly"), id(topic, "assembly"));
-        assert_ne!(id(topic, "assembly"), id(Uuid::from_u128(2), "assembly"));
-        assert_ne!(id(topic, "assembly"), id(topic, "research"));
+        assert_eq!(id(topic, "email"), id(topic, "email"));
+        assert_ne!(id(topic, "email"), id(Uuid::from_u128(2), "email"));
+        assert_ne!(id(topic, "email"), id(topic, "research"));
     }
 
     #[test]
     fn workflow_catalogue_returns_embedded_auxiliary_sources() {
-        let workflows = workflow_files("assembly").collect::<Vec<_>>();
-        assert!(
-            workflows
-                .iter()
-                .any(|file| file.path == "assembly/workflows/build-verify.js")
-        );
-        let build_verify = workflows
-            .iter()
-            .find(|file| file.path.ends_with("/build-verify.js"))
-            .expect("embedded build-verify workflow");
-        assert_eq!(
-            build_verify.contents.as_bytes(),
-            include_bytes!("../../../shipped/skills/assembly/workflows/build-verify.js")
-        );
+        let paths = workflow_files("research")
+            .map(|file| file.path)
+            .collect::<Vec<_>>();
+        assert_eq!(paths, ["research/workflows/research-sweep.js"]);
         assert!(workflow_files("workflow-authoring").next().is_none());
     }
 }

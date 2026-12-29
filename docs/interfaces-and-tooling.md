@@ -878,13 +878,10 @@ Open the call to read the instructions it returned.
 each is for, those only one agent has included. Choose the topic on the page.
 The switch beside a skill turns it on or off for every topic. A skill switched
 off is offered to no agent, has no slash command, and its workflows do not
-start. Swage ships seven switched off: `email`, described below; `assembly`,
-`commission`, `maestro` and `shakedown`, which run the phases of one way of
-commissioning and building software; `project-docs`, which writes and checks a
-repository's documentation; and `workflow-authoring`, for writing workflows of
-your own. Switch one on there, or ask an agent granted `skill` to. An install
-that already had the others keeps them on, `workflow-authoring` only where you
-had saved or run a workflow; `email` is new and starts off.
+start. Swage ships three skills. `research`, which gathers sources on a subject
+and cites them, and `workflow-authoring`, for writing workflows of your own,
+start switched on. `email`, described below, starts switched off. Switch one on
+or off there, or ask an agent granted `skill` to.
 
 A skill can bring tools with it. Agents are told of the tools for writing
 workflows, answering their questions and reading their accounts while a skill
@@ -3829,9 +3826,9 @@ instructions and result. `workflow_run_account` reads the
 [terminal account](workflow-engine.md#terminal-account).
 Agents are told of `workflow_run` and `workflow_run_status` from the start.
 They are told of the others, and of `run_event_post`, `workflow` and
-`workflow_question`, while a skill that uses them is on: `workflow-authoring`
-for all of them and `assembly` for some. An agent whose allow list names one
-always has it.
+`workflow_question`, while a skill that uses them is on, as
+`workflow-authoring` is unless you switch it off. An agent whose allow list
+names one always has it.
 `workflow_run_status` and `workflow_run_account` are scoped to the caller's
 session topic: a run in another topic reads as absent rather than forbidden.
 `model_list` lists the models the catalogue serves to the session — each id,
