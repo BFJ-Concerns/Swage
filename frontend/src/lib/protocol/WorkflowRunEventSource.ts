@@ -3,4 +3,9 @@
 /**
  * Attribution is derived by the gateway, never accepted from a poster.
  */
-export type WorkflowRunEventSource = { surface: string, agent_id?: string | null, session_id?: string | null, turn_id?: string | null, };
+export type WorkflowRunEventSource = { surface: string, agent_id?: string | null,
+/**
+ * What that agent is called where it acted. A run's detail gives it;
+ * absent elsewhere, and for a source that is no agent.
+ */
+agent_display_name?: string | null, session_id?: string | null, turn_id?: string | null, };

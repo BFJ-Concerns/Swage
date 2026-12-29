@@ -1629,3 +1629,66 @@ async fn a_run_no_conversation_started_reads_its_names_in_the_topics_workflow_ca
     assert_eq!(models.catalogue_agent_id, None);
     assert_eq!(models.inherited_topic_id, None);
 }
+
+/// The workers of a run that serves a turn's step are part of that turn's
+/// work. Those of a run started on its own are each their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_refused_to_one_worker_of_a_step_run_is_not_sent_by_the_next() {
+    use swage_storage::SessionStore as _;
+    let (url, received) = crate::test_support::spawn_endpoint_refusing_every_key().await;
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let general = storage.general_scope().await.expect("general");
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(general.id))
+        .await
+        .unwrap();
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+    crate::test_support::save_one_model_at(&state, &url).await;
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: general.id,
+            name: "two-readers".into(),
+            description: String::new(),
+            source: r#"
+                export const meta = {};
+                const failures = [];
+                for (const task of ["first", "second"]) {
+                    try { await agent(task); } catch (error) { failures.push(error.message); }
+                }
+                return failures;
+            "#
+            .into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: None,
+            limits_handed_on: None,
+        })
+        .await
+        .expect("workflow");
+    let failures = swage_provider::live_work::LiveWork::default()
+        .within(super::run_saved_workflow_for_slot(
+            state,
+            "two-readers",
+            serde_json::json!({}),
+            std::time::Duration::from_secs(60),
+            Some(session.id),
+            None,
+            Some(general.id),
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(failures.as_array().map(Vec::len), Some(2), "{failures}");
+    assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

@@ -86,6 +86,7 @@ fn stopped(provider: &str, reason: &str) -> CallStopped {
     CallStopped {
         provider: provider.to_owned(),
         reason: reason.to_owned(),
+        address_refused: false,
     }
 }
 

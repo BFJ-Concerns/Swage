@@ -4,4 +4,12 @@ import type { TurnGraph } from "./TurnGraph";
 /**
  * Propose a new revision: validated, recorded, and activated if valid.
  */
-export type ProposeTurnGraphRequest = { graph: TurnGraph, };
+export type ProposeTurnGraphRequest = { graph: TurnGraph,
+/**
+ * The number of the revision `graph` was made from: `active`, as the
+ * turn graph gave it when that graph was read. If another revision
+ * serves by the time the proposal arrives, the proposal is refused as a
+ * conflict and nothing is recorded, because accepting it would undo a
+ * change the sender had not seen.
+ */
+replaces: number, };

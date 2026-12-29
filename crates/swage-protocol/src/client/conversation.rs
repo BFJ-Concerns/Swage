@@ -283,6 +283,9 @@ pub struct ConversationSummary {
     /// What the agent is called, a workflow's worker with no agent of its
     /// own included.
     pub agent_display_name: String,
+    /// The workflow run this session is a worker of, when it is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_worker: Option<SessionWorkflowWorker>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
     /// A previous release's model choice that could not be matched.
@@ -641,6 +644,11 @@ pub struct MessageView {
     pub failure_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_failure: Option<ProviderFailure>,
+    /// Why the turn's message was refused before it reached the agent, in
+    /// the words of the hook or plugin that refused it, where that is how
+    /// the turn failed. The full diagnostic remains in the failure message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_because: Option<String>,
     /// The reasons of failed steps whose caller asked for them to be
     /// reported. Each site falls back as it does for any failure; where that
     /// fallback is to fail, the turn fails too.
@@ -755,11 +763,15 @@ pub enum RecentSessionsSource {
     /// standing instruction.
     Schedule { id: Uuid, message: String },
     /// A workflow run started outside any conversation (the operator API);
-    /// `label` is its script name or task when it has one.
+    /// `label` is its script name or task when it has one, and `given` what
+    /// it was started with, in a line, which tells two runs of one script
+    /// apart.
     WorkflowRun {
         id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        given: Option<String>,
     },
 }
 

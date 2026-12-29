@@ -161,6 +161,8 @@ pub struct DeviceSurface {
     list: DeviceListResponse,
     device_frame: DeviceFrame,
     gateway_frame: GatewayFrame,
+    /// Fields the `output` of a device's result can hold.
+    tool_output: crate::text_cuts::TextAroundCuts,
 }
 
 #[cfg(test)]

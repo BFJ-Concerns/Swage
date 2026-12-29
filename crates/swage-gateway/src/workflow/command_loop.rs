@@ -12,11 +12,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
 use swage_protocol::client::workflow::WorkflowBudget;
+use swage_provider::live_work::carried;
 use swage_storage::{NewWorkflowJournalIntent, NewWorkflowRunHold, WorkflowJournalRecord};
 use swage_workflow::{
-    HeldWorkerOpen, ResolvedWorkerPlacement, WorkflowHostError, journal_args_hash,
+    AgentCallResult, HeldWorkerOpen, ResolvedWorkerPlacement, WorkflowHostError, journal_args_hash,
 };
-use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -48,7 +49,8 @@ use super::journal::{
     is_agent_call_admission_refusal, journal_entry_at, record_agent_call_refusal, recorded_call,
     settle_agent_call_refusal,
 };
-use super::parking::{RunParking, WorkTicket};
+use super::parking::RunParking;
+use super::replay_order::{Answering, ReplayOrder};
 use super::run_event::{
     complete_await_event, complete_event_post, complete_events_delivery, normalise_run_event_kind,
 };
@@ -182,6 +184,101 @@ async fn record_redispatch_refusal(
     Ok(())
 }
 
+/// Keep a failed call by the reference its error carries, so that a run the
+/// failure ends can say which call it was.
+async fn name_failed_call(
+    failed_agent_calls: &Mutex<std::collections::HashMap<String, FailedAgentCallRef>>,
+    journal_entry_id: Uuid,
+    seq: u64,
+    error: WorkflowHostError,
+    replayed: bool,
+) -> WorkflowHostError {
+    let failed = FailedAgentCallRef {
+        journal_entry_id,
+        seq,
+    };
+    failed_agent_calls
+        .lock()
+        .await
+        .insert(failed.host_reference(), failed);
+    classify_agent_call_failure(error, failed.host_reference(), replayed)
+}
+
+/// Keep what a held worker's finished turn leaves for its next one.
+fn keep_held_worker_turn(
+    worker: &HeldWorkerTurnState,
+    completed: &AgentCallResult,
+    completed_at: chrono::DateTime<chrono::Utc>,
+) {
+    if let (Some(session_id), Some(thread_id)) = (completed.session_id, completed.thread_id) {
+        *worker
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(swage_workflow::AgentSessionRef {
+            session_id,
+            thread_id,
+        });
+    }
+    if let Some(served_model) = completed.served_model.as_ref() {
+        *worker
+            .selected_model
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(served_model.clone());
+    }
+    *worker
+        .last_completed_at
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = completed_at;
+}
+
+/// What a finished agent call answered: its result, or the failure the
+/// script first met and may have caught.
+async fn replayed_agent_call(
+    entry: &WorkflowJournalRecord,
+    held_worker_turn: Option<&HeldWorkerTurnState>,
+    failed_agent_calls: &Mutex<std::collections::HashMap<String, FailedAgentCallRef>>,
+) -> Result<AgentCallResult, WorkflowHostError> {
+    if is_agent_call_admission_refusal(entry) {
+        return Err(WorkflowHostError::Message(
+            entry
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "recorded agent admission refusal".into()),
+        ));
+    }
+    let answer = if entry.status == "failed" {
+        Err(entry
+            .error_message
+            .clone()
+            .unwrap_or_else(|| "recorded agent failure".into()))
+    } else {
+        entry
+            .result
+            .clone()
+            .ok_or_else(|| "completed agent entry has no result".to_string())
+            .and_then(|value| {
+                serde_json::from_value::<AgentCallResult>(value).map_err(|error| error.to_string())
+            })
+    };
+    match answer {
+        Ok(completed) => {
+            if let Some(worker) = held_worker_turn {
+                let completed_at = entry.completed_at.unwrap_or_else(chrono::Utc::now);
+                keep_held_worker_turn(worker, &completed, completed_at);
+            }
+            Ok(completed)
+        }
+        Err(error) => Err(name_failed_call(
+            failed_agent_calls,
+            entry.id,
+            entry.seq,
+            WorkflowHostError::Message(error),
+            entry.status == "failed",
+        )
+        .await),
+    }
+}
+
 async fn run_host_commands_inner(
     state: AppState,
     run_id: Uuid,
@@ -258,35 +355,7 @@ async fn run_host_commands_inner(
         *live_budget.lock().expect("live budget reading") = accounting.live_reading(&budget);
     }
     let recovered_spend = Arc::new(recovered_spend);
-    // Every spawned-reply kind — agent calls, child workflows, gate
-    // evaluations — can be outstanding together, and the script observes
-    // their completion order. Map their persisted completion order to a
-    // dense rank so replay releases those replies in exactly the
-    // interleaving the original run observed, irrespective of unrelated
-    // log rows; without this, a replayed gate answering instantly beside
-    // rank-gated agent replies would turn a wall-clock ordering into a
-    // scheduler race and fail deterministic scripts with
-    // NondeterministicReplayError.
-    let mut replay_agent_orders = replay
-        .iter()
-        .filter(|entry| {
-            matches!(
-                entry.kind.as_str(),
-                "agent_call" | "workflow_call" | "gate" | "await_event" | "hold"
-            ) && entry.status == "completed"
-        })
-        .filter_map(|entry| entry.completed_order.map(|order| (entry.seq, order)))
-        .collect::<Vec<_>>();
-    replay_agent_orders.sort_by_key(|(_, order)| *order);
-    let replay_order = Arc::new(ReplayOrder {
-        ranks: replay_agent_orders
-            .into_iter()
-            .enumerate()
-            .map(|(rank, (sequence, _))| (sequence, rank as u64))
-            .collect(),
-        next: AtomicU64::new(0),
-        released: Notify::new(),
-    });
+    let replay_order = Arc::new(ReplayOrder::new(&replay));
     // Timer firing never writes the journal; the race's verdict does —
     // ConfirmTimer completes the entry (timer won), AbandonTimer cancels the
     // armed sleep and leaves it `started` (timer beaten) — so a completed
@@ -299,7 +368,7 @@ async fn run_host_commands_inner(
     // unsettled spawned work, handed-back commands, admission, the recorded
     // wake — has one owner (workflow/parking.rs). The arms that can park
     // ask it; nothing else reads those truths.
-    let mut parking = RunParking::new(Arc::clone(&admission), park);
+    let mut parking = RunParking::new(Arc::clone(&admission), park, Arc::clone(&replay_order));
     // Every spawned task that writes the journal — agent calls, child
     // workflows, gate evaluations, the watchers of an event or a hold — is
     // joined before the loop ends. The terminal handover is assembled only
@@ -308,6 +377,7 @@ async fn run_host_commands_inner(
     // ending is written against. A timer's firing writes nothing.
     let mut host_tasks = tokio::task::JoinSet::new();
     loop {
+        replay_order.reached(seq.load(Ordering::SeqCst));
         let command = match parking.next_deferred() {
             Some(command) => command,
             None => match commands.recv().await {
@@ -315,6 +385,9 @@ async fn run_host_commands_inner(
                 None => break,
             },
         };
+        let (command, heard) = command.attended();
+        // Every answer to a journalled command goes through here.
+        let answering = |seq| Answering::new(run_id, Arc::clone(&replay_order), seq, heard.clone());
         let command = match command {
             HostCommand::DispatchAgent {
                 mut request,
@@ -380,6 +453,7 @@ async fn run_host_commands_inner(
                     let _ = reply.send(Err(WorkflowHostError::Message(error)));
                     continue;
                 }
+                let placement_seq = seq.load(Ordering::SeqCst);
                 let resolved_working_directory = match resolve_agent_placement_command(
                     &state,
                     run_id,
@@ -393,9 +467,21 @@ async fn run_host_commands_inner(
                 {
                     Ok(resolved) => resolved,
                     Err(error) => {
-                        let _ = reply.send(Err(WorkflowHostError::Message(
+                        let refusal = Err(WorkflowHostError::Message(
                             classify_agent_placement_error(error),
-                        )));
+                        ));
+                        // A placement that took a position is recorded there
+                        // as failed, so its answer has a place to keep.
+                        if seq.load(Ordering::SeqCst) == placement_seq {
+                            let _ = reply.send(refusal);
+                        } else {
+                            answering(placement_seq).answer(
+                                reply,
+                                refusal,
+                                &parking,
+                                &mut host_tasks,
+                            );
+                        }
                         continue;
                     }
                 };
@@ -453,7 +539,7 @@ async fn run_host_commands_inner(
                     isolation,
                 )
                 .await;
-                let _ = reply.send(result);
+                answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
             }
             HostCommand::ResolveWorkerDirectory { cwd, reply } => {
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);
@@ -467,7 +553,7 @@ async fn run_host_commands_inner(
                     cwd,
                 )
                 .await;
-                let _ = reply.send(result);
+                answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
             }
             HostCommand::ListWorkerPlacements { reply } => {
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);
@@ -510,7 +596,7 @@ async fn run_host_commands_inner(
                         Err(error) => Err(error.to_string()),
                     }
                 };
-                let _ = reply.send(result);
+                answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
             }
             HostCommand::CapturedSources { reply } => {
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);
@@ -550,10 +636,10 @@ async fn run_host_commands_inner(
                         Err(error) => Err(error.to_string()),
                     },
                 };
-                let _ = reply.send(result);
+                answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
             }
-            HostCommand::DispatchAgent { .. } => {
-                unreachable!("dispatch commands are resolved before journal admission")
+            HostCommand::DispatchAgent { .. } | HostCommand::Attended { .. } => {
+                unreachable!("a command is unwrapped and a dispatch resolved before its turn")
             }
             HostCommand::Agent {
                 request,
@@ -587,15 +673,18 @@ async fn run_host_commands_inner(
                     )));
                     continue;
                 }
-                if let Some(entry) =
-                    existing_call.filter(|entry| is_agent_call_admission_refusal(entry))
-                {
+                // A finished call is given back as it was recorded. It asks no
+                // model, so it neither resolves one nor takes one of the
+                // run's places.
+                if let Some(entry) = existing_call.filter(|entry| {
+                    entry.kind != "wind_down"
+                        && matches!(entry.status.as_str(), "completed" | "failed")
+                }) {
                     seq.fetch_add(1, Ordering::SeqCst);
-                    let error = entry
-                        .error_message
-                        .clone()
-                        .unwrap_or_else(|| "recorded agent admission refusal".into());
-                    let _ = reply.send(Err(WorkflowHostError::Message(error)));
+                    let result =
+                        replayed_agent_call(entry, held_worker_turn.as_ref(), &failed_agent_calls)
+                            .await;
+                    answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
                     continue;
                 }
                 let recorded_route = existing_call
@@ -616,11 +705,6 @@ async fn run_host_commands_inner(
                     .and_then(|entry| entry.request.get("model_choice"))
                     .cloned()
                     .and_then(|choice| serde_json::from_value(choice).ok());
-                let settled_call = existing_call.is_some_and(|entry| {
-                    entry.kind == "agent_call"
-                        && matches!(entry.status.as_str(), "completed" | "failed")
-                });
-                // A settled call replays without consulting the live catalogue.
                 // An unfinished call needs a usable target even when
                 // the journal already names the route used by its budget.
                 let recheck_admission = existing_call
@@ -668,10 +752,7 @@ async fn run_host_commands_inner(
                     }
                     chosen
                 });
-                let (budget_route, captured_model, call_admission) = if settled_call
-                    || recorded_wind_down
-                    || (recorded_route.is_some() && !recheck_admission)
-                {
+                let (budget_route, captured_model, call_admission) = if recorded_wind_down {
                     (recorded_route.clone(), recorded_model, None)
                 } else {
                     match resolve_agent_admission(
@@ -725,7 +806,12 @@ async fn run_host_commands_inner(
                                 seq.fetch_add(1, Ordering::SeqCst);
                                 Err(error)
                             });
-                            let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                            answering(current_seq).answer(
+                                reply,
+                                result.map_err(WorkflowHostError::Message),
+                                &parking,
+                                &mut host_tasks,
+                            );
                             continue;
                         }
                         Err(error) => {
@@ -779,7 +865,12 @@ async fn run_host_commands_inner(
                                 seq.fetch_add(1, Ordering::SeqCst);
                                 Err(reason)
                             });
-                            let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                            answering(current_seq).answer(
+                                reply,
+                                result.map_err(WorkflowHostError::Message),
+                                &parking,
+                                &mut host_tasks,
+                            );
                             continue;
                         }
                     }
@@ -834,7 +925,12 @@ async fn run_host_commands_inner(
                                 Err(error) => Err(error.to_string()),
                             }
                         };
-                        let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                        answering(current_seq).answer(
+                            reply,
+                            result.map_err(WorkflowHostError::Message),
+                            &parking,
+                            &mut host_tasks,
+                        );
                         continue;
                     }
                     let result = if entry.status == "completed" {
@@ -884,7 +980,12 @@ async fn run_host_commands_inner(
                             Err(error) => Err(error.to_string()),
                         }
                     };
-                    let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                    answering(current_seq).answer(
+                        reply,
+                        result.map_err(WorkflowHostError::Message),
+                        &parking,
+                        &mut host_tasks,
+                    );
                     continue;
                 }
                 if existing_call.is_none()
@@ -898,7 +999,12 @@ async fn run_host_commands_inner(
                         record_agent_budget_refusal(&state, run_id, current_seq, &request, error)
                             .await
                             .map_or_else(Err, |_| Err(error.into()));
-                    let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                    answering(current_seq).answer(
+                        reply,
+                        result.map_err(WorkflowHostError::Message),
+                        &parking,
+                        &mut host_tasks,
+                    );
                     continue;
                 }
                 if let Some(route_limit) = route_limit.as_ref()
@@ -928,7 +1034,12 @@ async fn run_host_commands_inner(
                         )
                         .await
                         .map_or_else(Err, |_| Err(error));
-                        let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                        answering(current_seq).answer(
+                            reply,
+                            result.map_err(WorkflowHostError::Message),
+                            &parking,
+                            &mut host_tasks,
+                        );
                         continue;
                     }
                     if existing_call.is_none() && route_is_exhausted(ledger, route_limit) {
@@ -977,7 +1088,12 @@ async fn run_host_commands_inner(
                             .await
                             .map_or_else(Err, |_| Err(error.into()))
                         };
-                        let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                        answering(current_seq).answer(
+                            reply,
+                            result.map_err(WorkflowHostError::Message),
+                            &parking,
+                            &mut host_tasks,
+                        );
                         continue;
                     }
                 }
@@ -1022,7 +1138,12 @@ async fn run_host_commands_inner(
                             )
                             .await
                             .map_or_else(Err, |_| Err(error));
-                            let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                            answering(current_seq).answer(
+                                reply,
+                                result.map_err(WorkflowHostError::Message),
+                                &parking,
+                                &mut host_tasks,
+                            );
                             continue;
                         }
                         if !winding_down
@@ -1085,7 +1206,12 @@ async fn run_host_commands_inner(
                                 let result = recorded.and(Err(
                                     "BudgetWindDownError: working token allowance exhausted".into(),
                                 ));
-                                let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                                answering(current_seq).answer(
+                                    reply,
+                                    result.map_err(WorkflowHostError::Message),
+                                    &parking,
+                                    &mut host_tasks,
+                                );
                                 continue;
                             }
                         }
@@ -1120,7 +1246,12 @@ async fn run_host_commands_inner(
                             )
                             .await
                             .map_or_else(Err, |_| Err(error.into()));
-                            let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                            answering(current_seq).answer(
+                                reply,
+                                result.map_err(WorkflowHostError::Message),
+                                &parking,
+                                &mut host_tasks,
+                            );
                             continue;
                         }
                     }
@@ -1143,32 +1274,27 @@ async fn run_host_commands_inner(
                 let admission_budget = Arc::clone(&budget);
                 let token_budget = Arc::clone(&token_budget);
                 let semaphore = Arc::clone(&semaphore);
-                let replay_order = Arc::clone(&replay_order);
+                let answering = answering(current_seq);
                 let failed_agent_calls = Arc::clone(&failed_agent_calls);
                 let work = parking.begin_work();
                 let recovered_spend = Arc::clone(&recovered_spend);
                 // The channel is the deterministic boundary. Assigning sequence
                 // numbers inside spawned tasks would make scheduler timing part of
                 // the journal, which is an especially unhelpful kind of experiment.
-                host_tasks.spawn(async move {
-                    let _permit = match semaphore.acquire().await {
+                host_tasks.spawn(carried(async move {
+                    let permit = match semaphore.acquire().await {
                         Ok(permit) => permit,
                         Err(_) => {
                             reservations.release(&mut token_budget.lock().await.default);
-                            // A refusal is a reply like any other: the
-                            // ticket settles before it, or the run could
-                            // never park again.
-                            let settled = work.settle();
-                            let _ = reply.send(Err(WorkflowHostError::Message(
-                                "workflow concurrency gate closed".into(),
-                            )));
-                            settled.hand_off(run_id).await;
+                            let refusal = "workflow concurrency gate closed".into();
+                            answering
+                                .give(work, reply, Err(WorkflowHostError::Message(refusal)))
+                                .await;
                             return;
                         }
                     };
                     let hash = request_hash;
                     let existing = journal_entry_at(&replay, current_seq);
-                    let failed_replay = existing.is_some_and(|entry| entry.status == "failed");
                     let route_admission = RouteAdmission {
                         budget: Arc::clone(&admission_budget),
                         accounting: Arc::clone(&token_budget),
@@ -1187,52 +1313,24 @@ async fn run_host_commands_inner(
                     };
                     let (journal_entry_id, (result, spend)) = if let Some(entry) = existing {
                         let journal_entry_id = entry.id;
-                        if entry.status == "failed" {
-                            // The original run observed this failure (and may
-                            // have caught it); replay returns the recorded
-                            // error rather than re-executing the call.
-                            (
-                                Some(journal_entry_id),
-                                (
-                                    Err(WorkflowHostError::Message(
-                                        entry.error_message.clone().unwrap_or_else(|| {
-                                            "recorded agent failure".to_string()
-                                        }),
-                                    )),
-                                    CallSpend::default(),
-                                ),
-                            )
-                        } else if entry.status == "completed" {
-                            let result = entry
-                                .result
-                                .clone()
-                                .ok_or_else(|| "completed agent entry has no result".to_string())
-                                .and_then(|value| {
-                                    serde_json::from_value(value).map_err(|error| error.to_string())
-                                })
-                                .map_err(WorkflowHostError::Message);
-                            replay_order.take_turn(current_seq).await;
-                            (Some(journal_entry_id), (result, CallSpend::default()))
-                        } else {
-                            (
-                                Some(journal_entry_id),
-                                Box::pin(complete_agent_entry(
-                                    &state,
-                                    run_id,
-                                    topic_id,
-                                    &dispatch_bound_agent_ids,
-                                    &dispatch_bound_task_definition_ids,
-                                    entry,
-                                    request,
-                                    resolved_working_directory,
-                                    cancellation,
-                                    worker_budget,
-                                    call_admission,
-                                    worker_model,
-                                ))
-                                .await,
-                            )
-                        }
+                        (
+                            Some(journal_entry_id),
+                            Box::pin(complete_agent_entry(
+                                &state,
+                                run_id,
+                                topic_id,
+                                &dispatch_bound_agent_ids,
+                                &dispatch_bound_task_definition_ids,
+                                entry,
+                                request,
+                                resolved_working_directory,
+                                cancellation,
+                                worker_budget,
+                                call_admission,
+                                worker_model,
+                            ))
+                            .await,
+                        )
                     } else {
                         match state
                             .create_workflow_journal_intent(NewWorkflowJournalIntent {
@@ -1277,56 +1375,19 @@ async fn run_host_commands_inner(
                             ),
                         }
                     };
-                    let result = if result.is_err()
-                        && let Some(journal_entry_id) = journal_entry_id
-                    {
-                        let failed_call_ref = FailedAgentCallRef {
-                            journal_entry_id,
-                            seq: current_seq,
-                        };
-                        failed_agent_calls
-                            .lock()
-                            .await
-                            .insert(failed_call_ref.host_reference(), failed_call_ref);
-                        result.map_err(|error| {
-                            classify_agent_call_failure(
-                                error,
-                                failed_call_ref.host_reference(),
-                                failed_replay,
-                            )
-                        })
-                    } else {
-                        result
+                    let result = match (result, journal_entry_id) {
+                        (Err(error), Some(entry_id)) => Err(name_failed_call(
+                            &failed_agent_calls,
+                            entry_id,
+                            current_seq,
+                            error,
+                            false,
+                        )
+                        .await),
+                        (result, _) => result,
                     };
-                    if let Some(worker) = held_worker_turn.as_ref()
-                        && let Ok(completed) = result.as_ref()
-                    {
-                        if let (Some(session_id), Some(thread_id)) =
-                            (completed.session_id, completed.thread_id)
-                        {
-                            *worker
-                                .session
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner()) =
-                                Some(swage_workflow::AgentSessionRef {
-                                    session_id,
-                                    thread_id,
-                                });
-                        }
-                        if let Some(served_model) = completed.served_model.as_ref() {
-                            *worker
-                                .selected_model
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner()) =
-                                Some(served_model.clone());
-                        }
-                        let completed_at = existing
-                            .and_then(|entry| entry.completed_at)
-                            .unwrap_or_else(chrono::Utc::now);
-                        *worker
-                            .last_completed_at
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner()) = completed_at;
+                    if let (Some(worker), Ok(completed)) = (&held_worker_turn, &result) {
+                        keep_held_worker_turn(worker, completed, chrono::Utc::now());
                     }
                     let mut accounting = token_budget.lock().await;
                     reservations.release(&mut accounting);
@@ -1338,10 +1399,12 @@ async fn run_host_commands_inner(
                     );
                     *live_budget.lock().expect("live budget reading") =
                         accounting.live_reading(&admission_budget);
-                    let settled = work.settle();
-                    let _ = reply.send(result);
-                    settled.hand_off(run_id).await;
-                });
+                    // The answer may wait its turn behind commands that need
+                    // these.
+                    drop(accounting);
+                    drop(permit);
+                    answering.give(work, reply, result).await;
+                }));
             }
             HostCommand::Workflow {
                 request,
@@ -1412,17 +1475,16 @@ async fn run_host_commands_inner(
                     let error = entry
                         .error_message
                         .unwrap_or_else(|| "recorded child workflow failure".into());
-                    let _ = reply.send(Err(error));
+                    answering(current_seq).answer(reply, Err(error), &parking, &mut host_tasks);
                     continue;
                 }
 
                 let state = state.clone();
                 let work = parking.begin_work();
-                let replay_order = Arc::clone(&replay_order);
+                let answering = answering(current_seq);
                 // A slow child must leave the host loop free to serve other commands.
                 host_tasks.spawn(async move {
                     let result = if entry.status == "completed" {
-                        replay_order.take_turn(current_seq).await;
                         entry
                             .result
                             .ok_or_else(|| "completed workflow entry has no result".to_string())
@@ -1439,9 +1501,7 @@ async fn run_host_commands_inner(
                         ))
                         .await
                     };
-                    let settled = work.settle();
-                    let _ = reply.send(result);
-                    settled.hand_off(run_id).await;
+                    answering.give(work, reply, result).await;
                 });
             }
             HostCommand::AbandonTimer { timer_id } => {
@@ -1466,48 +1526,48 @@ async fn run_host_commands_inner(
                 // parked run's wake replays through exactly this arm). The
                 // intent is written here, in the loop, so timer_entries is
                 // populated before any ConfirmTimer can arrive.
-                let (entry_id, effective_ms) =
-                    match journal_entry_at(&replay, current_seq) {
-                        Some(entry) if entry.args_hash != hash => {
-                            let _ = reply.send(Err("NondeterministicReplayError".into()));
-                            continue;
-                        }
-                        Some(entry) if entry.status == "completed" => {
-                            timer_entries.insert(timer_id, None);
-                            let _ =
-                                reply.send(entry.result.clone().ok_or_else(|| {
-                                    "completed timer entry has no result".to_string()
-                                }));
-                            continue;
-                        }
-                        Some(entry) => {
-                            let elapsed = (chrono::Utc::now() - entry.started_at)
-                                .num_milliseconds()
-                                .max(0) as u64;
-                            (entry.id, ms.saturating_sub(elapsed))
-                        }
-                        None => {
-                            match state
-                                .create_workflow_journal_intent(NewWorkflowJournalIntent {
-                                    run_id,
-                                    seq: current_seq,
-                                    kind: "timer".into(),
-                                    args_hash: hash,
-                                    request: request_json,
-                                    effect_kind: None,
-                                    idempotency_key: None,
-                                    target_kind: None,
-                                })
-                                .await
-                            {
-                                Ok(intent) => (intent.id, ms),
-                                Err(error) => {
-                                    let _ = reply.send(Err(error.to_string()));
-                                    continue;
-                                }
+                let (entry_id, effective_ms) = match journal_entry_at(&replay, current_seq) {
+                    Some(entry) if entry.args_hash != hash => {
+                        let _ = reply.send(Err("NondeterministicReplayError".into()));
+                        continue;
+                    }
+                    Some(entry) if entry.status == "completed" => {
+                        timer_entries.insert(timer_id, None);
+                        let result = entry
+                            .result
+                            .clone()
+                            .ok_or_else(|| "completed timer entry has no result".to_string());
+                        answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
+                        continue;
+                    }
+                    Some(entry) => {
+                        let elapsed = (chrono::Utc::now() - entry.started_at)
+                            .num_milliseconds()
+                            .max(0) as u64;
+                        (entry.id, ms.saturating_sub(elapsed))
+                    }
+                    None => {
+                        match state
+                            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                run_id,
+                                seq: current_seq,
+                                kind: "timer".into(),
+                                args_hash: hash,
+                                request: request_json,
+                                effect_kind: None,
+                                idempotency_key: None,
+                                target_kind: None,
+                            })
+                            .await
+                        {
+                            Ok(intent) => (intent.id, ms),
+                            Err(error) => {
+                                let _ = reply.send(Err(error.to_string()));
+                                continue;
                             }
                         }
-                    };
+                    }
+                };
                 timer_entries.insert(timer_id, Some(entry_id));
                 let due = chrono::Utc::now()
                     + chrono::Duration::milliseconds(effective_ms.min(i64::MAX as u64) as i64);
@@ -1565,11 +1625,17 @@ async fn run_host_commands_inner(
                 };
                 let abandon = CancellationToken::new();
                 parking.arm_timer(timer_id, abandon.clone());
+                let order = Arc::clone(&replay_order);
                 // The firing only reports; it writes nothing. The journal
                 // settles on the race's verdict via ConfirmTimer.
                 tokio::spawn(async move {
                     tokio::select! {
-                        () = tokio::time::sleep(std::time::Duration::from_millis(effective_ms)) => {
+                        // One that ran out while the run was down, or as it
+                        // was taken up, comes after all the script had heard.
+                        () = async {
+                            tokio::time::sleep(std::time::Duration::from_millis(effective_ms)).await;
+                            order.turn_of(current_seq).await;
+                        } => {
                             // Reporting only — the entry is completed by
                             // ConfirmTimer once the race declares this
                             // firing the winner. A firing the race ignores
@@ -1653,7 +1719,7 @@ async fn run_host_commands_inner(
                         }
                     }
                 };
-                let _ = reply.send(result);
+                answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
             }
             HostCommand::AwaitEvent { request, reply } => {
                 if request.kinds.is_empty() {
@@ -1694,26 +1760,15 @@ async fn run_host_commands_inner(
                         .result
                         .clone()
                         .ok_or_else(|| "completed await-event entry has no result".to_string());
-                    if replay_order.try_take_turn(current_seq) {
-                        let _ = reply.send(result);
-                    } else {
-                        let work = parking.begin_work();
-                        host_tasks.spawn(give_back_in_turn(
-                            Arc::clone(&replay_order),
-                            current_seq,
-                            work,
-                            reply,
-                            result,
-                            run_id,
-                        ));
-                    }
+                    answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
                     continue;
                 }
                 if let Some(entry) = existing.as_ref().filter(|entry| entry.status == "failed") {
-                    let _ = reply.send(Err(entry
+                    let error = entry
                         .error_message
                         .clone()
-                        .unwrap_or_else(|| "recorded await-event failure".into())));
+                        .unwrap_or_else(|| "recorded await-event failure".into());
+                    answering(current_seq).answer(reply, Err(error), &parking, &mut host_tasks);
                     continue;
                 }
                 let entry_id = match existing {
@@ -1742,7 +1797,12 @@ async fn run_host_commands_inner(
                     match complete_await_event(&state, run_id, entry_id, current_seq, &kinds).await
                     {
                         Ok(Some(result)) => {
-                            let _ = reply.send(Ok(result));
+                            answering(current_seq).answer(
+                                reply,
+                                Ok(result),
+                                &parking,
+                                &mut host_tasks,
+                            );
                             continue;
                         }
                         Ok(None) => reply,
@@ -1787,7 +1847,12 @@ async fn run_host_commands_inner(
                             .await
                             {
                                 Ok(Some(result)) => {
-                                    let _ = reply.send(Ok(result));
+                                    answering(current_seq).answer(
+                                        reply,
+                                        Ok(result),
+                                        &parking,
+                                        &mut host_tasks,
+                                    );
                                 }
                                 Ok(None) => {
                                     let _ = reply.send(Err(
@@ -1811,6 +1876,7 @@ async fn run_host_commands_inner(
                 // watcher ends when the script stops waiting (its receiver
                 // is dropped on cancellation or engine teardown).
                 let watch_state = state.clone();
+                let order = Arc::clone(&replay_order);
                 host_tasks.spawn(async move {
                     loop {
                         tokio::select! {
@@ -1829,6 +1895,7 @@ async fn run_host_commands_inner(
                         .await
                         {
                             Ok(Some(result)) => {
+                                order.turn_of(current_seq).await;
                                 let _ = reply.send(Ok(result));
                                 return;
                             }
@@ -1878,26 +1945,15 @@ async fn run_host_commands_inner(
                         .result
                         .clone()
                         .ok_or_else(|| "completed hold entry has no result".to_string());
-                    if replay_order.try_take_turn(current_seq) {
-                        let _ = reply.send(result);
-                    } else {
-                        let work = parking.begin_work();
-                        host_tasks.spawn(give_back_in_turn(
-                            Arc::clone(&replay_order),
-                            current_seq,
-                            work,
-                            reply,
-                            result,
-                            run_id,
-                        ));
-                    }
+                    answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
                     continue;
                 }
                 if let Some(entry) = existing.as_ref().filter(|entry| entry.status == "failed") {
-                    let _ = reply.send(Err(entry
+                    let error = entry
                         .error_message
                         .clone()
-                        .unwrap_or_else(|| "recorded hold failure".into())));
+                        .unwrap_or_else(|| "recorded hold failure".into());
+                    answering(current_seq).answer(reply, Err(error), &parking, &mut host_tasks);
                     continue;
                 }
                 let entry_id = match existing {
@@ -1948,7 +2004,7 @@ async fn run_host_commands_inner(
                     .send(ServerEvent::WorkflowRunUpdated { run_id });
                 match settle_answered_hold(&state, entry_id, hold.id).await {
                     Ok(Some(result)) => {
-                        let _ = reply.send(Ok(result));
+                        answering(current_seq).answer(reply, Ok(result), &parking, &mut host_tasks);
                         continue;
                     }
                     Err(error) => {
@@ -2004,7 +2060,12 @@ async fn run_host_commands_inner(
                             // being slept past.
                             match settle_answered_hold(&state, entry_id, hold.id).await {
                                 Ok(Some(result)) => {
-                                    let _ = reply.send(Ok(result));
+                                    answering(current_seq).answer(
+                                        reply,
+                                        Ok(result),
+                                        &parking,
+                                        &mut host_tasks,
+                                    );
                                 }
                                 Ok(None) => {
                                     let _ = reply.send(Err(
@@ -2027,6 +2088,7 @@ async fn run_host_commands_inner(
                     reply
                 };
                 let watch_state = state.clone();
+                let order = Arc::clone(&replay_order);
                 let hold_id = hold.id;
                 host_tasks.spawn(async move {
                     loop {
@@ -2045,6 +2107,7 @@ async fn run_host_commands_inner(
                         }
                         match settle_answered_hold(&watch_state, entry_id, hold_id).await {
                             Ok(Some(result)) => {
+                                order.turn_of(current_seq).await;
                                 let _ = reply.send(Ok(result));
                                 return;
                             }
@@ -2107,7 +2170,7 @@ async fn run_host_commands_inner(
                         }
                     }
                 };
-                let _ = reply.send(result);
+                answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
             }
             HostCommand::OpenHeldWorker { open, reply } => {
                 let requested_agent = open.agent.clone();
@@ -2298,7 +2361,7 @@ async fn run_host_commands_inner(
                         },
                     );
                 }
-                let _ = reply.send(result);
+                answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
             }
             HostCommand::CloseHeldWorker { worker_id, reply } => {
                 // Closing a worker that was never open, or is already closed,
@@ -2355,7 +2418,7 @@ async fn run_host_commands_inner(
                 if result.is_ok() {
                     held_workers.remove(&worker_id);
                 }
-                let _ = reply.send(result);
+                answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
             }
             HostCommand::HeldWorkerStaleness { worker_id, reply } => {
                 let Some(worker) = held_workers.get(&worker_id) else {
@@ -2417,7 +2480,7 @@ async fn run_host_commands_inner(
                         }
                     }
                 };
-                let _ = reply.send(result);
+                answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
             }
             HostCommand::BudgetSnapshot { reply } => {
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);
@@ -2560,7 +2623,7 @@ async fn run_host_commands_inner(
                         }
                     }
                 };
-                let _ = reply.send(result);
+                answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
             }
             HostCommand::Gate {
                 request,
@@ -2573,21 +2636,19 @@ async fn run_host_commands_inner(
                 let existing = journal_entry_at(&replay, current_seq).cloned();
                 let state = state.clone();
                 let work = parking.begin_work();
-                let replay_order = Arc::clone(&replay_order);
+                let answering = answering(current_seq);
                 // Spawned like agent calls: a model evaluation must not block
                 // log records and timer arms.
-                host_tasks.spawn(async move {
+                host_tasks.spawn(carried(async move {
                     let result = match existing {
                         Some(entry) if entry.args_hash != hash => {
                             Err("NondeterministicReplayError".into())
                         }
                         Some(entry) if entry.status == "completed" => {
-                            let result = entry
+                            entry
                                 .result
                                 .clone()
-                                .ok_or_else(|| "completed gate entry has no result".to_string());
-                            replay_order.take_turn(current_seq).await;
-                            result
+                                .ok_or_else(|| "completed gate entry has no result".to_string())
                         }
                         Some(entry) if entry.status == "failed" => Err(entry
                             .error_message
@@ -2629,10 +2690,8 @@ async fn run_host_commands_inner(
                             }
                         }
                     };
-                    let settled = work.settle();
-                    let _ = reply.send(result);
-                    settled.hand_off(run_id).await;
-                });
+                    answering.give(work, reply, result).await;
+                }));
             }
             HostCommand::Deliver {
                 payload,
@@ -2746,79 +2805,12 @@ async fn run_host_commands_inner(
                 if result.is_ok() {
                     effect_seq.fetch_add(1, Ordering::SeqCst);
                 }
-                let _ = reply.send(result);
+                answering(current_seq).answer(reply, result, &parking, &mut host_tasks);
             }
         }
     }
     replay_order.end();
     while host_tasks.join_next().await.is_some() {}
-}
-
-/// The order in which a resumed run's finished calls are given back: the one
-/// in which the script first had them.
-struct ReplayOrder {
-    /// Each finished call's place, by its sequence in the journal.
-    ranks: std::collections::HashMap<u64, u64>,
-    next: AtomicU64,
-    released: Notify,
-}
-
-impl ReplayOrder {
-    /// `next` once the script is gone and there is no order left to keep.
-    const OVER: u64 = u64::MAX;
-
-    /// Take the turn of the call at `seq`, if everything that finished before
-    /// it has been given back. A call with no place needs none.
-    fn try_take_turn(&self, seq: u64) -> bool {
-        let Some(&rank) = self.ranks.get(&seq) else {
-            return true;
-        };
-        match self
-            .next
-            .compare_exchange(rank, rank + 1, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => {
-                self.released.notify_waiters();
-                true
-            }
-            Err(next) => next == Self::OVER,
-        }
-    }
-
-    async fn take_turn(&self, seq: u64) {
-        loop {
-            // Made before the check, so a release between the two is heard.
-            let released = self.released.notified();
-            if self.try_take_turn(seq) {
-                return;
-            }
-            released.await;
-        }
-    }
-
-    /// Let every call waiting for its turn go: the script has ended, and what
-    /// they wait for may never be asked for.
-    fn end(&self) {
-        self.next.store(Self::OVER, Ordering::SeqCst);
-        self.released.notify_waiters();
-    }
-}
-
-/// Answer a finished wait once its turn comes. What finished before it may be
-/// asked for by a command still to be read, so this runs beside the command
-/// loop, which goes on reading.
-async fn give_back_in_turn(
-    order: Arc<ReplayOrder>,
-    seq: u64,
-    work: WorkTicket,
-    reply: oneshot::Sender<Result<Value, String>>,
-    result: Result<Value, String>,
-    run_id: Uuid,
-) {
-    order.take_turn(seq).await;
-    let settled = work.settle();
-    let _ = reply.send(result);
-    settled.hand_off(run_id).await;
 }
 
 /// How often a wait that could not park — a hold, an event wait — re-reads

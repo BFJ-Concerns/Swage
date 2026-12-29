@@ -6,12 +6,13 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
-use swage_core::GatewayError;
+use swage_core::{GatewayError, json::same};
 use swage_protocol::client::context::{
     ProviderAttemptOutcome, ProviderAttemptRecord, TurnChange, TurnChangeMaker,
     TurnChangePart as Part,
 };
 use swage_protocol::client::turn_graph::{StepFiller, StepPosition, TurnStep};
+use swage_protocol::plugin::isolate::StepMessage;
 use swage_protocol::plugin::provider_call::CallBytes;
 use swage_storage::{AuditEvent, AuditEventFilter};
 use uuid::Uuid;
@@ -208,19 +209,27 @@ fn step_change(event: &AuditEvent) -> Option<TurnChange> {
         (_, true) => Part::SummaryRequest,
         (_, false) => Part::Summary,
     };
-    let (before, after) =
-        if changed == Part::SummaryRequest || (changed == Part::Context && !before_site) {
-            // Only the messages pass on. An after-assembly step may omit
-            // the report, and a summary request names the model differently
-            // from its result.
+    let (before, after) = match (changed, before_site) {
+        // Only the messages pass on. An after-assembly step may omit
+        // the report, and a summary request names the model differently
+        // from its result.
+        (Part::SummaryRequest | Part::Request, _) | (Part::Context, false) => {
             let (before, after) = what_changed(
-                &metadata["input"]["messages"],
-                &metadata["result"]["messages"],
+                &messages_as_read(&metadata["input"]["messages"]),
+                &messages_as_read(&metadata["result"]["messages"]),
             )?;
             (json!({ "messages": before }), json!({ "messages": after }))
-        } else {
-            what_changed(&metadata["input"], &metadata["result"])?
-        };
+        }
+        // Only the elements are the step's to change.
+        (Part::Context, true) => {
+            let (before, after) = what_changed(
+                &elements_as_read(&metadata["input"]["elements"]),
+                &elements_as_read(&metadata["result"]["elements"]),
+            )?;
+            (json!({ "elements": before }), json!({ "elements": after }))
+        }
+        _ => what_changed(&metadata["input"], &metadata["result"])?,
+    };
     // Where a trial can put one plugin in another's place, the record gives
     // the location, which stands for whichever was drawn. A record that does
     // not say whether one could is read as though it could.
@@ -247,6 +256,42 @@ fn step_change(event: &AuditEvent) -> Option<TurnChange> {
         before,
         after,
     })
+}
+
+/// `messages` as the host reads them from a step: an optional field left out
+/// and one given as empty say the same, and a field no message has is not
+/// read. One that does not read as a message stays as it was recorded.
+fn messages_as_read(messages: &Value) -> Value {
+    let Value::Array(messages) = messages else {
+        return messages.clone();
+    };
+    messages
+        .iter()
+        .map(|message| {
+            serde_json::from_value::<StepMessage>(message.clone())
+                .and_then(serde_json::to_value)
+                .unwrap_or_else(|_| message.clone())
+        })
+        .collect()
+}
+
+/// The parts of a context's `elements` that are read from a step before it.
+/// An element's `messages` and `report` are there for the step to read, and
+/// it may leave them out.
+fn elements_as_read(elements: &Value) -> Value {
+    let Value::Array(elements) = elements else {
+        return elements.clone();
+    };
+    elements
+        .iter()
+        .map(|element| {
+            json!({
+                "name": element["name"],
+                "priority": element["priority"],
+                "rendered_messages": messages_as_read(&element["rendered_messages"]),
+            })
+        })
+        .collect()
 }
 
 /// What a hook at `point` changed in the `changed` part it was handed.
@@ -477,26 +522,6 @@ pub(crate) fn what_changed(before: &Value, after: &Value) -> Option<(Value, Valu
             Some((json!(old[..old.len() - end]), json!(new[..new.len() - end])))
         }
         _ => Some((before.clone(), after.clone())),
-    }
-}
-
-/// Whether two values say the same. A script hands `1.0` back as `1`, which
-/// is no change of its own.
-fn same(one: &Value, other: &Value) -> bool {
-    match (one, other) {
-        (Value::Number(one), Value::Number(other)) => {
-            one == other || (one.is_f64() || other.is_f64()) && one.as_f64() == other.as_f64()
-        }
-        (Value::Array(one), Value::Array(other)) => {
-            one.len() == other.len() && one.iter().zip(other).all(|(one, other)| same(one, other))
-        }
-        (Value::Object(one), Value::Object(other)) => {
-            one.len() == other.len()
-                && one
-                    .iter()
-                    .all(|(key, one)| other.get(key).is_some_and(|other| same(one, other)))
-        }
-        _ => one == other,
     }
 }
 

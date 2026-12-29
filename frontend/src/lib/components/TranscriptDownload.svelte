@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { webAction, type WebActions } from "../web-actions";
+  import { PluginActionFailure, pluginFailureWords, webAction, type WebActions } from "../web-actions";
   import { onMount } from "svelte";
   import { getConversation, getThread } from "../api/conversations";
   import { transcript, transcriptText, type Transcript } from "../transcript";
@@ -17,6 +17,9 @@
   let include = $state({ messages: true, reasoning: false, tools: false, subagents: false });
   let busy = $state(false);
   let error = $state("");
+  // Whether the last failure was a plugin's replacement, so that Swage's
+  // own way of making the file is on offer.
+  let offerOwn = $state(false);
   let worker: Worker | undefined;
   let cancelled = false;
 
@@ -39,7 +42,7 @@
 
   // Only the selected passages reach the module. File naming and media
   // type stay with the page, whichever implementation supplies the bytes.
-  function renderTranscript(contents: Transcript) {
+  function renderTranscript(contents: Transcript, own: boolean) {
     const type = format === "pdf" ? "application/pdf"
       : format === "md" ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8";
     const render = webAction<Transcript, Blob>({
@@ -49,13 +52,14 @@
         : new Blob([transcriptText(value, format === "md")], { type }),
       result: bytes => new Blob([bytes], { type }),
     });
-    return render(actions, contents);
+    return render(actions, contents, own);
   }
 
-  async function download() {
+  async function download(own = false) {
     if (busy) return;
     busy = true;
     error = "";
+    offerOwn = false;
     try {
       const record = threadId ? await getThread(threadId) : await getConversation(sessionId);
       if (cancelled) return;
@@ -64,7 +68,7 @@
         error = "Nothing saved in this thread matches your choices.";
         return;
       }
-      const blob = await renderTranscript(contents);
+      const blob = await renderTranscript(contents, own);
       if (cancelled) return;
       const link = document.createElement("a");
       const url = URL.createObjectURL(blob);
@@ -73,8 +77,11 @@
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 30000);
       dialog.close();
-    } catch {
-      error = "Could not download this transcript. Try again or choose another format.";
+    } catch (failure) {
+      offerOwn = failure instanceof PluginActionFailure;
+      error = failure instanceof PluginActionFailure
+        ? pluginFailureWords(failure, "Download transcript")
+        : "Could not download this transcript. Try again or choose another format.";
     } finally {
       worker?.terminate();
       worker = undefined;
@@ -105,11 +112,16 @@
       <label><input type="checkbox" bind:checked={include.subagents} /> Subagent requests and answers in this thread</label>
     </details>
   </fieldset>
-  {#if error}<p role="alert">{error}</p>{/if}
+  {#if error}
+    <p role="alert">
+      {error}
+      {#if offerOwn}<button class="btn small" type="button" disabled={busy} onclick={() => download(true)}>Download with Swage’s own</button>{/if}
+    </p>
+  {/if}
   {#if busy}<p role="status">Preparing your transcript…</p>{/if}
   <div class="actions">
     <button class="btn quiet" type="button" onclick={() => dialog.close()}>Cancel</button>
-    <button class="btn primary" type="button" disabled={busy || !Object.values(include).some(Boolean)} onclick={download}>Download</button>
+    <button class="btn primary" type="button" disabled={busy || !Object.values(include).some(Boolean)} onclick={() => download()}>Download</button>
   </div>
 </dialog>
 

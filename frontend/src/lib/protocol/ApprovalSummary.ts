@@ -3,7 +3,13 @@ import type { AnswerScope } from "./AnswerScope";
 import type { QuestionSubject } from "./QuestionSubject";
 import type { ReplyActionRef } from "./ReplyActionRef";
 
-export type ApprovalSummary = { id: string, agent_id: string,
+export type ApprovalSummary = { id: string,
+/**
+ * The conversation whose work asks, whichever part of it waits for the
+ * answer. Absent where that conversation is no longer stored, and in a
+ * turn's own stream, which is read from its conversation.
+ */
+conversation_id?: string | null, agent_id: string,
 /**
  * What the person is asked to allow.
  */

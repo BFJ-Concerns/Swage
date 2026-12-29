@@ -74,6 +74,7 @@ fn message_view_of_parts(
         parts,
         failure_message: None,
         provider_failure: None,
+        refused_because: None,
         step_failure_notices: Vec::new(),
     })
 }
@@ -497,6 +498,8 @@ impl TurnAccounts {
         {
             view.failure_message = Some(failure.message.clone());
             view.provider_failure.clone_from(&failure.provider);
+            view.refused_because =
+                crate::turn::inbound_refusal_reason(&failure.message).map(str::to_owned);
         }
         if let Some(turn_id) = turn_id
             && self
@@ -1404,21 +1407,16 @@ impl ConversationService {
             })
             .await?;
         activities.sort_by_key(|activity| std::cmp::Reverse(activity.last_activity));
-        let mut agent_names = HashMap::new();
+        let mut names = crate::workflow::ListedNames::over(self.storage.as_ref());
         let mut summaries = Vec::with_capacity(activities.len());
         for activity in activities {
-            let agent_id = &activity.session.agent_id;
-            if !agent_names.contains_key(agent_id) {
-                let name = crate::workflow::session_agent_display_name(
-                    self.storage.as_ref(),
-                    agent_id,
-                    topic_id,
-                )
-                .await?;
-                agent_names.insert(agent_id.clone(), name);
-            }
-            let agent_display_name = agent_names[agent_id].clone();
-            summaries.push(conversation_summary(activity, agent_display_name));
+            let agent_display_name = names.agent(&activity.session.agent_id, topic_id).await?;
+            let workflow_worker = names.worker_of(&activity).await?;
+            summaries.push(conversation_summary(
+                activity,
+                agent_display_name,
+                workflow_worker,
+            ));
         }
         Ok(summaries)
     }
@@ -1483,12 +1481,14 @@ impl ConversationService {
 fn conversation_summary(
     activity: SessionActivity,
     agent_display_name: String,
+    workflow_worker: Option<swage_protocol::client::conversation::SessionWorkflowWorker>,
 ) -> ConversationSummary {
     let session = activity.session;
     ConversationSummary {
         id: session.id,
         agent_id: session.agent_id,
         agent_display_name,
+        workflow_worker,
         selected_model_id: session.selected_model_id,
         unmatched_model_choice: session.unmatched_model_choice,
         created_at: session.created_at,

@@ -411,6 +411,13 @@ const ANSWERED_QUESTION: &str = "EXISTS (
            OR json_extract(a.payload_json,'$.verdict') IN
               (SELECT value FROM json_each(q.payload_json,'$.options'))))";
 
+/// A run nothing will run again: it has ended, or it was interrupted and its
+/// account says it cannot resume. It keeps the state it was interrupted in,
+/// and wants no answer.
+const NEVER_GOES_ON: &str =
+    "(r.state IN ('completed','failed','cancelled') OR (r.state = 'interrupted' AND
+    json_extract(r.terminal_account_json,'$.ending.ending') IS 'interrupted_without_resume'))";
+
 /// The questions run `?1` posted as events that nobody has answered, `q` the
 /// event and `asked` the journal entry that posted it.
 fn open_event_questions() -> String {
@@ -437,9 +444,9 @@ impl WorkflowStore for SqliteStorage {
         let consumer = consumer.to_owned();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!("SELECT {RUN_COLUMNS} FROM workflow_runs
-                WHERE topic_id=?1 AND state IN ('completed','failed','cancelled')
+                WHERE id IN (SELECT r.id FROM workflow_runs r WHERE r.topic_id=?1 AND {NEVER_GOES_ON})
                 AND NOT EXISTS (SELECT 1 FROM workflow_run_acknowledgements a WHERE a.run_id=workflow_runs.id AND a.consumer=?2)
-                ORDER BY completed_at, id LIMIT ?3"))?;
+                ORDER BY COALESCE(completed_at, json_extract(terminal_account_json,'$.settled_at')), id LIMIT ?3"))?;
             stmt.query_map(params![topic_id.to_string(), consumer, limit.min(101) as i64], run_row)?.collect()
         }).await
     }
@@ -459,9 +466,9 @@ impl WorkflowStore for SqliteStorage {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             for id in run_ids {
-                tx.execute("INSERT INTO workflow_run_acknowledgements (run_id, consumer, acknowledged_at)
-                    SELECT id, ?2, ?3 FROM workflow_runs WHERE id=?1 AND topic_id=?4 AND state IN ('completed','failed','cancelled')
-                    ON CONFLICT (consumer, run_id) DO NOTHING",
+                tx.execute(&format!("INSERT INTO workflow_run_acknowledgements (run_id, consumer, acknowledged_at)
+                    SELECT r.id, ?2, ?3 FROM workflow_runs r WHERE r.id=?1 AND r.topic_id=?4 AND {NEVER_GOES_ON}
+                    ON CONFLICT (consumer, run_id) DO NOTHING"),
                     params![id.to_string(), consumer, Utc::now().to_rfc3339(), topic_id.to_string()])?;
             }
             tx.commit()?;
@@ -705,13 +712,19 @@ impl WorkflowStore for SqliteStorage {
     async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError> {
         self.with_conn(move |conn| {
             conn.query_row(
-                &format!("SELECT state, CASE WHEN state IN ('completed','failed','cancelled') THEN 0 ELSE
+                &format!(
+                    "SELECT r.state, CASE WHEN {NEVER_GOES_ON} THEN 0 ELSE
                     (SELECT COUNT(*) FROM workflow_run_holds WHERE run_id = ?1 AND state = 'open') +
                     (SELECT COUNT(*) FROM {})
-                 END FROM workflow_runs WHERE id = ?1", open_event_questions()),
-                [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?))
-            ).optional()
-        }).await
+                 END FROM workflow_runs r WHERE r.id = ?1",
+                    open_event_questions()
+                ),
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+        })
+        .await
     }
 
     async fn open_workflow_questions(
@@ -721,7 +734,7 @@ impl WorkflowStore for SqliteStorage {
         self.with_conn(move |conn| {
             let going: Option<bool> = conn
                 .query_row(
-                    "SELECT state NOT IN ('completed','failed','cancelled') FROM workflow_runs WHERE id = ?1",
+                    &format!("SELECT NOT {NEVER_GOES_ON} FROM workflow_runs r WHERE r.id = ?1"),
                     [run_id.to_string()],
                     |row| row.get(0),
                 )
@@ -729,43 +742,65 @@ impl WorkflowStore for SqliteStorage {
             if going != Some(true) {
                 return Ok(Vec::new());
             }
+            let text = |value: &serde_json::Value| {
+                value
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+            };
+            let verdicts = |value: &serde_json::Value| -> Vec<String> {
+                let offered = value.as_array().into_iter().flatten();
+                offered.filter_map(&text).collect()
+            };
             let mut questions = conn
                 .prepare(
-                    "SELECT id, content FROM workflow_run_holds
-                     WHERE run_id = ?1 AND state = 'open' ORDER BY seq",
+                    "SELECT h.id, h.content, h.verdicts_json, raised.seq FROM workflow_run_holds h
+                     LEFT JOIN workflow_journal raised ON raised.id = h.journal_entry_id
+                     WHERE h.run_id = ?1 AND h.state = 'open' ORDER BY h.seq",
                 )?
                 .query_map([run_id.to_string()], |row| {
-                    Ok(OpenWorkflowQuestion {
-                        hold_id: Some(uuid(row.get(0)?)?),
-                        nonce: None,
-                        stage: None,
-                        content: serde_json::Value::String(row.get(1)?),
-                    })
+                    let offered: serde_json::Value = json_column(row, 2)?.unwrap_or_default();
+                    Ok((
+                        row.get::<_, Option<i64>>(3)?,
+                        OpenWorkflowQuestion {
+                            hold_id: Some(uuid(row.get(0)?)?),
+                            nonce: None,
+                            stage: None,
+                            content: serde_json::Value::String(row.get(1)?),
+                            verdicts: verdicts(&offered),
+                        },
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let posted = conn
                 .prepare(&format!(
-                    "SELECT q.payload_json FROM {} ORDER BY q.seq",
+                    "SELECT q.payload_json, asked.seq FROM {} ORDER BY q.seq",
                     open_event_questions()
                 ))?
                 .query_map([run_id.to_string()], |row| {
                     let mut payload: serde_json::Value = json_column(row, 0)?.unwrap_or_default();
-                    let text = |value: &serde_json::Value| {
-                        value
-                            .as_str()
-                            .filter(|text| !text.is_empty())
-                            .map(str::to_owned)
-                    };
-                    Ok(OpenWorkflowQuestion {
-                        hold_id: None,
-                        nonce: text(&payload["nonce"]),
-                        stage: text(&payload["stage"]),
-                        content: payload["content"].take(),
-                    })
+                    Ok((
+                        row.get::<_, Option<i64>>(1)?,
+                        OpenWorkflowQuestion {
+                            hold_id: None,
+                            nonce: text(&payload["nonce"]),
+                            stage: text(&payload["stage"]),
+                            verdicts: verdicts(&payload["options"]),
+                            content: payload["content"].take(),
+                        },
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             questions.extend(posted);
-            Ok(questions)
+            // A script asks either way through a call of its own, and the
+            // journal numbers its calls as it makes them: that is the order
+            // asked, whichever way each was. The sort keeps the order above
+            // among any the journal does not place.
+            questions.sort_by_key(|(asked, _)| asked.unwrap_or(i64::MAX));
+            Ok(questions
+                .into_iter()
+                .map(|(_, question)| question)
+                .collect())
         })
         .await
     }
@@ -846,14 +881,26 @@ impl WorkflowStore for SqliteStorage {
         self.with_conn(move |conn| {
             // A terminal target stamps its completion here rather than in a
             // second write, so a claimed cancellation needs no follow-up to
-            // be a finished run.
-            let count = conn.execute(
+            // be a finished run. A run set going again leaves behind the
+            // account of having stopped for good, and who had read of it:
+            // the ending it comes to is news.
+            let tx = conn.unchecked_transaction()?;
+            let count = tx.execute(
                 "UPDATE workflow_runs SET state=?3, wake_at=NULL, timer_wake_at=NULL, \
+                 terminal_account_json=CASE WHEN ?3='running' THEN NULL \
+                     ELSE terminal_account_json END, \
                  completed_at=CASE WHEN ?3 IN ('completed', 'failed', 'cancelled') \
                      THEN ?4 ELSE NULL END \
                  WHERE id=?1 AND state=?2",
                 params![id.to_string(), from, to, now],
             )?;
+            if count > 0 && to == "running" {
+                tx.execute(
+                    "DELETE FROM workflow_run_acknowledgements WHERE run_id=?1",
+                    [id.to_string()],
+                )?;
+            }
+            tx.commit()?;
             Ok(count > 0)
         })
         .await
@@ -1053,6 +1100,14 @@ impl WorkflowStore for SqliteStorage {
                         params![entry_id.to_string(), settlement.error, order, now, termination, metadata],
                     )?;
                     entries.push(entry_id);
+                }
+                for turn_id in settlement.turns {
+                    super::provider_round::interrupt_open_rounds(
+                        &tx,
+                        turn_id,
+                        &now,
+                        &settlement.open_round_outcome.to_string(),
+                    )?;
                 }
             }
             for (closure, result) in finalisation.held_worker_closures {
@@ -1331,7 +1386,7 @@ impl WorkflowStore for SqliteStorage {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {} FROM workflow_run_holds h \
                  JOIN workflow_runs r ON r.id = h.run_id \
-                 WHERE r.topic_id = ?1 AND h.state = 'open' AND r.state NOT IN ('completed', 'failed', 'cancelled') \
+                 WHERE r.topic_id = ?1 AND h.state = 'open' AND NOT {NEVER_GOES_ON} \
                  ORDER BY h.raised_at ASC",
                 RUN_HOLD_COLUMNS
                     .split(", ")
@@ -2055,6 +2110,101 @@ mod tests {
                 .is_empty(),
             "an answered hold leaves the decider's list"
         );
+    }
+
+    /// A script can ask by event and then by decision, or the other way
+    /// about, and the person reading the list answers the first first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_s_open_questions_are_listed_as_they_were_asked() {
+        let storage = SqliteStorage::in_memory().expect("storage");
+        let topic = storage
+            .create(NewTopic {
+                name: "asked-in-order".into(),
+                slug: "asked-in-order".parse().expect("slug"),
+            })
+            .await
+            .expect("topic");
+        let run = storage
+            .create_workflow_run(crate::fixtures::new_workflow_run(topic.id))
+            .await
+            .expect("run")
+            .id;
+        let call = async |seq: u64, kind: &str| {
+            let entry = storage
+                .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                    run_id: run,
+                    seq,
+                    kind: kind.into(),
+                    args_hash: "hash".into(),
+                    request: serde_json::json!({}),
+                    effect_kind: None,
+                    idempotency_key: None,
+                    target_kind: None,
+                })
+                .await
+                .expect("a journal entry")
+                .id;
+            if kind == "event" {
+                storage
+                    .complete_workflow_journal_entry(entry, serde_json::Value::Null)
+                    .await
+                    .expect("the event is posted");
+            }
+            entry
+        };
+        let by_event = async |seq: u64, nonce: &str, content: &str| {
+            storage
+                .create_workflow_run_event(NewWorkflowRunEvent {
+                    run_id: run,
+                    journal_entry_id: call(seq, "event").await,
+                    kind: "decision.needed".into(),
+                    payload: serde_json::json!({
+                        "nonce": nonce, "content": content, "options": ["land", "park"],
+                    }),
+                    source_surface: "script".into(),
+                    source_agent_id: None,
+                    source_session_id: None,
+                    source_turn_id: None,
+                })
+                .await
+                .expect("a question asked by event");
+        };
+        let by_hold = async |seq: u64, content: &str| {
+            storage
+                .create_workflow_run_hold(NewWorkflowRunHold {
+                    run_id: run,
+                    journal_entry_id: call(seq, "hold").await,
+                    content: content.into(),
+                    verdicts: vec!["ship".into(), "wait".into()],
+                })
+                .await
+                .expect("a decision");
+        };
+
+        by_event(1, "first", "Land the first change?").await;
+        by_hold(2, "Ship the release?").await;
+        by_event(3, "third", "Land the third change?").await;
+        by_hold(4, "Tell the others?").await;
+
+        let asked = storage
+            .open_workflow_questions(run)
+            .await
+            .expect("questions");
+        let said: Vec<_> = asked
+            .iter()
+            .map(|question| question.content.as_str().expect("its words"))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "Land the first change?",
+                "Ship the release?",
+                "Land the third change?",
+                "Tell the others?"
+            ]
+        );
+        assert_eq!(asked[0].verdicts, ["land", "park"]);
+        assert_eq!(asked[1].verdicts, ["ship", "wait"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -487,6 +487,12 @@ The value of a stored secret in `command` is refused on create and update
 (`refuse_stored_secret`), since the store would mask it. A run's record masks
 one that was stored after the script was saved.
 
+The check (`run_gate_check`) is given the topic's workflow endings that no
+earlier check of the schedule has decided on. They are acknowledged once its
+decision is recorded, so one that fails, gives an answer that cannot be read or
+is cut off by a restart leaves them for the next. Each text it is given is
+masked before it is cut and written into the prompt.
+
 A script's two streams come back from `shell` as one text (`split_streams` in
 `tool/program_output.rs`). `stdout_lines_starting_stderr` in the result,
 present only where it is not nought, says how many lines of ordinary output
@@ -633,8 +639,11 @@ named `plugin <name>`.
 Where a draw at `slot.<function>` can go more than one way (`SlotDraw::stands_at`),
 `served`, that element and every fallback or failure reason in the report give
 the location (`the plugin serving slot.context_program`), whichever plugin was
-drawn. The `variant_selected` event names the plugin, as does a step event's
-`implementation`, beside the `location` the step was drawn at. A hook with a
+drawn. The `variant_selected` event names the plugin chosen, as does a step
+event's `implementation`, beside the `location` the step was drawn at. A
+chosen plugin that cannot serve the turn leaves a `variant_not_served` event
+for that turn at the same location (`slot::slot_for_draw`), with its reason
+and, in `served_by`, what did the work in its place. A hook with a
 `function` is recorded as the revision attaches it, and shown by its location.
 
 A `succession-degradation` compaction record's diagnosis details — the walls
@@ -1139,10 +1148,14 @@ needed** with no key), **Key unavailable**, **Cannot connect**. It is held in
 memory for the provider's address and key (`provider_standing.rs`), noted by
 listing reads and completions, each trouble apart from the others. A listing
 read clears all but a refusal a completion met, which an answered completion or
-a replaced key clears. A listing that times out, is stopped by a provider
-wrapper or answers 403 notes nothing, but for a key whose completions are
-forbidden too. A 401 to a listing counts for nothing once a completion is
-answered in spite of it, until a listing is read.
+a replaced key clears. What a listing found is held with the mark of the key it
+was sent, and goes once a save or an hourly read finds another key in force. A
+listing that connects and then times out, is stopped by a provider wrapper or
+answers 403 notes nothing, but for a key whose completions are forbidden too;
+one not connected to within ten seconds is `not_reached`. A 403 to a completion
+whose body gives no reason is `key_refused` until that key has been answered. A
+401 to a listing counts for nothing once a completion is answered in spite of
+it, until a listing is read or the key is replaced.
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -1496,6 +1509,10 @@ Swage finds what neither a person nor a listing says by asking the model.
   the model or endpoint takes none (`image_refusal.rs`); any other is "could
   not tell". A turn's own Responses requests carry `parallel_tool_calls: false`;
   its Chat Completions requests do not carry the field.
+- **Key.** A check asks with the key in force as it starts, however long it was
+  queued, and keeps to that one until it is done. Findings of a key no longer in
+  force by then are not kept. A request held back because its key was refused earlier in the same turn
+  is not sent, counted or kept as a failure of the model's.
 - **Reply.** `ModelCheckResponse` gives `requests`, how many were sent, and
   `failures`, why each that failed did, masked of stored secrets.
 - **Record.** Each request is a `completion` event and a model call with purpose
@@ -1793,7 +1810,8 @@ told of it.
 
 `account/read` names what Codex is signed in with, which the sign-in state
 gives as `account.kind`. An access token in `CODEX_ACCESS_TOKEN`, where
-the gateway is started with one, is used in place of Codex's sign-in. Codex
+the gateway is started with one, is used in place of Codex's sign-in, and is
+masked from before Codex starts. Codex
 uses no key such as `OPENAI_API_KEY` from its environment, whether or not it is
 signed in, so none is kept from it.
 
@@ -1994,6 +2012,14 @@ A value handed to a program or a tool (`keep_given`) stays in the set until the
 process ends, whatever becomes of its secret. A value under four characters
 (`SHORTEST_MASKED_SECRET`) is not masked, because it occurs by chance in
 ordinary text.
+
+A value is found where the whole of it is, so text is masked before it is cut
+short, or cut clear of the values with `value_across`. A tool that cuts has no
+values, since it can run in a sandbox or on a device. It puts what stood around
+each cut in its result (`TextAroundCuts` in `swage-protocol`), and
+`GatewayExecutionStrategy` moves the cuts and takes that out before anything
+else reads the result (`tool/cut_edges.rs`). Text returned in part by a new
+tool needs the same: `note_cut`, or `text_page`, which calls it.
 
 `GET /api/secrets` answers with `problems` beside `secrets`: each active
 secret that is `unreadable` or `too_short_to_hide`, with `secret_id`, `name`
@@ -2216,16 +2242,23 @@ agent to `agents` where that is a list.
 `POST /api/login-requests/{id}/decline` declines. None of these is offered to an
 agent (`THE_PERSONS_ALONE`).
 
-A request is met by a usable login of its name, at the `global` or `site`
-scope, that the asking agent may use. `request::settle_met` settles every
+A request is met by a usable login of its name and `material_kind` that the
+asking agent may use, at the `global` scope or at the `site` scope for the
+request's own `site` (`LoginRequest::is_served_by`). `request::settle_met` settles every
 request so met whenever a login is created, generated, changed or restored,
 unless a separate addition was requested. A login that leaves the agent out meets
-nothing: the list gives it to the person as `already_stored`,
-`POST /api/login-requests/{id}/allow` adds the agent to it, and the answer to
-`ask` does not mention it. The same agent asking again in the same conversation
+nothing: the list gives it to the person as `already_stored`, with
+`already_stored_fits` true, `POST /api/login-requests/{id}/allow` adds the agent
+to it, and the answer to `ask` does not mention it. A login of the name that is of
+another kind or for another website is `already_stored` with
+`already_stored_fits` false: `allow` refuses it, and the person's own entry needs
+another name. The same agent asking again in the same conversation
 makes the same request, which is from then on the later turn's: a Stop of that
 turn ends it, and the answer goes to its chat and schedules. Where the original
-work was stopped, the new request replaces the old one under a fresh id.
+work was stopped, or the agent asks with another `site`, `kind` or `username`,
+the new request replaces the old one under a fresh id. The web UI takes what was
+typed for the old one over to it (`login-drafts.svelte.ts`). Any change to a
+stored secret is announced as `logins_changed`.
 
 The conversation is then queued a message of platform origin with the login's
 name, or word that it was declined (`resumption::take_up`). The message
@@ -2286,10 +2319,15 @@ something: the store files entries by name, and the save would write over the
 one in use. Where it fails, the place may be empty or the store locked, so the
 save is refused unless all three commands contain `SWAGE_LOGIN_ID`.
 `metadata.kept_with.entry_name` keeps the name an entry was saved under, which
-every later command for it is given, so a renamed login is still found. After a
-replacement the old entry is removed only where the store is known to keep the
-two apart: all three commands contain `SWAGE_LOGIN_ID`, or a read under an id
-nobody has succeeds and prints nothing.
+every later command for it is given, so a renamed login is still found. A login
+registered with a command of the person's own keeps the same in
+`metadata.registered_as`, set again when it is given another
+`external_reference`. A `value` sent with a login read from elsewhere is
+refused. After a replacement the old entry is removed only where the store is
+known to keep the two apart: all three commands contain `SWAGE_LOGIN_ID`, or
+the old entry could be read before the save, which goes only into an empty
+place. It is left, with its notice, where another login was saved under the
+same name.
 
 ### Codex auth store registration
 
@@ -3145,10 +3183,10 @@ queue, and nothing of it is recorded. The gateway answers that socket with
 `request_failed`, or `internal_error` where the session's skills could not be
 read, `message` saying why); a running turn carries on. Give the message's
 text and attachments back to the composer. The same frame follows for a
-message that was queued and that a plugin then vetoed as its turn began, so
-keep a queued message's text and attachments until its turn answers. A send
-that has its turn and then fails ends that turn's frames with `turn_failed` or
-a turn-ending `error`, on the turn's own stream.
+message a plugin vetoed as its turn began, whether it had been queued or
+began that turn itself, so keep a message's text and attachments until its
+turn answers. A send that has its turn and then fails ends that turn's frames
+with `turn_failed` or a turn-ending `error`, on the turn's own stream.
 
 A frame that does not parse as a client frame, one missing a required
 field included, is answered with `error` (`code` `request_failed`,
@@ -3200,9 +3238,10 @@ recorded message ID. A request that turn refuses ends it `failed`, with
 - Vetoed by a plugin hook the turn's revision attaches at `message_inbound`
   (`InboundRefusal::Vetoed`): the message is deleted
   (`messages_removed` names its `id`), and a platform-origin message saying
-  the request was refused and not kept stands for it on the failed turn. For
-  each one sent with a `client_id`, `message_refused` follows on the
-  conversation's socket.
+  the request was refused and not kept stands for it on the failed turn. That
+  message's `refused_because` (`MessageView`) is the hook's own reason, apart
+  from the diagnostic in `failure_message`. For each one sent with a
+  `client_id`, `message_refused` follows on the conversation's socket.
 
 A request removed before it ran, because its conversation or topic was
 deleted, polls as `state: "discarded"` with `failure_message` saying how. A
@@ -3440,7 +3479,8 @@ diagnostic. `step_failure_notices` carries reasons
 that were shown while taking the site's normal fallback. The last
 assistant reply carries them, or the last turn message if there is no
 assistant reply. The web UI renders both fields as text and offers
-**Try again** on a failed turn. Once a retry reaches model history, it
+**Try again** on a failed turn, until a later turn for the same request has
+been answered or has failed in its turn. Once a retry reaches model history, it
 replaces earlier unanswered attempts at the same request there. All
 attempts stay in the transcript. An attempt with a partial reply or a tool
 round keeps its input in model history too.
@@ -3715,9 +3755,9 @@ source repository (`$defs.ProposeTurnGraphRequest`).
 | Request | Response and behaviour |
 |---|---|
 | `GET /api/turn-graph` | `TurnGraphResponse` with the active revision number, all recorded revisions, `placements` (each `DeclaredPlacement`: `source`, `placement`, `outcome`, `since`) and `composed`, the active revision with the placements added. |
-| `POST /api/turn-graph/revisions` | Send `ProposeTurnGraphRequest` (`{graph}`). The gateway validates and records the candidate. A valid candidate becomes active. An invalid candidate returns a `TurnGraphRevision` with `activation: "failed"` and `failure`. |
+| `POST /api/turn-graph/revisions` | Send `ProposeTurnGraphRequest` (`{graph, replaces}`). `replaces` is the active revision the graph was made from; 409 and no record where another is active by now. The gateway validates and records the candidate. A valid candidate becomes active. An invalid candidate returns a `TurnGraphRevision` with `activation: "failed"` and `failure`. |
 | `GET /api/turn-graph/revisions/{revision}` | Read one `TurnGraphRevision`. |
-| `POST /api/turn-graph/revisions/{revision}/activate` | Revalidate and activate a recorded revision. If validation fails, return a new failed revision and keep the active revision. |
+| `POST /api/turn-graph/revisions/{revision}/activate` | Send `ActivateTurnGraphRequest` (`{replaces}`, the active revision as read; 409 where another is active by now). Revalidate and activate a recorded revision. If validation fails, return a new failed revision and keep the active revision. |
 | `GET /api/turn-graph/diff/{from}/{to}` | Return a `TurnGraphDiff` of steps, hook attachments, branches and declined placements. |
 
 Revision numbers are unsigned 32-bit integers. A malformed revision number
@@ -3920,7 +3960,9 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   to 20 seconds for a view with another stamp. Frames of other origins and
   closed shadow roots are in the picture alone. `parts_missing` says so of
   such a frame, a file input, a list of more than 400 options and a page of
-  more than 600 parts, and not of a closed shadow root.
+  more than 600 parts, and not of a closed shadow root. A field with no name
+  has its `place` among the boxes of its code, or else among the unnamed fields
+  of its form.
 - Inputs are pointer, wheel, key and text events, or act on a part by its
   `reference`. `text` with `into` gives that field the cursor where it has
   lost it and checks it before each stroke. Both `text` and `fill` follow
@@ -3951,7 +3993,14 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   (`approval_scope::decide_approval`).
 - The timer of a `sign_in` question stands still while the person has the
   page (`ToolQuestion::under_way`, `QuestionClock`), and its stored
-  `timeout_at` is null meanwhile. It runs on if the browser stops.
+  `timeout_at` is null meanwhile.
+- Where the browser stops, or the page is gone some other way before it is
+  handed back, the question is taken back at once (`ToolQuestion::gone`,
+  `PageUse::gone`): it expires with that reason, `approval_expired` carries
+  the policy `reject`, and the call fails while its turn goes on, whatever
+  the timeout policy. An ending the person gave the page first is told before
+  that. A page closed by the person answers only the questions that waited
+  as it began to close.
 - What the agent is kept from is decided by the field typed in
   (`person/field_kind.js`), asked before and after the typing, in Swage's
   isolated world of the document, which the page's scripts can neither see nor
@@ -4043,7 +4092,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 | `workflow_save` | Save a workflow script for future runs. |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
 | `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
-| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, or reads one named run (`run_id`) in any state. Each run gives its newest five undelivered events, five open holds and five workers as summaries, with `pending_event_count`, `open_hold_count` and `worker_count` for the whole. A summary leaves out a payload unless it is a small `decision.needed` (`payload_omitted`). With `run_id`, one of these narrows the answer: `event_seq` (one event in full; `latest_decision_seq` names the newest unanswered question), `before_event_seq` or `before_worker_seq` (an older page), or `worker_id` (one worker in full). `ended_runs` lists up to 100 endings the session has not acknowledged, `more_ended_runs` says whether there are more, and `acknowledge_run_ids` clears them. Same topic scoping as `workflow_run_account`. |
+| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, or reads one named run (`run_id`) in any state. Each run gives its newest five undelivered events, five open holds and five workers as summaries, with `pending_event_count`, `open_hold_count` and `worker_count` for the whole. A summary leaves out a payload unless it is a small `decision.needed` (`payload_omitted`). With `run_id`, one of these narrows the answer: `event_seq` (one event in full; `latest_decision_seq` names the newest unanswered question), `before_event_seq` or `before_worker_seq` (an older page), or `worker_id` (one worker in full). `ended_runs` lists up to 100 endings the session has not acknowledged, a run that was interrupted and cannot resume among them (state `interrupted`), `more_ended_runs` says whether there are more, and `acknowledge_run_ids` clears them. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
 
@@ -4232,7 +4281,8 @@ use](agents-and-permissions.md#what-a-run-may-use)). `timeout_secs` overrides
 `tools.shell_timeout_secs` in Settings → Tools and `change_settings`. A
 command stopped at a folder, a local service or a site it did not name carries
 `refused` in its result, and `about_refused` with what to do next. Python
-exposes `swage.shell(command, timeout_secs=None)`. Each call runs a fresh non-interactive `sh -c` in the working directory.
+exposes `swage.shell(command, timeout_secs=None, *, needs=None)`. Each call
+runs a fresh non-interactive `sh -c` in the working directory.
 
 `output` holds stdout followed by labelled stderr. On failure, check
 `diagnostic` and `working_directory`. A non-zero `exit_code` is a command
@@ -4332,10 +4382,35 @@ enabled for the install alone (`enable_shipped`: a `plugin_enabled` event, no
 revision, no `plugin_installed`); a saved decision stands. A failure is logged
 and the next start tries again.
 
-`POST /api/plugins/package/controls` with `{source_path, enable?}` previews
-the reply controls and web actions a package offers without installing it, and
-`GET /api/plugins?topic_id=…` adds each one's `topic_choice` beside its
-`installation_choice`.
+`POST /api/plugins/package/controls` with
+`{source_path, enable?, shown_topic_id?}` previews the reply controls and web
+actions a package offers without installing it
+(`installation::preview`), and `GET /api/plugins?topic_id=…` adds each one's
+`topic_choice` beside its `installation_choice`. Both are sentences from
+`control_account::Standings::account`, which follows the selection in
+`plugin/function.rs` for each kind. For a web action it says where the plugin
+a setting names cannot serve (switched off, not installed, not loading, no
+longer offering the control) and that the built-in serves until it can. For a
+reply control it says whose button a conversation gets: the declaring
+package's own, or among packages that share the location the pinned one, a
+draw, or the first by name where experimentation is off there, and that no
+button is shown where the one chosen cannot serve. A preview and the tool's
+questions give the sentences as they would stand after the change
+(`control_account::Prospect`). A preview answers for the topic in
+`shown_topic_id`, or else the one `enable` names. The tool's questions answer
+for the topic a change is made in, or else under the installation's settings
+with the calling conversation's topic beside them. An install that carries
+`shown`, the preview as it was returned, is refused with a conflict where the
+copy taken for the install would be previewed differently
+(`installation::install_as_shown`).
+
+A web action whose chosen plugin cannot serve the session's scope is selected
+as `FunctionSelection::StandIn`: the built-in serves, the session's
+`variant_selected` record stands, and `web_action::record_service` adds a
+`variant_not_served` event when that starts and a `variant_served_again` event
+when the plugin is back. A pin that names no candidate records no choice, so
+the pin takes hold once the plugin serves. `WebActionModules.plugins` names
+the serving plugin only where the session's settings pin it.
 
 `GET /api/plugins` includes plugins with only inactive revisions. For those
 plugins, `service.state` is `inactive`, the top-level revision metadata
@@ -4410,10 +4485,13 @@ and the note says the install will be refused. The tool raises no
 let the install read a package the question never showed.
 `Tool::approval_note` reads the package there (or the installed plugin,
 without composing the turn graph) and puts its name, version, profile, grants,
-tools, hooks, placements, browser controls offered and their settings in the
-requested scope, secrets and target scope beneath an install or enable
-question. A removal's note names the plugin and what is cleared, a grant's the
-plugin and the secret; a revocation has none.
+tools, hooks, placements, browser controls and reply controls offered and
+what serves each once the change is made, secrets and target scope beneath an
+install or enable question. A disable's note and a removal's name the plugin,
+what stops or is cleared and what serves each of those controls afterwards, a
+grant's the plugin and the secret; a revocation has none. Each control is
+accounted for in the topic a change is made in, or else under the
+installation's settings with the calling conversation's topic beside them.
 `ToolDispatcher::approval_prompt` builds that question for the agent loop and
 the nested tool runtime alike, through the execution strategy, so a gateway
 tool's note reads `AppState`. The script's `swage.callTool` runs through the
@@ -4597,7 +4675,9 @@ stands. While the call runs, `CallProgress::each_report` hands each to
 `race_tool_dispatch` (`swage-agent`) or `NestedToolRuntime`, at most one each
 500 ms (`REPORT_INTERVAL`), which mask and scan it and send a `tool_progress`
 frame. A replayed turn sends the latest for each running call. A call cut
-short is settled with it (`cut_short_result`). A plugin's message is trimmed,
+short, by a Stop, a shutdown or its own question timing out, is settled with it
+and with those of the calls it ran that had not finished (`cut_short_result`,
+`CallProgress::cut_short_account`). A plugin's message is trimmed,
 masked and scanned whole, and then cut at 300 characters
 (`MAX_PROGRESS_CHARS`); an empty one is ignored. Reports are not stored otherwise.
 
@@ -4635,6 +4715,7 @@ invocation that asked.
 | `context` | as `swage.context` | `context` |
 | `model` | `null`, present: a `call` without `payload` ends the process | none |
 | `log` | string | none |
+| `progress` | string: how far the tool call has got; the last one sent stands | none |
 
 Any other name, or one without its grant, answers `HostCapabilityError`. A
 `call` whose invocation has ended answers `HostUnavailableError`. `readSecret`
@@ -4887,7 +4968,9 @@ copy that reading's `unreadable_revision` into `replace_unreadable` alongside
 `replaces: []` and the complete `wrappers` array.
 
 The save is refused (HTTP 409) if the list has changed, the file has become
-unreadable or the bytes marked for replacement have changed. After a refusal
+unreadable, the bytes marked for replacement have changed, another program
+holds the file's lock, or the file was edited while the save was writing it,
+when the refusal says what the file then lists. After a refusal
 or repair, read again. For a readable list, use the fresh `saved` for
 `replaces` and rebuild `wrappers` from it with only the requested change. Ask
 the person which edit to keep if they conflict. A decision to replace an
@@ -4962,7 +5045,7 @@ turn fails, and its failure names the lost position record.
 | Route | Body | Errors |
 |---|---|---|
 | `GET /api/plugins/{name}/settings/{section}` | Optional `?key=<catalogue-key>` → `PluginSettingsSectionValues` (`revision`, `values`, `overridden` for a key) | 404 unknown plugin, 422 unknown section or invalid target |
-| `PUT /api/plugins/{name}/settings/{section}` | Same query. `SavePluginSettingsSection` (`revision`, `values`, optional `baseline`) → `PluginSettingsSectionValues` | 409 stale plugin revision, removed override or stale reset, 422 invalid target or values, or a value holding a registered secret (`GET` too) |
+| `PUT /api/plugins/{name}/settings/{section}` | Same query. `SavePluginSettingsSection` (`revision`, `values`, optional `baseline` and `store_as_sent`) → `PluginSettingsSectionValues` | 409 stale plugin revision, removed override or stale reset, 422 invalid target or values, or a value holding a registered secret (`GET` too) |
 | `GET /api/conversations/{id}/reply-controls` | → `ReplyControlOffers`: `controls`, each `function`, `binding`, `control` | 404 conversation |
 | `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{control_id}` | `InvokeOfferedReplyControlRequest` (`binding`, optional `text`); `control_id` is the URL-encoded `function` → `ReplyControlOutcome` | As below; 409 stale `binding` |
 | `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled, shared through `variant_of`, or the conversation's own model unavailable to a handler that needs it); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
@@ -4986,6 +5069,12 @@ and optional key as the read. Copy the whole read result into `baseline`
 - To edit, send only changed fields in `values`. Omitted fields and those
   equal to the baseline keep their latest values. Without `baseline`, an
   object replaces the section and must contain every declared field.
+- An HTTP `PUT` can name fields of `values` in `store_as_sent`. Each is
+  stored even where it equals the baseline. The Settings form names each
+  field it sends at the value it first read there, because a save of its
+  own that got no answer, or another editor, may have changed the field
+  since that reading (`stores/plugin-settings-edit.ts`).
+  The tool takes no such argument.
 - To clear a model override (**Use default**), send `values: null` with the
   original baseline. Keep that reading with the draft across
   refreshes so a reset cannot discard an edit the person never saw.
@@ -5015,6 +5104,9 @@ SQLite keys settings by plugin, section, dimension and catalogue key. Saving
 an object pins the complete resulting section, including fields inherited
 after a plugin upgrade. A change to what is stored commits together with its
 `configuration_change` event, even if the effective values stay the same.
+The event's states say of each field whether it followed a default or was
+fixed in place by a save (`value_is`), so a field the save fixed is among
+the event's `changes` and named in its summary though its value is the same.
 An identical repeat writes neither. The tool records the change against the
 calling session. The audit entity is `plugin_settings`
 `{name}/{section}` for defaults or `{name}/{section}/{dimension}/{key}` for an

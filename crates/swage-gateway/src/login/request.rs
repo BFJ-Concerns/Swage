@@ -10,11 +10,17 @@
 //! agent goes on from that (`crate::resumption`). A request waits through a
 //! restart until somebody settles it.
 //!
-//! A request is met by a stored login of its name that the asking agent may
-//! use. A separate addition that would answer it is refused. The person may
-//! have one of that name that leaves the agent out. The agent is not told of
-//! it, and the box shows it to the person, who can let the agent use it
-//! ([`allow`]) or enter another.
+//! A request is met by a stored login of its name and kind that the asking
+//! agent may use, and that can be used where the agent needs it: on the website
+//! it named, or by a program. A separate addition that would answer it is
+//! refused. The person may have one that fits and leaves the agent out. The
+//! agent is not told of it, and the box shows it to the person, who can let the
+//! agent use it ([`allow`]) or enter another. One of that name that does not fit
+//! is shown there too, since the one they enter then needs another name.
+//!
+//! An agent that asks again under the same name with the website, the kind or
+//! the user name changed is putting its request right. The new request takes the
+//! first one's place.
 
 use uuid::Uuid;
 
@@ -24,7 +30,7 @@ use swage_protocol::hosting::{
 };
 use swage_storage::{NewAuditEvent, NewLoginRequest, SecretRecord};
 
-use super::admits;
+use super::{admits, announce_logins_changed};
 
 use crate::config_change::ConfigChangeCaller;
 use crate::secret::{
@@ -37,17 +43,71 @@ use crate::state::AppState;
 const ALREADY_SETTLED: &str =
     "That login has already been stored, or the request for it declined. Nothing was changed.";
 
-/// The login called `name` that an agent could be allowed to use, among those
+/// The logins called `name` that an agent could be allowed to use, among those
 /// that can be used now. One kept for a provider or a plugin is for no agent.
-fn openable<'a>(usable: &'a [SecretRecord], name: &str) -> Option<&'a SecretRecord> {
-    usable.iter().find(|login| {
+fn openable<'a>(
+    usable: &'a [SecretRecord],
+    name: &'a str,
+) -> impl Iterator<Item = &'a SecretRecord> {
+    usable.iter().filter(move |login| {
         [GLOBAL_SCOPE, SITE_SCOPE].contains(&login.scope_kind.as_str())
             && same_login_name(&login.name, name)
     })
 }
 
+/// Whether `login` is what `request` asks for, whoever may use it.
+pub(crate) fn fits(login: &SecretRecord, request: &LoginRequest) -> bool {
+    request.is_served_by(
+        &login.name,
+        &login.material_kind,
+        (&login.scope_kind, login.scope_id.as_deref()),
+    )
+}
+
+/// Refuse to ask for a login under the name of one the agent has: the person
+/// could store no other under it.
+async fn refuse_one_it_has(state: &AppState, wanted: &NewLoginRequest) -> Result<(), GatewayError> {
+    let invalid = |message: String| Err(GatewayError::ValidationError(message));
+    let usable = state.secret_manager.usable_logins().await?;
+    let stored: Vec<_> = openable(&usable, &wanted.name).collect();
+    if !stored.is_empty() {
+        // One that leaves this agent out is the person's to open to it, and
+        // the box they answer in offers that.
+        let its_own = stored.iter().find(|login| admits(login, &wanted.agent_id));
+        return match its_own {
+            Some(login) => invalid(format!(
+                "a login called \"{}\" is already stored: a `{}` {}. If that is the one you \
+                 need, `list` shows how you may use it, and the person can change its value in \
+                 Settings, under Logins, if it no longer works. If you need one for another \
+                 account, of another kind, or for somewhere this one cannot be used, `ask` for it \
+                 under a different `name`",
+                login.name,
+                login.material_kind,
+                login.scope_id.as_deref().map_or_else(
+                    || "for any website or program".to_owned(),
+                    |site| format!("for {site} alone")
+                ),
+            )),
+            None => Ok(()),
+        };
+    }
+    if let Some(login) = state.storage.list_secrets().await?.iter().find(|login| {
+        is_login(login)
+            && same_login_name(&login.name, &wanted.name)
+            && admits(login, &wanted.agent_id)
+    }) {
+        return invalid(format!(
+            "a login called \"{}\" is stored but cannot be used as it stands; the person can \
+             change that in Settings, under Logins",
+            login.name
+        ));
+    }
+    Ok(())
+}
+
 /// Ask the person to store a login. An agent that asks again for one that is
-/// still waiting in the same conversation makes the same request.
+/// still waiting in the same conversation makes the same request, or puts it
+/// right.
 pub(crate) async fn ask(
     state: &AppState,
     mut wanted: NewLoginRequest,
@@ -68,46 +128,31 @@ pub(crate) async fn ask(
         Some(site) => Some(site_scope_origin(Some(site))?),
         None => None,
     };
-    let usable = state.secret_manager.usable_logins().await?;
-    if let Some(login) = openable(&usable, &wanted.name) {
-        // One that leaves this agent out is the person's to open to it, and
-        // the box they answer in offers that.
-        if admits(login, &wanted.agent_id) {
-            return invalid(format!(
-                "a login called \"{}\" is already stored, and `list` shows how you may use it",
-                login.name
-            ));
-        }
-    } else if let Some(login) = state.storage.list_secrets().await?.iter().find(|login| {
-        is_login(login)
-            && same_login_name(&login.name, &wanted.name)
-            && admits(login, &wanted.agent_id)
-    }) {
-        return invalid(format!(
-            "a login called \"{}\" is stored but cannot be used as it stands; the person can \
-             change that in Settings, under Logins",
-            login.name
-        ));
-    }
     wanted.session_id = crate::resumption::conversation_of(state, wanted.session_id).await?;
-    let waiting = state
+    let waiting: Vec<_> = state
         .storage
         .waiting_login_requests(Some(wanted.session_id))
-        .await?;
+        .await?
+        .into_iter()
+        .filter(|request| request.agent_id == wanted.agent_id && request.asks_for(&wanted.name))
+        .collect();
+    if waiting.is_empty() {
+        refuse_one_it_has(state, &wanted).await?;
+    }
     let mut replaces = None;
     for request in waiting {
-        if request.agent_id == wanted.agent_id && same_login_name(&request.name, &wanted.name) {
-            if request.turn_id == wanted.turn_id {
-                return Ok(request);
-            }
-            if !crate::resumption::stopped(state, request.session_id, request.turn_id).await? {
-                // The same box, which is then this turn's.
-                continue;
-            }
-            // Keep only one box. A stale window must never be able to
-            // answer for different work under the old question's id.
-            replaces = Some(request.id);
+        if request.turn_id == wanted.turn_id && !wanted.puts_right(&request) {
+            return Ok(request);
         }
+        if !crate::resumption::stopped(state, request.session_id, request.turn_id).await? {
+            // The same box, which is then this turn's.
+            continue;
+        }
+        // Keep only one box. A stale window must never be able to
+        // answer for different work under the old question's id.
+        replaces = Some(request.id);
+        // Left out, the user name stays as it was, as in a request put right.
+        wanted.username = wanted.username.or(request.username);
     }
     wanted.schedule_ids =
         crate::resumption::schedules_of(state, wanted.session_id, wanted.turn_id).await?;
@@ -127,8 +172,8 @@ pub(crate) async fn ask(
 }
 
 /// The requests waiting for the person, in one conversation or in all, each
-/// with the login of its name they already have, where that leaves out the
-/// agent that asked.
+/// with the login of its name they already have: one that fits and leaves out
+/// the agent that asked, or else one that does not fit.
 pub(crate) async fn list_waiting(
     state: &AppState,
     session_id: Option<Uuid>,
@@ -141,10 +186,13 @@ pub(crate) async fn list_waiting(
     let secrets = SecretManager::for_changes(state, ConfigChangeCaller::OPERATOR_HTTP);
     Ok(requests
         .into_iter()
-        .map(|request| WaitingLoginRequest {
-            already_stored: openable(&usable, &request.name)
-                .map(|login| secrets.shown(login.clone())),
-            request,
+        .map(|request| {
+            let stored = openable(&usable, &request.name).max_by_key(|login| fits(login, &request));
+            WaitingLoginRequest {
+                already_stored_fits: stored.is_some_and(|login| fits(login, &request)),
+                already_stored: stored.map(|login| secrets.shown(login.clone())),
+                request,
+            }
         })
         .collect())
 }
@@ -194,6 +242,7 @@ pub(crate) async fn store(
     let settled = state.storage.get_login_request(id).await?.ok_or_else(|| {
         GatewayError::ValidationError("The conversation that asked for this login is gone.".into())
     })?;
+    announce_logins_changed(state);
     carry_on(state, &settled, &login.name).await;
     // Another conversation may be waiting for the same login.
     settle_others(state).await;
@@ -217,6 +266,7 @@ pub(crate) async fn allow(
                 "The request or login has changed. Check it again in Settings under Logins.".into(),
             )
         })?;
+    announce_logins_changed(state);
     carry_on(state, &settled, &name).await;
     settle_others(state).await;
     Ok(settled)
@@ -234,7 +284,7 @@ pub(crate) async fn decline(state: &AppState, id: Uuid) -> Result<LoginRequest, 
     Ok(declined)
 }
 
-/// Settle every request that a stored login now meets: one of its name that
+/// Settle every request that a stored login now meets: one that fits and that
 /// the agent that asked may use. Called whenever a login has been stored,
 /// opened to an agent or made usable again.
 async fn settle_met(state: &AppState) -> Result<(), GatewayError> {
@@ -244,8 +294,9 @@ async fn settle_met(state: &AppState) -> Result<(), GatewayError> {
     }
     let usable = state.secret_manager.usable_logins().await?;
     for request in requests {
-        if let Some(login) = openable(&usable, &request.name)
-            && admits(login, &request.agent_id)
+        if let Some(login) = usable
+            .iter()
+            .find(|login| fits(login, &request) && admits(login, &request.agent_id))
             && let Some(settled) = state
                 .storage
                 .settle_login_request(request.id, Some(login), None)

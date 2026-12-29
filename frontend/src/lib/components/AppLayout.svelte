@@ -176,6 +176,8 @@
     "loading",
   );
   let workflowRunError = $state("");
+  // Reads the run in view again, for a page that cannot wait to be told of a change.
+  let rereadWorkflowRun: (() => void) | undefined;
   $effect(() => {
     const requestedRunId = workflowRunId;
     workflowRunDetail = null;
@@ -220,6 +222,7 @@
     }
     const channel = openSharedWorkSurfaceChannel();
     const refreshRun = () => { void refresh(requestedRunId); };
+    rereadWorkflowRun = refreshRun;
     channel.onSignal((event) => {
       if (event.type === "lagged" || (event.type === "workflow_run_updated" && event.run_id === requestedRunId)) {
         refreshRun();
@@ -229,6 +232,7 @@
     refreshRun();
     return () => {
       disposed = true;
+      rereadWorkflowRun = undefined;
       clearTimeout(retryTimer);
       channel.close();
     };
@@ -479,6 +483,7 @@
             detail={workflowRunDetail}
             loadState={workflowRunLoadState}
             errorMessage={workflowRunError}
+            onUnconfirmedAnswer={() => rereadWorkflowRun?.()}
           />
           <WorkflowRunDetail
             {onNavigate}

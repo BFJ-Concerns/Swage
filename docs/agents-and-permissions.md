@@ -203,7 +203,7 @@ unless you have chosen **No limits** or [skipped questions](#skipping-questions)
 | `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait, to the model that judges requests or to whether Claude Code may run turns on whatever it is set up with follows the same rules as a change to security settings. A change to the default model or the voice is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
 | `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used and where each leads, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. In a session that reviews actions you are asked before it issues one, because a code lets a messaging account talk to an agent as you do. |
-| `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. In a session that reviews actions you are asked before either, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
+| `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service; either is refused where the graph has changed since the agent read it. In a session that reviews actions you are asked before either, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
 
 Some of these changes widen what later work can reach, so a session that
 reviews actions asks you before each, even in a sandboxed turn: attaching,
@@ -1698,7 +1698,8 @@ allow after it began.
 
 Where the call would type a stored secret, the question names the secret and
 the address of the page it would go into. **Waiting on you** in **Activity**
-offers the same answers as the conversation.
+offers the same answers as the conversation, with a link to the conversation
+that asked.
 
 ### A question that waits
 

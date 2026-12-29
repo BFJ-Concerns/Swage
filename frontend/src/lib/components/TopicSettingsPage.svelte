@@ -9,6 +9,7 @@
   import DirectoryPicker from "./DirectoryPicker.svelte";
   import "./settings/controls.css";
   import { messagePreview } from "../message-preview";
+  import { workedRun } from "../session-origin-label";
   import { momentWords } from "../schedule-words";
   import { topicSettingsLabels as labels } from "../protocol/settings-labels";
   import { sessionInTrouble, sessionOutcomeLabel } from "../session-outcome";
@@ -791,9 +792,9 @@
               {@const outcome = sessionOutcomeLabel(session.latest_turn_state)}
               <li class="record">
                 <div class="record-text">
-                  <strong>{session.message_preview ? messagePreview(session.message_preview) : "No messages yet"}</strong>
+                  <strong>{session.workflow_worker?.label ?? (session.message_preview ? messagePreview(session.message_preview) : "No messages yet")}</strong>
                   <span class="record-meta">
-                    {session.agent_display_name} · <time datetime={session.last_activity}>{momentWords(session.last_activity)}</time>{#if outcome} · <span class:outcome={sessionInTrouble(session.latest_turn_state)}>{outcome}</span>{/if}
+                    {#if session.workflow_worker}Part of {workedRun(session.workflow_worker)} · {/if}{session.agent_display_name} · <time datetime={session.last_activity}>{momentWords(session.last_activity)}</time>{#if outcome} · <span class:outcome={sessionInTrouble(session.latest_turn_state)}>{outcome}</span>{/if}
                   </span>
                 </div>
                 {#if onNavigate}

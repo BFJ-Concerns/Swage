@@ -113,9 +113,10 @@ pub(super) fn cancellation_request_event(
 
 /// A Stop that reached a run after its script had returned or thrown: it
 /// halts the work still draining and leaves the ending the script's own, so
-/// it is recorded apart from a cancellation request and never makes a run
-/// whose ending was not written end as cancelled.
-fn drain_stop_event(
+/// it is recorded apart from a cancellation request. Where the gateway is
+/// gone before that ending is on record anywhere, the run ends as cancelled
+/// by this Stop: taking it up again would start its unfinished work again.
+pub(super) fn drain_stop_event(
     id: Uuid,
     dispatched_from: Option<Uuid>,
     cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
@@ -319,6 +320,7 @@ pub(super) async fn cancel_without_engine(
         workflow_pause_test_hook::pause(PAUSE_AFTER_PARKED_CANCELLATION, run.id).await;
     }
     if let Some(ended) = &ended {
+        super::child_run::stop_children(state, ended.id).await;
         announce_ending(state, ended.id).await;
         crate::resumption::stop_what_follows(state, ended.id, asking_conversation(cancellation))
             .await;

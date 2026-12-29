@@ -28,7 +28,8 @@ pub const REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_milli
 /// nested call cut short with its caller settles its own record, and the
 /// caller's settler waits for that with
 /// [`nested_calls_settled`](Self::nested_calls_settled) before it says the
-/// turn has ended.
+/// turn has ended. A nested call that finished has a result of its own, so
+/// its reports leave the caller's account ([`NestedCallProgress::finished`]).
 #[derive(Clone, Debug, Default)]
 pub struct CallProgress {
     account: std::sync::Arc<tokio::sync::watch::Sender<Option<String>>>,
@@ -46,6 +47,22 @@ struct NestedCallWatch {
     tool_name: String,
     progress: CallProgress,
     settled: tokio::sync::watch::Receiver<()>,
+    standing: std::sync::Arc<std::sync::Mutex<NestedCallStanding>>,
+}
+
+/// What a nested call's side has told its caller of the call itself.
+#[derive(Debug, Default)]
+struct NestedCallStanding {
+    record_id: Option<uuid::Uuid>,
+    finished: bool,
+}
+
+/// A nested call left without a result, for its turn's ending to settle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedNestedCall {
+    pub record_id: uuid::Uuid,
+    /// What it had done, as [`CallProgress::cut_short_account`] tells it.
+    pub account: String,
 }
 
 /// A nested call's side of its registration: its own [`CallProgress`], and
@@ -53,6 +70,7 @@ struct NestedCallWatch {
 #[derive(Debug)]
 pub struct NestedCallProgress {
     progress: CallProgress,
+    standing: std::sync::Arc<std::sync::Mutex<NestedCallStanding>>,
     _settled: tokio::sync::watch::Sender<()>,
 }
 
@@ -60,6 +78,40 @@ impl NestedCallProgress {
     /// Where the nested call reports what it has done.
     pub fn progress(&self) -> &CallProgress {
         &self.progress
+    }
+
+    /// Name the call's record, once it has one.
+    pub fn recorded_as(&self, record_id: uuid::Uuid) {
+        self.standing().record_id = Some(record_id);
+    }
+
+    /// The call finished and its record holds its result, so what it
+    /// reported on the way is no part of what its caller had done.
+    pub fn finished(self) {
+        self.standing().finished = true;
+    }
+
+    fn standing(&self) -> std::sync::MutexGuard<'_, NestedCallStanding> {
+        self.standing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl NestedCallWatch {
+    /// The call's tool, progress and record, unless it has finished.
+    fn unfinished(&self) -> Option<(String, CallProgress, Option<uuid::Uuid>)> {
+        let standing = self
+            .standing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (!standing.finished).then(|| {
+            (
+                self.tool_name.clone(),
+                self.progress.clone(),
+                standing.record_id,
+            )
+        })
     }
 }
 
@@ -108,6 +160,7 @@ impl CallProgress {
             settle_with_turn: std::sync::Arc::clone(&self.settle_with_turn),
             ..CallProgress::default()
         };
+        let standing = std::sync::Arc::<std::sync::Mutex<NestedCallStanding>>::default();
         self.nested
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -115,9 +168,11 @@ impl CallProgress {
                 tool_name: tool_name.into(),
                 progress: progress.clone(),
                 settled,
+                standing: std::sync::Arc::clone(&standing),
             });
         NestedCallProgress {
             progress,
+            standing,
             _settled: sender,
         }
     }
@@ -136,26 +191,46 @@ impl CallProgress {
     }
 
     /// What the call had done, as a call cut short is settled with: its own
-    /// latest report, then what each call it ran had reported, named by
-    /// tool. None where nothing reported anything.
+    /// latest report, then what each call it ran and left unfinished had
+    /// reported, named by tool. None where nothing reported anything.
     pub fn cut_short_account(&self) -> Option<String> {
-        let nested: Vec<_> = self
-            .nested
+        let parts: Vec<String> =
+            self.account()
+                .into_iter()
+                .chain(self.unfinished_nested().into_iter().filter_map(
+                    |(tool_name, progress, _)| {
+                        progress
+                            .cut_short_account()
+                            .map(|account| format!("{tool_name} {account}"))
+                    },
+                ))
+                .collect();
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// Every unfinished call under this one, at any depth, that has a record
+    /// and reported something: what a turn's ending settles them with where
+    /// they were left to it ([`settle_nested_with_turn`](Self::settle_nested_with_turn)).
+    pub fn unfinished_nested_calls(&self) -> Vec<UnfinishedNestedCall> {
+        self.unfinished_nested()
+            .into_iter()
+            .flat_map(|(_, progress, record_id)| {
+                record_id
+                    .zip(progress.cut_short_account())
+                    .map(|(record_id, account)| UnfinishedNestedCall { record_id, account })
+                    .into_iter()
+                    .chain(progress.unfinished_nested_calls())
+            })
+            .collect()
+    }
+
+    fn unfinished_nested(&self) -> Vec<(String, CallProgress, Option<uuid::Uuid>)> {
+        self.nested
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
-            .map(|watch| (watch.tool_name.clone(), watch.progress.clone()))
-            .collect();
-        let parts: Vec<String> = self
-            .account()
-            .into_iter()
-            .chain(nested.into_iter().filter_map(|(tool_name, progress)| {
-                progress
-                    .cut_short_account()
-                    .map(|account| format!("{tool_name} {account}"))
-            }))
-            .collect();
-        (!parts.is_empty()).then(|| parts.join("; "))
+            .filter_map(NestedCallWatch::unfinished)
+            .collect()
     }
 
     /// Wait, up to `limit`, until every call registered under this one —
@@ -306,6 +381,7 @@ impl dyn ToolContext + '_ {
     ///     timeout_policy: None,
     ///     hook_name: None,
     ///     under_way: None,
+    ///     gone: None,
     /// }).await?;
     /// # Ok(())
     /// # }

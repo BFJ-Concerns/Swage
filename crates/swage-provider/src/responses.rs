@@ -3787,6 +3787,7 @@ mod tests {
                     provider: "openai".to_owned(),
                     reason: "stopped at the reply's end".to_owned(),
                     sent: true,
+                    address_refused: false,
                 }),
             ]),
             &tx,

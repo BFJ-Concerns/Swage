@@ -401,6 +401,8 @@ impl ProviderConfig {
     pub fn environment_key(name: &str) -> Result<String, ProviderError> {
         let unavailable = |why: &str| ProviderError::KeyUnavailable {
             message: format!("Environment variable '{name}' {why}."),
+            provider: None,
+            model: None,
         };
         let key = std::env::var(name).map_err(|error| match error {
             std::env::VarError::NotPresent => unavailable("is not set"),
@@ -702,6 +704,8 @@ impl
                 .as_deref()
                 .ok_or_else(|| ProviderError::KeyUnavailable {
                     message: "No environment variable is configured for the key.".into(),
+                    provider: Some(model.provider_id.clone()),
+                    model: Some(model.model_id.clone()),
                 })?;
         let api_key = Self::environment_key(api_key_env)?;
 

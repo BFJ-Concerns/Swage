@@ -23,7 +23,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::plugin::{
-    PluginInstallEnablement, PluginServiceState, PluginSummary, SetPluginSecretBinding,
+    PluginInstallEnablement, PluginServiceState, PluginSummary, ProvidedReplyControl,
+    ProvidedWebAction, SetPluginSecretBinding,
 };
 use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::turn_graph::GraphPlacement;
@@ -34,7 +35,12 @@ use swage_tool::{
 use uuid::Uuid;
 
 use crate::config_change::ConfigChangeCaller;
-use crate::plugin::{PluginServiceError, installation, web_action::ControlSettings};
+use crate::plugin::{
+    PluginServiceError,
+    control_account::{ControlSettings, Prospect},
+    function::FunctionKind,
+    installation,
+};
 use crate::state::AppState;
 use crate::tool::workspace::{location_approval_error, resolve_context_path};
 use crate::tool_executor::GatewayToolContext;
@@ -157,10 +163,24 @@ impl super::Tool for PluginPackageTool {
                 let target = resolve(state, context, scope, false).await.ok()?;
                 Some(enablement_note(state, &plugin, &target, context.session_id(), false).await)
             }
-            Request::Remove { plugin } => Some(format!(
-                "Remove plugin {plugin}: its tools, steps and hooks stop serving everywhere, and \
-                 its enablement, secret grants and settings are cleared."
-            )),
+            Request::Remove { plugin } => {
+                let mut lines = vec![format!(
+                    "Remove plugin {plugin}: its tools, steps and hooks stop serving everywhere, and \
+                     its enablement, secret grants and settings are cleared."
+                )];
+                if let Ok(Some(mut installed)) = installed_plugin(state, &plugin).await {
+                    describe_controls(
+                        state,
+                        &PluginInstallEnablement::Install,
+                        context.session_id(),
+                        &mut lines,
+                        controls_of(&mut installed),
+                        Prospect::Remove { plugin: &plugin },
+                    )
+                    .await;
+                }
+                Some(lines.join("\n"))
+            }
             Request::GrantSecret {
                 plugin,
                 secret_name,
@@ -181,7 +201,21 @@ impl super::Tool for PluginPackageTool {
         let session_id = context.session_id().parse::<Uuid>().ok();
         match request {
             Request::List => {
-                let listed = installation::list(state).await.map_err(service_error)?;
+                // A browser control is settled for a topic, so the listing
+                // answers for the topic this conversation is in.
+                let topic_id = match session_id {
+                    Some(id) => state
+                        .storage
+                        .get_session(id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|session| session.topic_id),
+                    None => None,
+                };
+                let listed = installation::list_for_topic(state, topic_id)
+                    .await
+                    .map_err(service_error)?;
                 Ok(json!({
                     "plugins": listed.plugins.iter().map(plugin_view).collect::<Vec<_>>()
                 }))
@@ -385,6 +419,18 @@ fn plugin_view(plugin: &PluginSummary) -> Value {
         "tools": plugin.provides.tools.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
         "steps": plugin.provides.slots,
         "hooks": plugin.provides.hooks,
+        "browser_controls": plugin.provides.web_actions.iter().map(|action| json!({
+            "name": action.name,
+            "control": action.label,
+            "served_for_install_by": action.installation_choice,
+            "served_in_this_topic_by": action.topic_choice,
+        })).collect::<Vec<_>>(),
+        "reply_controls": plugin.provides.reply_controls.iter().map(|button| json!({
+            "name": button.name,
+            "button": button.label,
+            "served_for_install_by": button.installation_choice,
+            "served_in_this_topic_by": button.topic_choice,
+        })).collect::<Vec<_>>(),
         "secrets": plugin.secrets.iter().map(|secret| json!({
             "name": secret.name,
             "description": secret.description,
@@ -513,52 +559,121 @@ async fn through_remembered_read(
         .map(|resolved| resolved.path)
 }
 
+/// An installed plugin's name and the controls of the page it declares.
+fn controls_of(
+    plugin: &mut PluginSummary,
+) -> (&str, &mut [ProvidedWebAction], &mut [ProvidedReplyControl]) {
+    (
+        &plugin.name,
+        &mut plugin.provides.web_actions,
+        &mut plugin.provides.reply_controls,
+    )
+}
+
+/// The controls of the page a change touches, each with who serves it once
+/// the change (`after`) is made: the account the Plugins page gives. A
+/// change to one topic is accounted for there. Any other is accounted for
+/// under the installation's settings and in the topic of the conversation
+/// asking, where a setting of the topic's own can make the answer another.
 async fn describe_controls(
     state: &AppState,
     target: &PluginInstallEnablement,
     session_id: &str,
     lines: &mut Vec<String>,
-    actions: &mut [swage_protocol::client::plugin::ProvidedWebAction],
+    (name, actions, buttons): (&str, &mut [ProvidedWebAction], &mut [ProvidedReplyControl]),
+    after: Prospect<'_>,
 ) {
-    if actions.is_empty() {
+    if actions.is_empty() && buttons.is_empty() {
         return;
     }
-    let topic_id = topic_of(target);
-    let settings = ControlSettings::read(state, topic_id, None).await;
-    settings.describe(actions);
-    let mut agent_settings = None;
-    if let Some(id) = topic_id
-        && let Ok(session_id) = session_id.parse()
-        && let Ok(Some(session)) = state.storage.get_session(session_id).await
-        && session.topic_id == id
-    {
-        let effective = ControlSettings::read(state, topic_id, Some(&session.agent_id)).await;
-        agent_settings = Some((session.agent_id, effective));
-    }
-    lines.push("Browser controls this plugin can replace when enabled and selected:".into());
-    for action in actions {
-        let (scope, setting) = if topic_id.is_some() {
-            ("topic", &action.topic_choice)
+    let session = match session_id.parse() {
+        Ok(id) => state.storage.get_session(id).await.ok().flatten(),
+        Err(_) => None,
+    };
+    let changed_topic = topic_of(target);
+    let topic_id = changed_topic.or(session.as_ref().map(|session| session.topic_id));
+    let settings = ControlSettings::read_with(state, topic_id, None, Some(after)).await;
+    settings.describe(name, actions, buttons);
+    let agent_settings = match &session {
+        Some(session) if Some(session.topic_id) == topic_id => Some((
+            &session.agent_id,
+            ControlSettings::read_with(state, topic_id, Some(&session.agent_id), Some(after)).await,
+        )),
+        _ => None,
+    };
+    let leaving = matches!(
+        after,
+        Prospect::Remove { .. } | Prospect::Switch { enabled: false, .. }
+    );
+    let unread = "could not read settings";
+    let account = |label: &str,
+                   kind: FunctionKind,
+                   control: &str,
+                   installation: &Option<String>,
+                   topic: &Option<String>| {
+        let mut said = Vec::new();
+        if changed_topic.is_some() {
+            said.push(format!(
+                "• {label} — topic setting: {}",
+                topic.as_deref().unwrap_or(unread)
+            ));
         } else {
-            ("installation", &action.installation_choice)
-        };
-        lines.push(format!(
-            "• {} — {scope} setting: {}",
-            action.label,
-            setting.as_deref().unwrap_or("could not read settings")
-        ));
-        if let Some((agent, effective)) = &agent_settings {
-            let agent_choice = effective.topic_choice(&action.name);
-            if agent_choice != *setting {
-                lines.push(format!(
-                    "  For agent {agent}: {}",
-                    agent_choice.as_deref().unwrap_or("could not read settings")
+            said.push(format!(
+                "• {label} — installation setting: {}",
+                installation.as_deref().unwrap_or(unread)
+            ));
+            if topic_id.is_some() {
+                said.push(format!(
+                    "  In this conversation’s topic: {}",
+                    topic.as_deref().unwrap_or(unread)
                 ));
             }
         }
+        if let Some((agent, effective)) = &agent_settings {
+            let agent_choice = effective.topic_choice(name, kind, control);
+            if agent_choice != *topic {
+                said.push(format!(
+                    "  For agent {agent}: {}",
+                    agent_choice.as_deref().unwrap_or(unread)
+                ));
+            }
+        }
+        said
+    };
+    if !actions.is_empty() {
+        lines.push(
+            if leaving {
+                "Browser controls this plugin can replace, and who serves each afterwards:"
+            } else {
+                "Browser controls this plugin can replace when enabled and selected:"
+            }
+            .into(),
+        );
+        for action in actions.iter() {
+            lines.extend(account(
+                &action.label,
+                FunctionKind::WebAction,
+                &action.name,
+                &action.installation_choice,
+                &action.topic_choice,
+            ));
+        }
+    }
+    if !buttons.is_empty() {
+        lines
+            .push("Buttons this plugin puts under a reply, and who serves each afterwards:".into());
+        for button in buttons.iter() {
+            lines.extend(account(
+                &button.label,
+                FunctionKind::ReplyControl,
+                &button.name,
+                &button.installation_choice,
+                &button.topic_choice,
+            ));
+        }
     }
     lines.push(
-        if topic_id.is_some() {
+        if changed_topic.is_some() {
             "Agents can have their own settings. Conversations keep their previous choices."
         } else {
             "Topic and agent settings can differ. Conversations keep their previous choices."
@@ -646,12 +761,24 @@ async fn install_note(
                 .collect()
         )
     ));
+    let mut actions = crate::plugin::web_action::offers(manifest);
+    let mut buttons: Vec<ProvidedReplyControl> = manifest
+        .provides
+        .reply_controls
+        .iter()
+        .cloned()
+        .map(Into::into)
+        .collect();
     describe_controls(
         state,
         target,
         session_id,
         &mut lines,
-        &mut crate::plugin::web_action::offers(manifest),
+        (&manifest.name, &mut actions, &mut buttons),
+        Prospect::Install {
+            manifest,
+            enable: target,
+        },
     )
     .await;
     if !manifest.secrets.is_empty() {
@@ -719,10 +846,24 @@ async fn enablement_note(
         } else {
             ""
         };
-        return format!(
+        let mut lines = vec![format!(
             "Disable plugin {} for {scope}: its tools, steps and hooks stop serving there.{kept}",
             plugin.name
-        );
+        )];
+        describe_controls(
+            state,
+            target,
+            session_id,
+            &mut lines,
+            controls_of(&mut plugin),
+            Prospect::Switch {
+                plugin: name,
+                topic_id: topic_of(target),
+                enabled,
+            },
+        )
+        .await;
+        return lines.join("\n");
     }
     let Some(profile) = &plugin.profile else {
         return format!(
@@ -776,7 +917,12 @@ async fn enablement_note(
         target,
         session_id,
         &mut lines,
-        &mut plugin.provides.web_actions,
+        controls_of(&mut plugin),
+        Prospect::Switch {
+            plugin: name,
+            topic_id: topic_of(target),
+            enabled,
+        },
     )
     .await;
     if !plugin.secrets.is_empty() {

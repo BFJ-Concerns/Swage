@@ -1163,6 +1163,7 @@ impl TurnAccess {
                 timeout_policy: None,
                 hook_name: None,
                 under_way: None,
+                gone: None,
             })
             .await;
         if let (Some(admission), Ok(_)) = (admission, &answer) {
@@ -1746,7 +1747,9 @@ pub(crate) fn answered(answer: &Result<AnswerScope, QuestionError>) -> Decision 
     match answer {
         Ok(scope) => Decision::Allowed(*scope),
         Err(QuestionError::Rejected) => Decision::Refused(Some(RefusedBecause::Declined)),
-        Err(QuestionError::Expired) => Decision::Refused(Some(RefusedBecause::Unanswered)),
+        Err(QuestionError::Expired | QuestionError::Gone) => {
+            Decision::Refused(Some(RefusedBecause::Unanswered))
+        }
         Err(QuestionError::Waiting) => Decision::Refused(Some(RefusedBecause::Waiting)),
         Err(QuestionError::Unavailable | QuestionError::UnsupportedSubject) => {
             Decision::Refused(Some(RefusedBecause::NobodyToAsk))

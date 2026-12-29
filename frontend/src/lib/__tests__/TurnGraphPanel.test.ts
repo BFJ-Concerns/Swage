@@ -175,6 +175,119 @@ describe("TurnGraphPanel", () => {
     await vi.waitFor(() => expect(section.querySelector("select")!.value).toBe("builtin"));
   });
 
+  // A gateway that keeps revisions and refuses a change made from another
+  // than the one serving, as the real one does.
+  function gateway() {
+    const held = {
+      revisions: [{ ...response.revisions[0], activation: "active" }] as TurnGraphResponse["revisions"],
+      unreadable: false,
+      serve(graph: TurnGraph) {
+        const revision = held.revisions.length;
+        for (const earlier of held.revisions) earlier.activation = "superseded";
+        held.revisions.push({ revision, graph, activation: "active", failure: null, created_at: "2026-10-16T20:01:00Z" });
+        return held.revisions[revision];
+      },
+      active: () => held.revisions.find((revision) => revision.activation === "active")!.revision,
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/plugins")) {
+        return jsonResponse({ plugins: ["mine", "theirs"].map((name) => (
+          { ...switchedOn, name, provides: { tools: [], slots: ["context_program", "succession"] } })) });
+      }
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { graph?: TurnGraph; replaces?: number };
+        if (body.replaces !== held.active()) {
+          return new Response(JSON.stringify({ code: "conflict", message: "another revision serves" }),
+            { status: 409, headers: { "Content-Type": "application/json" } });
+        }
+        if (body.graph) return jsonResponse(held.serve(body.graph));
+        const again = held.revisions[Number(/revisions\/(\d+)\/activate/.exec(url)![1])];
+        for (const other of held.revisions) other.activation = "superseded";
+        again.activation = "active";
+        return jsonResponse(again);
+      }
+      if (held.unreadable) return new Response("down", { status: 503 });
+      if (url.includes("/diff/")) {
+        return jsonResponse({ from: 0, to: 1, steps_added: [], steps_removed: [], steps_reordered: [], steps_refilled: [], hooks_attached: [], hooks_detached: [], hooks_reordered: false, branches_added: [], branches_removed: [], placements_declined: [], placements_readmitted: [] });
+      }
+      return jsonResponse({ active: held.active(), revisions: held.revisions, placements: [], composed: held.revisions[held.active()].graph });
+    });
+    return held;
+  }
+  const filledBy = (graph: TurnGraph, index: number, name: string): TurnGraph =>
+    ({ ...graph, steps: graph.steps.map((step, at) => at === index ? { ...step, filler: { kind: "plugin", name } } : step) });
+  async function stepChoices() {
+    component = mount(TurnGraphPanel, { target: document.body });
+    await vi.waitFor(() => expect(document.querySelectorAll('[aria-label="Who does each step"] select')).toHaveLength(2));
+    const section = document.querySelector('[aria-label="Who does each step"]')!;
+    const selects = () => [...section.querySelectorAll("select")];
+    return {
+      section, selects,
+      choose(index: number, value: string) {
+        selects()[index].value = value;
+        selects()[index].dispatchEvent(new Event("change", { bubbles: true }));
+      },
+      press(name: string) {
+        [...document.querySelectorAll("button")].find((button) => button.textContent?.trim() === name)!.click();
+      },
+    };
+  }
+
+  it("keeps a choice to look at where somebody else changed the steps meanwhile", async () => {
+    const held = gateway();
+    const { section, selects, choose, press } = await stepChoices();
+    held.serve(filledBy(held.revisions[0].graph, 1, "theirs"));
+
+    choose(0, "plugin:mine");
+    await vi.waitFor(() => expect(section.querySelector('[role="alert"]')?.textContent)
+      .toMatch(/not saved.*You chose plugin mine here, and Swage does it now/));
+    // Nothing of theirs was undone, and the page shows it.
+    expect(held.revisions).toHaveLength(2);
+    expect(selects().map((select) => select.value)).toEqual(["builtin", "plugin:theirs"]);
+
+    await vi.waitFor(() => expect(selects()[0].disabled).toBe(false));
+    press("Use plugin mine");
+    await vi.waitFor(() => expect(section.querySelector('[role="status"]')?.textContent).toContain("Saved as revision 2"));
+    expect(section.querySelector('[role="alert"]')).toBeNull();
+    expect(held.revisions[2].graph.steps.map((step) => step.filler)).toEqual([
+      { kind: "plugin", name: "mine" }, { kind: "plugin", name: "theirs" },
+    ]);
+  });
+
+  it("shows a saved choice though the page cannot be read again after it", async () => {
+    const held = gateway();
+    const { section, selects, choose } = await stepChoices();
+    held.unreadable = true;
+    choose(0, "plugin:mine");
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("The change was made"));
+    expect(section.querySelector('[role="status"]')?.textContent).toContain("Saved as revision 1");
+    await vi.waitFor(() => expect(selects()[0].disabled).toBe(false));
+    expect(selects()[0].value).toBe("plugin:mine");
+  });
+
+  it("says which revision serves after going back to another, and refuses to undo one it has not shown", async () => {
+    const held = gateway();
+    const { section, choose, press } = await stepChoices();
+    choose(0, "plugin:mine");
+    await vi.waitFor(() => expect(section.querySelector('[role="status"]')?.textContent).toContain("Saved as revision 1"));
+    const pick = (revision: number) => {
+      flushSync(() => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Turn graph revisions"] button')][revision].click());
+      press("Use this revision");
+    };
+    await vi.waitFor(() => expect(section.querySelector("select")!.disabled).toBe(false));
+    pick(0);
+    await vi.waitFor(() => expect(section.querySelector('[role="status"]')?.textContent).toContain("Revision 0 serves from the next turn"));
+    expect(section.textContent).not.toContain("Saved as revision 1");
+
+    held.serve(filledBy(held.revisions[0].graph, 1, "theirs"));
+    pick(1);
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent)
+      .toMatch(/Nothing was changed.*revision 2 serves now/));
+    expect(held.active()).toBe(2);
+    expect(section.querySelector('[role="status"]')).toBeNull();
+  });
+
   afterEach(() => {
     if (component) unmount(component);
     component = undefined;

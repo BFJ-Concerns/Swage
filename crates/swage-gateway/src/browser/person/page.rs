@@ -21,8 +21,8 @@ use chromiumoxide::cdp::browser_protocol::input::{
 use chromiumoxide::cdp::browser_protocol::network::LoaderId;
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, EventFrameNavigated, Frame,
-    GetFrameTreeParams, GetNavigationHistoryParams, NavigateParams, NavigateToHistoryEntryParams,
-    ReloadParams,
+    GetFrameTreeParams, GetLayoutMetricsParams, GetNavigationHistoryParams, NavigateParams,
+    NavigateToHistoryEntryParams, ReloadParams,
 };
 use chromiumoxide::cdp::browser_protocol::target::TargetId;
 use chromiumoxide::error::CdpError;
@@ -69,11 +69,18 @@ const MOST_ANSWERED: usize = 5;
 /// How long each request for a picture has, within [`ANSWER_WAIT`]. The
 /// browser never answers one that a page left for another address part-way
 /// through, and answers the next as usual.
+/// Each leaves the page at the scale of a picture until it is answered, so the
+/// page is given its own size again between them ([`PersonPage::draw`]).
 const DRAW_WAITS: [Duration; 3] = [
     Duration::from_millis(600),
     Duration::from_millis(1500),
     Duration::from_millis(2500),
 ];
+/// How long a size set between two requests for a picture is waited for.
+const SIZE_WAIT: Duration = Duration::from_millis(50);
+/// How long a page has to take its own scale back after a picture. One that is
+/// busy for longer than this may lose a touch.
+const SCALE_WAIT: Duration = Duration::from_secs(2);
 /// The size the browser gives every page an agent uses, which it has again
 /// when it is handed back.
 const AGENTS_SIZE: Size = Size {
@@ -147,6 +154,8 @@ struct Now {
     setting_up: Option<AbortOnDropHandle<()>>,
     /// The address being opened.
     opening: Option<AbortOnDropHandle<()>>,
+    /// That address, until the page has gone there or has failed to.
+    going_to: Option<Url>,
     typed: Typed,
     /// Where the person was typing, for as long as they do nothing else that
     /// could move the cursor.
@@ -267,6 +276,9 @@ pub(crate) struct ClosedPage {
     pub(crate) ending: Ending,
     pub(crate) agent_pictures_withheld: bool,
     pub(crate) open_for: Duration,
+    /// Held until whoever asked the person to use the page has heard what
+    /// came of it, so that they do not hear that it is gone instead.
+    pub(crate) _leaving: OwnedMutexGuard<()>,
 }
 
 /// What became of a page the person used.
@@ -377,6 +389,7 @@ impl PersonPage {
                 closed: Vec::new(),
                 setting_up: None,
                 opening: None,
+                going_to: None,
                 typed,
                 typing_in: None,
                 pressed: None,
@@ -637,6 +650,18 @@ impl PersonPage {
                 Ok(Err(error)) => return Err(not_answering(error)),
             }
         };
+        // Chromium keeps the page it shows for an address that did not open
+        // until the next one arrives, and answers nothing about it meanwhile.
+        // It tells of a failure the person has already put right.
+        let going_to = self.now().going_to.clone();
+        if let Some(url) = going_to
+            && address
+                .as_ref()
+                .is_some_and(|address| address.starts_with(ERROR_PAGE))
+            && self.boxes.now().is_none()
+        {
+            return Ok(self.on_the_way_to(&page, &url));
+        }
         // A message anywhere on the page holds up all of it.
         let (picture, read) = match self.boxes.now() {
             Some(_) => (None, None),
@@ -734,25 +759,80 @@ impl PersonPage {
         Ok(view)
     }
 
-    async fn draw(&self, page: &Page) -> Result<BrowserPagePicture, CdpError> {
+    /// What there is to see while the page leaves one that did not open for
+    /// `url`.
+    fn on_the_way_to(&self, page: &Page, url: &Url) -> BrowserPageView {
+        let host = url.host_str().unwrap_or("the page");
+        let mut view = BrowserPageView {
+            stamp: String::new(),
+            address: url.to_string(),
+            title: format!("Opening {host}…"),
+            window: page.target_id().as_ref().to_owned(),
+            agent_pictures_withheld: self.session_id.is_some()
+                && self.now().typed.pictures_withheld(),
+            popup: page.target_id() != self.page.target_id(),
+            picture: None,
+            parts: Vec::new(),
+            parts_missing: false,
+            dialog: None,
+            problem: None,
+        };
+        view.stamp = stamp(&view);
+        view
+    }
+
+    /// A picture of `page`, asked for again where the browser is slow with it
+    /// ([`DRAW_WAITS`]).
+    ///
+    /// For as long as it draws, the browser has the page at another scale, and
+    /// it then puts back what it found as it began. A request that finds the
+    /// page as an unanswered one left it would put that back for good, and
+    /// every touch would miss from then on. One answered late puts back a size
+    /// the person may have changed since. The page is given its own size
+    /// after both.
+    async fn draw(self: &Arc<Self>, page: &Page) -> Result<BrowserPagePicture, CdpError> {
         let drawing = Arc::clone(&self.drawing).lock_owned().await;
         let Size { width, height, .. } = self.now().size;
+        let person = Arc::clone(self);
         let page = page.clone();
         // The browser goes on drawing though nobody waits for the picture, so
         // the turn lasts until it has answered.
         let jpeg = tokio::spawn(async move {
-            let _drawing = drawing;
             for wait in DRAW_WAITS {
-                let picture = page.screenshot(
-                    CaptureScreenshotParams::builder()
-                        .format(CaptureScreenshotFormat::Jpeg)
-                        .quality(70)
-                        .optimize_for_speed(true)
-                        .build(),
-                );
-                if let Ok(picture) = tokio::time::timeout(wait, picture).await {
-                    return picture;
+                let mut asked = tokio::spawn({
+                    let page = page.clone();
+                    async move {
+                        page.screenshot(
+                            CaptureScreenshotParams::builder()
+                                .format(CaptureScreenshotFormat::Jpeg)
+                                .quality(70)
+                                .optimize_for_speed(true)
+                                .build(),
+                        )
+                        .await
+                    }
+                });
+                if let Ok(picture) = tokio::time::timeout(wait, &mut asked).await {
+                    // The page is told that its scale is back as the picture
+                    // comes, and may take a touch before it hears, which then
+                    // lands nearer its corner than the person put it. It
+                    // answers this only once it has heard.
+                    tokio::spawn(async move {
+                        let heard = page.execute(GetLayoutMetricsParams::default());
+                        let _ = tokio::time::timeout(SCALE_WAIT, heard).await;
+                        drop(drawing);
+                    });
+                    return picture.map_err(|error| CdpError::msg(error.to_string()))?;
                 }
+                // The browser takes this as it comes, though a busy page
+                // answers later.
+                let _ = tokio::time::timeout(SIZE_WAIT, person.set_size(&page)).await;
+                let (person, page) = (Arc::clone(&person), page.clone());
+                tokio::spawn(async move {
+                    if matches!(asked.await, Ok(Ok(_))) {
+                        person.answer(person.lay_out(&page)).await;
+                    }
+                });
             }
             Err(CdpError::Timeout)
         })
@@ -768,6 +848,11 @@ impl PersonPage {
     /// Give `page` the room the person has for it.
     async fn lay_out(&self, page: &Page) -> Result<(), CdpError> {
         let _still = self.drawing.lock().await;
+        self.set_size(page).await
+    }
+
+    /// Do that in the turn at drawing the caller already has.
+    async fn set_size(&self, page: &Page) -> Result<(), CdpError> {
         let size = self.now().size;
         page.execute(SetDeviceMetricsOverrideParams::new(
             size.width,
@@ -1519,6 +1604,7 @@ impl PersonPage {
             let mut now = self.now();
             now.problem = None;
             now.opening = None;
+            now.going_to = Some(url.clone());
         }
         self.close_windows().await;
         if let Some(session) = self.session.lock().await.as_ref() {
@@ -1537,10 +1623,19 @@ impl PersonPage {
                     return;
                 };
                 person.gate().unfinished_navigation = false;
-                let Err(CdpError::ChromeMessage(reason)) = went else {
-                    return;
-                };
-                person.now().problem = Some(did_not_open(&url, Some(&reason)));
+                match went {
+                    Ok(_) => {
+                        person.now().going_to = None;
+                        return;
+                    }
+                    Err(CdpError::ChromeMessage(reason)) => {
+                        let mut now = person.now();
+                        now.going_to = None;
+                        now.problem = Some(did_not_open(&url, Some(&reason)));
+                    }
+                    // It may yet arrive.
+                    Err(error) => debug!(%error, "an address is slow to open"),
+                }
                 person.changed.notify_waiters();
             }
             let Ok(mut navigations) = navigations else {
@@ -1548,14 +1643,16 @@ impl PersonPage {
             };
             while let Some(event) = navigations.next().await {
                 let frame = &event.frame;
-                if frame.parent_id.is_none()
-                    && frame.unreachable_url.is_none()
-                    && !frame.url.starts_with(ERROR_PAGE)
-                {
-                    if let Some(person) = owner.upgrade() {
-                        person.now().problem = None;
-                        person.changed.notify_waiters();
-                    }
+                if frame.parent_id.is_some() {
+                    continue;
+                }
+                let Some(person) = owner.upgrade() else {
+                    return;
+                };
+                person.now().going_to = None;
+                if frame.unreachable_url.is_none() && !frame.url.starts_with(ERROR_PAGE) {
+                    person.now().problem = None;
+                    person.changed.notify_waiters();
                     return;
                 }
             }
@@ -1690,6 +1787,7 @@ impl PersonPage {
         idle: Duration,
         give: impl FnOnce(Uuid, String),
     ) -> ClosedPage {
+        let told_first = self.slot.leave().await;
         if leaving != Leaving::Finished {
             self.closed.cancel();
         }
@@ -1716,6 +1814,7 @@ impl PersonPage {
         {
             let mut now = self.now();
             now.opening = None;
+            now.going_to = None;
             now.setting_up = None;
         }
         self.close_windows().await;
@@ -1771,6 +1870,7 @@ impl PersonPage {
             ending,
             agent_pictures_withheld,
             open_for: self.opened.elapsed(),
+            _leaving: told_first,
         }
     }
 

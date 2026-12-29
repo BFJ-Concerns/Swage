@@ -62,6 +62,21 @@
         ],
         "type": "object"
       },
+      "ActivateTurnGraphRequest": {
+        "description": "Make a recorded revision the one that serves.",
+        "properties": {
+          "replaces": {
+            "description": "The number of the revision this takes out of service, not of the one\nit puts back: `active`, as the turn graph gave it when it was read to\ndecide on this. If another revision serves by the time the request\narrives, the request is refused as a conflict and nothing changes,\nbecause accepting it would undo a change the sender had not seen.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "replaces"
+        ],
+        "type": "object"
+      },
       "AllowStoredLoginRequest": {
         "description": "Let the agent that asked for a login use one the person already has.",
         "properties": {
@@ -299,6 +314,14 @@
           },
           "asked_in_turn": {
             "description": "The turn whose call met the question, which it keeps when the question\nis left to its conversation.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "conversation_id": {
+            "description": "The conversation whose work asks, whichever part of it waits for the\nanswer. Absent where that conversation is no longer stored, and in a\nturn's own stream, which is read from its conversation.",
             "format": "uuid",
             "type": [
               "string",
@@ -792,6 +815,26 @@
             "type": "string"
           }
         ]
+      },
+      "BrowserPageFieldPlace": {
+        "description": "A field's place in a group, counted from one.",
+        "properties": {
+          "number": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "of": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "number",
+          "of"
+        ],
+        "type": "object"
       },
       "BrowserPageInput": {
         "description": "One thing the person does on a page.",
@@ -1337,6 +1380,17 @@
               },
               "multiline": {
                 "type": "boolean"
+              },
+              "place": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BrowserPageFieldPlace"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Where it comes among the fields it belongs with, for one the page\ngives no name, so that they can be told apart."
               },
               "reference": {
                 "type": "string"
@@ -3332,6 +3386,17 @@
               "string",
               "null"
             ]
+          },
+          "workflow_worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionWorkflowWorker"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The workflow run this session is a worker of, when it is one."
           }
         },
         "required": [
@@ -5827,6 +5892,25 @@
             },
             "description": "Where the install enables the plugin, in the same act. Absent: the\nwhole install."
           },
+          "shown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PluginControlPreview"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The preview the person was shown, as it was returned. Given, the\ninstall is refused where the package it takes would now be previewed\ndifferently, so that no control changes hands in a way they did not\nsee. Absent: nothing is compared."
+          },
+          "shown_topic_id": {
+            "description": "The topic chosen on the page. A preview says who serves each control\nthere as well as for the installation, whatever `enable` is.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source_path": {
             "description": "The package directory: the one holding `plugin.toml`.",
             "type": "string"
@@ -7160,6 +7244,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "refused_because": {
+            "description": "Why the turn's message was refused before it reached the agent, in\nthe words of the hook or plugin that refused it, where that is how\nthe turn failed. The full diagnostic remains in the failure message.",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "role": {
@@ -8553,10 +8644,16 @@
         "type": "string"
       },
       "PluginControlPreview": {
-        "description": "Browser controls offered by a package on disk, before installation.",
+        "description": "The controls of the page a package on disk offers, before installation:\neach with who serves it once the package is installed and enabled as\nasked.",
         "properties": {
           "name": {
             "type": "string"
+          },
+          "reply_controls": {
+            "items": {
+              "$ref": "#/components/schemas/ProvidedReplyControl"
+            },
+            "type": "array"
           },
           "web_actions": {
             "items": {
@@ -8567,7 +8664,8 @@
         },
         "required": [
           "name",
-          "web_actions"
+          "web_actions",
+          "reply_controls"
         ],
         "type": "object"
       },
@@ -8733,7 +8831,7 @@
           "reply_controls": {
             "default": [],
             "items": {
-              "$ref": "#/components/schemas/PluginReplyControl"
+              "$ref": "#/components/schemas/ProvidedReplyControl"
             },
             "type": "array"
           },
@@ -9264,10 +9362,17 @@
         "properties": {
           "graph": {
             "$ref": "#/components/schemas/TurnGraph"
+          },
+          "replaces": {
+            "description": "The number of the revision `graph` was made from: `active`, as the\nturn graph gave it when that graph was read. If another revision\nserves by the time the proposal arrives, the proposal is refused as a\nconflict and nothing is recorded, because accepting it would undo a\nchange the sender had not seen.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
-          "graph"
+          "graph",
+          "replaces"
         ],
         "type": "object"
       },
@@ -9301,6 +9406,43 @@
         "required": [
           "point",
           "mode"
+        ],
+        "type": "object"
+      },
+      "ProvidedReplyControl": {
+        "description": "A button the package puts under an assistant reply, with who serves it.\nWhere several packages share one button, a conversation gets it from one\nof them.",
+        "properties": {
+          "installation_choice": {
+            "description": "Who serves the button under installation settings, before topic and\nagent overrides.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "text_label": {
+            "description": "When present, the button comes with a text field of this label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic_choice": {
+            "description": "Who serves it in the requested topic, before agent overrides.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "label"
         ],
         "type": "object"
       },
@@ -10791,8 +10933,14 @@
             "type": "object"
           },
           {
-            "description": "A workflow run started outside any conversation (the operator API);\n`label` is its script name or task when it has one.",
+            "description": "A workflow run started outside any conversation (the operator API);\n`label` is its script name or task when it has one, and `given` what\nit was started with, in a line, which tells two runs of one script\napart.",
             "properties": {
+              "given": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "format": "uuid",
                 "type": "string"
@@ -11869,6 +12017,13 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "store_as_sent": {
+            "description": "Fields of `values` to store as sent. A value equal to the baseline's\nis otherwise taken as unchanged and follows the current section. A\ncaller names a field whose baseline may be out of date for it, as\nafter a save of its own that was never answered.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "values": {
             "$ref": "#/components/schemas/PluginSettingsEdit"
@@ -14065,6 +14220,19 @@
             "properties": {
               "type": {
                 "const": "schedules_changed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A stored login or another secret was added, changed or removed. Refetch\nthose on display, and the logins agents are waiting for.",
+            "properties": {
+              "type": {
+                "const": "logins_changed",
                 "type": "string"
               }
             },
@@ -19124,7 +19292,11 @@
                 "type": "null"
               }
             ],
-            "description": "The login of the same name the person already has, which the agent that\nasked may not use. The agent is not told of it. `allow_stored_login`\nlets the agent use it."
+            "description": "The login of the same name the person already has, which does not settle\nthe request: the agent that asked may not use it, or it is not what the\nagent asked for."
+          },
+          "already_stored_fits": {
+            "description": "Whether `already_stored` is of the kind asked for and can be used where\nthe agent needs it. `allow_stored_login` then lets the agent use it.\nWhere it is false, the login the person enters needs another name.",
+            "type": "boolean"
           },
           "created_at": {
             "format": "date-time",
@@ -19197,12 +19369,13 @@
           "purpose",
           "material_kind",
           "state",
-          "created_at"
+          "created_at",
+          "already_stored_fits"
         ],
         "type": "object"
       },
       "WebActionModules": {
-        "description": "Replacements selected for this conversation, by web action name.\nAn absent name uses the built-in. A string is the selected base64\nWebAssembly module. A null entry means the action is unavailable.\nAction inputs and results stay in the browser.",
+        "description": "Replacements selected for this conversation, by web action name.\nAn absent name uses the built-in, also while the plugin chosen for the\naction is switched off or removed. A string is the selected base64\nWebAssembly module. A null entry means the action is unavailable.\nAction inputs and results stay in the browser.",
         "properties": {
           "modules": {
             "additionalProperties": {
@@ -19211,6 +19384,14 @@
                 "null"
               ]
             },
+            "type": "object"
+          },
+          "plugins": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "The plugin whose module serves an action, by web action name, where\nthe person's own settings name that plugin. A module chosen by a\ndraw has no entry.",
             "type": "object"
           }
         },
@@ -21343,6 +21524,13 @@
       "WorkflowRunEventSource": {
         "description": "Attribution is derived by the gateway, never accepted from a poster.",
         "properties": {
+          "agent_display_name": {
+            "description": "What that agent is called where it acted. A run's detail gives it;\nabsent elsewhere, and for a source that is no agent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "agent_id": {
             "type": [
               "string",
@@ -27415,7 +27603,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Propose a revision of the turn graph: validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving."
+        "summary": "Propose a revision of the turn graph: refused unrecorded if `replaces` is not the revision serving, otherwise validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving."
       }
     },
     "/api/turn-graph/revisions/{revision}": {
@@ -27462,6 +27650,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActivateTurnGraphRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {

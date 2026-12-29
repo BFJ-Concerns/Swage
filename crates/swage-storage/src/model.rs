@@ -751,7 +751,11 @@ pub enum LoginAnswer {
 impl NewSecretRecord {
     pub fn would_answer(&self, request: &LoginRequest) -> bool {
         request.state == LoginRequestState::Waiting
-            && request.asks_for(&self.name)
+            && request.is_served_by(
+                &self.name,
+                &self.material_kind,
+                (&self.scope_kind, self.scope_id.as_deref()),
+            )
             && self
                 .details
                 .agents
@@ -773,6 +777,16 @@ pub struct NewLoginRequest {
     pub site: Option<String>,
     /// The schedules whose run is asking.
     pub schedule_ids: Vec<Uuid>,
+}
+
+impl NewLoginRequest {
+    /// Whether it asks for something else than `earlier`, a request under the
+    /// same name. An agent that leaves out the user name has not changed it.
+    pub fn puts_right(&self, earlier: &LoginRequest) -> bool {
+        self.material_kind != earlier.material_kind
+            || self.site != earlier.site
+            || (self.username.is_some() && self.username != earlier.username)
+    }
 }
 
 /// The owner of a secret whose value is an agent's: an agent gave it, or had
@@ -3950,6 +3964,8 @@ pub struct OpenWorkflowQuestion {
     /// The script's own name for where in its work the question arose.
     pub stage: Option<String>,
     pub content: serde_json::Value,
+    /// The answers the question takes.
+    pub verdicts: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -4114,6 +4130,10 @@ pub struct WorkflowCutShortSettlement {
     pub error: &'static str,
     pub termination: serde_json::Value,
     pub metadata: std::collections::HashMap<Uuid, serde_json::Value>,
+    /// The turns whose workers the ending cuts short, and what their provider
+    /// rounds still open are recorded as having come to.
+    pub turns: Vec<Uuid>,
+    pub open_round_outcome: serde_json::Value,
 }
 
 #[derive(Clone, Debug)]

@@ -555,7 +555,7 @@ async fn a_wrapper_that_stops_a_request_sends_nothing_and_its_reason_is_the_erro
         .await
         .expect_err("stopped");
     assert!(
-        matches!(&error, ProviderError::CallStopped { provider, reason, sent: false }
+        matches!(&error, ProviderError::CallStopped { provider, reason, sent: false, .. }
             if provider == "hosted"
                 && reason == "the wrapper 'attested' of plugin 'attested-calls' placed around \
                     provider calls said: The endpoint's evidence is stale."),

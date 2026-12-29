@@ -203,6 +203,8 @@ fn typescript_bindings_are_regenerated() {
     client::turn_graph::TurnGraphResponse::export_all(&cfg).expect("export turn graph");
     client::turn_graph::ProposeTurnGraphRequest::export_all(&cfg)
         .expect("export propose turn graph");
+    client::turn_graph::ActivateTurnGraphRequest::export_all(&cfg)
+        .expect("export turn graph activation");
     client::turn_graph::TurnGraphDiff::export_all(&cfg).expect("export turn graph diff");
     client::topic::WorkspaceAttachmentListResponse::export_all(&cfg).expect("export workspaces");
     client::conversation::ConversationListResponse::export_all(&cfg).expect("export conversations");
@@ -382,6 +384,7 @@ fn typescript_bindings_are_regenerated() {
     device::DeviceListResponse::export_all(&cfg).expect("export device list");
     device::DeviceFrame::export_all(&cfg).expect("export device frames");
     device::GatewayFrame::export_all(&cfg).expect("export gateway frames");
+    swage_protocol::text_cuts::TextAroundCuts::export_all(&cfg).expect("export text cuts");
     channel::DevDmInboundRequest::export_all(&cfg).expect("export direct-message inbound");
     channel::DevThreadInboundRequest::export_all(&cfg).expect("export thread inbound");
     channel::ChannelInboundResponse::export_all(&cfg).expect("export channel response");

@@ -623,7 +623,8 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         // One given back is the person's, whatever an older read says.
         if (!turns.has(send.client_id) || send.state === "returned") return send;
         // A read begun before the refusal can still show the row it removed.
-        if ((send.state === "unconfirmed" || heardRefused(send)) && (revisions.get(send.client_id) ?? 0) > asOf) return send;
+        const toldRefused = send.state === "unconfirmed" || heardRefused(send) || (send.state === "held" && send.reason !== undefined);
+        if (toldRefused && (revisions.get(send.client_id) ?? 0) > asOf) return send;
         const turnId = turns.get(send.client_id);
         if (send.state === "held" && send.turn_id === turnId) return send;
         const { mayHaveArrived: _uncertain, reason: _reason, was: _was, adrift: _adrift, turn_id: _turn, endedBecause: _because, reportedRefused: _refused, ...message } = send;
@@ -663,7 +664,11 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       const asOf = clientIds.asOf ?? Infinity;
       changeSends(conversationId, (send) => {
         if (!clientIds.has(send.client_id) || (revisions.get(send.client_id) ?? 0) > asOf) return send;
-        if (send.state === "held") return { ...send, state: "unconfirmed", was: "held", reason: heldReason };
+        if (send.state === "held") {
+          // Another page heard why Swage refused it, and saved that.
+          if (send.reason !== undefined) return { ...send, state: "returned" };
+          return { ...send, state: "unconfirmed", was: "held", reason: heldReason };
+        }
         if (send.state === "written") {
           if (send.reason !== undefined && !send.mayHaveArrived) return { ...send, state: "returned" };
           const explanation = send.mayHaveArrived
@@ -833,9 +838,11 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
           const existing = current[index]!;
           // Another tab's saved reason cannot by itself settle a delivery.
           // The page sending on a live connection still owns its message.
+          // It is kept for the day this page finds the message gone too.
           const reason = value.reason ?? existing.reason;
-          if (existing.state !== "written" || !existing.adrift || existing.reason === reason) return all;
-          const next = { ...existing, reason, reportedRefused: true };
+          const held = existing.state === "held";
+          if (!(held || (existing.state === "written" && existing.adrift)) || existing.reason === reason) return all;
+          const next: TrackedSend = held ? { ...existing, reason } : { ...existing, reason, reportedRefused: true };
           const updated = new Map(all);
           updated.set(value.conversation_id, current.map((send, i) => (i === index ? next : send)));
           persisted.set(clientId, shelfSignature(value));

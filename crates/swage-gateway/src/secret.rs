@@ -98,6 +98,10 @@ const KINDS_SWAGE_PRESENTS: &[(&str, &str)] = &[
     ("oauth_refresh_token", "a sign-in's token"),
 ];
 
+/// Why a login added by itself is refused.
+const WOULD_ANSWER: &str = "An agent is waiting for a login with that name. Give this login a \
+     different name or answer the request.";
+
 /// The owner of a secret an installed program keeps for itself.
 const HARNESS_OWNER: &str = "harness";
 
@@ -428,7 +432,7 @@ impl SecretManager {
                 .create_secret_answering(secret, request)
                 .await?
                 .ok_or_else(|| GatewayError::ValidationError(match request {
-                    LoginAnswer::Separate => "An agent is waiting for a login with that name. Give this login a different name or answer the request.".into(),
+                    LoginAnswer::Separate => WOULD_ANSWER.into(),
                     _ => "This request was already answered or the login expired while it was being saved. Check Logins.".into(),
                 }))
         })
@@ -486,8 +490,14 @@ impl SecretManager {
             ));
         }
         refuse_an_agents_name(&request.owner_kind)?;
-        self.save_prepared(prepare_secret_creation(request)?, LoginAnswer::Separate)
-            .await
+        let prepared = prepare_secret_creation(request)?;
+        // The store asks again as it saves. Asked first, nothing is put in the
+        // person's own password store to be taken out again.
+        let waiting = self.storage.waiting_login_requests(None).await?;
+        if waiting.iter().any(|asked| prepared.would_answer(asked)) {
+            return Err(GatewayError::ValidationError(WOULD_ANSWER.into()));
+        }
+        self.save_prepared(prepared, LoginAnswer::Separate).await
     }
 
     /// The login and the answer become visible in the same local write.
@@ -542,7 +552,7 @@ impl SecretManager {
                 .await?
         } else {
             if prepared.backend_kind == COMMAND_BACKEND {
-                other_store::strip_keeping(&mut prepared.metadata);
+                other_store::note_registered(&mut prepared.metadata, &prepared.name);
             }
             self.save_record(prepared, request).await?
         };
@@ -681,11 +691,11 @@ impl SecretManager {
         id: Uuid,
     ) -> Result<Option<(swage_storage::LoginRequest, String)>, GatewayError> {
         let _turn = self.retention.take_turn(id).await;
-        let Some(login) = self.usable_logins().await?.into_iter().find(|login| {
-            login.id == id
-                && [GLOBAL_SCOPE, SITE_SCOPE].contains(&login.scope_kind.as_str())
-                && same_login_name(&login.name, &request.name)
-        }) else {
+        let usable = self.usable_logins().await?;
+        let Some(login) = usable
+            .into_iter()
+            .find(|login| login.id == id && crate::login::request::fits(login, request))
+        else {
             return Ok(None);
         };
         let mut details = login.details.clone();
@@ -996,7 +1006,12 @@ impl SecretManager {
             Some((entry, notice, value))
         } else {
             if existing.backend_kind == COMMAND_BACKEND {
-                other_store::strip_keeping(&mut metadata);
+                // A command given anew is given for the login as it is called now.
+                let name = match request.external_reference {
+                    Some(_) => &existing.name,
+                    None => other_store::entry_name(&existing),
+                };
+                other_store::note_registered(&mut metadata, name);
             }
             None
         };
@@ -1009,6 +1024,10 @@ impl SecretManager {
             metadata,
         };
         validate_rotation(&existing, &rotation)?;
+        let left = match proposed {
+            Some(_) => Some(self.before_replacing(&existing).await?),
+            None => None,
+        };
         let publish = async {
             self.storage
                 .rotate_secret(id, rotation, self.caller.caller().secret_change_maker())
@@ -1043,8 +1062,8 @@ impl SecretManager {
             .await
             .map_err(GatewayError::Storage)?;
         self.refresh_registered_values().await;
-        if elsewhere {
-            self.discard_replaced(&existing, &rotated).await;
+        if let Some(left) = left {
+            self.discard_replaced(&existing, left).await;
         }
         Ok(self.answer_with(rotated, request.value))
     }
@@ -2047,6 +2066,16 @@ fn validate_secret_request(request: &CreateSecretRequest) -> Result<(), GatewayE
         return Err(GatewayError::ValidationError(
             "secret kind, owner, backend, and scope must not be empty".into(),
         ));
+    }
+    if request.value.is_some()
+        && [ENV_BACKEND, FILE_BACKEND, COMMAND_BACKEND].contains(&request.backend_kind.trim())
+    {
+        return Err(GatewayError::ValidationError(format!(
+            "\"{}\" would be read from where its `external_reference` names, so nothing would use \
+             the `value` sent with it, and nothing was stored. Leave out the `value`, or send \
+             `backend_kind` \"{MANAGED_BACKEND}\" to have Swage keep it.",
+            request.name.trim()
+        )));
     }
     validate_backing(
         request.backend_kind.as_str(),
@@ -3729,6 +3758,152 @@ pub(crate) mod tests {
         let removed = manager.remove_secret(mail.id).await.unwrap();
         assert_eq!(removed.value_left_in, None);
         assert!(!root.path().join("mail").exists());
+    }
+
+    fn renamed(name: &str) -> ChangeSecretRequest {
+        ChangeSecretRequest {
+            name: name.into(),
+            details: LoginDetails::default(),
+        }
+    }
+
+    fn new_value(value: &str) -> RotateSecretRequest {
+        RotateSecretRequest {
+            value: Some(value.into()),
+            external_reference: None,
+            metadata: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_renamed_logins_old_password_goes_when_it_is_given_a_new_one() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let store = named_store(root.path());
+        let manager = SecretManager::new(storage.clone()).storing_in(&store);
+        let mail = manager.create_secret(login("mail")).await.unwrap();
+        manager
+            .change_secret(mail.id, renamed("post"))
+            .await
+            .unwrap();
+        manager
+            .rotate_secret(mail.id, new_value("another-value"))
+            .await
+            .unwrap();
+        assert!(!root.path().join("mail").exists(), "the old one is gone");
+        let resolved = manager.resolve(&mail.reference).await.unwrap();
+        assert_eq!(resolved.value, "another-value");
+        assert!(manager.list_secrets().await.unwrap().problems.is_empty());
+
+        // Where the old one cannot be removed, the person is told of it.
+        let stuck = SecretManager::new(storage).storing_in(&LoginsConfig {
+            remove_command: "exit 1".into(),
+            ..store
+        });
+        let bank = stuck.create_secret(login("bank")).await.unwrap();
+        stuck
+            .change_secret(bank.id, renamed("savings"))
+            .await
+            .unwrap();
+        stuck
+            .rotate_secret(bank.id, new_value("another-value"))
+            .await
+            .unwrap();
+        let problems = stuck.list_secrets().await.unwrap().problems;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].name.contains("bank"), "{problems:?}");
+    }
+
+    /// With the old password already gone from the store, the new one can
+    /// stand where it did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_saved_where_the_old_one_was_is_not_removed_as_the_old_one() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage).storing_in(&named_store(root.path()));
+        let mail = manager.create_secret(login("mail")).await.unwrap();
+        std::fs::remove_file(root.path().join("mail")).unwrap();
+        manager
+            .rotate_secret(mail.id, new_value("another-value"))
+            .await
+            .unwrap();
+        let resolved = manager.resolve(&mail.reference).await.unwrap();
+        assert_eq!(resolved.value, "another-value");
+
+        // Another login has since been saved under the name this one had.
+        manager
+            .change_secret(mail.id, renamed("post"))
+            .await
+            .unwrap();
+        std::fs::remove_file(root.path().join("mail")).unwrap();
+        let other = manager.create_secret(login("mail")).await.unwrap();
+        manager
+            .rotate_secret(mail.id, new_value("a-third-value"))
+            .await
+            .unwrap();
+        let resolved = manager.resolve(&other.reference).await.unwrap();
+        assert_eq!(resolved.value, "the-value");
+        manager.remove_secret(mail.id).await.unwrap();
+        let resolved = manager.resolve(&other.reference).await.unwrap();
+        assert_eq!(resolved.value, "the-value");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_read_with_the_persons_own_command_is_found_after_a_rename() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        for name in ["mail", "post"] {
+            std::fs::write(root.path().join(name), format!("the {name} password")).unwrap();
+        }
+        let read = format!("cat '{}/'\"$SWAGE_LOGIN_NAME\"", root.path().display());
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone());
+        let registered = CreateSecretRequest {
+            backend_kind: COMMAND_BACKEND.into(),
+            value: None,
+            external_reference: Some(read.clone()),
+            ..login("mail")
+        };
+        let mail = manager.create_secret(registered.clone()).await.unwrap();
+        manager
+            .change_secret(mail.id, renamed("post"))
+            .await
+            .unwrap();
+        let resolved = manager.resolve(&mail.reference).await.unwrap();
+        assert_eq!(resolved.value, "the mail password");
+
+        // Told where to read it anew, Swage goes by what it is called now.
+        let from = RotateSecretRequest {
+            value: None,
+            external_reference: Some(read),
+            metadata: None,
+        };
+        manager.rotate_secret(mail.id, from).await.unwrap();
+        let resolved = manager.resolve(&mail.reference).await.unwrap();
+        assert_eq!(resolved.value, "the post password");
+
+        // Nothing would read a value given with one.
+        for (backend_kind, from) in [
+            (COMMAND_BACKEND, "true"),
+            (ENV_BACKEND, "BANK"),
+            (FILE_BACKEND, "/bank"),
+        ] {
+            let refused = manager
+                .create_secret(CreateSecretRequest {
+                    name: "bank".into(),
+                    backend_kind: backend_kind.into(),
+                    external_reference: Some(from.into()),
+                    value: Some("the-value".into()),
+                    ..registered.clone()
+                })
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!refused.contains("the-value"), "{refused}");
+        }
+        assert_eq!(storage.list_secrets().await.unwrap().len(), 1);
     }
 
     /// GnuPG saves without its key and reads only with it, so an entry of the

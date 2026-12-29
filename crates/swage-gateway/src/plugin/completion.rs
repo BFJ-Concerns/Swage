@@ -112,7 +112,12 @@ impl InvocationEffect for ModelCompletion {
                 let provider =
                     crate::startup::pinned_completion_provider(&self.state, &self.config, route)
                         .await
-                        .map_err(|error| provider_error(error, self.summary_capture.as_deref()))?;
+                        .map_err(|error| {
+                            provider_error(
+                                error.for_route(route.provider_id, &route.model.model_id),
+                                self.summary_capture.as_deref(),
+                            )
+                        })?;
                 (provider, Some(route.model.model_id.clone()))
             } else {
                 let provider = match &self.conversation_provider {

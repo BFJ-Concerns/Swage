@@ -326,9 +326,7 @@ fn search_directory(
                 for reply in replies {
                     let page = reply.recv().map_err(|e| e.to_string())??;
                     if page.matches > 0 {
-                        window.entry(&page.output);
-                        window.total_bytes += page.total_bytes - page.output.len();
-                        window.matches += page.matches - 1;
+                        window.page_entry(&page);
                         control.publish(window);
                     }
                 }
@@ -401,9 +399,7 @@ fn search_stream(
     };
     let mut source = Cursor::new(sample).chain(source);
     let mut file_window = OutputWindow::new(window.offset, window.limit);
-    file_window.total_bytes = window.total_bytes;
-    file_window.matches = window.matches;
-    file_window.boundary = window.boundary;
+    file_window.follow(window);
     let mut line_window = OutputWindow::new(window.offset, window.limit);
     let mut line_number = 1;
     let mut line_started = false;
@@ -454,8 +450,7 @@ fn search_stream(
                 .get_or_insert_with(|| LineMatcher::new(&query.pattern, query.case_sensitive));
             if !line_started {
                 line_window.output.clear();
-                line_window.total_bytes = file_window.total_bytes;
-                line_window.boundary = file_window.boundary;
+                line_window.follow(&file_window);
                 if file_window.matches > 0 {
                     line_window.push("\n");
                 }
@@ -503,9 +498,7 @@ fn search_stream(
         }
     }
     window.output.push_str(&file_window.output);
-    window.matches = file_window.matches;
-    window.total_bytes = file_window.total_bytes;
-    window.boundary = file_window.boundary;
+    window.follow(&file_window);
     Ok(FileSearchOutcome::Searched)
 }
 

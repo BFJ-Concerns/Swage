@@ -21,7 +21,7 @@
 //!
 //! A held connection takes nothing from the client the request was built
 //! with. It keeps bounds of its own in their place: a connection made and
-//! secured within [`OPENING_TIME_LIMIT`], no read of the reply waiting
+//! secured within the call's limit, no read of the reply waiting
 //! longer than [`READ_IDLE_LIMIT`], the bound a streaming provider client
 //! sets, and the whole reply within a timeout set on the request itself.
 //! A timeout set on the client alone binds only what that client sends, and
@@ -57,7 +57,7 @@ const EVIDENCE_BYTE_LIMIT: usize = 1024 * 1024;
 /// TLS, secured. A client the request was built with sets no such bound,
 /// and the system's own for an unanswered connection is longer than any
 /// person waits for a reply to start.
-const OPENING_TIME_LIMIT: Duration = Duration::from_secs(30);
+pub(super) const OPENING_TIME_LIMIT: Duration = Duration::from_secs(30);
 
 /// The longest a held connection waits for the next of a reply's bytes, the
 /// bound a provider client that streams sets between reads.
@@ -172,7 +172,8 @@ impl ConnectionError {
 
 impl HeldConnection {
     /// Open a connection to the scheme, host and port of `endpoint`, with
-    /// its peer verified as `trust` says, and nothing sent on it.
+    /// its peer verified as `trust` says, `within` this long, and nothing
+    /// sent on it.
     ///
     /// A plain `http` endpoint is connected to and described by the address
     /// reached alone. An `https` endpoint's session is made as every
@@ -184,6 +185,7 @@ impl HeldConnection {
     pub(super) async fn open(
         endpoint: &reqwest::Url,
         trust: &PeerTrust,
+        within: Duration,
     ) -> Result<Self, ConnectionError> {
         let authority = authority(endpoint);
         let failed = |what: &dyn fmt::Display| {
@@ -240,12 +242,11 @@ impl HeldConnection {
                 }
             }
         };
-        let (sender, driver, address, tls) = tokio::time::timeout(OPENING_TIME_LIMIT, opening)
-            .await
-            .map_err(|_| {
+        let (sender, driver, address, tls) =
+            tokio::time::timeout(within, opening).await.map_err(|_| {
                 failed(&format_args!(
                     "was not made within {} seconds",
-                    OPENING_TIME_LIMIT.as_secs()
+                    within.as_secs()
                 ))
             })??;
         Ok(Self {

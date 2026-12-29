@@ -814,6 +814,7 @@ mod tests {
                     provider: "test".into(),
                     reason: "vetoed".into(),
                     sent: false,
+                    address_refused: false,
                 }),
                 Ok(ok_response()),
             ])),

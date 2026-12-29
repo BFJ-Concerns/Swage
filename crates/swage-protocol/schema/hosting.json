@@ -291,6 +291,14 @@
             "null"
           ]
         },
+        "conversation_id": {
+          "description": "The conversation whose work asks, whichever part of it waits for the\nanswer. Absent where that conversation is no longer stored, and in a\nturn's own stream, which is read from its conversation.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "format": "uuid",
           "type": "string"
@@ -2023,6 +2031,17 @@
         "origin": {
           "$ref": "#/$defs/SessionOrigin",
           "description": "What opened the session: for work the asked-about session set going,\nthe delegation, workflow run or memory pass that led to it."
+        },
+        "workflow_worker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionWorkflowWorker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The workflow run this session is a worker of, when it is one."
         }
       },
       "required": [
@@ -5527,7 +5546,11 @@
               "type": "null"
             }
           ],
-          "description": "The login of the same name the person already has, which the agent that\nasked may not use. The agent is not told of it. `allow_stored_login`\nlets the agent use it."
+          "description": "The login of the same name the person already has, which does not settle\nthe request: the agent that asked may not use it, or it is not what the\nagent asked for."
+        },
+        "already_stored_fits": {
+          "description": "Whether `already_stored` is of the kind asked for and can be used where\nthe agent needs it. `allow_stored_login` then lets the agent use it.\nWhere it is false, the login the person enters needs another name.",
+          "type": "boolean"
         },
         "created_at": {
           "format": "date-time",
@@ -5600,7 +5623,8 @@
         "purpose",
         "material_kind",
         "state",
-        "created_at"
+        "created_at",
+        "already_stored_fits"
       ],
       "type": "object"
     }

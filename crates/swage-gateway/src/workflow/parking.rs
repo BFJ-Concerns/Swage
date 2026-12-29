@@ -8,12 +8,14 @@
 //! second time when the wake replays its `started` entry. A command already
 //! queued for the loop — still on the channel, or handed back by an earlier
 //! park attempt that storage refused — would be dispatched into a parked run
-//! and replayed on the wake. These truths are loop-owned: the journal lags a
-//! dispatch (an intent row is written inside the spawned task), so it must
-//! never be the guard. Every arm that can park — a long timer, a decision
-//! hold, an event wait — asks this model instead of reading the truths for
-//! itself, and only this model closes admission, records the wake and halts
-//! the engine.
+//! and replayed on the wake. A run taken up again that has not yet come back
+//! to where it stopped would sleep on work it still owes, and one whose
+//! script has ended would sleep on nothing. These truths are loop-owned: the
+//! journal lags a dispatch (an intent row is written inside the spawned
+//! task), so it must never be the guard. Every arm that can park — a long
+//! timer, a decision hold, an event wait — asks this model instead of reading
+//! the truths for itself, and only this model closes admission, records the
+//! wake and halts the engine.
 //!
 //! Admission is shared with the host the script talks through
 //! (`ChannelWorkflowHost::send`). While a park attempt is outstanding
@@ -35,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::host::{HostCommand, HostCommandAdmission, HostCommandAdmissionState};
+use super::replay_order::ReplayOrder;
 
 pub(super) struct RunParking {
     /// In-process timers by script-assigned id: the token cancels the armed
@@ -53,6 +56,8 @@ pub(super) struct RunParking {
     halt: CancellationToken,
     /// Set once this run has parked; later waits join it.
     parked: Option<ParkedWait>,
+    /// What the journal has still to tell the script.
+    replay_order: Arc<ReplayOrder>,
 }
 
 /// A run that has parked: its recorded wake, and the reply senders of every
@@ -115,6 +120,12 @@ pub(super) enum ParkRefusal {
     /// A command is queued for the loop — on the channel, or handed back by
     /// an earlier refused park — and would be dispatched into a parked run.
     QueuedCommand,
+    /// The journal holds answers the script has yet to ask for: a run taken
+    /// up again has not come back to where it stopped.
+    ScriptBehindJournal,
+    /// The script has returned or thrown beside a wait it never awaited: the
+    /// run has come to its ending, and has nothing to wake for.
+    ScriptEnded,
     /// Admission is not open: a park is already outstanding or has landed.
     AdmissionClosed,
 }
@@ -129,6 +140,7 @@ impl RunParking {
     pub(super) fn new(
         admission: Arc<StdMutex<HostCommandAdmission>>,
         halt: CancellationToken,
+        replay_order: Arc<ReplayOrder>,
     ) -> Self {
         Self {
             armed_timers: HashMap::new(),
@@ -137,6 +149,7 @@ impl RunParking {
             admission,
             halt,
             parked: None,
+            replay_order,
         }
     }
 
@@ -213,9 +226,15 @@ impl RunParking {
         if self.in_flight.load(Ordering::SeqCst) != 0 {
             return Err(ParkRefusal::WorkInFlight);
         }
+        if self.replay_order.expects_a_command() {
+            return Err(ParkRefusal::ScriptBehindJournal);
+        }
         let mut admission = self.admission.lock().expect("host command admission");
         if !commands.is_empty() || !self.deferred.is_empty() {
             return Err(ParkRefusal::QueuedCommand);
+        }
+        if commands.is_closed() {
+            return Err(ParkRefusal::ScriptEnded);
         }
         if !matches!(admission.state, HostCommandAdmissionState::Open) {
             return Err(ParkRefusal::AdmissionClosed);
@@ -327,7 +346,11 @@ mod tests {
         let admission = Arc::new(StdMutex::new(HostCommandAdmission::default()));
         let halt = CancellationToken::new();
         (
-            RunParking::new(Arc::clone(&admission), halt.clone()),
+            RunParking::new(
+                Arc::clone(&admission),
+                halt.clone(),
+                Arc::new(ReplayOrder::new(&[])),
+            ),
             admission,
             halt,
         )
