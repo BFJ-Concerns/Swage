@@ -1215,10 +1215,10 @@ impl ToolDispatcher {
         Ok(self.after_run(tool_name, output, ctx).await)
     }
 
-    /// Have each call that `result` says to make next be one the agent can
-    /// make: of the tool named or, where it has not got that, of one it has
-    /// that does the same (`Tool::stands_in_for`). A call none of its tools can
-    /// make is left out.
+    /// Have each call that `result` says to make next be of a tool the agent
+    /// is told of: the one named or, where it is not told of that, one that
+    /// does the same (`Tool::stands_in_for`). Where there is none, the call
+    /// stays if it would run and is left out if not.
     fn point_to_tools_held(&self, result: &mut Value) {
         let Some(fields) = result.as_object_mut() else {
             return;
@@ -1230,7 +1230,7 @@ impl ToolDispatcher {
             // What a plugin's result means by such a field is its own affair.
             if !field.ends_with("follow_up")
                 || !crate::registry::is_built_in_name(tool)
-                || self.held(tool).is_some()
+                || self.offered_tool(tool).is_some()
             {
                 return true;
             }
@@ -1239,33 +1239,37 @@ impl ToolDispatcher {
                 .list()
                 .into_iter()
                 .filter_map(|name| {
-                    let (held, waits) = self.held(name)?;
-                    let arguments = held.stands_in_for(tool, &next["arguments"])?;
-                    Some((waits, name, arguments))
+                    let offered = self.offered_tool(name)?;
+                    let arguments = offered.stands_in_for(tool, &next["arguments"])?;
+                    Some((name, arguments))
                 })
-                .min_by_key(|(waits, ..)| *waits);
-            stand_in
-                .map(|(_, tool, arguments)| {
-                    *next = serde_json::json!({ "tool": tool, "arguments": arguments });
-                })
-                .is_some()
+                .min_by_key(|(name, _)| self.waits_for_a_yes(name));
+            let Some((stand_in, arguments)) = stand_in else {
+                return self.would_run(tool);
+            };
+            *next = serde_json::json!({ "tool": stand_in, "arguments": arguments });
+            true
         });
     }
 
-    /// The tool `name` where a call of it by this agent would run, and whether
-    /// it waits for a yes first.
-    fn held(&self, name: &str) -> Option<(Arc<dyn Tool>, bool)> {
-        let waits = match check_permission(&self.permissions, name) {
-            Ok(PermissionCheckResult::Allowed) => false,
-            Ok(PermissionCheckResult::RequiresApproval { .. }) => true,
-            Err(_) if self.has_taken(name) => false,
-            Err(_) => return None,
-        };
-        let tool = self.registry.get(name)?;
-        self.advertisement_filter
-            .as_ref()
-            .is_none_or(|filter| filter(tool.as_ref()))
-            .then_some((tool, waits))
+    /// Whether a call of the tool `name` waits for a yes first.
+    fn waits_for_a_yes(&self, name: &str) -> bool {
+        matches!(
+            check_permission(&self.permissions, name),
+            Ok(PermissionCheckResult::RequiresApproval { .. })
+        )
+    }
+
+    /// Whether a call of the tool `name` by this agent would run, told of it
+    /// or not.
+    fn would_run(&self, name: &str) -> bool {
+        let is_granted = check_permission(&self.permissions, name).is_ok();
+        (is_granted || self.has_taken(name))
+            && self.registry.get(name).is_some_and(|tool| {
+                self.advertisement_filter
+                    .as_ref()
+                    .is_none_or(|filter| filter(tool.as_ref()))
+            })
     }
 
     /// Whether the turn has taken the tool `name` since it began.

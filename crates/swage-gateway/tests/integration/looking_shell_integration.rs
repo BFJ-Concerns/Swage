@@ -698,8 +698,8 @@ impl LlmProvider for ReadsOn {
 }
 
 /// Output too long to return comes with the call that reads the rest, which
-/// is one the agent can make whatever it was allowed, and whichever machine
-/// runs it.
+/// is one of a tool the agent is told of whatever it was allowed, and
+/// whichever machine runs it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rest_of_a_long_result_is_read_with_a_tool_the_agent_has() {
     journey(async {
@@ -722,7 +722,11 @@ async fn the_rest_of_a_long_result_is_read_with_a_tool_the_agent_has() {
         for (allow, deny, shell) in [
             (vec!["file_list"], vec![], "shell_list_only"),
             (vec!["file_search"], vec![], "shell_read_only"),
+            (vec!["file_list", "file_search"], vec![], "shell_read_only"),
             (vec!["file_read"], vec![], "shell_read_only"),
+            (vec!["file_edit"], vec![], "shell_read_only"),
+            (vec!["file_write"], vec![], "shell_read_only"),
+            (vec!["file_write"], vec!["file_search"], "shell_list_only"),
             (vec!["shell"], vec![], "shell"),
             (vec!["*"], vec!["file_read"], "shell"),
         ] {
@@ -757,6 +761,9 @@ async fn the_rest_of_a_long_result_is_read_with_a_tool_the_agent_has() {
                 .await;
                 let (cut, rest) = (answer(&requests, 0), answer(&requests, 1));
                 assert!(cut.contains("0000-a-file"), "{what}: {cut}");
+                let next = &returned(&requests, 0)["stdout_follow_up"]["tool"];
+                let told = told_of(&requests[1]);
+                assert!(told.contains(&next.as_str().unwrap()), "{what}: {next}");
                 assert!(!cut.contains(in_the_middle), "{what}: {cut}");
                 assert!(rest.contains(in_the_middle), "{what}: {rest}");
             }
