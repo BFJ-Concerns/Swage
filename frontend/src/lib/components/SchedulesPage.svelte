@@ -44,6 +44,7 @@
     intervalParts,
     intervalText,
     LOCAL_LOG,
+    localCronExample,
     momentWords,
     runOutcomeWords,
     runRegister,
@@ -730,7 +731,7 @@
   <header class="page-head">
     <div>
       <h1>Schedules</h1>
-      <p>Work an agent starts by itself: every so often, at set times, or once at a moment you choose.</p>
+      <p>Run times are shown in your local time. Cron expressions use UTC.</p>
     </div>
     {#if !formOpen}
       <button type="button" class="btn primary reactive" onclick={() => openForm(null)}>
@@ -769,7 +770,7 @@
       <div class="setting">
         <span class="setting-text" id="schedule-when">
           When
-          <small>A schedule starts running as soon as it is saved.</small>
+          <small>{editing?.status === "paused" ? "This schedule stays paused until you resume it." : "Choose how often the schedule runs."}</small>
         </span>
         <div class="setting-control stack">
           <div class="segmented" role="group" aria-labelledby="schedule-when">
@@ -790,11 +791,14 @@
           {:else if kind === "cron"}
             <input class="input mono" aria-label="Cron expression" bind:value={cron} spellcheck="false" />
             <p class="setting-note">
-              A cron expression that starts with seconds: second, minute, hour, day of the month, month, day of the week.
-              <code>0 0 9 * * *</code> is nine o’clock every morning, and <code>0 30 17 * * Mon-Fri</code> is half past five on weekdays.
+              Enter a cron expression in UTC, starting with seconds, then minutes, hours, day of the month, month and day of the week.
+              <code>0 0 9 * * *</code> runs daily at 09:00 UTC. Its next run in your local time is {localCronExample()}.
+              <code>0 30 17 * * Mon-Fri</code> runs at 17:30 UTC on weekdays.
+              Your local time for these runs can change when the clocks change.
             </p>
           {:else}
             <input class="input moment" type="datetime-local" step="1" aria-label="Date and time" bind:value={at} />
+            <p class="setting-note">Choose a date and time in your local time.</p>
           {/if}
         </div>
       </div>

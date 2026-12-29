@@ -211,6 +211,35 @@ describe("SchedulesPage", () => {
     });
   }
 
+  it("shows the full cron expression and its clock on a saved schedule", async () => {
+    const cron = "0 30 9 * * Mon-Fri *";
+    const weekdays = makeSchedule({ spec: { kind: "cron", cron } });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [weekdays] });
+    render();
+    await flushUi();
+    const when = fact(scheduleItem(weekdays.message), "When");
+    expect(when).toContain(cron);
+    expect(when).toContain("UTC");
+  });
+
+  it("shows the UTC cron example in local time before saving and labels the one-off clock", async () => {
+    render();
+    await flushUi();
+    buttonContaining("New schedule").click();
+    await flushUi();
+    buttonContaining("At set times").click();
+    await flushUi();
+    const example = new Date();
+    if (example.getUTCHours() >= 9) example.setUTCDate(example.getUTCDate() + 1);
+    example.setUTCHours(9, 0, 0, 0);
+    const form = document.querySelector("form")!;
+    expect(form.textContent).toContain("UTC");
+    expect(form.textContent).toContain(example.toLocaleTimeString(undefined, { timeStyle: "short" }));
+    buttonContaining("Once").click();
+    await flushUi();
+    expect(form.textContent).toMatch(/local time/i);
+  });
+
   it("offers what a schedule asked for and was refused, on that schedule", async () => {
     const other = makeSchedule({ id: "schedule-2", message: "Water the plants" });
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE, other] });

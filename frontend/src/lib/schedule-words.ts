@@ -21,6 +21,16 @@ export function momentWords(iso: string): string {
   return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
+/** The next occurrence of the daily example, including a change of date
+ * for anyone whose clock puts it on the following day. */
+export function localCronExample(): string {
+  const now = new Date();
+  const next = new Date(now);
+  next.setUTCHours(9, 0, 0, 0);
+  if (next <= now) next.setUTCDate(next.getUTCDate() + 1);
+  return momentWords(next.toISOString());
+}
+
 /** The count and unit of an interval such as "every 5 minutes"; null when the text is not one. */
 export function intervalParts(every: string): { count: number; unit: IntervalUnit } | null {
   const match = /^every\s+(\d+)\s+(second|minute|hour|day)s?$/.exec(every.trim());
@@ -36,7 +46,7 @@ export function intervalText(count: number, unit: IntervalUnit): string {
 
 export function whenWords(spec: ScheduleSpec): string {
   if (spec.kind === "one_shot") return `Once, ${momentWords(spec.at)}`;
-  if (spec.kind === "cron") return `At set times (${spec.cron})`;
+  if (spec.kind === "cron") return `At set times (${spec.cron}, UTC)`;
   const parts = intervalParts(spec.every);
   if (!parts) return spec.every;
   return parts.count === 1 ? `Every ${parts.unit}` : `Every ${parts.count} ${parts.unit}s`;
