@@ -1,5 +1,5 @@
 ---
-description: Provider setup and credentials, protocol selection, Settings, turn inspection, conversations, surfaces, devices, gateway lifecycle, recovery exports, API reference, voice, tools and plugins
+description: Provider setup and credentials, protocol selection, Settings, turn inspection, conversations, surfaces, devices, email, gateway lifecycle, recovery exports, API reference, voice, administrator commands, tools and plugins
 ---
 
 # Interfaces and tooling
@@ -450,6 +450,9 @@ completion content or tool calls, when present. A completion error appears in
 a separate **Error** paragraph.
 
 ### Schedule scripts
+
+To request approval for the scheduled agent’s `sudo` calls, see
+[`administrator_commands`](#administrator-commands).
 
 A schedule's `script` (`ScheduleScript`: `command`, `then` one of
 `wake_agent` and `deliver_output`, optional `timeout_secs` and `needs`) runs in `run_body`
@@ -1142,21 +1145,28 @@ A listing refused with `provider_refused_key` is said at the key field (**Key
 refused**) while the provider has a key, and beside the models as a key not
 yet entered while it has none. A local failure to read the configured key
 (`provider_key_unavailable`) appears at the key field as **Key unavailable**.
-The heading, closed too, takes what last stopped the gateway using the provider
-from the settings reading's `provider_problems` (`key_refused`,
-`key_unavailable`, `not_reached`, by provider id): **Key refused** (**Key
-needed** with no key), **Key unavailable**, **Cannot connect**. It is held in
-memory for the provider's address and key (`provider_standing.rs`), noted by
-listing reads and completions, each trouble apart from the others. A listing
-read clears all but a refusal a completion met, which an answered completion or
-a replaced key clears. What a listing found is held with the mark of the key it
-was sent, and goes once a save or an hourly read finds another key in force. A
-listing that connects and then times out, is stopped by a provider wrapper or
-answers 403 notes nothing, but for a key whose completions are forbidden too;
-one not connected to within ten seconds is `not_reached`. A 403 to a completion
-whose body gives no reason is `key_refused` until that key has been answered. A
-401 to a listing counts for nothing once a completion is answered in spite of
-it, until a listing is read or the key is replaced.
+Read `provider_problems` in Settings by provider ID. The heading shows
+`key_unavailable` (**Key unavailable**) before `not_reached` (**Cannot
+connect**), then `key_refused` (**Key refused**, or **Key needed** without
+a key). The first two belong to the configuration. Replies belong to the
+`ProviderAccount` (server and key mark) actually used, across provider IDs.
+Changing the file or losing it temporarily does not erase that account’s
+history. This state lasts until gateway restart (`provider_standing.rs`).
+
+- A successful listing clears a listing refusal. Only an answered
+  completion clears a message refusal for that account.
+- A completion answered despite a listing refusal makes further listing
+  refusals inconclusive until the next successful listing.
+- A forbidden listing alone is inconclusive. Before a completion succeeds,
+  an unexplained 403 to a message counts as a key refusal. Forbidding
+  both listing and message also shows a refusal.
+
+Within one turn, `LiveWork` blocks later requests to a refused account,
+including summaries, delegated turns, [workflow workers](workflow-engine.md#agent-model-fallback)
+and end hooks. In-progress checks on that account stop asking further
+questions. Requests already sent may finish. A new independent turn can
+try again. Keep this separate from the provider’s displayed status.
+
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -1510,10 +1520,12 @@ Swage finds what neither a person nor a listing says by asking the model.
   the model or endpoint takes none (`image_refusal.rs`); any other is "could
   not tell". A turn's own Responses requests carry `parallel_tool_calls: false`;
   its Chat Completions requests do not carry the field.
-- **Key.** A check asks with the key in force as it starts, however long it was
-  queued, and keeps to that one until it is done. Findings of a key no longer in
-  force by then are not kept. A request held back because its key was refused earlier in the same turn
-  is not sent, counted or kept as a failure of the model's.
+- **Key.** A check takes the key in force when it starts, after queuing.
+  It keeps findings only for a connection still in force. A key failure
+  stops further questions. `ProviderError::never_sent()` excludes invalid
+  configuration, unavailable key or client, a prior refusal, failure to
+  connect and a stop with `sent: false` from request and failure counts.
+  Leave these questions open. A timeout alone still counts as an attempt.
 - **Reply.** `ModelCheckResponse` gives `requests`, how many were sent, and
   `failures`, why each that failed did, masked of stored secrets.
 - **Record.** Each request is a `completion` event and a model call with purpose
@@ -3038,6 +3050,7 @@ masking returns an empty 500 if it cannot read the body.
 | `forbidden` | 403 | Caller may not perform this operation |
 | `not_found` | 404 | Addressed entity does not exist |
 | `conflict` | 409 | Collides with existing state |
+| `save_unconfirmed` | 409 | Provider wrapper write uncertain. Read `GET /api/settings/provider-wrappers` before retrying. |
 | `turn_in_progress` | 409 | Conversation already has a turn in flight |
 | `already_connected` | 409 | Conversation already has a live connection |
 | `unsupported_media_type` | 415 | Missing `Content-Type: application/json` |
@@ -3229,7 +3242,19 @@ An `approval_required` frame (`approval_id`, `subject`, `offered`, `prompt`,
 `timeout_at` where the question has a timer) asks the person a question.
 Answer it with `approval_decision` (`approval_id`, `decision` `approved` or
 `rejected`, `scope` one of `offered`, `once` when omitted, optional
-`reason`). The gateway answers:
+`reason`). Show any `alternatives` with the original subject. For a remembered
+approval only, send `alternative` as the zero-based index the person chose.
+Omit it for the original request, a one-off answer or a refusal. The same
+fields apply to HTTP approval summaries and decisions.
+
+For a reviewed plugin install, `subject.kind` is `tool_version`. Preserve
+`tool`, `arguments_hash` and `digest` together. The last two identify the
+arguments and the inspected package and effects. Administrator commands
+use `item.kind: "administrator_command"` within a `resource` or one of
+the `needs` of `schedule_needs`. Show the destination and login even for
+an alternative covering all commands.
+
+The gateway answers with one of these frames.
 
 | Frame | When |
 |---|---|
@@ -3547,7 +3572,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `succession` takes a saved general-scope workflow. A plugin must serve
   the named slot. The built-in `judge` applies the person's rules. An isolate
   plugin serving it receives `JudgeRequest` and returns `JudgeReply`, both
-  in `plugin-isolate.json`.
+  in `plugin-isolate.json`. Return exactly `decision` (`allow` or `refuse`),
+  `confident` (boolean) and a non-blank `reason`. A handler that reads a
+  stored secret cannot decide. See [Requests beyond the grants](agents-and-permissions.md#requests-beyond-the-grants).
 - A step may carry `position: "before"` or `"after"` around a slot's body,
   filled by a plugin (registering the step's ID with
   `swage.provide.slot`) or a saved workflow. Every slot but `judge` takes
@@ -3871,6 +3898,10 @@ argument schema and required fields. Tool availability depends on the
 turn's grants and installed capabilities.
 
 ### Filesystem
+
+Gateway paths beginning `~/` resolve under `HOME` when set. Use `./~/`
+for a literal directory called `~` in the working directory. Supply absolute
+paths on paired devices. Device writes using `~/` are refused.
 
 | Tool | Use |
 |---|---|
@@ -4219,6 +4250,25 @@ it, and a run that names it in `needs` is told of it. `workflow_list`,
 | `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |
 | `material_read` | `material.rs` — reads an active reference material of the session or its topic by id, in parts past the output limit; see [Reference material](#reference-material) |
 
+### Email
+
+`email` ships off. Enable in **Settings → Skills** and activate with
+`skill_activate`. Follow the skill’s `references/setup.md` for a separate
+Himalaya 3 installation in `~/.local/share/swage-email`. Preserve the
+person’s own installation. Use a global login with `swage-login` or an
+existing password command. For webmail, hand sign-in to the person with
+`browser_hand_over`. Only test mail servers have been tried.
+
+A request to send, reply or forward authorises sending, subject to tool
+and login permissions. For Himalaya 3, see **Send** in the `email` skill’s
+`SKILL.md` for the full `himalaya --json message compose`, `reply` and
+`forward` commands. Use `--send` to send. For a requested draft replace
+`--send` with `--save drafts`.
+
+`"sent": true` confirms sending even if filing the Sent copy fails.
+An interrupted send with no receipt is uncertain. A missing Sent copy
+alone does not establish failure.
+
 ### Delegation
 
 | Tool | Use |
@@ -4338,7 +4388,84 @@ the `images` of a process's `result` value
   `estimated_tokens`, which also counts a quarter of the length of each
   message's text, tool calls (name and arguments) and tool results.
 
+### Administrator commands
+
+Use `administrator_command` in a live gateway turn for non-interactive
+`sudo` work on Linux or macOS (untested on macOS). Use `shell` for ordinary
+commands. The tool runs outside the sandbox, with working directory `/` and
+standard input from `/dev/null`. Omit `sudo` and `ssh` prefixes.
+
+| Argument | Value |
+|---|---|
+| `command` | Non-empty array of strings. Absolute executable path on the target, then one literal string per argument. No shell expansion. |
+| `script` | Absolute path of a readable script on the target, without arguments. Supply exactly one of `script` and `command`. |
+| `machine` | Omit for the gateway. Otherwise supply one SSH destination, e.g. `sam@workshop`. ASCII letters, digits and `-_.:@[]%` only, no leading hyphen. |
+| `login` | `login:<name>` of the target account’s stored password for `sudo`. Omit for passwordless operation. |
+| `timeout_secs` | Optional integer 1–3600. No default deadline. Independent of `shell_timeout_secs`. |
+
+SSH uses the gateway account’s `/usr/bin/ssh` in batch mode, strict host key
+checking, no terminal or forwarding. Configure authentication separately.
+The target needs `/bin/sh`, `/bin/bash` and `/usr/bin/sudo`. The account must
+be able to read the executable or script, pass `sudo -k -l` for the command
+and run the Bash supervisor via `sudo`. A rule for the executable alone is
+insufficient. Password mode uses `-S` for the check and `-A` with a temporary
+askpass executable for the supervisor. Without a login both use `-n`.
+Allow execution in the target’s `${TMPDIR:-/tmp}` for askpass and for a
+`script` with a shebang. The `sudo -l` check uses the temporary copy in
+`script` mode.
+
+Find a unique global password with `login` action `list`. If missing, use
+`ask`, kind `password`, with `name` and a `purpose` identifying the account
+and computer. Omit `site`. Direct the person to `entered_at` and wait for
+confirmation of storage. Never put a password in chat or arguments. The
+password must be 1–511 bytes without CR, LF or NUL.
+
+Exact approval matches SSH destination (or local), login ID and
+`times_marked` (or no login), argument vector, script path and script
+digest where present. It excludes the timeout. Use `script` for a checked
+copy, run by its shebang or `/bin/sh`. In `command` mode Swage checks the
+version of a recognised script again before running the original path.
+The target checks the executable for a shebang and can identify a script
+operand of `sh`, `bash`, `dash`, `ksh` or `zsh`. Do not assume binary
+contents, files read by inline code or dependencies are covered. Only
+the person can select any command for the same destination and login.
+A command approval grants no separate login access.
+
+For `schedule` actions `create` and `update`, put one such object per
+command and destination in `administrator_commands`. Include the same
+arguments and when to call the tool in `message`. Declaration requests
+permission without running the commands. Inspection can connect over SSH
+before approval. Allow up to 15 seconds per check. A schedule can declare
+a remote `command` without a digest if the connection times out or SSH
+returns 255. That declaration can cover only a binary unless the person
+allows any command. A `script` needs its digest at setup.
+The schedule’s own `script` cannot make these calls. General
+`administrator` in `runs_need` does not grant a concrete command.
+Leave a pending call undone and respect a refusal.
+
+Check `success`, `exit_code` (nullable), `output` (stdout then stderr) and
+`partial`. If a detached service keeps a stream open after the command
+exits, Swage can stop collecting output. The result then sets
+`partial: true` and gives the reason in `output_incomplete`. A confirmed
+exit code still stands, including `0` with `success: true`.
+
+`stopped` and `timed_out` distinguish Stop from a deadline. On interruption
+or loss of contact, read `termination`.
+
+- `ended` confirms exit.
+- `ending` acknowledges the interrupt without confirming exit.
+- `unconfirmed` leaves execution uncertain, including SSH status 255.
+
+Stop, timeout or control stream EOF triggers SIGINT to the process group.
+Allow up to 900 seconds for the command to finish. On exit or expiry the
+supervisor sends SIGTERM to the remaining group, then SIGKILL after up to
+60 seconds. Before repeating interrupted or failed work, check the target,
+including detached services, package state and locks.
+
 ### Shell commands
+
+Use [`administrator_command`](#administrator-commands) for
+`sudo` locally or over SSH. The following limits apply to `shell`.
 
 `shell` takes `command`, an optional `timeout_secs` (1–3,600 whole
 seconds), and an optional `needs`, the names of what the command needs that is
@@ -4469,12 +4596,19 @@ questions give the sentences as they would stand after the change
 for the topic a change is made in, or else under the installation's settings
 with the calling conversation's topic beside them.
 
-With `shown`, `installation::install_as_shown` compares the supplied
-`PluginControlPreview` to one built from the copied manifest and settings
-read before the copy. A mismatch returns a conflict. This compares the
-name and the offered controls, leaving other package contents unchecked
-by the comparison. Keep the source stable from preview through install.
-`plugin_package` reads the source again after approval without `shown`.
+For `POST /api/plugins`, reuse `source_path`, `enable` and `shown_topic_id`
+and pass the entire `PluginControlPreview` as `shown`. Omitting it skips
+comparison. The preview includes `name`, `version`, `package_digest`
+(SHA-384 over the package tree including helpers and file modes), `grants`,
+`provider_wrappers`, `replaced_revision`, effective `enable`,
+`enabled_for_install`, `enabled_topics`, `disabled_topics`, `web_actions`,
+`reply_controls`, `removed_web_actions` and `removed_reply_controls`.
+A reply control’s `shared` distinguishes a shared button from a private one.
+
+The gateway compares the copy and its effects with `shown` before loading
+it. On mismatch (409), get a fresh preview and show it before retrying.
+For [installation by an agent](#plugins), the approval also accounts for
+the agent’s control choices in the conversation’s topic where applicable.
 
 A web action whose chosen plugin cannot serve the session's scope is selected
 as `FunctionSelection::StandIn`: the built-in serves, the session's
@@ -4999,8 +5133,8 @@ outcome.
 `plugin`, `wrapper` and `revision`. Declaring a wrapper places nothing.
 Serialise edits with Settings saves. On filesystems supporting `flock`,
 `swage-config/src/provider_calls.rs` locks the open file. An in-place
-edit outside that lock can be overwritten or truncated during a save
-or its recovery. After a failed save, read the file before restarting.
+edit between the final check and the write can still be overwritten.
+After a failed save, read the file before restarting.
 
 - Placed revisions that list one `provider_wrappers.<name>` in `variant_of` form a
   variant group at its first entry.
@@ -5054,8 +5188,9 @@ copy that reading's `unreadable_revision` into `replace_unreadable` alongside
 
 A conflict (HTTP 409) can mean the file changed, became unreadable or was
 locked. An edit or repair also invalidates a request to replace an unreadable
-file. If Swage cannot check whether a write took effect, it records the
-outcome as uncertain and returns a conflict. Tell the person the save could
+file. If Swage cannot confirm the write it returns
+`save_unconfirmed` (409), sends `settings_changed` and attempts to record
+`configuration_change_attempt` with `outcome: "uncertain"`. Tell the person the save could
 not be confirmed.
 
 After a conflict or repair, call `get_provider_wrappers` again. For a readable

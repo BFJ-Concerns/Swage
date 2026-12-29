@@ -135,8 +135,8 @@ fn weekly_checks(gateway: &Fixture, commands: Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_yes_covers_the_exact_commands_on_each_machine_without_granting_the_logins() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     let attic = store_login(&gateway, "Attic", true).await;
     let study = store_login(&gateway, "Study", true).await;
     let commands = json!([
@@ -195,8 +195,8 @@ async fn one_yes_covers_the_exact_commands_on_each_machine_without_granting_the_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn allowing_any_command_for_a_schedule_still_requires_the_same_machine_and_login() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     store_login(&gateway, "Attic", true).await;
     store_login(&gateway, "Study", true).await;
     let archive = store_login(&gateway, "Archive", true).await;
@@ -252,9 +252,16 @@ async fn invalid_administrator_declarations_leave_schedules_and_questions_untouc
     let gateway = started().await;
     let storage = &gateway.state.storage;
     let context = gateway.context();
+    storage
+        .registered_secret_values()
+        .keep_given("private-argument");
     for invalid in [
         json!({"command": ["/usr/bin/true"]}),
         json!([{"command": []}]),
+        json!([
+            {"command": ["/usr/bin/true"]},
+            {"command": ["/usr/bin/true", "private-argument"]}
+        ]),
         json!([
             {"command": ["/usr/bin/true"]},
             {"command": ["/usr/bin/true"], "login": "login:Missing"}
@@ -266,11 +273,16 @@ async fn invalid_administrator_declarations_leave_schedules_and_questions_untouc
     assert!(storage.list_schedules().await.unwrap().is_empty());
 
     let made = made(&gateway, &[]).await;
-    let update = json!({
-        "action": "update", "schedule_id": id_of(&made), "message": "Changed",
-        "administrator_commands": [{"command": ["/usr/bin/true"], "login": "login:Missing"}]
-    });
-    assert!(ScheduleTool.execute(update, &context).await.is_err());
+    for command in [
+        json!({"command": ["/usr/bin/true"], "login": "login:Missing"}),
+        json!({"command": ["/usr/bin/true", "private-argument"]}),
+    ] {
+        let update = json!({
+            "action": "update", "schedule_id": id_of(&made), "message": "Changed",
+            "administrator_commands": [command]
+        });
+        assert!(ScheduleTool.execute(update, &context).await.is_err());
+    }
     let stored = storage.get_schedule(id_of(&made)).await.unwrap().unwrap();
     assert_eq!(stored.message, made["schedule"]["message"]);
     assert!(gateway.waiting().await.is_empty());

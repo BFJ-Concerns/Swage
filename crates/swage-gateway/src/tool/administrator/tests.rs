@@ -83,8 +83,8 @@ async fn call(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refusal_shows_the_command_and_destination_without_giving_out_the_password() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     login(&gateway, "Workshop", "a-private-password").await;
     let person = Arc::new(Person::default());
     let arguments = json!({
@@ -218,8 +218,8 @@ async fn remember(gateway: &Fixture, subject: QuestionSubject) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn permission_to_use_sudo_never_gives_the_login_to_another_program() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     login(&gateway, "Workshop", "private-password").await;
     let access = TurnAccess::for_tests(
         &gateway.state,
@@ -270,8 +270,8 @@ async fn permission_to_use_sudo_never_gives_the_login_to_another_program() {
 #[ignore = "requires the two password-protected sudo containers"]
 async fn administrator_script_commands_run_with_the_approved_arguments() {
     assert!(std::path::Path::new("/.dockerenv").exists());
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     let run = executor(&gateway);
     for (account, host) in [("local", None), ("remote", Some("remote"))] {
         let value = std::fs::read_to_string(format!("/run/swage-test/{account}")).unwrap();
@@ -327,8 +327,8 @@ async fn administrator_script_commands_run_with_the_approved_arguments() {
 #[ignore = "requires the two password-protected sudo containers"]
 async fn administrator_commands_use_each_containers_own_login_once() {
     assert!(std::path::Path::new("/.dockerenv").exists());
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     for (account, host) in [("local", None), ("remote", Some("remote"))] {
         let value = std::fs::read_to_string(format!("/run/swage-test/{account}")).unwrap();
         login(&gateway, account, value.trim()).await;
@@ -385,8 +385,8 @@ async fn stopping_an_administrator_command_ends_its_privileged_children() {
     use swage_tool::call_stop::CallStop;
 
     assert!(std::path::Path::new("/.dockerenv").exists());
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     let run = executor(&gateway);
     let tool = AdministratorTool::new(&gateway.state.config.runtime.tools);
     for (account, host) in [("local", None), ("remote", Some("remote"))] {
@@ -471,8 +471,8 @@ async fn one_unresponsive_computer_does_not_prevent_saving_weekly_checks() {
 #[ignore = "requires the two password-protected sudo containers"]
 async fn updates_outlast_the_shell_limit_and_background_work_ends_with_the_command() {
     assert!(std::path::Path::new("/.dockerenv").exists());
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     let run = executor(&gateway);
     let mut settings = gateway.state.config.runtime.tools.clone();
     settings.shell_timeout_secs = 1;
@@ -497,7 +497,15 @@ async fn updates_outlast_the_shell_limit_and_background_work_ends_with_the_comma
             ..Default::default()
         });
         let ctx = gateway.context().with_questions(Some(person));
-        let result = run.execute(&tool, NAME, &args, &ctx).await.unwrap();
+        // With a non-reaping container init the child can remain a
+        // zombie. Its exit should still end the wait for the group.
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            run.execute(&tool, NAME, &args, &ctx),
+        )
+        .await
+        .expect("the exited child should not cost the full minute of cleanup")
+        .unwrap();
         assert_eq!(result["success"], true, "{result}");
         let output = result["output"].as_str().unwrap();
         assert!(output.contains("started\nupdated\nclosing"), "{result}");
@@ -512,8 +520,8 @@ async fn a_stopped_update_can_finish_cleaning_up_after_the_reply() {
     use swage_tool::call_stop::CallStop;
 
     assert!(std::path::Path::new("/.dockerenv").exists());
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     let run = executor(&gateway);
     let tool = AdministratorTool::new(&gateway.state.config.runtime.tools);
     for (account, host) in [("local", None), ("remote", Some("remote"))] {
@@ -617,35 +625,46 @@ async fn a_lost_ssh_connection_does_not_confirm_exit() {
 #[ignore = "requires the two password-protected sudo containers with setsid"]
 async fn a_service_holding_output_open_does_not_hide_the_command_exit() {
     assert!(std::path::Path::new("/.dockerenv").exists());
-    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     let run = executor(&gateway);
     for (account, host) in [("local", None), ("remote", Some("remote"))] {
         let value = std::fs::read_to_string(format!("/run/swage-test/{account}")).unwrap();
         login(&gateway, account, value.trim()).await;
-        let script = r#"
-            setsid sleep 12 &
-            echo started
-            sleep 0.3
-            exit 42
-        "#;
-        let mut args =
-            json!({"command":["/bin/sh", "-c", script], "login":format!("login:{account}")});
-        if let Some(host) = host {
-            args["machine"] = host.into();
+        for status in [0, 42] {
+            let script = r#"
+                setsid sleep 12 &
+                echo started
+                sleep 0.3
+                exit "$1"
+            "#;
+            let mut args = json!({
+                "command":["/bin/sh", "-c", script, "update", status.to_string()],
+                "login":format!("login:{account}")
+            });
+            if let Some(host) = host {
+                args["machine"] = host.into();
+            }
+            // How the end of a command and the end of its output fall
+            // together depends on load, so run several at once. More could
+            // pass the connections sshd accepts at a time by default.
+            let calls = (0..8).map(async |_| {
+                let person = Arc::new(Person {
+                    allow_first: true,
+                    ..Default::default()
+                });
+                tokio::time::timeout(Duration::from_secs(6), call(&gateway, &run, &person, &args))
+                    .await
+                    .expect("the call should return before the service exits")
+                    .unwrap()
+            });
+            for result in futures::future::join_all(calls).await {
+                assert_eq!(result["exit_code"], status, "{account} {result}");
+                assert_eq!(result["success"], status == 0, "{account} {result}");
+                assert_eq!(result["partial"], true, "{account} {result}");
+                assert!(result["output_incomplete"].is_string(), "{result}");
+                assert!(result["output"].as_str().unwrap().contains("started"));
+            }
         }
-        let person = Arc::new(Person {
-            allow_first: true,
-            ..Default::default()
-        });
-        let result =
-            tokio::time::timeout(Duration::from_secs(6), call(&gateway, &run, &person, &args))
-                .await
-                .expect("the call should return before the service exits")
-                .unwrap();
-        assert_eq!(result["exit_code"], 42, "{result}");
-        assert_eq!(result["partial"], true, "{result}");
-        assert!(result["output"].as_str().unwrap().contains("started"));
-        assert!(result["output_incomplete"].is_string());
     }
 }

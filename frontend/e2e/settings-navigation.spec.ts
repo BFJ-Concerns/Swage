@@ -95,8 +95,6 @@ const saveJourneys = [
 
 for (const journey of saveJourneys) {
   test(`saves the next edit after a pending Settings save (${journey.name})`, async ({ page }) => {
-    const firstDays = 31;
-    const latestDays = 32;
     const failAttempt = "failAttempt" in journey ? journey.failAttempt : undefined;
     if (failAttempt === 2) await page.setViewportSize({ width: 800, height: 650 });
     const firstReached = Promise.withResolvers<void>();
@@ -135,6 +133,11 @@ for (const journey of saveJourneys) {
     }
     await openTools();
     const archive = page.getByRole("spinbutton", { name: "Archive sessions after days", exact: true });
+    // The journeys share one gateway, so this one starts from whatever the last
+    // left saved. An edit back to the saved number has nothing to send.
+    const savedDays = Number(await archive.inputValue());
+    const firstDays = savedDays + 1;
+    const latestDays = savedDays + 2;
     await archive.fill(String(firstDays));
     await archive.blur();
     try {

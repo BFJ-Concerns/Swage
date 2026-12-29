@@ -3119,10 +3119,11 @@ async fn delivery_failure_preserves_output_on_the_failed_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn webhook_failure_names_its_target_without_repeating_the_reason() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
+    // Reserve the port without listening so connection attempts are refused.
+    let destination = tokio::net::TcpSocket::new_v4().unwrap();
+    destination.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let origin = format!("http://{}", destination.local_addr().unwrap());
     let url = format!("{origin}/schedule-output?key=private");
-    drop(listener);
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("webhook-failure.db"),

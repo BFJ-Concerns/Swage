@@ -345,15 +345,10 @@ sign-in, or signs a provider in or out.
 
 ### Installing a plugin
 
-Use `plugin_package` with `action: install` and `source_path`. If the package
-or what it would change differs from what the person approved, Swage refuses
-the install. Tell the person nothing was installed. Submit a new `install`
-call for fresh approval of the current package and its effects.
-
-Check `changed` and the returned `plugin` for the result. Installing a provider
-wrapper package leaves enablement unchanged whatever `scope` you requested.
-A wrapper takes effect only when its revision is in the
-[saved list](#editing-provider-call-wrappers) and the gateway restarts.
+Use [`plugin_package`](interfaces-and-tooling.md#plugins) with
+`action: install` and `source_path`. Check `changed` and the returned `plugin`.
+See [package approval](interfaces-and-tooling.md#plugin-packages) before
+retrying a refused install.
 
 ### Editing plugin settings
 
@@ -381,36 +376,14 @@ and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-setting
 
 ### Editing provider call wrappers
 
-Use `settings`' `get_provider_wrappers` before `save_provider_wrappers`.
-In `body`, send the original `saved` list in `replaces` and the complete
-desired list in `wrappers`, each in request order. Include only `plugin`,
-`wrapper` and `revision` per entry. Use `offered` for additions and updates.
-Keep a wrapper with its own `problem` unless the person chooses to update
-or remove it. It blocks provider calls while in force.
-
-For a valid empty list send `replaces: []` and omit `replace_unreadable`. A
-top-level `problem` means the file could not be read as a list, even though
-`saved` is also empty. Explain what went wrong and that saving would
-overwrite the file. Only if the person chooses to replace it, copy that
-reading's `unreadable_revision` into `replace_unreadable` alongside
-`replaces: []` and `wrappers`. Without that string replacement is refused.
-
-Swage refuses a save if the list changes or becomes unreadable, or if
-someone edits or repairs the unreadable file. If Swage cannot check whether
-a write took effect, it records the outcome as uncertain and returns a
-conflict. Tell the person the save is unconfirmed.
-
-After a conflict, call `get_provider_wrappers` again. If the requested
-change is already there, report what the file holds and leave it alone.
-Otherwise apply only what is still needed to the fresh list, preserving
-other edits. Ask the person which edit to keep if they conflict and get a
-fresh decision before replacing a different unreadable revision.
+Follow [Saving wrappers with the settings tool](interfaces-and-tooling.md#saving-wrappers-with-the-settings-tool)
+for `get_provider_wrappers`, `save_provider_wrappers` and recovery from
+`save_unconfirmed`. Keep a wrapper with its own `problem` unless the person
+chooses to update or remove it. It blocks provider calls while in force.
 
 A save is `Admit`. Changing the list or replacing an unreadable file leaves
 a `configuration_change` against the calling session. An identical list
-leaves no such entry. Check `restart_required` and restart only with the
-person's agreement, since every running turn ends. See [Saving wrappers
-with the settings tool](interfaces-and-tooling.md#saving-wrappers-with-the-settings-tool).
+leaves no such entry.
 
 ### Model settings
 
@@ -1130,9 +1103,7 @@ For a registered tool in a gateway turn, follow these checks in order
    An attended turn pauses. An unattended turn leaves the question with the
    person and proceeds without the call.
 5. An allowed call still has to meet the checks for what it uses, including
-   locations. A configured request judge decides location requests in an
-   unattended turn and defers to the person in an attended turn unless
-   confident.
+   locations. See [decisions by a plugin](#requests-beyond-the-grants).
 
 ### Defaults
 
@@ -1452,8 +1423,13 @@ the tool alone.
 | `login:` | In `needs`, of `shell` and `python_execute`, for a login that waits for the person's yes; one the run already has is fetched without naming it | `TurnAccess::admit_fetch`, for a program that fetches it, and the browser as it types one |
 | `unconfined` | In `needs`, for the one command or program | The execution strategy, which runs that call on the host |
 
-`setting:` and `administrator` can be named, and are answered that nothing
-opens them yet.
+In `needs`, `setting:` and `administrator` return `not_offered`. For
+`sudo`, use [administrator_command](interfaces-and-tooling.md#administrator-commands).
+It checks the specific command against `administrator` and any login
+restriction, then runs outside the sandbox. Keeping `unconfined` or
+`private` in `waits_for_yes` does not hold it back. Without `administrator`,
+`takes_what_it_needs` and `unrestricted_but_asks` allow it unasked unless
+another check applies, such as a marked login or a tool review.
 
 A request explains `needs` whole in one of the tools it lists, `shell` where
 that is one, and the others point to it (`run_access::explain_needs_once`).
@@ -1834,19 +1810,24 @@ worker pool cannot start, no turn is offered the tool
 
 ### Requests beyond the grants
 
-A file request beyond the grants follows `TurnAccess::reach_place`.
-Where a question is needed it goes to the person, and unattended work
-continues without the call. The install's old `[judge] model` is ignored.
+With the built-in `judge`, a file request that needs approval goes to the
+person. Unattended work continues without the call. The installation’s
+`[judge]` table accepts the old string `model` and has no effect. Omit
+`judge` from settings API writes.
 
 An enabled plugin selected for the `judge` slot can decide a file request
 outside the grants or a connection the proxy would refuse. The person's
-list takes precedence. A nested Python call's location request never goes
-to the plugin. See `swage-agent/src/judge.rs` and the gateway's
-`turn/access/judge.rs`. An attended file request goes to the person unless
-the plugin answers confidently. Unattended calls and connections require
-an explicit allow. A decision covers one request and is recorded before
-use as a `request_judged` audit event with the reach, arguments, reason,
-verdict, confidence and plugin name.
+list takes precedence. Nested Python calls and turns with
+`ask_before_changes` do not send file requests to the plugin. Selection at
+`slot.judge` follows the session’s variant. Newly enabled revisions cannot
+take over during a turn. See [Turn graph](interfaces-and-tooling.md#turn-graph)
+for plugin selection and the `judge` contract.
+
+An attended file request goes to the person unless the plugin answers
+confidently. Unattended calls and connections require an explicit allow.
+A decision covers one request and is recorded before use as a
+`request_judged` audit event with the reach, arguments, reason, verdict,
+confidence and plugin name.
 
 ### Questions and remembered answers
 
@@ -1880,6 +1861,12 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `sign_in { site, session_id }` | The person using a page of the agent's browser themselves (`browser_hand_over`). `session_id` is the session whose page it is. Raised under every preset, answered by closing the page ([Pages the person uses](interfaces-and-tooling.md#pages-the-person-uses)), never remembered. Timed by the `site` table | `once` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to **No limits** | `once`, `everywhere` |
+
+For an administrator command, the subject is `resource` with item kind
+`administrator_command`. A remembered answer can select the wider subject
+from `alternatives`. For `schedule_needs` that widens each command to any
+command for its destination and login, preserving other needs. See
+[approval decisions](interfaces-and-tooling.md#stream-a-conversations-events).
 
 `tool_call` and `location` are raised by the agent's gates
 (`handle_approval_gate`), `secret` or `skill` in place of `tool_call` where
@@ -1944,9 +1931,12 @@ A remembered answer covers a later question only by the subject's own rule
   whole tool never covers a question that names an action, nor the reverse.
 - a `tool_version` answer requires the same tool, canonical arguments and
   inspection digest, even when the answer is remembered everywhere.
-- a location answer covers the directory and what lies inside it, for the
-  access it was given: `write` includes `read`, `read` never includes
-  `write`;
+- a location answer covers the directory and its contents for the given
+  access. `write` includes `read`. A read grant alone never allows writing.
+  A remembered `write` grant for the home directory covers writes to files
+  directly in it and under dot-prefixed directories.
+  Name ordinary subdirectories such as `~/Documents` separately for writing.
+  Private places still require their own grant. See [What a run may use](#what-a-run-may-use).
 - a site answer covers that host;
 - a skill answer covers a question about the same skill `name` and
   `directory`, whatever has changed in the bundle since;
@@ -3275,6 +3265,9 @@ a separate **Error** paragraph.
 
 ### Schedule scripts
 
+To request approval for the scheduled agent’s `sudo` calls, see
+[`administrator_commands`](#administrator-commands).
+
 A schedule's `script` (`ScheduleScript`: `command`, `then` one of
 `wake_agent` and `deliver_output`, optional `timeout_secs` and `needs`) runs in `run_body`
 (`crates/swage-gateway/src/schedule.rs`) after the session policy is
@@ -3966,21 +3959,28 @@ A listing refused with `provider_refused_key` is said at the key field (**Key
 refused**) while the provider has a key, and beside the models as a key not
 yet entered while it has none. A local failure to read the configured key
 (`provider_key_unavailable`) appears at the key field as **Key unavailable**.
-The heading, closed too, takes what last stopped the gateway using the provider
-from the settings reading's `provider_problems` (`key_refused`,
-`key_unavailable`, `not_reached`, by provider id): **Key refused** (**Key
-needed** with no key), **Key unavailable**, **Cannot connect**. It is held in
-memory for the provider's address and key (`provider_standing.rs`), noted by
-listing reads and completions, each trouble apart from the others. A listing
-read clears all but a refusal a completion met, which an answered completion or
-a replaced key clears. What a listing found is held with the mark of the key it
-was sent, and goes once a save or an hourly read finds another key in force. A
-listing that connects and then times out, is stopped by a provider wrapper or
-answers 403 notes nothing, but for a key whose completions are forbidden too;
-one not connected to within ten seconds is `not_reached`. A 403 to a completion
-whose body gives no reason is `key_refused` until that key has been answered. A
-401 to a listing counts for nothing once a completion is answered in spite of
-it, until a listing is read or the key is replaced.
+Read `provider_problems` in Settings by provider ID. The heading shows
+`key_unavailable` (**Key unavailable**) before `not_reached` (**Cannot
+connect**), then `key_refused` (**Key refused**, or **Key needed** without
+a key). The first two belong to the configuration. Replies belong to the
+`ProviderAccount` (server and key mark) actually used, across provider IDs.
+Changing the file or losing it temporarily does not erase that account’s
+history. This state lasts until gateway restart (`provider_standing.rs`).
+
+- A successful listing clears a listing refusal. Only an answered
+  completion clears a message refusal for that account.
+- A completion answered despite a listing refusal makes further listing
+  refusals inconclusive until the next successful listing.
+- A forbidden listing alone is inconclusive. Before a completion succeeds,
+  an unexplained 403 to a message counts as a key refusal. Forbidding
+  both listing and message also shows a refusal.
+
+Within one turn, `LiveWork` blocks later requests to a refused account,
+including summaries, delegated turns, [workflow workers](workflow-engine.md#agent-model-fallback)
+and end hooks. In-progress checks on that account stop asking further
+questions. Requests already sent may finish. A new independent turn can
+try again. Keep this separate from the provider’s displayed status.
+
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -4334,10 +4334,12 @@ Swage finds what neither a person nor a listing says by asking the model.
   the model or endpoint takes none (`image_refusal.rs`); any other is "could
   not tell". A turn's own Responses requests carry `parallel_tool_calls: false`;
   its Chat Completions requests do not carry the field.
-- **Key.** A check asks with the key in force as it starts, however long it was
-  queued, and keeps to that one until it is done. Findings of a key no longer in
-  force by then are not kept. A request held back because its key was refused earlier in the same turn
-  is not sent, counted or kept as a failure of the model's.
+- **Key.** A check takes the key in force when it starts, after queuing.
+  It keeps findings only for a connection still in force. A key failure
+  stops further questions. `ProviderError::never_sent()` excludes invalid
+  configuration, unavailable key or client, a prior refusal, failure to
+  connect and a stop with `sent: false` from request and failure counts.
+  Leave these questions open. A timeout alone still counts as an attempt.
 - **Reply.** `ModelCheckResponse` gives `requests`, how many were sent, and
   `failures`, why each that failed did, masked of stored secrets.
 - **Record.** Each request is a `completion` event and a model call with purpose
@@ -5862,6 +5864,7 @@ masking returns an empty 500 if it cannot read the body.
 | `forbidden` | 403 | Caller may not perform this operation |
 | `not_found` | 404 | Addressed entity does not exist |
 | `conflict` | 409 | Collides with existing state |
+| `save_unconfirmed` | 409 | Provider wrapper write uncertain. Read `GET /api/settings/provider-wrappers` before retrying. |
 | `turn_in_progress` | 409 | Conversation already has a turn in flight |
 | `already_connected` | 409 | Conversation already has a live connection |
 | `unsupported_media_type` | 415 | Missing `Content-Type: application/json` |
@@ -6053,7 +6056,19 @@ An `approval_required` frame (`approval_id`, `subject`, `offered`, `prompt`,
 `timeout_at` where the question has a timer) asks the person a question.
 Answer it with `approval_decision` (`approval_id`, `decision` `approved` or
 `rejected`, `scope` one of `offered`, `once` when omitted, optional
-`reason`). The gateway answers:
+`reason`). Show any `alternatives` with the original subject. For a remembered
+approval only, send `alternative` as the zero-based index the person chose.
+Omit it for the original request, a one-off answer or a refusal. The same
+fields apply to HTTP approval summaries and decisions.
+
+For a reviewed plugin install, `subject.kind` is `tool_version`. Preserve
+`tool`, `arguments_hash` and `digest` together. The last two identify the
+arguments and the inspected package and effects. Administrator commands
+use `item.kind: "administrator_command"` within a `resource` or one of
+the `needs` of `schedule_needs`. Show the destination and login even for
+an alternative covering all commands.
+
+The gateway answers with one of these frames.
 
 | Frame | When |
 |---|---|
@@ -6371,7 +6386,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `succession` takes a saved general-scope workflow. A plugin must serve
   the named slot. The built-in `judge` applies the person's rules. An isolate
   plugin serving it receives `JudgeRequest` and returns `JudgeReply`, both
-  in `plugin-isolate.json`.
+  in `plugin-isolate.json`. Return exactly `decision` (`allow` or `refuse`),
+  `confident` (boolean) and a non-blank `reason`. A handler that reads a
+  stored secret cannot decide. See [Requests beyond the grants](agents-and-permissions.md#requests-beyond-the-grants).
 - A step may carry `position: "before"` or `"after"` around a slot's body,
   filled by a plugin (registering the step's ID with
   `swage.provide.slot`) or a saved workflow. Every slot but `judge` takes
@@ -6695,6 +6712,10 @@ argument schema and required fields. Tool availability depends on the
 turn's grants and installed capabilities.
 
 ### Filesystem
+
+Gateway paths beginning `~/` resolve under `HOME` when set. Use `./~/`
+for a literal directory called `~` in the working directory. Supply absolute
+paths on paired devices. Device writes using `~/` are refused.
 
 | Tool | Use |
 |---|---|
@@ -7043,6 +7064,25 @@ it, and a run that names it in `needs` is told of it. `workflow_list`,
 | `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |
 | `material_read` | `material.rs` — reads an active reference material of the session or its topic by id, in parts past the output limit; see [Reference material](#reference-material) |
 
+### Email
+
+`email` ships off. Enable in **Settings → Skills** and activate with
+`skill_activate`. Follow the skill’s `references/setup.md` for a separate
+Himalaya 3 installation in `~/.local/share/swage-email`. Preserve the
+person’s own installation. Use a global login with `swage-login` or an
+existing password command. For webmail, hand sign-in to the person with
+`browser_hand_over`. Only test mail servers have been tried.
+
+A request to send, reply or forward authorises sending, subject to tool
+and login permissions. For Himalaya 3, see **Send** in the `email` skill’s
+`SKILL.md` for the full `himalaya --json message compose`, `reply` and
+`forward` commands. Use `--send` to send. For a requested draft replace
+`--send` with `--save drafts`.
+
+`"sent": true` confirms sending even if filing the Sent copy fails.
+An interrupted send with no receipt is uncertain. A missing Sent copy
+alone does not establish failure.
+
 ### Delegation
 
 | Tool | Use |
@@ -7162,7 +7202,84 @@ the `images` of a process's `result` value
   `estimated_tokens`, which also counts a quarter of the length of each
   message's text, tool calls (name and arguments) and tool results.
 
+### Administrator commands
+
+Use `administrator_command` in a live gateway turn for non-interactive
+`sudo` work on Linux or macOS (untested on macOS). Use `shell` for ordinary
+commands. The tool runs outside the sandbox, with working directory `/` and
+standard input from `/dev/null`. Omit `sudo` and `ssh` prefixes.
+
+| Argument | Value |
+|---|---|
+| `command` | Non-empty array of strings. Absolute executable path on the target, then one literal string per argument. No shell expansion. |
+| `script` | Absolute path of a readable script on the target, without arguments. Supply exactly one of `script` and `command`. |
+| `machine` | Omit for the gateway. Otherwise supply one SSH destination, e.g. `sam@workshop`. ASCII letters, digits and `-_.:@[]%` only, no leading hyphen. |
+| `login` | `login:<name>` of the target account’s stored password for `sudo`. Omit for passwordless operation. |
+| `timeout_secs` | Optional integer 1–3600. No default deadline. Independent of `shell_timeout_secs`. |
+
+SSH uses the gateway account’s `/usr/bin/ssh` in batch mode, strict host key
+checking, no terminal or forwarding. Configure authentication separately.
+The target needs `/bin/sh`, `/bin/bash` and `/usr/bin/sudo`. The account must
+be able to read the executable or script, pass `sudo -k -l` for the command
+and run the Bash supervisor via `sudo`. A rule for the executable alone is
+insufficient. Password mode uses `-S` for the check and `-A` with a temporary
+askpass executable for the supervisor. Without a login both use `-n`.
+Allow execution in the target’s `${TMPDIR:-/tmp}` for askpass and for a
+`script` with a shebang. The `sudo -l` check uses the temporary copy in
+`script` mode.
+
+Find a unique global password with `login` action `list`. If missing, use
+`ask`, kind `password`, with `name` and a `purpose` identifying the account
+and computer. Omit `site`. Direct the person to `entered_at` and wait for
+confirmation of storage. Never put a password in chat or arguments. The
+password must be 1–511 bytes without CR, LF or NUL.
+
+Exact approval matches SSH destination (or local), login ID and
+`times_marked` (or no login), argument vector, script path and script
+digest where present. It excludes the timeout. Use `script` for a checked
+copy, run by its shebang or `/bin/sh`. In `command` mode Swage checks the
+version of a recognised script again before running the original path.
+The target checks the executable for a shebang and can identify a script
+operand of `sh`, `bash`, `dash`, `ksh` or `zsh`. Do not assume binary
+contents, files read by inline code or dependencies are covered. Only
+the person can select any command for the same destination and login.
+A command approval grants no separate login access.
+
+For `schedule` actions `create` and `update`, put one such object per
+command and destination in `administrator_commands`. Include the same
+arguments and when to call the tool in `message`. Declaration requests
+permission without running the commands. Inspection can connect over SSH
+before approval. Allow up to 15 seconds per check. A schedule can declare
+a remote `command` without a digest if the connection times out or SSH
+returns 255. That declaration can cover only a binary unless the person
+allows any command. A `script` needs its digest at setup.
+The schedule’s own `script` cannot make these calls. General
+`administrator` in `runs_need` does not grant a concrete command.
+Leave a pending call undone and respect a refusal.
+
+Check `success`, `exit_code` (nullable), `output` (stdout then stderr) and
+`partial`. If a detached service keeps a stream open after the command
+exits, Swage can stop collecting output. The result then sets
+`partial: true` and gives the reason in `output_incomplete`. A confirmed
+exit code still stands, including `0` with `success: true`.
+
+`stopped` and `timed_out` distinguish Stop from a deadline. On interruption
+or loss of contact, read `termination`.
+
+- `ended` confirms exit.
+- `ending` acknowledges the interrupt without confirming exit.
+- `unconfirmed` leaves execution uncertain, including SSH status 255.
+
+Stop, timeout or control stream EOF triggers SIGINT to the process group.
+Allow up to 900 seconds for the command to finish. On exit or expiry the
+supervisor sends SIGTERM to the remaining group, then SIGKILL after up to
+60 seconds. Before repeating interrupted or failed work, check the target,
+including detached services, package state and locks.
+
 ### Shell commands
+
+Use [`administrator_command`](#administrator-commands) for
+`sudo` locally or over SSH. The following limits apply to `shell`.
 
 `shell` takes `command`, an optional `timeout_secs` (1–3,600 whole
 seconds), and an optional `needs`, the names of what the command needs that is
@@ -7293,12 +7410,19 @@ questions give the sentences as they would stand after the change
 for the topic a change is made in, or else under the installation's settings
 with the calling conversation's topic beside them.
 
-With `shown`, `installation::install_as_shown` compares the supplied
-`PluginControlPreview` to one built from the copied manifest and settings
-read before the copy. A mismatch returns a conflict. This compares the
-name and the offered controls, leaving other package contents unchecked
-by the comparison. Keep the source stable from preview through install.
-`plugin_package` reads the source again after approval without `shown`.
+For `POST /api/plugins`, reuse `source_path`, `enable` and `shown_topic_id`
+and pass the entire `PluginControlPreview` as `shown`. Omitting it skips
+comparison. The preview includes `name`, `version`, `package_digest`
+(SHA-384 over the package tree including helpers and file modes), `grants`,
+`provider_wrappers`, `replaced_revision`, effective `enable`,
+`enabled_for_install`, `enabled_topics`, `disabled_topics`, `web_actions`,
+`reply_controls`, `removed_web_actions` and `removed_reply_controls`.
+A reply control’s `shared` distinguishes a shared button from a private one.
+
+The gateway compares the copy and its effects with `shown` before loading
+it. On mismatch (409), get a fresh preview and show it before retrying.
+For [installation by an agent](#plugins), the approval also accounts for
+the agent’s control choices in the conversation’s topic where applicable.
 
 A web action whose chosen plugin cannot serve the session's scope is selected
 as `FunctionSelection::StandIn`: the built-in serves, the session's
@@ -7823,8 +7947,8 @@ outcome.
 `plugin`, `wrapper` and `revision`. Declaring a wrapper places nothing.
 Serialise edits with Settings saves. On filesystems supporting `flock`,
 `swage-config/src/provider_calls.rs` locks the open file. An in-place
-edit outside that lock can be overwritten or truncated during a save
-or its recovery. After a failed save, read the file before restarting.
+edit between the final check and the write can still be overwritten.
+After a failed save, read the file before restarting.
 
 - Placed revisions that list one `provider_wrappers.<name>` in `variant_of` form a
   variant group at its first entry.
@@ -7878,8 +8002,9 @@ copy that reading's `unreadable_revision` into `replace_unreadable` alongside
 
 A conflict (HTTP 409) can mean the file changed, became unreadable or was
 locked. An edit or repair also invalidates a request to replace an unreadable
-file. If Swage cannot check whether a write took effect, it records the
-outcome as uncertain and returns a conflict. Tell the person the save could
+file. If Swage cannot confirm the write it returns
+`save_unconfirmed` (409), sends `settings_changed` and attempts to record
+`configuration_change_attempt` with `outcome: "uncertain"`. Tell the person the save could
 not be confirmed.
 
 After a conflict or repair, call `get_provider_wrappers` again. For a readable
@@ -8126,7 +8251,7 @@ the `plugin_reply_control_started` event stands alone.
   `swage gateway pair` inside the container. `[server] access = "off"` skips
   pairing for everything that can reach the port. See [Access gate beyond
   loopback](interfaces-and-tooling.md#access-gate-beyond-loopback).
-- The container does not replace the sandbox: commands run as the gateway's
+- The container does not replace the sandbox: ordinary commands run as the gateway's
   user beside the mounted data root, which only the sandbox hides. The
   sandbox also refuses the gateway's API and local sockets, as far as the
   host's kernel and the container's seccomp profile allow; the report at start
@@ -8136,15 +8261,16 @@ the `plugin_reply_control_started` event stands alone.
 All presets except `unrestricted` request the sandbox when enabled.
 If it cannot start, an attended turn can ask to continue without it.
 Unattended turns fail unless `sandbox.allow_degraded_execution` permits
-running without isolation. To switch the sandbox off and deny the shell
-and Python tools, set both:
+running without isolation. Deny [`administrator_command`](interfaces-and-tooling.md#administrator-commands)
+separately. It runs outside the sandbox even when enabled. To disable the
+sandbox and deny all three command tools, set both:
 
 ```toml
 [sandbox]
 enabled = false
 
 [tools]
-deny = ["shell", "python_execute"]
+deny = ["shell", "python_execute", "administrator_command"]
 ```
 
 `enabled = false` alone leaves commands free to read and change the data root;
@@ -8184,10 +8310,9 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 For an argument-free script send `"args": {}`. The `workflow_run` tool starts
 a workflow by name. A saved workflow can also fill the turn graph's succession
 slot, or be an added step at any slot but `judge`. New top-level starts check
-a soft cap of four active runs. Composition and resumption bypass that check,
-and concurrent starts can all pass it (the count is read under a lock released
-before the run registers, `workflow/start.rs`), so the active count can exceed
-four; no mechanism reduces it but runs parking or ending.
+a soft cap of four active runs. Concurrent starts can all pass the
+check. Child runs and resumptions bypass it, so more than four runs can
+be active at once.
 
 A returned script produces `completed` with `final_output`. Failure
 produces `failed` with an error and handover. A parked or interrupted run
@@ -8468,6 +8593,13 @@ A completed `agent_call` result records `served_model`, the catalogue model
 that actually served the call, and `served_family`, that model's family where
 it is known. Continuation calls ignore `fallbackModel` and never make a
 fallback attempt.
+
+A refused server and key pair cannot be retried within the same
+`LiveWork`, including under a different model or provider ID. Choose
+a fallback on another account. A turn’s workflows and child workflows
+inherit that state, including after parking in the same gateway process.
+It does not survive a gateway restart. Without inherited state, each
+worker call shares refusals across its own attempts and fallback.
 
 A fallback after the provider failed the requested model is admitted against
 the ledger for the fallback model's own route before it runs. A refusal there
@@ -9001,18 +9133,19 @@ One minute. A shorter timer runs as an in-process sleep.
 
 ### Parking conditions
 
-A timer parks the run when all four hold:
+A timer with at least one minute remaining, `hold()` or `awaitEvent()`
+can park a run with other open holds and event waits. Otherwise the wait
+continues in process. For every park, check all of the following.
 
-1. At least one minute of the sleep remains.
-2. No other timer is armed.
-3. No agent call, workflow call or wake-gate evaluation is under way.
-4. No host command is queued or deferred, the script has asked again for
-   everything the journal holds an answer to, and it has not ended.
+- The script is idle and still live. No command is queued or deferred.
+- No other timer is armed and no host work is in flight.
+- Replay has reached every command with a recorded answer. The script
+  has taken all available replies, including failures.
+- Every awaited hold is open and no undelivered event matches any
+  awaited kind. SQLite checks both in the update to `parked`.
 
-Conditions 2–4 also apply to `hold()` and `awaitEvent()`; a hold additionally
-does not park while an answered concurrent sibling hold has not yet reached
-the script. Where the conditions do not hold, the engine stays up and waits in
-process.
+Start independent calls before awaiting their results. A worker can run
+alongside an open hold. Holds can settle in either order.
 
 ### How parking works
 
@@ -9066,9 +9199,18 @@ matches none. The same validation applies to an event posted from an agent
 worker through `run_event_post`. Pass `{action: "post", run_id, kind,
 payload}` with the target run UUID. The tool reaches only runs in the calling
 session's topic: `post_external_run_event` takes that topic as its scope and
-answers a run outside it as not found. `workflow_question` posts to a run in
-any topic through `POST /api/workflow-runs/{id}/events`, in the person's place
-(`stand_in::refuse_own_run`).
+answers a run outside it as not found.
+
+`workflow_question` can post on the person’s behalf in any topic through
+`POST /api/workflow-runs/{id}/events`. It cannot post to a run that
+originates in the caller’s own work. See
+[Answering a workflow run](agents-and-permissions.md#answering-a-workflow-run)
+for the conditions that return 409.
+
+Posting an external event to a parked run stores the event and makes
+the run due in one transaction. `wake_provisioned: true` means the run
+was parked. It says nothing about delivery. Even an unrelated event can
+wake a run. Only a matching kind resolves `awaitEvent`.
 
 ### Decision questions
 
@@ -9176,12 +9318,15 @@ note, and shows the answer once it is given (`WorkflowRunView.svelte`, reading
 `workflow-decisions.ts`); an agent granted the `workflow_hold` tool lists the
 open holds in its topic (`action: "list"`) and answers one (`action: "answer"`
 with the `hold_id` and a `verdict` from the set, optionally with a text
-`note`), the answering session recorded; the script names no decider. `POST
-/api/workflow-runs/{id}/holds` (`workflow/hold.rs::answer_hold`) answers one
-in any topic, for the person's client and for an agent granted
-`workflow_question`, and takes an optional `note`, kept in
-`workflow_run_holds.answer_note`. An answer outside the set is refused with
-feedback and the hold keeps waiting. The run resumes with `{hold_id, content,
+`note`), the answering session recorded. The script names no decider.
+
+`POST /api/workflow-runs/{id}/holds` accepts answers from the person’s
+client in any topic. An agent with `workflow_question` can answer on the
+person’s behalf except on runs originating in its own work. See
+[Answering a workflow run](agents-and-permissions.md#answering-a-workflow-run).
+The optional `note` is kept in `workflow_run_holds.answer_note`.
+An answer outside the set is refused with feedback and the hold keeps
+waiting. The run resumes with `{hold_id, content,
 verdict, note, answered_by: {surface, agent_id, session_id, turn_id}}`, `note`
 being `null` where none was given; cancelling the run releases its holds. The
 run detail adds `agent_display_name` to each such source that is an agent

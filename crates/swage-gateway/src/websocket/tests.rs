@@ -4,7 +4,7 @@ use swage_provider::LlmProvider;
 use swage_storage::model::Session;
 
 use super::*;
-use crate::test_support::{MockProvider, MockStorage};
+use crate::test_support::{HANG_BOUND, MockProvider, MockStorage};
 
 // -----------------------------------------------------------------------
 // Event serialisation / deserialisation round-trips
@@ -545,8 +545,9 @@ async fn deactivate_skill_event_sends_skill_deactivated() {
 /// A plain (non-slash) SendMessage still dispatches normally — no skill events.
 #[tokio::test]
 async fn plain_send_message_does_not_emit_skill_event() {
-    let (state, session_id) = make_state_with_session().await;
+    let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
+    state.listen_to_session(session_id, tx.clone()).await;
     let sub = Arc::new(Mutex::new(crate::subscription::SubscriptionState::new(
         false,
     )));
@@ -554,20 +555,20 @@ async fn plain_send_message_does_not_emit_skill_event() {
     let json = r#"{"type":"send_message","content":"hello world"}"#;
     dispatch_client_message(json, &state, session_id, tx, sub).await;
 
-    // The turn spawned by MockProvider will eventually send an event, but
-    // we're only verifying no *skill* event appears first.
-    // Give the spawned turn a moment to produce events, then drain.
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
-    while let Ok(event) = rx.try_recv() {
-        assert!(
-            !matches!(
-                event,
-                ServerEvent::SkillActivated { .. } | ServerEvent::SkillAlreadyActive { .. }
-            ),
-            "unexpected skill event for plain message: {event:?}",
-        );
-    }
+    tokio::time::timeout(HANG_BOUND, async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                ServerEvent::SkillActivated { .. } | ServerEvent::SkillAlreadyActive { .. } => {
+                    panic!("unexpected skill event for plain message: {event:?}");
+                }
+                ServerEvent::TurnStarted { .. } => return,
+                _ => {}
+            }
+        }
+        panic!("the connection ended before the plain message started a turn");
+    })
+    .await
+    .expect("the plain message starts a turn");
 }
 
 // -----------------------------------------------------------------------
@@ -1406,7 +1407,7 @@ async fn a_send_to_an_idle_session_runs_behind_input_a_stop_left_queued() {
     )
     .await;
 
-    let messages = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let messages = tokio::time::timeout(HANG_BOUND, async {
         loop {
             let messages = state
                 .storage
@@ -1461,7 +1462,7 @@ async fn queued_websocket_send_preserves_its_client_id() {
         )),
     )
     .await;
-    let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let event = tokio::time::timeout(HANG_BOUND, async {
         loop {
             let event = session_events.recv().await.unwrap();
             if matches!(event, ServerEvent::MessageQueued { .. }) {
@@ -1487,7 +1488,7 @@ async fn a_socket_over_the_mock_store_is_re_sent_its_sessions_open_question() {
     use futures::StreamExt;
     use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
     use swage_storage::NewApprovalRequest;
-    use tokio::time::{Duration, timeout};
+    use tokio::time::timeout;
 
     let (state, session_id, _storage) = make_state_with_session_and_storage().await;
     let question = |owner: Uuid, prompt: &str| NewApprovalRequest {
@@ -1518,6 +1519,17 @@ async fn a_socket_over_the_mock_store_is_re_sent_its_sessions_open_question() {
         .create_approval(question(session_id, "Allow shell?"))
         .await
         .unwrap();
+    // The replay is asynchronous and has no end frame. Check the entire
+    // pending set here so an extra question after ours cannot go unnoticed.
+    let pending = state
+        .storage
+        .list_pending_by_session(session_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.iter().map(|request| request.id).collect::<Vec<_>>(),
+        [own.id]
+    );
     let router = axum::Router::new()
         .route("/ws/{id}", get(super::ws_handler))
         .with_state(state);
@@ -1529,16 +1541,28 @@ async fn a_socket_over_the_mock_store_is_re_sent_its_sessions_open_question() {
         tokio_tungstenite::connect_async(format!("ws://{address}/ws/{session_id}"))
             .await
             .unwrap();
-    let mut asked = Vec::new();
-    while let Ok(Some(frame)) = timeout(Duration::from_millis(500), socket.next()).await {
-        let frame = frame.expect("the socket stays open");
-        if let Ok(ServerEvent::ApprovalRequired { approval_id, .. }) =
-            serde_json::from_str(frame.to_text().unwrap())
-        {
-            asked.push(approval_id);
+    let asked = timeout(HANG_BOUND, async {
+        loop {
+            let frame = socket
+                .next()
+                .await
+                .expect("the socket ended before replaying the question")
+                .expect("receive a replay frame");
+            assert!(
+                !frame.is_close(),
+                "socket closed before the question: {frame:?}"
+            );
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = frame
+                && let ServerEvent::ApprovalRequired { approval_id, .. } =
+                    serde_json::from_str(&text).expect("a gateway event")
+            {
+                break approval_id;
+            }
         }
-    }
-    assert_eq!(asked, vec![own.id]);
+    })
+    .await
+    .expect("the socket did not replay the open question");
+    assert_eq!(asked, own.id);
     let _ = socket.close(None).await;
     server.abort();
 }
@@ -1549,7 +1573,7 @@ async fn resuming_a_session_updates_open_recent_lists_over_the_socket() {
     use futures::StreamExt;
     use swage_protocol::client::conversation::{RecentSessionsResponse, RecentSessionsSource};
     use swage_storage::store::{SessionStore, Storage, TopicStore};
-    use tokio::time::{Duration, timeout};
+    use tokio::time::timeout;
 
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
@@ -1609,10 +1633,10 @@ async fn resuming_a_session_updates_open_recent_lists_over_the_socket() {
     ))
     .await
     .unwrap();
-    let frame = timeout(Duration::from_secs(3), signals.next())
+    let frame = timeout(HANG_BOUND, signals.next())
         .await
         .expect("the list receives a signal without polling")
-        .unwrap()
+        .expect("the work surface closed before the session update")
         .unwrap();
     let event: ServerEvent = serde_json::from_str(frame.to_text().unwrap()).unwrap();
     assert!(matches!(event, ServerEvent::SessionUpdated { session_id: id } if id == session_id));
@@ -1722,7 +1746,7 @@ async fn a_queued_model_choice_clears_only_an_effort_the_model_does_not_take() {
             )),
         )
         .await;
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_BOUND, async {
             while !matches!(
                 session_events.recv().await.unwrap(),
                 ServerEvent::MessageQueued { .. }
@@ -1792,7 +1816,7 @@ async fn queued_websocket_sends_keep_their_own_model_choices() {
             )),
         )
         .await;
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_BOUND, async {
             while !matches!(
                 session_events.recv().await.unwrap(),
                 ServerEvent::MessageQueued { .. }

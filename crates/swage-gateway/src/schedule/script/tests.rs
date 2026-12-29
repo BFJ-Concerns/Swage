@@ -1681,13 +1681,20 @@ pub(in crate::schedule) fn to_address(
     }
 }
 
+// A bound socket refuses connections until listen(), without giving
+// another test a chance to take the destination between deliveries.
+fn refusing_destination() -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn retrying_a_notice_counts_only_while_the_same_trouble_lasts() {
     let fixture = fixture(0, |_| {}).await;
     let state = &fixture.state;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    let destination = refusing_destination();
+    let address = destination.local_addr().unwrap();
     let create = async |agent: &str| {
         let mut req = request("exit 4", ScriptFollowUp::DeliverOutput);
         req.session = SessionPolicy::Fresh {
@@ -1721,7 +1728,7 @@ async fn retrying_a_notice_counts_only_while_the_same_trouble_lasts() {
         ScheduleRunState::CompletedEmpty
     );
     fixture.give_script(recovered, "exit 4".into()).await;
-    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let listener = destination.listen(128).unwrap();
     let app = axum::Router::new().route("/", axum::routing::post(|| async { "received" }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     for (id, run_id) in pending {
@@ -1752,9 +1759,8 @@ async fn retrying_a_notice_counts_only_while_the_same_trouble_lasts() {
 #[tokio::test(flavor = "multi_thread")]
 async fn output_that_did_not_arrive_is_sent_again_from_the_record() {
     let fixture = fixture(0, |_| {}).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    let destination = refusing_destination();
+    let address = destination.local_addr().unwrap();
     let schedule = crate::schedule::create_schedule(
         &fixture.state,
         wire::CreateScheduleRequest {
@@ -1812,7 +1818,7 @@ async fn output_that_did_not_arrive_is_sent_again_from_the_record() {
     assert_eq!(listed().await.undelivered, None);
 
     let (taken, mut takes) = tokio::sync::mpsc::unbounded_channel();
-    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let listener = destination.listen(128).unwrap();
     let app = axum::Router::new().route(
         "/",
         axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
@@ -2550,9 +2556,8 @@ async fn a_destination_edit_checks_what_was_read_both_before_and_after_validatio
 async fn deleting_fresh_conversations_keeps_latest_delivery_and_earlier_retry() {
     let fixture = fixture(2, |_| {}).await;
     let state = &fixture.state;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    let destination = refusing_destination();
+    let address = destination.local_addr().unwrap();
     let mut req = request("true", ScriptFollowUp::WakeAgent);
     req.script = None;
     req.routing = Some(to_address(format!("http://{address}/")));
@@ -2562,7 +2567,7 @@ async fn deleting_fresh_conversations_keeps_latest_delivery_and_earlier_retry() 
         .id;
     let first = fixture.run(id).await;
     assert_eq!(first.state, ScheduleRunState::Failed);
-    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let listener = destination.listen(128).unwrap();
     let app = axum::Router::new().route("/", axum::routing::post(|| async {}));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let second = fixture.run(id).await;

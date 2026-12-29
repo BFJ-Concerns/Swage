@@ -120,19 +120,26 @@ fi
     # if a service in another session inherits an output descriptor.
     relay() {
         set +m
-        cat 2>/dev/null || exec cat >/dev/null
+        # The trap waits for cat to end, so once a relay has been waited
+        # for, nothing is left that could write to the reply.
+        trap exit TERM
+        cat || exec cat >/dev/null
     }
     pipes=$(mktemp -d /tmp/swage-output.XXXXXXXX) || exit 1
     mkfifo "$pipes/out" "$pipes/err" || { rm -rf "$pipes"; exit 1; }
-    relay < "$pipes/out" &
+    # Job control lets Bash report on a job whenever it likes, not only
+    # during wait. Keep its own messages out of the reply altogether:
+    # from here only what is written to 5 reaches standard error.
+    exec 5>&2 2>/dev/null
+    relay < "$pipes/out" 5>&- &
     out=$!
-    relay < "$pipes/err" >&2 &
+    relay < "$pipes/err" >&5 5>&- &
     err=$!
     exec 3>"$pipes/out" 4>"$pipes/err"
     rm -rf "$pipes"
 
     if read -r -t 0; then exit 1; fi
-    "$@" </dev/null >&3 2>&4 3>&- 4>&- &
+    "$@" </dev/null >&3 2>&4 3>&- 4>&- 5>&- &
     job=$!
     # A caught signal interrupts wait without ending the supervisor.
     # Use it only at the deadline so a quick exit is reported at once.
@@ -146,8 +153,8 @@ fi
         # A dropped call or gateway gives EOF. An attended Stop sends
         # a receipt to return only once the group was signalled.
         IFS= read -r receipt || receipt=
-        if kill -INT -- "-$job" 2>/dev/null; then
-            if [[ -n $receipt ]]; then printf "%s\n" "$receipt" >&2; fi
+        if kill -INT -- "-$job"; then
+            if [[ -n $receipt ]]; then printf "%s\n" "$receipt" >&5; fi
             # APT and pacman handle INT between operations, and RPM
             # can defer it while holding its transaction lock.
             sleep 900
@@ -155,20 +162,38 @@ fi
         fi
     ) <&0 &
     watcher=$!
-    wait "$job" 2>/dev/null
+    wait "$job"
     status=$?
     trap "" USR1
-    kill -TERM -- "-$watcher" 2>/dev/null
-    wait "$watcher" 2>/dev/null
+    kill -TERM -- "-$watcher"
+    wait "$watcher"
+
+    # On Linux, kill -0 also sees dead children left by a container
+    # init that does not reap them. Keep the normal deadline unless
+    # we find the group and every member has already exited.
+    only_zombies() {
+        [[ -r /proc/self/stat ]] || return 1
+        local file stat state parent group found=0
+        for file in /proc/[0-9]*/stat; do
+            stat=$(<"$file") || continue
+            # The name in parentheses can contain spaces and even ")".
+            read -r state parent group _ <<< "${stat##*) }"
+            [[ $group == "$job" ]] || continue
+            [[ $state == Z ]] || return 1
+            found=1
+        done
+        (( found ))
+    }
 
     # A shell can return while background children still hold its
     # output. Such children often ignore INT. Ask the remaining group
     # to terminate even on ordinary exit, then enforce the deadline.
-    if kill -TERM -- "-$job" 2>/dev/null; then
+    if kill -TERM -- "-$job"; then
         until_time=$((SECONDS + 60))
-        while kill -0 -- "-$job" 2>/dev/null; do
+        while kill -0 -- "-$job"; do
+            only_zombies && break
             if (( SECONDS >= until_time )); then
-                kill -KILL -- "-$job" 2>/dev/null
+                kill -KILL -- "-$job"
                 break
             fi
             sleep 0.1
@@ -178,12 +203,14 @@ fi
     # Allow a second for buffered output, then close just the relays.
     exec 3>&- 4>&-
     for ((i=0; i<20; i++)); do
-        kill -0 "$out" 2>/dev/null || kill -0 "$err" 2>/dev/null || break
+        kill -0 "$out" || kill -0 "$err" || break
         sleep 0.05
     done
-    if kill -TERM -- "-$out" "-$err" 2>/dev/null; then
-        printf "%s" "$incomplete" >&2
+    # The gateway knows the marker by its place at the very end of the
+    # stream, so write it only when both relays have gone.
+    if kill -TERM -- "-$out" "-$err"; then
+        wait "$out" "$err"
+        printf "%s" "$incomplete" >&5
     fi
-    wait "$out" "$err" 2>/dev/null
     exit "$status"
 ' swage "$incomplete" "$@"

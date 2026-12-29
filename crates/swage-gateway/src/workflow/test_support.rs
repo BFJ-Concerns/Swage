@@ -441,17 +441,13 @@ pub(super) async fn send_post_event(
 }
 
 pub(super) async fn wait_for_open_hold(storage: &Arc<SqliteStorage>, run_id: Uuid) -> Uuid {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let holds = storage
-                .list_workflow_run_holds(run_id)
-                .await
-                .expect("list holds");
-            if let Some(hold) = holds.first() {
-                return hold.id;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+    crate::test_support::observe_until(async || {
+        storage
+            .list_workflow_run_holds(run_id)
+            .await
+            .expect("list holds")
+            .first()
+            .map(|hold| hold.id)
     })
     .await
     .expect("the hold is opened")
@@ -747,7 +743,7 @@ pub(super) async fn wait_for_run_state_in(
     run_id: Uuid,
     expected: &[&str],
 ) -> WorkflowRunRecord {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + crate::test_support::HANG_BOUND;
     loop {
         let run = storage
             .get_workflow_run(run_id)
@@ -790,10 +786,9 @@ pub(super) async fn stored_worker_liveness(
     serde_json::from_value(metadata.get("liveness")?.clone()).expect("stored worker liveness shape")
 }
 
-/// The posture every shared workflow builder starts from: its workers'
-/// turns run under the Workspace preset in the sandbox (the test harness's
-/// sandbox path), with every permission checked, no fallback to running
-/// unsandboxed, and no tool requiring a call approval.
+/// Request the Workspace preset and sandbox isolation with no call
+/// approvals. The harness skips enforcement unless the test opts in,
+/// as described by [`crate::fixtures::sandboxed_config_with_approvals`].
 pub(super) fn workflow_test_config() -> swage_config::ResolvedConfig {
     crate::fixtures::sandboxed_config_with_approvals(vec![])
 }
