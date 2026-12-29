@@ -953,19 +953,254 @@ async fn held_ripgrep_ignores_only_readable_rules_and_lists_closed_folders() {
     .await;
 }
 
-/// A search in a workspace with a literal `~` directory reports `./~/...`
-/// unambiguously, passing `~/...` while that folder exists is refused before
-/// touching the home folder, and passing `~/...` with HOME unknown fails
-/// clearly without creating a `~` folder.
+/// Held ripgrep matches ordinary ripgrep on every readable ignore rule:
+/// precedence across `.rgignore`, `.ignore`, `.gitignore`, global Git ignore
+/// and `--ignore-file`, nested Git repository boundaries, and hidden-file
+/// whitelisting — while disregarding unreadable global Git config/ignore files.
+#[test]
+fn held_ripgrep_matches_ordinary_ripgrep_on_readable_ignore_rules() {
+    use std::os::unix::process::CommandExt;
+
+    let run_rg = |cwd: &Path,
+                  args: &[&str],
+                  envs: &[(&str, &str)],
+                  held_places: Option<&[&Path]>|
+     -> (Vec<String>, String) {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_swage"));
+        cmd.arg0("rg").args(args).current_dir(cwd).env_clear();
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        if let Some(places) = held_places {
+            let look = swage_sandbox::LookOnly {
+                places: places.iter().map(|p| p.to_path_buf()).collect(),
+                listed: Vec::new(),
+                closed: Vec::new(),
+            };
+            cmd.env("SWAGE_HELD_TO_JSON", serde_json::to_string(&look).unwrap());
+        }
+        let out = cmd.output().unwrap();
+        let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (lines, stderr)
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let empty_home = root.join("empty-home");
+    let empty_xdg = root.join("empty-xdg");
+    let empty_sys = root.join("empty-sys-gitconfig");
+    std::fs::create_dir_all(&empty_home).unwrap();
+    std::fs::create_dir_all(&empty_xdg).unwrap();
+    std::fs::write(&empty_sys, "").unwrap();
+    let base_envs = [
+        ("HOME", empty_home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", empty_xdg.to_str().unwrap()),
+        ("GIT_CONFIG_SYSTEM", empty_sys.to_str().unwrap()),
+    ];
+
+    let assert_same = |label: &str,
+                       dir: &Path,
+                       args: &[&str],
+                       extra_envs: &[(&str, &str)],
+                       expected_present: &[&str],
+                       expected_absent: &[&str]| {
+        let mut envs = base_envs.to_vec();
+        envs.extend_from_slice(extra_envs);
+        let (ordinary, ord_err) = run_rg(dir, args, &envs, None);
+        let (held, held_err) = run_rg(dir, args, &envs, Some(&[&root]));
+        assert_eq!(
+            held, ordinary,
+            "{label} ({args:?}): held={held:?} (err={held_err:?}) vs ordinary={ordinary:?} (err={ord_err:?})"
+        );
+        for item in expected_present {
+            assert!(
+                held.iter().any(|line| line.contains(item)),
+                "{label} ({args:?}): expected {item} in {held:?}"
+            );
+        }
+        for item in expected_absent {
+            assert!(
+                !held.iter().any(|line| line.contains(item)),
+                "{label} ({args:?}): unexpected {item} in {held:?}"
+            );
+        }
+    };
+
+    // 1. Precedence: parent .ignore `!yes.txt` outranks child src/.gitignore `*.txt`.
+    let prec = root.join("precedence");
+    std::fs::create_dir_all(prec.join(".git")).unwrap();
+    std::fs::create_dir_all(prec.join("src")).unwrap();
+    std::fs::write(prec.join(".ignore"), "!yes.txt\n").unwrap();
+    std::fs::write(prec.join("src/.gitignore"), "*.txt\n").unwrap();
+    std::fs::write(prec.join("src/yes.txt"), "needle\n").unwrap();
+    std::fs::write(prec.join("src/no.txt"), "needle\n").unwrap();
+    for args in [&["--files"][..], &["-H", "needle"][..]] {
+        assert_same(
+            "ignore-over-gitignore",
+            &prec,
+            args,
+            &[],
+            &["src/yes.txt"],
+            &["src/no.txt"],
+        );
+    }
+
+    // 2. Reversed precedence: parent .ignore `yes.txt` excludes despite child src/.gitignore `!yes.txt`.
+    std::fs::write(prec.join(".ignore"), "yes.txt\n").unwrap();
+    std::fs::write(prec.join("src/.gitignore"), "!yes.txt\n").unwrap();
+    for args in [&["--files"][..], &["-H", "needle"][..]] {
+        assert_same(
+            "ignore-excludes-over-gitignore-whitelist",
+            &prec,
+            args,
+            &[],
+            &["src/no.txt"],
+            &["src/yes.txt"],
+        );
+    }
+
+    // 3. `.rgignore` outranks `.ignore`.
+    std::fs::write(prec.join(".rgignore"), "!yes.txt\n").unwrap();
+    for args in [&["--files"][..], &["-H", "needle"][..]] {
+        assert_same(
+            "rgignore-over-ignore",
+            &prec,
+            args,
+            &[],
+            &["src/yes.txt"],
+            &[],
+        );
+    }
+
+    // 4. Hidden files restored by readable `!.hidden` / `!.secret/`, while unmentioned dotfiles stay hidden.
+    let hidden = root.join("hidden");
+    std::fs::create_dir_all(hidden.join(".git")).unwrap();
+    std::fs::create_dir_all(hidden.join(".secret")).unwrap();
+    std::fs::write(hidden.join(".gitignore"), "!.hidden\n!.secret/\n").unwrap();
+    std::fs::write(hidden.join(".hidden"), "needle\n").unwrap();
+    std::fs::write(hidden.join(".other_hidden"), "needle\n").unwrap();
+    std::fs::write(hidden.join(".secret/inside.txt"), "needle\n").unwrap();
+    for args in [&["--files"][..], &["-H", "needle"][..]] {
+        assert_same(
+            "hidden-whitelist",
+            &hidden,
+            args,
+            &[],
+            &[".hidden", ".secret/inside.txt"],
+            &[".other_hidden"],
+        );
+    }
+
+    // 5. Nested Git repository stops outer `.gitignore`, while outer `.ignore` still applies.
+    let nested = root.join("nested");
+    std::fs::create_dir_all(nested.join(".git")).unwrap();
+    std::fs::create_dir_all(nested.join("inner/.git")).unwrap();
+    std::fs::write(nested.join(".gitignore"), "*.outer\n").unwrap();
+    std::fs::write(nested.join(".ignore"), "*.dotignored\n").unwrap();
+    std::fs::write(nested.join("outer_drop.outer"), "needle\n").unwrap();
+    std::fs::write(nested.join("inner/kept.outer"), "needle\n").unwrap();
+    std::fs::write(nested.join("inner/drop.dotignored"), "needle\n").unwrap();
+    for args in [&["--files"][..], &["-H", "needle"][..]] {
+        assert_same(
+            "nested-git-boundary",
+            &nested,
+            args,
+            &[],
+            &["inner/kept.outer"],
+            &["outer_drop.outer", "inner/drop.dotignored"],
+        );
+    }
+
+    // 6. Readable global Git ignore via GIT_CONFIG_GLOBAL applies when granted,
+    //    and is disregarded cleanly when outside the held grant.
+    let global_cfg_dir = root.join("git-global-cfg");
+    std::fs::create_dir_all(&global_cfg_dir).unwrap();
+    let global_ignore = global_cfg_dir.join("global.ignore");
+    let global_gitconfig = global_cfg_dir.join("gitconfig");
+    std::fs::write(&global_ignore, "*.globally_ignored\n").unwrap();
+    std::fs::write(
+        &global_gitconfig,
+        format!("[core]\n\texcludesfile = {}\n", global_ignore.display()),
+    )
+    .unwrap();
+    let glob_proj = root.join("global-proj");
+    std::fs::create_dir_all(glob_proj.join(".git")).unwrap();
+    std::fs::write(glob_proj.join("drop.globally_ignored"), "needle\n").unwrap();
+    std::fs::write(glob_proj.join("keep.txt"), "needle\n").unwrap();
+    let git_env = [("GIT_CONFIG_GLOBAL", global_gitconfig.to_str().unwrap())];
+    for args in [&["--files"][..], &["-H", "needle"][..]] {
+        assert_same(
+            "readable-global-gitignore",
+            &glob_proj,
+            args,
+            &git_env,
+            &["keep.txt"],
+            &["drop.globally_ignored"],
+        );
+    }
+    // When only `glob_proj` is granted (not `global_cfg_dir`), the unreadable
+    // global Git config/ignore is skipped with no diagnostics.
+    let mut envs = base_envs.to_vec();
+    envs.extend_from_slice(&git_env);
+    let (held_without_global, held_err) =
+        run_rg(&glob_proj, &["--files"], &envs, Some(&[&glob_proj]));
+    assert!(
+        held_without_global
+            .iter()
+            .any(|line| line == "drop.globally_ignored"),
+        "unreadable global gitignore should not apply: {held_without_global:?}"
+    );
+    assert!(
+        held_err.is_empty(),
+        "unreadable global gitignore leaked diagnostic: {held_err:?}"
+    );
+
+    // 7. Explicit `--ignore-file` has lowest precedence and can whitelist hidden files.
+    let explicit = root.join("explicit");
+    std::fs::create_dir_all(explicit.join(".git")).unwrap();
+    let rules = explicit.join("custom.rules");
+    std::fs::write(&rules, "*.exp\n!.exp_hidden\n").unwrap();
+    std::fs::write(explicit.join(".gitignore"), "!keep.exp\n").unwrap();
+    std::fs::write(explicit.join("keep.exp"), "needle\n").unwrap();
+    std::fs::write(explicit.join("drop.exp"), "needle\n").unwrap();
+    std::fs::write(explicit.join(".exp_hidden"), "needle\n").unwrap();
+    let rules_arg = rules.to_str().unwrap();
+    for args in [
+        &["--ignore-file", rules_arg, "--files"][..],
+        &["--ignore-file", rules_arg, "-H", "needle"][..],
+    ] {
+        assert_same(
+            "explicit-ignore-file",
+            &explicit,
+            args,
+            &[],
+            &["keep.exp", ".exp_hidden"],
+            &["drop.exp"],
+        );
+    }
+}
+
+/// A search or listing in a workspace with a literal `~` directory reports
+/// `./~/...` unambiguously (whether the root is implicit or explicitly named),
+/// passing `~/...` while that folder exists is refused before touching the
+/// home folder, and passing `~/...` with HOME unknown fails clearly without
+/// creating a `~` folder.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_found_in_a_tilde_folder_stays_unambiguous_and_unknown_home_fails() {
     journey(async {
         let files = Files::new();
         let project = files.project();
-        std::fs::create_dir_all(project.join("~")).unwrap();
+        std::fs::create_dir_all(project.join("~/sub")).unwrap();
         std::fs::write(project.join("~/notes.md"), "workspace tilde notes\n").unwrap();
+        std::fs::write(project.join("~/sub/deep.md"), "workspace deep notes\n").unwrap();
 
-        // Bundled ripgrep (held route) returns `./~/notes.md`, never `~/notes.md`.
+        // Held ripgrep and ls return `./~/...`, never `~/...`, for both implicit
+        // and explicit `~` / `~/...` roots.
         let config = granted(&["file_read"], &[]);
         let requests = turn_with(
             on_a_system_that_holds_no_command(&config),
@@ -974,36 +1209,104 @@ async fn a_file_found_in_a_tilde_folder_stays_unambiguous_and_unknown_home_fails
             &[
                 ("shell_read_only", json!({ "command": "rg --files" })),
                 ("shell_read_only", json!({ "command": "rg workspace" })),
+                ("shell_read_only", json!({ "command": "rg --files '~'" })),
+                (
+                    "shell_read_only",
+                    json!({ "command": "rg -H workspace '~'" }),
+                ),
+                (
+                    "shell_read_only",
+                    json!({ "command": "rg -H workspace '~/notes.md'" }),
+                ),
+                (
+                    "shell_read_only",
+                    json!({ "command": "rg --files '~/sub'" }),
+                ),
+                ("shell_read_only", json!({ "command": "ls -R '~'" })),
+                ("shell_read_only", json!({ "command": "ls '~/notes.md'" })),
+                ("shell_read_only", json!({ "command": "ls -d '~'" })),
             ],
         )
         .await;
-        let files_out = returned(&requests, 0)["output"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let out = |index| {
+            returned(&requests, index)["output"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let files_out = out(0);
         assert!(
             files_out.lines().any(|line| line == "./~/notes.md"),
             "got: {files_out}"
         );
         assert!(
-            !files_out.lines().any(|line| line == "~/notes.md"),
+            !files_out.lines().any(|line| line.starts_with("~/")),
             "ambiguous path: {files_out}"
         );
-        let search_out = returned(&requests, 1)["output"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+
+        let search_out = out(1);
         assert!(search_out.contains("./~/notes.md"), "got: {search_out}");
 
-        // Giving `./~/notes.md` to file_read opens the workspace file; giving
-        // `~/notes.md` while a literal `~` folder exists is refused clearly.
+        let explicit_files = out(2);
+        assert!(
+            explicit_files.lines().any(|line| line == "./~/notes.md"),
+            "rg --files '~': {explicit_files}"
+        );
+        assert!(
+            !explicit_files.lines().any(|line| line.starts_with("~/")),
+            "rg --files '~' ambiguous: {explicit_files}"
+        );
+
+        let explicit_search = out(3);
+        assert!(
+            explicit_search.contains("./~/notes.md:workspace tilde notes"),
+            "rg -H workspace '~': {explicit_search}"
+        );
+        assert!(
+            !explicit_search.lines().any(|line| line.starts_with("~/")),
+            "rg -H workspace '~' ambiguous: {explicit_search}"
+        );
+
+        let explicit_file_search = out(4);
+        assert!(
+            explicit_file_search.contains("./~/notes.md:workspace tilde notes"),
+            "rg -H workspace '~/notes.md': {explicit_file_search}"
+        );
+
+        let explicit_sub = out(5);
+        assert_eq!(explicit_sub.trim(), "./~/sub/deep.md");
+
+        let ls_recursive = out(6);
+        assert!(
+            ls_recursive.lines().any(|line| line == "./~:"),
+            "ls -R '~': {ls_recursive}"
+        );
+        assert!(
+            !ls_recursive.lines().any(|line| line == "~:"),
+            "ls -R '~' ambiguous: {ls_recursive}"
+        );
+
+        let ls_file = out(7);
+        assert_eq!(ls_file.trim(), "./~/notes.md");
+
+        let ls_dir = out(8);
+        assert_eq!(ls_dir.trim(), "./~");
+
+        // Giving the exact path returned by `rg --files '~'` to file_read opens
+        // the workspace file; giving `~/notes.md` while a literal `~` folder
+        // exists is refused clearly.
+        let found_path = explicit_files
+            .lines()
+            .find(|line| line.ends_with("notes.md"))
+            .unwrap();
         let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
         ctx.working_directory = project.clone();
         let read_tool = swage_gateway::tool::file_read::FileReadTool {
             max_output_bytes: 10_000,
         };
         let ok = read_tool
-            .execute(json!({ "path": "./~/notes.md" }), &ctx)
+            .execute(json!({ "path": found_path }), &ctx)
             .await
             .unwrap();
         assert_eq!(ok["output"], "workspace tilde notes\n");

@@ -2415,8 +2415,11 @@ mod tests {
 
         for missing_home in [None, Some(std::ffi::OsStr::new(""))] {
             let err = named_path_with_home(dir.path(), "~/notes.md", missing_home).unwrap_err();
-            assert!(err.contains("home folder is not known"), "{err}");
             assert!(err.contains("./~/notes.md"), "{err}");
+            assert_eq!(
+                named_path_with_home(dir.path(), "./~/notes.md", missing_home).unwrap(),
+                dir.path().join("./~/notes.md")
+            );
         }
 
         std::fs::create_dir(dir.path().join("~")).unwrap();

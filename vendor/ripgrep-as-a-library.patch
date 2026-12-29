@@ -52,23 +52,39 @@
              log::debug!(
 --- a/vendor/ripgrep/crates/core/flags/hiargs.rs
 +++ b/vendor/ripgrep/crates/core/flags/hiargs.rs
-@@ -905,6 +905,7 @@ impl HiArgs {
-                 }
-             }
+@@ -898,7 +898,8 @@ impl HiArgs {
+         for path in self.paths.paths.iter().skip(1) {
+             builder.add(path);
          }
+-        if !self.no_ignore_files {
 +        let is_held = crate::held::is_active();
-         builder
-             .max_depth(self.max_depth)
-             .follow_links(self.follow)
-@@ -915,15 +916,19 @@ impl HiArgs {
-             .overrides(self.globs.clone())
-             .types(self.types.clone())
-             .hidden(!self.hidden)
++        if !is_held && !self.no_ignore_files {
+             for path in self.ignore_file.iter() {
+                 if let Some(err) = builder.add_ignore(path) {
+                     ignore_message!("{}", crate::messages::stderr_error(err));
+@@ -912,18 +913,30 @@ impl HiArgs {
+             .threads(self.threads)
+             .same_file_system(self.one_file_system)
+             .skip_stdout(matches!(self.mode, Mode::Search(_)))
+-            .overrides(self.globs.clone())
+-            .types(self.types.clone())
+-            .hidden(!self.hidden)
 -            .parents(!self.no_ignore_parent)
 -            .ignore(!self.no_ignore_dot)
 -            .git_global(!self.no_ignore_vcs && !self.no_ignore_global)
 -            .git_ignore(!self.no_ignore_vcs)
 -            .git_exclude(!self.no_ignore_vcs && !self.no_ignore_exclude)
++            .overrides(if is_held {
++                ignore::overrides::Override::empty()
++            } else {
++                self.globs.clone()
++            })
++            .types(if is_held {
++                ignore::types::Types::empty()
++            } else {
++                self.types.clone()
++            })
++            .hidden(!is_held && !self.hidden)
 +            .parents(!is_held && !self.no_ignore_parent)
 +            .ignore(!is_held && !self.no_ignore_dot)
 +            .git_global(
@@ -86,7 +102,7 @@
              builder.add_custom_ignore_filename(".rgignore");
          }
          // When we want to sort paths lexicographically in ascending order,
-@@ -936,6 +941,21 @@ impl HiArgs {
+@@ -936,6 +949,29 @@ impl HiArgs {
                  builder.sort_by_file_name(|a, b| a.cmp(b));
              }
          }
@@ -96,18 +112,38 @@
 +            self.mode,
 +            crate::held::WalkOptions {
 +                cwd: self.cwd.clone(),
++                hidden: !self.hidden,
 +                dot: !self.no_ignore_dot,
 +                vcs: !self.no_ignore_vcs,
++                global: !self.no_ignore_vcs && !self.no_ignore_global,
 +                exclude: !self.no_ignore_vcs && !self.no_ignore_exclude,
 +                parents: !self.no_ignore_parent,
 +                require_git: !self.no_require_git,
 +                case_insensitive: self.ignore_file_case_insensitive,
 +                globs: self.globs.clone(),
++                types: self.types.clone(),
++                ignore_files: if self.no_ignore_files {
++                    vec![]
++                } else {
++                    self.ignore_file.clone()
++                },
 +            },
 +        )?;
          Ok(builder)
      }
  }
+@@ -1132,6 +1168,11 @@ impl Paths {
+         for input in low.inputs.drain(..) {
+             Self::add_paths_from_input(state, input, &mut paths)?;
+         }
++        for path in &mut paths {
++            if path.is_relative() && path.starts_with("~") {
++                *path = Path::new(".").join(&*path);
++            }
++        }
+         log::debug!("number of paths given to search: {}", paths.len());
+         if !paths.is_empty() {
+             let is_one_file = paths.len() == 1
 --- a/vendor/ripgrep/crates/core/flags/mod.rs
 +++ b/vendor/ripgrep/crates/core/flags/mod.rs
 @@ -36,7 +36,10 @@ pub(crate) use crate::flags::{
@@ -159,7 +195,7 @@
          }
 --- /dev/null
 +++ b/vendor/ripgrep/crates/core/held.rs
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,563 @@
 +/*!
 +What a search is held to where whoever runs it says what it may open.
 +*/
@@ -174,6 +210,7 @@
 +    Match,
 +    gitignore::{Gitignore, GitignoreBuilder},
 +    overrides::Override,
++    types::Types,
 +};
 +
 +use crate::flags::{InputSource, LowArgs, Mode, PatternSource};
@@ -241,21 +278,26 @@
 +    Ok(())
 +}
 +
-+/// Ignore settings carried into a held walk so only readable ignore files
-+/// influence results or diagnostics.
++/// Ignore and filter settings carried into a held walk so only readable
++/// ignore files influence results or diagnostics, while matching `ignore`'s
++/// precedence, repository boundaries and hidden-file whitelisting.
 +pub(crate) struct WalkOptions {
 +    pub(crate) cwd: PathBuf,
++    pub(crate) hidden: bool,
 +    pub(crate) dot: bool,
 +    pub(crate) vcs: bool,
++    pub(crate) global: bool,
 +    pub(crate) exclude: bool,
 +    pub(crate) parents: bool,
 +    pub(crate) require_git: bool,
 +    pub(crate) case_insensitive: bool,
 +    pub(crate) globs: Override,
++    pub(crate) types: Types,
++    pub(crate) ignore_files: Vec<PathBuf>,
 +}
 +
-+/// Keep a walk over `paths` to what may be opened, and apply only automatic
-+/// ignore files that `held.reads` permits.
++/// Keep a walk over `paths` to what may be opened, and apply overrides,
++/// readable ignore files, types and hidden-file filtering in `ignore`'s order.
 +pub(crate) fn walk(
 +    builder: &mut ignore::WalkBuilder,
 +    paths: &[PathBuf],
@@ -269,12 +311,13 @@
 +            return Err(refused(path, mode));
 +        }
 +    }
++    let cwd = absolute_clean(&options.cwd, &options.cwd);
 +    let roots = paths
 +        .iter()
 +        .filter(|path| *path != Path::new("-"))
-+        .map(|path| absolute_clean(&options.cwd, path))
++        .map(|path| absolute_clean(&cwd, path))
 +        .collect();
-+    let ignores = ReadableIgnores::new(options, roots);
++    let ignores = ReadableIgnores::new(held, cwd, options, roots);
 +    builder.filter_entry(move |entry| {
 +        if entry.is_stdin() {
 +            return true;
@@ -288,22 +331,18 @@
 +        if !allowed {
 +            return false;
 +        }
-+        if entry.depth() == 0 || !ignores.enabled() {
++        if entry.depth() == 0 {
 +            return true;
 +        }
-+        match ignores.options.globs.matched(entry.path(), is_dir) {
-+            Match::Whitelist(_) => return true,
-+            Match::Ignore(_) => return false,
-+            Match::None => {}
-+        }
-+        !ignores.is_ignored(held, entry.path(), is_dir)
++        ignores.should_include(held, entry, is_dir)
 +    });
 +    Ok(())
 +}
 +
 +struct DirIgnores {
 +    parent: Option<Arc<DirIgnores>>,
-+    in_git: bool,
++    under_root: bool,
++    has_git: bool,
 +    rgignore: Option<Gitignore>,
 +    ignore: Option<Gitignore>,
 +    gitignore: Option<Gitignore>,
@@ -311,82 +350,207 @@
 +}
 +
 +struct ReadableIgnores {
++    cwd: PathBuf,
 +    options: WalkOptions,
 +    roots: Vec<PathBuf>,
++    git_global: Option<Gitignore>,
++    explicit_ignores: Vec<Gitignore>,
 +    cache: Mutex<HashMap<PathBuf, Arc<DirIgnores>>>,
 +}
 +
 +impl ReadableIgnores {
-+    fn new(options: WalkOptions, roots: Vec<PathBuf>) -> Self {
-+        Self { options, roots, cache: Mutex::new(HashMap::new()) }
-+    }
-+
-+    fn enabled(&self) -> bool {
-+        self.options.dot || self.options.vcs
-+    }
-+
-+    fn is_ignored(&self, held: &Held, path: &Path, is_dir: bool) -> bool {
-+        let abs = absolute_clean(&self.options.cwd, path);
-+        let Some(parent) = abs.parent() else { return false };
-+        let rules = self.for_dir(held, parent);
-+        let mut current = Some(rules.as_ref());
-+        while let Some(dir) = current {
-+            for matcher in [
-+                dir.rgignore.as_ref(),
-+                dir.ignore.as_ref(),
-+                dir.gitignore.as_ref(),
-+                dir.git_exclude.as_ref(),
-+            ]
-+            .into_iter()
-+            .flatten()
-+            {
-+                match matcher.matched(&abs, is_dir) {
-+                    Match::Whitelist(_) => return false,
-+                    Match::Ignore(_) => return true,
-+                    Match::None => {}
++    fn new(
++        held: &Held,
++        cwd: PathBuf,
++        options: WalkOptions,
++        roots: Vec<PathBuf>,
++    ) -> Self {
++        let git_global = if options.global {
++            readable_gitconfig_excludes_path(held, &cwd).and_then(|path| {
++                let abs = absolute_clean(&cwd, &path);
++                load_ignore(held, &cwd, &abs, options.case_insensitive)
++            })
++        } else {
++            None
++        };
++        let mut explicit_ignores = Vec::new();
++        for path in &options.ignore_files {
++            if path.exists() && !(held.reads)(path) {
++                continue;
++            }
++            let mut builder = GitignoreBuilder::new(&cwd);
++            if let Some(err) = builder.add(path) {
++                ignore_message!("{}", crate::messages::stderr_error(err));
++            }
++            match builder.build() {
++                Ok(gi) if !gi.is_empty() => explicit_ignores.push(gi),
++                Ok(_) => {}
++                Err(err) => {
++                    ignore_message!("{}", crate::messages::stderr_error(err));
 +                }
 +            }
-+            current = dir.parent.as_deref();
 +        }
-+        false
++        Self {
++            cwd,
++            options,
++            roots,
++            git_global,
++            explicit_ignores,
++            cache: Mutex::new(HashMap::new()),
++        }
++    }
++
++    fn has_any_ignore_rules(&self) -> bool {
++        self.options.dot
++            || self.options.vcs
++            || self.options.exclude
++            || self.options.global
++            || !self.explicit_ignores.is_empty()
++    }
++
++    fn should_include(
++        &self,
++        held: &Held,
++        entry: &ignore::DirEntry,
++        is_dir: bool,
++    ) -> bool {
++        let raw = entry.path();
++        let stripped = raw.strip_prefix("./").unwrap_or(raw);
++        if !self.options.globs.is_empty() {
++            match self.options.globs.matched(stripped, is_dir) {
++                Match::Whitelist(_) => return true,
++                Match::Ignore(_) => return false,
++                Match::None => {}
++            }
++        }
++        let mut whitelisted = false;
++        if self.has_any_ignore_rules() {
++            match self.matched_ignore(held, raw, is_dir) {
++                Match::Ignore(()) => return false,
++                Match::Whitelist(()) => whitelisted = true,
++                Match::None => {}
++            }
++        }
++        if !self.options.types.is_empty() {
++            match self.options.types.matched(stripped, is_dir) {
++                Match::Ignore(_) => return false,
++                Match::Whitelist(_) => whitelisted = true,
++                Match::None => {}
++            }
++        }
++        if !whitelisted && self.options.hidden && is_hidden_entry(entry) {
++            return false;
++        }
++        true
++    }
++
++    fn matched_ignore(
++        &self,
++        held: &Held,
++        path: &Path,
++        is_dir: bool,
++    ) -> Match<()> {
++        let abs = absolute_clean(&self.cwd, path);
++        let Some(parent) = abs.parent() else {
++            return Match::None;
++        };
++        let rules = self.for_dir(held, parent);
++
++        let any_git = !self.options.require_git
++            || iter_chain(rules.as_ref()).any(|dir| dir.has_git);
++        let mut saw_git = false;
++        let (
++            mut m_custom_ignore,
++            mut m_ignore,
++            mut m_gi,
++            mut m_gi_exclude,
++            mut m_explicit,
++        ) = (Match::None, Match::None, Match::None, Match::None, Match::None);
++
++        for dir in iter_chain(rules.as_ref()) {
++            let apply_rules = dir.under_root || self.options.parents;
++            if apply_rules {
++                if m_custom_ignore.is_none()
++                    && let Some(matcher) = dir.rgignore.as_ref()
++                {
++                    m_custom_ignore =
++                        matcher.matched(&abs, is_dir).map(|_| ());
++                }
++                if m_ignore.is_none()
++                    && let Some(matcher) = dir.ignore.as_ref()
++                {
++                    m_ignore = matcher.matched(&abs, is_dir).map(|_| ());
++                }
++                if any_git
++                    && !saw_git
++                    && m_gi.is_none()
++                    && let Some(matcher) = dir.gitignore.as_ref()
++                {
++                    m_gi = matcher.matched(&abs, is_dir).map(|_| ());
++                }
++                if any_git
++                    && !saw_git
++                    && m_gi_exclude.is_none()
++                    && let Some(matcher) = dir.git_exclude.as_ref()
++                {
++                    m_gi_exclude = matcher.matched(&abs, is_dir).map(|_| ());
++                }
++            }
++            saw_git = saw_git || dir.has_git;
++        }
++        for gi in self.explicit_ignores.iter().rev() {
++            if !m_explicit.is_none() {
++                break;
++            }
++            m_explicit = gi.matched(&abs, is_dir).map(|_| ());
++        }
++        let m_global = if any_git {
++            self.git_global
++                .as_ref()
++                .map_or(Match::None, |gi| gi.matched(&abs, is_dir).map(|_| ()))
++        } else {
++            Match::None
++        };
++
++        m_custom_ignore
++            .or(m_ignore)
++            .or(m_gi)
++            .or(m_gi_exclude)
++            .or(m_global)
++            .or(m_explicit)
 +    }
 +
 +    fn for_dir(&self, held: &Held, dir: &Path) -> Arc<DirIgnores> {
 +        if let Some(cached) = self.cache.lock().unwrap().get(dir) {
 +            return Arc::clone(cached);
 +        }
-+        let parent = dir.parent().and_then(|parent| {
-+            let under_root =
-+                self.roots.iter().any(|root| parent.starts_with(root));
-+            if under_root || (self.options.parents && (held.reads)(parent)) {
-+                Some(self.for_dir(held, parent))
-+            } else {
-+                None
-+            }
-+        });
-+        let parent_in_git = parent.as_ref().is_some_and(|p| p.in_git);
-+        let has_vcs_marker = (held.lists)(dir)
-+            && (dir.join(".git").exists() || dir.join(".jj").exists());
-+        let in_git = parent_in_git || has_vcs_marker;
++        let under_root = self.roots.iter().any(|root| dir.starts_with(root));
++        let parent = dir.parent().map(|parent| self.for_dir(held, parent));
 +
++        let check_vcs_dir = self.options.require_git
++            && (self.options.vcs || self.options.exclude);
++        let has_git = check_vcs_dir
++            && (held.lists)(dir)
++            && (dir.join(".git").exists() || dir.join(".jj").exists());
++
++        let load_rules = under_root || self.options.parents;
 +        let ci = self.options.case_insensitive;
-+        let rgignore = if self.options.dot {
++        let rgignore = if load_rules && self.options.dot {
 +            load_ignore(held, dir, &dir.join(".rgignore"), ci)
 +        } else {
 +            None
 +        };
-+        let ignore = if self.options.dot {
++        let ignore = if load_rules && self.options.dot {
 +            load_ignore(held, dir, &dir.join(".ignore"), ci)
 +        } else {
 +            None
 +        };
-+        let gitignore =
-+            if self.options.vcs && (!self.options.require_git || in_git) {
-+                load_ignore(held, dir, &dir.join(".gitignore"), ci)
-+            } else {
-+                None
-+            };
-+        let git_exclude = if self.options.exclude {
++        let gitignore = if load_rules && self.options.vcs {
++            load_ignore(held, dir, &dir.join(".gitignore"), ci)
++        } else {
++            None
++        };
++        let git_exclude = if load_rules && self.options.exclude {
 +            readable_git_exclude(held, dir)
 +                .and_then(|exclude| load_ignore(held, dir, &exclude, ci))
 +        } else {
@@ -395,7 +559,8 @@
 +
 +        let built = Arc::new(DirIgnores {
 +            parent,
-+            in_git,
++            under_root,
++            has_git,
 +            rgignore,
 +            ignore,
 +            gitignore,
@@ -406,13 +571,38 @@
 +    }
 +}
 +
++fn iter_chain(start: &DirIgnores) -> impl Iterator<Item = &DirIgnores> {
++    std::iter::successors(Some(start), |dir| dir.parent.as_deref())
++}
++
++fn is_hidden_entry(entry: &ignore::DirEntry) -> bool {
++    let path = entry.path();
++    #[cfg(unix)]
++    let name = {
++        use std::os::unix::ffi::OsStrExt;
++
++        let bytes = path.as_os_str().as_bytes();
++        let start =
++            bytes.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
++        let name = &bytes[start..];
++        if name.is_empty() || name == b"." || name == b".." {
++            None
++        } else {
++            Some(name)
++        }
++    };
++    #[cfg(not(unix))]
++    let name = path.file_name().map(|n| n.as_encoded_bytes());
++    name.is_some_and(|n| n.starts_with(b"."))
++}
++
 +fn load_ignore(
 +    held: &Held,
 +    root: &Path,
 +    file: &Path,
 +    case_insensitive: bool,
 +) -> Option<Gitignore> {
-+    if !file.is_file() || !(held.reads)(file) {
++    if !(held.reads)(file) || !file.is_file() {
 +        return None;
 +    }
 +    let mut builder = GitignoreBuilder::new(root);
@@ -431,6 +621,90 @@
 +            None
 +        }
 +    }
++}
++
++fn readable_gitconfig_excludes_path(
++    held: &Held,
++    cwd: &Path,
++) -> Option<PathBuf> {
++    let read_excludes = |path: PathBuf| {
++        let abs = absolute_clean(cwd, &path);
++        if !(held.reads)(&abs) {
++            return None;
++        }
++        let bytes = std::fs::read(&abs).ok()?;
++        parse_excludes_file(&bytes)
++    };
++    let global_env = std::env::var_os("GIT_CONFIG_GLOBAL")
++        .filter(|v| !v.is_empty())
++        .map(PathBuf::from)
++        .and_then(read_excludes);
++    let system_path = std::env::var_os("GIT_CONFIG_SYSTEM")
++        .filter(|v| !v.is_empty())
++        .map(PathBuf::from)
++        .unwrap_or_else(|| PathBuf::from("/etc/gitconfig"));
++
++    global_env
++        .or_else(|| {
++            home_dir().map(|h| h.join(".gitconfig")).and_then(read_excludes)
++        })
++        .or_else(|| {
++            xdg_config_root()
++                .map(|x| x.join("git/config"))
++                .and_then(read_excludes)
++        })
++        .or_else(|| read_excludes(system_path))
++        .or_else(|| xdg_config_root().map(|x| x.join("git/ignore")))
++}
++
++fn xdg_config_root() -> Option<PathBuf> {
++    std::env::var_os("XDG_CONFIG_HOME")
++        .filter(|v| !v.is_empty())
++        .map(PathBuf::from)
++        .or_else(|| home_dir().map(|h| h.join(".config")))
++}
++
++fn home_dir() -> Option<PathBuf> {
++    #[allow(deprecated)]
++    std::env::home_dir()
++}
++
++fn parse_excludes_file(data: &[u8]) -> Option<PathBuf> {
++    for raw in data.split(|&b| b == b'\n') {
++        let Ok(line) = std::str::from_utf8(raw) else {
++            continue;
++        };
++        let Some((key, value)) = line.trim().split_once('=') else {
++            continue;
++        };
++        if !key.trim().eq_ignore_ascii_case("excludesfile") {
++            continue;
++        }
++        let mut value = value.trim();
++        if let Some(rest) = value.strip_prefix('"') {
++            value = rest.trim_start();
++        }
++        if let Some(rest) = value.strip_suffix('"') {
++            value = rest.trim_end();
++        }
++        if !value.is_empty() && !value.chars().any(char::is_whitespace) {
++            return Some(PathBuf::from(expand_tilde(value)));
++        }
++    }
++    None
++}
++
++fn expand_tilde(path: &str) -> String {
++    let Some(rest) = path.strip_prefix('~') else {
++        return path.to_owned();
++    };
++    if !rest.is_empty() && !rest.starts_with(std::path::is_separator) {
++        return path.to_owned();
++    }
++    let Some(home) = home_dir() else {
++        return path.to_owned();
++    };
++    format!("{}{rest}", home.to_string_lossy())
 +}
 +
 +fn readable_git_exclude(held: &Held, dir: &Path) -> Option<PathBuf> {
@@ -455,7 +729,7 @@
 +        return None;
 +    };
 +    let commondir_file = git_dir.join("commondir");
-+    let common = if commondir_file.is_file() && (held.reads)(&commondir_file) {
++    let common = if (held.reads)(&commondir_file) && commondir_file.is_file() {
 +        let rel = std::fs::read_to_string(&commondir_file).ok()?;
 +        let rel = rel.trim();
 +        let rel_path = Path::new(rel);
