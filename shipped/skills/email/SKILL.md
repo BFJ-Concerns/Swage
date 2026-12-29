@@ -12,20 +12,35 @@ turn, and tell them who it went to and what it said.
 
 ## Is it set up?
 
-Before the first mail command of a conversation, run
-`himalaya --version; himalaya account list`. If the shell can't find
-`himalaya`, try `~/.local/bin/himalaya`, and use that path in every command
-below.
+Before the first mail command of a conversation, run:
 
-- An account that is listed is ready. Use it as it is.
-- Read `references/setup.md` if Himalaya is missing or older than version 3,
-  or if the account the person means is not listed. The commands here are for
-  version 3.
-- An Outlook.com, Hotmail or Live address that is not listed can't be set up
-  this way, because Microsoft takes no password from a mail program. Go to
-  *Mail in the browser*.
+```sh
+himalaya --version; himalaya account list
+~/.local/share/swage-email/himalaya account list
+```
 
-Commands use the account marked `default`. `-a NAME` chooses another.
+These are two separate setups, and either may be missing. The first is the
+person's own program and settings. If the shell can't find it, try
+`~/.local/bin/himalaya`. The second is yours, made in an earlier conversation.
+Use the one whose list has the account you need, and where a command below says
+`himalaya`, put the path that worked.
+
+- The list shows what each account can do: `imap` reads, `smtp` sends, and
+  `jmap`, `gmail` and `msgraph` do both. An account that can do what was asked
+  is ready. Use it as it is.
+- The commands here are for version 3. If the person's own program is older,
+  only your setup counts.
+- If neither setup has a ready account, read `references/setup.md`, which adds
+  one to yours.
+- An Outlook.com, Hotmail or Live address that isn't ready can't be set up this
+  way, because Microsoft takes no password from a mail program. Go to *Mail in
+  the browser*.
+
+Unless they ask you to change them, leave the person's own program and settings
+as they are, even when they fail, because they may use them outside Swage.
+
+Commands use the account marked `default`. `-a NAME` chooses another, and is
+needed where none is marked.
 
 If a command fails because Swage has no such login or is holding it back, the
 result's `refused` names the login. Put that right as the `shell` and `login`
