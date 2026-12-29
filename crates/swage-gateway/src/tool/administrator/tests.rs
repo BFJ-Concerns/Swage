@@ -623,29 +623,40 @@ async fn a_service_holding_output_open_does_not_hide_the_command_exit() {
     for (account, host) in [("local", None), ("remote", Some("remote"))] {
         let value = std::fs::read_to_string(format!("/run/swage-test/{account}")).unwrap();
         login(&gateway, account, value.trim()).await;
-        let script = r#"
-            setsid sleep 12 &
-            echo started
-            sleep 0.3
-            exit 42
-        "#;
-        let mut args =
-            json!({"command":["/bin/sh", "-c", script], "login":format!("login:{account}")});
-        if let Some(host) = host {
-            args["machine"] = host.into();
+        for status in [0, 42] {
+            let script = r#"
+                setsid sleep 12 &
+                echo started
+                sleep 0.3
+                exit "$1"
+            "#;
+            let mut args = json!({
+                "command":["/bin/sh", "-c", script, "update", status.to_string()],
+                "login":format!("login:{account}")
+            });
+            if let Some(host) = host {
+                args["machine"] = host.into();
+            }
+            // How the end of a command and the end of its output fall
+            // together depends on load, so run several at once. More could
+            // pass the connections sshd accepts at a time by default.
+            let calls = (0..8).map(async |_| {
+                let person = Arc::new(Person {
+                    allow_first: true,
+                    ..Default::default()
+                });
+                tokio::time::timeout(Duration::from_secs(6), call(&gateway, &run, &person, &args))
+                    .await
+                    .expect("the call should return before the service exits")
+                    .unwrap()
+            });
+            for result in futures::future::join_all(calls).await {
+                assert_eq!(result["exit_code"], status, "{account} {result}");
+                assert_eq!(result["success"], status == 0, "{account} {result}");
+                assert_eq!(result["partial"], true, "{account} {result}");
+                assert!(result["output_incomplete"].is_string(), "{result}");
+                assert!(result["output"].as_str().unwrap().contains("started"));
+            }
         }
-        let person = Arc::new(Person {
-            allow_first: true,
-            ..Default::default()
-        });
-        let result =
-            tokio::time::timeout(Duration::from_secs(6), call(&gateway, &run, &person, &args))
-                .await
-                .expect("the call should return before the service exits")
-                .unwrap();
-        assert_eq!(result["exit_code"], 42, "{result}");
-        assert_eq!(result["partial"], true, "{result}");
-        assert!(result["output"].as_str().unwrap().contains("started"));
-        assert!(result["output_incomplete"].is_string());
     }
 }
