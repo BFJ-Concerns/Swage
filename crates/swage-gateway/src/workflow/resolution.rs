@@ -9,10 +9,10 @@
 use serde_json::Value;
 use swage_config::skill::SkillDefinition;
 use swage_core::GatewayError;
-use swage_storage::{NewAuditEvent, WorkflowScriptRecord};
+use swage_storage::{NewAuditEvent, WorkflowScriptLimits, WorkflowScriptRecord};
 use uuid::Uuid;
 
-use crate::{state::AppState, turn::Limits};
+use crate::{state::AppState, turn::Limits, work_behind::HeldBy};
 
 pub(super) const CARRIED_WORKFLOW_ID_DOMAIN: &[u8] = b"swage skill carried workflow";
 
@@ -33,8 +33,24 @@ pub(super) struct EffectiveWorkflow {
     pub(super) carrying_skill: Option<String>,
     pub(super) argument_schema: Option<Value>,
     pub(super) task: Option<String>,
-    /// The limits of the agents that saved it, as they are stored.
-    pub(super) limits_handed_on: Option<Value>,
+    /// What holds its runs, as the agents that saved it left it.
+    pub(super) held: WorkflowScriptLimits,
+}
+
+/// What every run of a script is held to, whoever starts it.
+pub(super) struct ScriptHold {
+    pub(super) limits: Limits,
+    /// The conversations whose agents saved it, as free as which it runs at
+    /// most.
+    pub(super) by: Vec<HeldBy>,
+}
+
+impl ScriptHold {
+    /// Of a script written in the call that runs it.
+    pub(super) const NONE: Self = Self {
+        limits: Limits::NONE,
+        by: Vec::new(),
+    };
 }
 
 #[derive(Clone)]
@@ -45,18 +61,24 @@ pub(super) struct InlineWorkflowIdentity {
 }
 
 impl EffectiveWorkflow {
-    /// What its runs are held to, whoever starts them.
-    pub(super) async fn limits(
+    /// What its runs are held to, whoever starts them. `starter` are the
+    /// limits of the run that starts this one.
+    pub(super) async fn hold(
         &self,
         state: &AppState,
         topic_id: Uuid,
-    ) -> Result<Limits, GatewayError> {
-        let Some(stored) = &self.limits_handed_on else {
-            return Ok(Limits::NONE);
+        starter: &Limits,
+    ) -> Result<ScriptHold, GatewayError> {
+        let by = crate::work_behind::script_held_by(self.held.held_by.as_ref())?;
+        let limits = match &self.held.limits_handed_on {
+            // A step can use a script from General in the calling topic.
+            Some(stored) => {
+                let place = crate::question::workflow_place(state, topic_id).await?;
+                Limits::start_workflow(state, Some(stored), &place, starter).await?
+            }
+            None => Limits::NONE,
         };
-        // A step can use a script from General in the calling topic.
-        let place = crate::question::workflow_place(state, topic_id).await?;
-        Limits::start_kept_work(state, Some(stored), &place).await
+        Ok(ScriptHold { limits, by })
     }
 
     pub(super) fn inline_identity(&self) -> Option<InlineWorkflowIdentity> {
@@ -99,7 +121,7 @@ impl EffectiveWorkflow {
             carrying_skill: Some(skill.name.clone()),
             argument_schema: meta.argument_schema,
             task: meta.task,
-            limits_handed_on: None,
+            held: WorkflowScriptLimits::default(),
         })
     }
 }
@@ -262,20 +284,13 @@ pub(super) async fn discover_skills_for_reader(
     discover_skills_for_topic(state, topic_id, layer).await
 }
 
-async fn authored_workflow(
-    state: &AppState,
-    record: WorkflowScriptRecord,
-) -> Result<EffectiveWorkflow, String> {
-    let head = state
-        .storage
-        .get_workflow_script_head(record.id)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "workflow script has no version".to_string())?;
+fn authored_workflow(record: WorkflowScriptRecord) -> Result<EffectiveWorkflow, String> {
     // A run resolved from a script reads the grant the script may actually
     // use, never the stored column: a model-authored script resolves none.
     // See service::workflow_script.
     let delivery_grant = record.effective_delivery_grant();
+    let held = record.limits();
+    let head = record.head;
     let meta = swage_workflow::script_meta(&head.source)?;
     Ok(EffectiveWorkflow {
         id: record.id,
@@ -293,7 +308,7 @@ async fn authored_workflow(
         carrying_skill: None,
         argument_schema: meta.argument_schema,
         task: meta.task,
-        limits_handed_on: record.limits_handed_on,
+        held,
     })
 }
 
@@ -311,7 +326,7 @@ pub(super) async fn resolve_workflow_by_name(
         .into_iter()
         .find(|script| script.name == name)
     {
-        return authored_workflow(state, record).await.map(Some);
+        return authored_workflow(record).map(Some);
     }
     Ok(carried_workflows(state, topic_id, skills)
         .await?
@@ -332,7 +347,7 @@ pub(super) async fn resolve_workflow_by_id(
         .await
         .map_err(|error| error.to_string())?
     {
-        return authored_workflow(state, record).await.map(Some);
+        return authored_workflow(record).map(Some);
     }
     for topic in state
         .topic_store
@@ -366,7 +381,7 @@ pub(super) async fn list_effective_workflows(
         records.iter().map(|record| record.name.clone()).collect();
     let mut workflows = Vec::with_capacity(records.len());
     for record in records {
-        workflows.push(authored_workflow(state, record).await?);
+        workflows.push(authored_workflow(record)?);
     }
     // Carried workflows arrive in skill precedence order (the discovery
     // sort), so the first carrier of a name wins and later ones are shadowed.

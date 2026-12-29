@@ -24,12 +24,13 @@ use uuid::Uuid;
 use super::budget::validate_budget;
 use super::engine_supervision::launch_existing_run_for_start;
 use super::internal;
-use super::resolution::{InlineWorkflowIdentity, resolve_workflow_by_id};
+use super::resolution::{InlineWorkflowIdentity, ScriptHold, resolve_workflow_by_id};
 use crate::turn_graph::steps::StepFailure;
 
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
 use crate::turn::Limits;
+use crate::work_behind::Dispatch;
 
 /// Whether `args` satisfy the arguments a workflow declares, checked before
 /// any run is created: by a top-level start, and by a script's
@@ -187,12 +188,10 @@ pub(crate) async fn run_saved_workflow_for_slot(
             .and_then(|turn| turn.attribution.limits_handed_on.as_ref()),
     )
     .map_err(|error| host(error.to_string()))?;
-    let limits = limits.within(
-        workflow
-            .limits(&state, topic_id)
-            .await
-            .map_err(|error| host(error.to_string()))?,
-    );
+    let script = workflow
+        .hold(&state, topic_id, &limits)
+        .await
+        .map_err(|error| host(error.to_string()))?;
     // The step runs for the turn that holds the session.
     let asker = match session_id {
         Some(session_id) => state
@@ -240,6 +239,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
                 }),
                 Some(served),
                 limits,
+                script,
             )
             .await;
             #[cfg(test)]
@@ -387,6 +387,7 @@ pub(super) async fn start_run(
     model_context: Option<WorkflowRunModels>,
     served: Option<ServedTurn>,
     limits: Limits,
+    script: ScriptHold,
 ) -> Result<WorkflowRun, ApiError> {
     validate_budget(&budget)?;
     check_workflow_arguments(argument_schema.as_ref(), &args).map_err(ApiError::validation)?;
@@ -430,51 +431,48 @@ pub(super) async fn start_run(
     // Read before the start leaves its caller, while the turn or reply
     // control that called is still running.
     let dispatch = match dispatching_session_id {
-        Some(session_id) => {
-            Some(crate::work_behind::Dispatch::from_session(&state, session_id, asker).await?)
-        }
-        None => None,
-    };
+        Some(session_id) => Dispatch::from_session(&state, session_id, asker).await?,
+        None => Dispatch::FROM_NO_SESSION,
+    }
+    .of_script(script.by);
+    let limits = limits.within(script.limits);
     // Recording the run and launching it run apart from the caller, so a
     // caller that goes away between them cannot leave the run recorded as
     // running with nothing to run it.
     tokio::spawn(async move {
         let record = state
             .storage
-            .create_workflow_run_for_turn(NewWorkflowRun {
-                models,
-                topic_id,
-                parent_run_id: None,
-                parent_seq: None,
-                dispatching_session_id,
-                script_version_id,
-                inline_workflow_id: inline_identity.as_ref().map(|identity| identity.id),
-                inline_workflow_name: inline_identity
-                    .as_ref()
-                    .map(|identity| identity.name.clone()),
-                inline_workflow_version: inline_identity.map(|identity| identity.version),
-                carrying_skill,
-                task,
-                source: script_version_id.is_none().then(|| source.clone()),
-                source_hash: source_hash(&source),
-                args,
-                budget,
-                engine_version: engine_version(),
-                dispatch_bound_agent_ids,
-                dispatch_bound_task_definition_ids,
-                workflow_call_tools,
-                inherited_worker_placement,
-                limits_handed_on: limits.stored(),
-            }, starting_turn)
+            .record_workflow_run(
+                NewWorkflowRun {
+                    models,
+                    topic_id,
+                    parent_run_id: None,
+                    parent_seq: None,
+                    dispatching_session_id,
+                    script_version_id,
+                    inline_workflow_id: inline_identity.as_ref().map(|identity| identity.id),
+                    inline_workflow_name: inline_identity
+                        .as_ref()
+                        .map(|identity| identity.name.clone()),
+                    inline_workflow_version: inline_identity.map(|identity| identity.version),
+                    carrying_skill,
+                    task,
+                    source: script_version_id.is_none().then(|| source.clone()),
+                    source_hash: source_hash(&source),
+                    args,
+                    budget,
+                    engine_version: engine_version(),
+                    dispatch_bound_agent_ids,
+                    dispatch_bound_task_definition_ids,
+                    workflow_call_tools,
+                    inherited_worker_placement,
+                    limits_handed_on: limits.stored(),
+                },
+                starting_turn,
+                dispatch.record(),
+            )
             .await
             .map_err(internal)?;
-        // The run is recorded as running and is launched whatever comes of
-        // this: one with nothing kept is refused to every agent.
-        if let Some(dispatch) = dispatch
-            && let Err(error) = dispatch.keep(&state, record.id).await
-        {
-            tracing::warn!(run_id = %record.id, %error, "cannot record whose work started the run; no agent can answer it for the person");
-        }
         // Stop can win the race with recording a start. In that case
         // the turn's own delivery pass has already been and gone.
         if starting_turn.is_some() {
@@ -525,6 +523,7 @@ pub async fn start_inline_run(
             None,
             None,
             Limits::NONE,
+            ScriptHold::NONE,
         )
         .await?,
     ))
@@ -540,8 +539,8 @@ pub async fn start_saved_run(
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("workflow script", id))?;
     // An agent wrote it, so it runs as that agent could, whoever starts it.
-    let limits = script
-        .limits(&state, script.topic_id)
+    let hold = script
+        .hold(&state, script.topic_id, &Limits::NONE)
         .await
         .map_err(ApiError::from)?;
     Ok(Json(
@@ -566,7 +565,8 @@ pub async fn start_saved_run(
             None,
             None,
             None,
-            limits,
+            Limits::NONE,
+            hold,
         )
         .await?,
     ))

@@ -682,7 +682,7 @@ describe("createConversation", () => {
 
 describe("deleteConversation", () => {
   // The gateway's answer for a deletion that took nothing else with it.
-  const nothingBesides = { stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [] };
+  const nothingBesides = { stopped_work: false, folders_removed: [], folders_kept: [], changes_kept: [], schedules_deleted: [] };
 
   it("gives back what the gateway says went with the conversation", async () => {
     const store = createConversationStore();
@@ -690,7 +690,7 @@ describe("deleteConversation", () => {
       stopped_work: true,
       folders_removed: [],
       folders_kept: [{ path: "/data/workspaces/shared", because: "another session was given it to work in" }],
-      schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
+      changes_kept: [], schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
     };
     vi.mocked(api.deleteConversation).mockResolvedValueOnce(answer);
 

@@ -98,6 +98,11 @@ impl Fixture {
         let (events, _) = tokio::sync::mpsc::unbounded_channel();
         GatewayToolContext::new(&base, events, Arc::clone(&self.storage) as Arc<dyn Storage>)
             .with_app_state(Some(self.state.clone()))
+            .of_turn(crate::turn::TurnAccess::for_tests(
+                &self.state,
+                self.session_id,
+                self.state.active_config().permission_choice(),
+            ))
     }
 
     pub(crate) async fn waiting(&self) -> Vec<ApprovalRequest> {
@@ -106,7 +111,7 @@ impl Fixture {
 
     /// Answer the one question that waits.
     pub(crate) async fn say(&self, words: &str) {
-        let answered = super::in_words::answer(&self.state, self.session_id, None, words)
+        let answered = super::in_words::answer(&self.state, self.session_id, None, words, None)
             .await
             .unwrap();
         assert!(answered.is_some(), "nothing took {words:?} as its answer");
@@ -211,6 +216,7 @@ impl Fixture {
             .state
             .storage
             .create_approval(swage_storage::NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: self.agent_id.clone(),
                 offered: subject.offered_scopes(&place),

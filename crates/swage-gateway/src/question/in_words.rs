@@ -1,11 +1,11 @@
 //! An answer the person gives by saying it: typed or spoken in the
 //! conversation, or sent from a chat linked to it.
 //!
-//! A message is an answer only where the whole of it says yes or no, with
-//! nothing but whom the yes is for beside it ([`read`]); anything else is a
-//! message to the agent, as it always was. What it answers is the question
-//! open in that conversation ([`answer`]). Only the ways a person's own
-//! message arrives come here, so no agent's words can be an answer.
+//! An answer says yes or no and may say what the yes covers and whom it
+//! is for ([`read`]). Anything else is a message to the agent. An answer
+//! goes to the question open in that conversation ([`answer`]). Only the
+//! ways a person's own message arrives come here, so no agent's words can
+//! be an answer.
 //!
 //! "Yes" is also what a person says to the agent. Where the agent has asked
 //! something itself, in the branch the person writes in, and waits for them
@@ -22,6 +22,7 @@ use swage_core::GatewayError;
 use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
 use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::question::{AnswerScope, QuestionSubject};
+use swage_protocol::client::resource::{Resource, ResourceItem};
 use swage_storage::{ApprovalRequest, ApprovalState, MessageOrigin};
 use uuid::Uuid;
 
@@ -36,9 +37,14 @@ pub(crate) struct Said {
     scope: Option<AnswerScope>,
     /// Whether it could as well be said to the agent.
     bare: bool,
-    /// Whether it speaks of a change that was made, and so answers only a
-    /// question whether to keep one.
-    of_a_change: bool,
+    about: About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum About {
+    AsAsked,
+    Change,
+    AnyAdministratorCommand,
 }
 
 const BARE_YES: &[&str] = &[
@@ -161,16 +167,31 @@ pub(crate) fn read(message: &str) -> Option<Said> {
     }
     // A slash calls a skill, and other signs beside the words make them
     // something else than an answer: a question, a name, a quotation.
-    let ordinary = |character: char| {
-        character.is_alphanumeric()
+    let chars: Vec<char> = message.chars().collect();
+    for (index, &character) in chars.iter().enumerate() {
+        let apostrophe = matches!(character, '\'' | '’');
+        if apostrophe {
+            // An apostrophe belongs inside a contraction ("don't"), never at
+            // the edge of a word or message ("'allow everywhere'").
+            let inside_word = index > 0
+                && chars[index - 1].is_alphanumeric()
+                && chars
+                    .get(index + 1)
+                    .is_some_and(|next| next.is_alphanumeric());
+            if !inside_word {
+                return None;
+            }
+            continue;
+        }
+        let ordinary = character.is_alphanumeric()
             || character.is_whitespace()
             || matches!(
                 character,
-                '.' | ',' | ';' | ':' | '!' | '-' | '–' | '—' | '\'' | '’' | '…'
-            )
-    };
-    if !message.chars().all(ordinary) {
-        return None;
+                '.' | ',' | ';' | ':' | '!' | '-' | '–' | '—' | '…'
+            );
+        if !ordinary {
+            return None;
+        }
     }
     let words = message
         .to_lowercase()
@@ -185,15 +206,7 @@ pub(crate) fn read(message: &str) -> Option<Said> {
             allows: false,
             scope: None,
             bare: is(BARE_NO),
-            of_a_change: false,
-        });
-    }
-    if is(BARE_YES) || is(ALLOW) {
-        return Some(Said {
-            allows: true,
-            scope: None,
-            bare: is(BARE_YES),
-            of_a_change: false,
+            about: About::AsAsked,
         });
     }
     if is(KEEP) || is(PUT_BACK) {
@@ -201,20 +214,61 @@ pub(crate) fn read(message: &str) -> Option<Said> {
             allows: is(KEEP),
             scope: None,
             bare: false,
-            of_a_change: true,
+            about: About::Change,
         });
     }
-    FOR_WHOM.iter().find_map(|(scope, phrases)| {
-        phrases.iter().find_map(|phrase| {
-            let yes = words.strip_suffix(phrase)?.trim_end();
-            (BARE_YES.contains(&yes) || ALLOW.contains(&yes)).then_some(Said {
-                allows: true,
-                scope: Some(*scope),
-                bare: false,
-                of_a_change: false,
+    let allow = |yes: &str, scope: Option<AnswerScope>| {
+        let about = match yes {
+            "allow any administrator command"
+            | "yes allow any administrator command"
+            | "yes any administrator command"
+            | "allow any admin command"
+            | "yes allow any admin command"
+            | "yes any admin command" => About::AnyAdministratorCommand,
+            _ if BARE_YES.contains(&yes) || ALLOW.contains(&yes) => About::AsAsked,
+            _ => return None,
+        };
+        Some(Said {
+            allows: true,
+            scope,
+            bare: scope.is_none() && BARE_YES.contains(&yes),
+            about,
+        })
+    };
+    allow(&words, None).or_else(|| {
+        FOR_WHOM.iter().find_map(|(scope, phrases)| {
+            phrases.iter().find_map(|phrase| {
+                let yes = words.strip_suffix(phrase)?.strip_suffix(' ')?;
+                allow(yes, Some(*scope))
             })
         })
     })
+}
+
+/// The wider choice has to be on this question. Check it against the
+/// subject too, so a different alternative can never take these words.
+pub(super) fn wider_commands(question: &ApprovalRequest) -> Option<Vec<&Resource>> {
+    let offered = question.alternatives.first()?;
+    if question.offered.iter().all(AnswerScope::is_once)
+        || question.subject.alternatives().first() != Some(offered)
+    {
+        return None;
+    }
+    let resources = match offered {
+        QuestionSubject::Resource { resource } => std::slice::from_ref(resource),
+        QuestionSubject::ScheduleNeeds { needs, .. } => needs.as_slice(),
+        _ => return None,
+    };
+    let commands: Vec<_> = resources
+        .iter()
+        .filter(|resource| {
+            matches!(
+                &resource.item,
+                ResourceItem::AdministratorCommand { call } if call.allows_any_command()
+            )
+        })
+        .collect();
+    (!commands.is_empty()).then_some(commands)
 }
 
 impl Said {
@@ -226,12 +280,25 @@ impl Said {
         }
     }
 
+    pub(super) fn allows(self) -> bool {
+        self.allows
+    }
+
+    pub(super) fn scope(self) -> Option<AnswerScope> {
+        self.scope
+    }
+
+    pub(super) fn is_bare(self) -> bool {
+        self.bare
+    }
+
     /// The answer this gives `question`, or `None` where it cannot be about
-    /// that question. One said for more than the question offers is given for
-    /// the one time, which is never more than was said, and where the question
-    /// has no one time to give it for, the person is told what it does take.
-    fn to(self, question: &ApprovalRequest) -> Option<Result<ApprovalDecision, String>> {
-        if self.of_a_change && !matches!(question.subject, QuestionSubject::KeepChange { .. }) {
+    /// that question. A scope the question does not offer leaves it open.
+    /// A wider choice needs an explicit scope the question offers.
+    pub(super) fn to(self, question: &ApprovalRequest) -> Option<Result<ApprovalDecision, String>> {
+        if self.about == About::Change
+            && !matches!(question.subject, QuestionSubject::KeepChange { .. })
+        {
             return None;
         }
         // The switch is confirmed in the control the person makes it with. No
@@ -245,18 +312,33 @@ impl Said {
         if self.allows && matches!(question.subject, QuestionSubject::SignIn { .. }) {
             return Some(Err(TO_BE_DONE_THERE.into()));
         }
+        // Never look past the question on the page for one that happens
+        // to offer a wider yes. In chat, keep it among the choices too.
+        if self.about == About::AnyAdministratorCommand {
+            if wider_commands(question).is_none() {
+                return Some(Err(
+                    "This question does not offer that choice. Nothing has changed.".into(),
+                ));
+            }
+            if self.scope.is_none_or(|scope| scope.is_once()) {
+                return Some(Err(format!(
+                    "Nothing has changed. Say when the agent may run other administrator commands. {}",
+                    chats::ways_to_allow(question)
+                )));
+            }
+        }
         let scope = if self.allows {
             let offers = |scope: &AnswerScope| question.offered.contains(scope);
             match self.scope {
                 None => *question.offered.first()?,
                 Some(scope) if offers(&scope) => scope,
-                Some(_) if offers(&AnswerScope::Once) => AnswerScope::Once,
                 Some(scope) => return Some(Err(not_offered(scope, question))),
             }
         } else {
             AnswerScope::Once
         };
         Some(Ok(ApprovalDecision {
+            alternative: (self.about == About::AnyAdministratorCommand).then_some(0),
             decision: if self.allows {
                 ApprovalDecisionValue::Approved
             } else {
@@ -289,6 +371,9 @@ pub(crate) struct Answered {
     pub(crate) question: ApprovalRequest,
     pub(crate) allowed: bool,
     pub(crate) scope: AnswerScope,
+    pub(super) alternative: Option<u32>,
+    /// For a refused `KeepChange`, whether anything actually went back.
+    pub(crate) keep_change_undone: Option<bool>,
 }
 
 /// An answer the person gave in words, and the open question that takes it.
@@ -300,7 +385,7 @@ pub(crate) struct Answer {
 }
 
 /// How long after a question's time ran out words may still be meant for it.
-const JUST_NOW: Duration = Duration::seconds(10);
+pub(super) const JUST_NOW: Duration = Duration::seconds(10);
 
 /// What a person is told of an answer that came too late, whatever closed
 /// the question.
@@ -308,6 +393,13 @@ pub(crate) const TOO_LATE: &str =
     "That question is no longer open, so your answer changed nothing.";
 
 impl Answer {
+    pub(super) fn new(
+        question: ApprovalRequest,
+        decision: Result<ApprovalDecision, String>,
+    ) -> Self {
+        Self { question, decision }
+    }
+
     /// Give the question its answer. An answer that changes nothing comes back
     /// as what the person is told of it: the question was answered on the page
     /// or ran out meanwhile, or takes no such answer. Nothing else is answered
@@ -324,15 +416,20 @@ impl Answer {
             Ok(decision) => decision,
             Err(told) => return Ok(Err(told)),
         };
-        let (allowed, scope) = (
+        let (allowed, scope, alternative) = (
             decision.decision == ApprovalDecisionValue::Approved,
             decision.scope,
+            decision.alternative,
         );
-        match crate::approval_scope::decide_approval(state, &question, decision).await {
-            Ok(()) => Ok(Ok(Answered {
+        match crate::approval_scope::decide_approval_outcome(state, &question, decision, false)
+            .await
+        {
+            Ok(keep_change_undone) => Ok(Ok(Answered {
                 question,
                 allowed,
                 scope,
+                alternative,
+                keep_change_undone,
             })),
             Err(error) if error.code() == ErrorCode::Conflict => {
                 tracing::debug!(approval_id = %question.id, %error, "a spoken answer found its question closed");
@@ -349,22 +446,84 @@ impl Answer {
 /// its main thread, as the answer to the question open there. `None` where it
 /// is no answer, or there is nothing for it to answer: it then goes to the
 /// agent. An answer that changes nothing is refused, so that the person hears.
+///
+/// When `shown_approval_id` is `Some`, the page was showing that question when
+/// the person sent the message: only that question can take the answer, and if
+/// another window closed it meanwhile, the words never fall through to a
+/// different question behind it.
 pub(crate) async fn answer(
     state: &AppState,
     session_id: Uuid,
     thread_id: Option<Uuid>,
     message: &str,
+    shown_approval_id: Option<Uuid>,
 ) -> Result<Option<Answered>, GatewayError> {
     let Some(said) = read(message) else {
         return Ok(None);
     };
     let open = open_in(state, session_id).await?;
-    // The page puts one question in front of the person at a time.
-    let choices = answers_to(state, said, session_id, thread_id, open).await?;
-    let Some(answer) = choices.into_iter().next() else {
+    let front = if let Some(target_id) = shown_approval_id {
+        if let Some(target) = open.into_iter().find(|question| question.id == target_id) {
+            target
+        } else {
+            // The question the page was showing is already closed. If these
+            // words could have answered it (and were not a bare reply to the
+            // agent), tell the person it is no longer open rather than
+            // answering whatever sits behind it.
+            let Some(closed) = state.storage.get_approval(target_id).await? else {
+                return Ok(None);
+            };
+            if said.to(&closed).is_none() {
+                return Ok(None);
+            }
+            if said.bare
+                && let Some(thread) = waiting_agent(state, session_id, thread_id).await?
+                && !waits_in(state, &closed, thread).await?
+            {
+                return Ok(None);
+            }
+            return Err(GatewayError::RuntimeError(TOO_LATE.into()));
+        }
+    } else {
+        // The page puts one question in front of the person at a time. Never
+        // skip past the front question to answer a different one behind it
+        // (for instance, "keep it" when a permission question is on show).
+        let visible: Vec<_> = open
+            .into_iter()
+            .filter(|question| question.subject != QuestionSubject::Unrestricted)
+            .collect();
+        if visible.is_empty() {
+            return Ok(None);
+        }
+        if said.bare
+            && let Some(thread) = waiting_agent(state, session_id, thread_id).await?
+        {
+            let mut found = None;
+            for question in visible {
+                if waits_in(state, &question, thread).await? {
+                    found = Some(question);
+                    break;
+                }
+            }
+            let Some(front) = found else {
+                return Ok(None);
+            };
+            front
+        } else {
+            visible.into_iter().next().expect("non-empty")
+        }
+    };
+    if shown_approval_id.is_some()
+        && said.bare
+        && let Some(thread) = waiting_agent(state, session_id, thread_id).await?
+        && !waits_in(state, &front, thread).await?
+    {
+        return Ok(None);
+    }
+    let Some(decision) = said.to(&front) else {
         return Ok(None);
     };
-    answer
+    Answer::new(front, decision)
         .give(state)
         .await?
         .map(Some)
@@ -410,48 +569,15 @@ pub(super) async fn before_the_person(
     Ok(before_them)
 }
 
-pub(super) fn ran_out_just_now(question: &ApprovalRequest) -> bool {
+fn ran_out_just_now(question: &ApprovalRequest) -> bool {
     let now = Utc::now();
     question
         .timeout_at
         .is_some_and(|at| at <= now && at > now - JUST_NOW)
 }
 
-/// All the questions these words can be about, including one that cannot
-/// take the scope requested. In a chat the person sees them all at once.
-pub(super) async fn answers_to(
-    state: &AppState,
-    said: Said,
-    session_id: Uuid,
-    thread_id: Option<Uuid>,
-    open: Vec<ApprovalRequest>,
-) -> Result<Vec<Answer>, GatewayError> {
-    let mut choices: Vec<_> = open
-        .into_iter()
-        .filter_map(|question| {
-            let decision = said.to(&question)?;
-            Some(Answer { question, decision })
-        })
-        .collect();
-    if said.bare
-        && !choices.is_empty()
-        && let Some(thread) = waiting_agent(state, session_id, thread_id).await?
-    {
-        // A turn waiting here has gone on since its agent spoke. Its
-        // question is the one on the page. In chat, others still count.
-        for (index, choice) in choices.iter().enumerate() {
-            if waits_in(state, &choice.question, thread).await? {
-                choices.swap(0, index);
-                return Ok(choices);
-            }
-        }
-        return Ok(Vec::new());
-    }
-    Ok(choices)
-}
-
 /// Whether the turn that waits on `question` is one of `thread_id`.
-async fn waits_in(
+pub(super) async fn waits_in(
     state: &AppState,
     question: &ApprovalRequest,
     thread_id: Uuid,
@@ -466,7 +592,7 @@ async fn waits_in(
 /// The thread the person writes in, `thread_id` or the main one, where its
 /// agent waits for them: its latest reply there asks something, and they have
 /// written nothing since. A bare "yes" there is the agent's.
-async fn waiting_agent(
+pub(super) async fn waiting_agent(
     state: &AppState,
     session_id: Uuid,
     thread_id: Option<Uuid>,
@@ -498,6 +624,14 @@ async fn waiting_agent(
     Ok(asks.then_some(thread.id))
 }
 
+/// Whether `character` is a question mark in Latin or another script.
+fn is_question_mark(character: char) -> bool {
+    matches!(
+        character,
+        '?' | '？' | '؟' | '¿' | ';' | '՞' | '፧' | '⸮' | '‽' | '꘏' | '𑅃'
+    )
+}
+
 /// Whether a sentence of `reply` is a question, wherever in it that stands.
 /// Code and lines quoted from elsewhere ask the person nothing.
 fn asks_something(reply: &str) -> bool {
@@ -510,8 +644,13 @@ fn asks_something(reply: &str) -> bool {
         !code
             && !line.starts_with('>')
             && line.split_whitespace().any(|word| {
-                word.trim_end_matches(['*', '_', ')', '"', '”', '\'', '’'])
-                    .ends_with('?')
+                let trimmed = word.trim_end_matches([
+                    '*', '_', ')', ']', '"', '”', '\'', '’', '」', '』', '）', '》',
+                ]);
+                trimmed.chars().last().is_some_and(is_question_mark)
+                    || word
+                        .trim_start_matches(['*', '_', '(', '[', '"', '“', '\'', '‘'])
+                        .starts_with('¿')
             })
     })
 }

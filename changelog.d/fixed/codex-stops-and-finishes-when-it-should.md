@@ -1,4 +1,4 @@
-- Codex is asked again where it refuses to stop, and a turn it was only just
-  starting when you pressed Stop is stopped too. A finished turn no longer
-  stays open for an agent Codex started that is still waiting on an
-  approval.
+- **Stop** withdraws an unsent Codex request or asks Codex to stop as soon as
+  it identifies the turn. Swage sends requests to stop its agents and
+  background commands in parallel and retries if Codex refuses. A finished
+  turn no longer stays open for an agent still waiting for approval.

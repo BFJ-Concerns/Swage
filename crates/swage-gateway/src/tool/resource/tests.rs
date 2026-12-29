@@ -286,7 +286,7 @@ async fn configured_state() -> (AppState, Uuid, crate::test_support::SwageHomeGu
     let home = crate::test_support::SwageHomeGuard::new();
     let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
         vec![],
-        Arc::new(crate::test_support::MockStorage::new()),
+        Arc::new(swage_storage::SqliteStorage::in_memory().unwrap()),
         Some(home.path().to_path_buf()),
     )
     .await;
@@ -333,7 +333,7 @@ async fn replace_unreadable_wrappers(
     })
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn stopped_settings_call_after_wrapper_write_is_recorded_before_shutdown() {
     let (state, session_id, _home) = configured_state().await;
     let tool = resource_tool("settings");
@@ -365,7 +365,7 @@ async fn stopped_settings_call_after_wrapper_write_is_recorded_before_shutdown()
     assert_eq!(changes[0].session_id, Some(session_id));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn stopped_settings_call_waiting_for_the_wrapper_lock_writes_nothing() {
     let (state, session_id, _home) = configured_state().await;
     let tool = resource_tool("settings");
@@ -587,6 +587,7 @@ async fn naming_an_old_server_connects_to_it_until_it_is_removed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
     let (state, session_id, _home) = configured_state().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     crate::settings::apply_settings_change(
         &state,
         crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
@@ -870,8 +871,8 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id, _home) = configured_state().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     let context = context(&state, session_id);
     let stored = state
         .secret_manager
@@ -894,10 +895,16 @@ async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
         &state,
         crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         crate::settings::ChangeMadeBy::Person,
-        json!({"providers": {"local": {"api_key_secret_ref": stored.reference}}})
-            .as_object()
-            .unwrap()
-            .clone(),
+        // Nothing answers through it. A key of the provider that answers is
+        // kept beside the agent's, for the person to go back to.
+        json!({"providers": {"spare": {
+            "protocol": "openai",
+            "base_url": "http://127.0.0.1:65534/v1",
+            "api_key_secret_ref": stored.reference,
+        }}})
+        .as_object()
+        .unwrap()
+        .clone(),
     )
     .await
     .expect("the person makes it the provider's key");
@@ -905,7 +912,7 @@ async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
     let refused = resource_tool("settings")
         .execute(
             json!({"operation": "change_settings", "body": {"change": {
-                "providers": {"local": {"api_key": "  ", "display_name": "Renamed"}},
+                "providers": {"spare": {"api_key": "  ", "display_name": "Renamed"}},
             }}}),
             &context,
         )
@@ -916,7 +923,7 @@ async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
         "{refused}"
     );
     assert_ne!(
-        state.active_config().providers.entries["local"]
+        state.active_config().providers.entries["spare"]
             .display_name
             .as_deref(),
         Some("Renamed"),
@@ -926,7 +933,7 @@ async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
     resource_tool("settings")
         .execute(
             json!({"operation": "change_settings", "body": {"change": {
-                "providers": {"local": {"api_key": "the agent's next key"}},
+                "providers": {"spare": {"api_key": "the agent's next key"}},
             }}}),
             &context,
         )

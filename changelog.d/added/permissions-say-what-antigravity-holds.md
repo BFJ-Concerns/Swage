@@ -1,3 +1,3 @@
-- The **Permissions** menu of a conversation that runs in Codex or Antigravity
-  says how the program's own commands are held, and what Swage cannot hold
-  them to.
+- The **Permissions** menu describes how Codex and Antigravity run their own
+  commands. Check the sandbox setting too. With the sandbox off, Codex’s
+  local commands have network access.

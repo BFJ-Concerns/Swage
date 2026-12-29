@@ -27,14 +27,12 @@ fn a_message_that_only_says_yes_or_no_is_an_answer() {
         ("Don’t allow it", false, None, false),
         ("Do not allow", false, None, false),
     ] {
-        let of_a_change = message.contains(" it") && !message.contains("llow");
-        let said = Said {
-            allows,
-            scope,
-            bare,
-            of_a_change,
-        };
-        assert_eq!(read(message), Some(said), "{message}");
+        let said = read(message).unwrap_or_else(|| panic!("{message}"));
+        assert_eq!(
+            (said.allows, said.scope, said.bare),
+            (allows, scope, bare),
+            "{message}"
+        );
     }
 }
 
@@ -45,6 +43,10 @@ fn a_message_that_says_anything_more_is_the_agents() {
         "no, use the other folder",
         "always",
         "allow me to explain",
+        "allow any command for this agent",
+        "allow any administrator command for this task or everywhere",
+        "allow any administrator command for this chat?",
+        "allow any administrator command for this chat except updates",
         "ok so what about the invoice",
         // Written for a skill, for somebody else, or as a question.
         "/approve",
@@ -82,6 +84,7 @@ async fn left_about(gateway: &Fixture, subject: QuestionSubject, turn_id: Option
         .state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: subject.alternatives(),
             owner: QuestionOwner::Session(gateway.session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject.offered_scopes(&place),
@@ -129,6 +132,133 @@ async fn state_of(gateway: &Fixture, question: Uuid) -> ApprovalState {
 async fn agent_says(gateway: &Fixture, thread_id: Uuid, content: &str) {
     let said = append_message(thread_id, swage_core::Role::Assistant, content);
     gateway.state.storage.append_message(said).await.unwrap();
+}
+
+fn administrator_command(destination: &str, command: &[&str]) -> QuestionSubject {
+    QuestionSubject::Resource {
+        resource: Resource::here(ResourceItem::AdministratorCommand {
+            call: Box::new(swage_protocol::client::resource::AdministratorCommand {
+                destination: Some(destination.into()),
+                login: None,
+                login_id: None,
+                times_marked: None,
+                command: command.iter().copied().map(String::from).collect(),
+                script: None,
+                digest: None,
+            }),
+        }),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_explicit_wider_yes_remembers_other_commands() {
+    use swage_protocol::client::question::RememberedFor;
+
+    let gateway = started().await;
+    let storage = &gateway.state.storage;
+    let exact = administrator_command("desk", &["/usr/bin/id"]);
+    let pending = left_about(&gateway, exact.clone(), None).await;
+    for words in ["Keep it.", "Put it back!"] {
+        assert!(
+            answer(
+                &gateway.state,
+                gateway.session_id,
+                None,
+                words,
+                Some(pending)
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(state_of(&gateway, pending).await, ApprovalState::Pending);
+    }
+    gateway.say("don't allow").await;
+    for words in ["yes", "allow just this once"] {
+        let question = left_about(&gateway, exact.clone(), None).await;
+        sent(&gateway, None, words).await;
+        assert_eq!(state_of(&gateway, question).await, ApprovalState::Approved);
+        assert!(storage.every_remembered_answer().await.unwrap().is_empty());
+    }
+
+    left_about(&gateway, exact.clone(), None).await;
+    sent(&gateway, None, "allow for this conversation").await;
+    let kept = storage.every_remembered_answer().await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].answer.subject, exact);
+
+    left_about(&gateway, exact, None).await;
+    sent(
+        &gateway,
+        None,
+        "Yes, any administrator command for this agent.",
+    )
+    .await;
+    let kept = storage.every_remembered_answer().await.unwrap();
+    let agent = RememberedFor::Agent {
+        agent_id: gateway.agent_id.clone(),
+    };
+    let wider = kept
+        .iter()
+        .find(|entry| entry.answer.remembered_for == agent)
+        .unwrap();
+    assert_eq!(wider.answer.subject, administrator_command("desk", &[]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wider_yes_needs_the_visible_question_and_an_offered_scope() {
+    let gateway = started().await;
+    let shown = left(&gateway, "example.org", None).await;
+    let behind = left_about(
+        &gateway,
+        administrator_command("desk", &["/usr/bin/id"]),
+        None,
+    )
+    .await;
+    sent(&gateway, None, "allow any administrator command everywhere").await;
+    assert_eq!(state_of(&gateway, shown).await, ApprovalState::Pending);
+    assert_eq!(state_of(&gateway, behind).await, ApprovalState::Pending);
+    gateway.say("don't allow").await;
+
+    for words in [
+        "allow any administrator command",
+        "allow any administrator command just this once",
+        "allow any administrator command for this schedule",
+    ] {
+        let events = sent(&gateway, None, words).await;
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "message_refused"),
+            "{words}: {events:?}"
+        );
+        assert_eq!(state_of(&gateway, behind).await, ApprovalState::Pending);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wider_yes_cannot_supply_a_missing_choice_or_choose_another_login_or_machine() {
+    let gateway = started().await;
+    let exact = administrator_command("desk", &["/usr/bin/id"]);
+    left_about(&gateway, exact, None).await;
+    let [mut question] = gateway.waiting().await.try_into().unwrap();
+    let mut with_login = administrator_command("desk", &[]);
+    if let QuestionSubject::Resource { resource } = &mut with_login
+        && let ResourceItem::AdministratorCommand { call } = &mut resource.item
+    {
+        call.login = Some("Office".into());
+        call.login_id = Some(Uuid::new_v4());
+    }
+    let yes = read("allow any administrator command everywhere").unwrap();
+    for choices in [
+        vec![],
+        vec![site("example.org")],
+        vec![administrator_command("other", &[])],
+        vec![with_login],
+    ] {
+        question.alternatives = choices;
+        assert!(matches!(yes.to(&question), Some(Err(_))));
+    }
 }
 
 /// A bare yes is said to whoever asked last where it is said: the agent in
@@ -278,4 +408,186 @@ async fn a_message_that_is_refused_lets_no_waiting_turn_go() {
     let question = gateway.state.storage.get_approval(question).await;
     let question = question.unwrap().unwrap();
     assert!(question.owner.turn_id().is_some(), "the turn still waits");
+}
+
+#[test]
+fn single_quoted_words_are_not_taken_as_an_answer() {
+    for quoted in [
+        "'allow everywhere'",
+        "'allow'",
+        "‘allow’",
+        "'yes'",
+        "allow'",
+        "'don't allow'",
+    ] {
+        assert_eq!(read(quoted), None, "{quoted}");
+    }
+    // Contractions inside a word still count.
+    assert!(read("don't allow").is_some());
+    assert!(read("don’t allow").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_latin_question_mark_in_agent_reply_claims_bare_yes() {
+    for reply in ["続けてもいいですか？", "هل أستمر؟", "¿Continuamos?"] {
+        let gateway = started().await;
+        let (main, _) = gateway.branched().await;
+        let question = left(&gateway, "example.org", None).await;
+        agent_says(&gateway, main, reply).await;
+        sent(&gateway, Some(main), "yes").await;
+        assert_eq!(
+            state_of(&gateway, question).await,
+            ApprovalState::Pending,
+            "bare yes should go to agent after {reply:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unoffered_scope_changes_nothing_even_when_once_is_offered() {
+    let gateway = started().await;
+    let place = crate::question::question_place(&gateway.state, gateway.session_id)
+        .await
+        .unwrap();
+    let question = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: vec![AnswerScope::Once],
+            subject: QuestionSubject::ToolCall {
+                tool: "shell".into(),
+                action: None,
+            },
+            tool_name: Some("shell".into()),
+            tool_arguments: Some(json!({"command": "id"})),
+            hook_name: None,
+            prompt: "Run id?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap()
+        .id;
+
+    let said = sent(&gateway, None, "allow for this topic").await;
+    assert_eq!(state_of(&gateway, question).await, ApprovalState::Pending);
+    assert!(
+        said.iter().any(|event| event["type"] == "message_refused"),
+        "{said:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_it_does_not_skip_over_a_permission_question_on_show() {
+    let gateway = started().await;
+    let front = left(&gateway, "example.org", None).await;
+    let behind = left_about(
+        &gateway,
+        QuestionSubject::KeepChange {
+            change: "the default model".into(),
+        },
+        None,
+    )
+    .await;
+
+    sent(&gateway, None, "keep it").await;
+    assert_eq!(state_of(&gateway, front).await, ApprovalState::Pending);
+    assert_eq!(
+        state_of(&gateway, behind).await,
+        ApprovalState::Pending,
+        "keep it must not skip past the front permission question"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answering_approval_id_refuses_to_fall_through_when_shown_question_closed() {
+    let gateway = started().await;
+    let first = left(&gateway, "example.org", None).await;
+    let second = left(&gateway, "example.net", None).await;
+
+    // Another window settles `first` while the person still sees `first`.
+    gateway
+        .state
+        .storage
+        .decide_session_question(
+            gateway.session_id,
+            first,
+            swage_storage::model::SessionQuestionDecision::Reject {
+                reason: Some("elsewhere".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(state_of(&gateway, first).await, ApprovalState::Rejected);
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let frame = json!({
+        "type": "send_message",
+        "content": "allow",
+        "answering_approval_id": first,
+    });
+    crate::websocket::dispatch_client_message(
+        &frame.to_string(),
+        &gateway.state,
+        gateway.session_id,
+        tx,
+        std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::subscription::SubscriptionState::new(false),
+        )),
+    )
+    .await;
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(serde_json::to_value(event).unwrap());
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "message_refused"),
+        "{events:?}"
+    );
+    assert_eq!(
+        state_of(&gateway, second).await,
+        ApprovalState::Pending,
+        "second question must stay untouched"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_of_is_never_intercepted_as_a_spoken_answer() {
+    let gateway = started().await;
+    let open = left(&gateway, "example.org", None).await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let frame = json!({
+        "type": "send_message",
+        "content": "go ahead",
+        "retry_of": Uuid::new_v4(),
+    });
+    crate::websocket::dispatch_client_message(
+        &frame.to_string(),
+        &gateway.state,
+        gateway.session_id,
+        tx,
+        std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::subscription::SubscriptionState::new(false),
+        )),
+    )
+    .await;
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(serde_json::to_value(event).unwrap());
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["type"] == "message_answered"),
+        "Try again must not answer an open question: {events:?}"
+    );
+    assert_eq!(state_of(&gateway, open).await, ApprovalState::Pending);
 }

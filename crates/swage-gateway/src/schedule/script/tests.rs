@@ -139,13 +139,13 @@ fn a_script_swage_kept_from_a_folder_says_so_and_how_to_allow_it() {
         .problem
         .unwrap()
     };
-    assert_eq!(
-        failed(&["folder:/srv/a"]),
-        "It ended with exit status 1. Swage kept it from writing in /srv/a. To allow it, attach \
-         it to the schedule's topic so that agents may change files there, then save the schedule \
-         again."
-    );
-    assert!(failed(&["folder:/srv/a", "folder:/srv/c"]).contains("/srv/a and /srv/c"));
+    let one = failed(&["folder:/srv/a"]);
+    assert!(one.contains("kept it from writing in /srv/a"), "{one}");
+    // The name it gives is one the schedule's form takes.
+    assert!(one.contains("`folder:/srv/a`"), "{one}");
+    let two = failed(&["folder:/srv/a", "folder:/srv/c"]);
+    assert!(two.contains("/srv/a and /srv/c"), "{two}");
+    assert!(two.contains("`folder:/srv/c`"), "{two}");
     assert!(failed(&[]).contains("a folder its output does not name"));
     let site = failed(&["site:example.org"]);
     assert!(
@@ -180,6 +180,56 @@ fn a_script_that_could_never_run_is_refused_when_it_is_given() {
     validate_script(&needing("folder:~/notes")).unwrap();
     let error = validate_script(&needing("/srv/notes")).unwrap_err();
     assert!(error.to_string().contains("/srv/notes"), "{error}");
+}
+
+/// Where each change waits for a yes to itself, no yes given beforehand lets a
+/// script run, so its failure sends nobody to give one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_waits_for_every_change_is_said_never_to_run() {
+    use swage_storage::ApprovalStore;
+
+    let fixture = fixture(0, |config| {
+        config.permission_preset = PermissionPreset::TakesWhatItNeeds;
+        config.ask_before_changes = true;
+    })
+    .await;
+    let shell = Resource::here(ResourceItem::Tool {
+        name: "shell".into(),
+    });
+    let id = crate::schedule::create_schedule(
+        &fixture.state,
+        request("true", ScriptFollowUp::DeliverOutput),
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap()
+    .id;
+    for allowed in [false, true] {
+        if allowed {
+            fixture
+                .storage
+                .remember_answer(
+                    swage_protocol::client::question::RememberedAnswer {
+                        subject: swage_protocol::client::question::QuestionSubject::for_resource(
+                            &shell,
+                        ),
+                        remembered_for: swage_protocol::client::question::RememberedFor::Schedule {
+                            schedule_id: id,
+                        },
+                        leaves_out: Vec::new(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let problem = fixture.run(id).await.script.unwrap().problem.unwrap();
+        assert!(!problem.contains("tool:shell"), "{problem}");
+        assert!(
+            problem.contains("Ask me before it changes anything"),
+            "{problem}"
+        );
+    }
 }
 
 /// A script has no model behind it to name what it lacks, so its schedule
@@ -242,8 +292,17 @@ pub(in crate::schedule) async fn fixture(
     replies: usize,
     change: impl FnOnce(&mut swage_config::ResolvedConfig),
 ) -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    fixture_on(tempfile::tempdir().unwrap(), storage, replies, change)
+}
+
+/// [`fixture`], with its files in `dir` and its record in `storage`.
+fn fixture_on(
+    dir: tempfile::TempDir,
+    storage: Arc<SqliteStorage>,
+    replies: usize,
+    change: impl FnOnce(&mut swage_config::ResolvedConfig),
+) -> Fixture {
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
     config.runtime.tools.permissions.allow = vec!["*".into()];
@@ -1800,6 +1859,124 @@ pub(in crate::schedule) fn reader() -> swage_storage::NewAgentDefinition {
     }
 }
 
+/// A schedule works in the folder the person allowed it, whether it fires
+/// while its conversation is free or has to wait its turn there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_works_in_its_allowed_folder_when_its_conversation_is_busy() {
+    use swage_protocol::client::question::{
+        LocationAccess, QuestionSubject, RememberedAnswer, RememberedFor,
+    };
+    use swage_protocol::client::resource::WaitsForYes;
+    use swage_storage::{ApprovalStore, SessionStore, WorkspaceAttachmentStore};
+
+    let folders = tempfile::tempdir().unwrap();
+    let accounts = folders.path().canonicalize().unwrap().join("accounts");
+    std::fs::create_dir(&accounts).unwrap();
+    let folder = Resource::folder(accounts.to_str().unwrap(), LocationAccess::Write);
+    let fixture = fixture(2, |config| {
+        config
+            .waits_for_yes
+            .0
+            .push(WaitsForYes::Resource(folder.clone()));
+    })
+    .await;
+    let (state, storage) = (&fixture.state, &fixture.storage);
+    // As the gateway does when it starts, so that no turn takes the list for
+    // one the person has only now made.
+    crate::security_settings::record_install_settings_in_force(state)
+        .await
+        .unwrap();
+    let topic_id = storage.general_scope().await.unwrap().id;
+    let attachment = storage
+        .create_workspace_attachment(swage_storage::model::NewWorkspaceAttachment {
+            topic_id,
+            label: "accounts".into(),
+            path: accounts.display().to_string(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .unwrap();
+    let session_id = storage
+        .create_session(swage_storage::NewSession {
+            active_workspace_attachment_id: Some(attachment.id),
+            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::new_session(topic_id)
+        })
+        .await
+        .unwrap()
+        .id;
+    swage_storage::ThreadStore::create(
+        storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let schedule = crate::schedule::create_schedule(
+        state,
+        wire::CreateScheduleRequest {
+            session: SessionPolicy::Continuation { session_id },
+            script: None,
+            ..request("true", ScriptFollowUp::WakeAgent)
+        },
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::for_resource(&folder),
+                remembered_for: RememberedFor::Schedule {
+                    schedule_id: schedule.id,
+                },
+                leaves_out: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    for busy in [false, true] {
+        if busy {
+            state
+                .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+                .await;
+        }
+        let run = fixture.run(schedule.id).await;
+        if busy {
+            assert_eq!(run.state, ScheduleRunState::Pending);
+            state.vacate_session(session_id).await;
+            crate::turn_queue::drain_queue(state, session_id)
+                .await
+                .unwrap();
+        }
+        // A run that wakes its agent answers before the agent has.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while fixture.times_asked() <= usize::from(busy) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the agent was not woken: {run:?}"));
+        let asked = fixture.asked.lock().unwrap();
+        let told: String = asked
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .map(swage_core::ChatMessage::text_content)
+            .collect();
+        let last_place = told.rsplit("Working directory: ").next().unwrap();
+        assert!(
+            last_place.starts_with(accounts.to_str().unwrap()),
+            "busy: {busy}, {told}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_schedule_loses_its_agent_while_the_conversation_is_busy() {
     for (shadowed, scripted) in [(false, false), (true, false), (false, true)] {
@@ -3080,20 +3257,12 @@ async fn next_run_access(state: &AppState, schedule_id: Uuid) -> crate::turn::Ha
     let schedule = crate::schedule::get_schedule(state, schedule_id)
         .await
         .unwrap();
-    let work = HandedWork {
-        limits: crate::question::for_schedule::limits_now(state, &schedule)
-            .await
-            .unwrap()
-            .for_schedule(schedule_id),
-        behind: crate::work_behind::of_schedule(state, &schedule)
-            .await
-            .unwrap(),
-    };
-    let (access, _) = crate::turn::handed_on_at(state, command_place(&schedule), &work)
+    crate::schedule::access_of_runs(state, &schedule)
         .await
         .unwrap()
-        .unwrap();
-    access
+        .handed_on()
+        .unwrap()
+        .clone()
 }
 
 /// A schedule keeps the answer while it is remembered. Neither resuming it
@@ -3396,8 +3565,6 @@ async fn making_turn(
     fixture: &Fixture,
     resources: &[swage_protocol::client::resource::Resource],
 ) -> (crate::turn::TurnAccess, Uuid, Uuid) {
-    use swage_protocol::client::resource::WaitsForYes;
-    let state = &fixture.state;
     let topic_id = TopicStore::create(
         &*fixture.storage,
         swage_storage::NewTopic {
@@ -3418,6 +3585,17 @@ async fn making_turn(
         .await
         .unwrap();
 
+    let turn = reviewing_turn(&fixture.state, resources, session.id);
+    (turn, topic_id, session.id)
+}
+
+/// A turn in `session_id` that has to ask for `resources`.
+fn reviewing_turn(
+    state: &AppState,
+    resources: &[swage_protocol::client::resource::Resource],
+    session_id: Uuid,
+) -> crate::turn::TurnAccess {
+    use swage_protocol::client::resource::WaitsForYes;
     // Only the turn making this handover reviews commands. A second
     // review at the destination would conceal a stale grant.
     let destination = state.active_config();
@@ -3430,9 +3608,94 @@ async fn making_turn(
         .extend(resources[1..4].iter().cloned().map(WaitsForYes::Resource));
     *state.runtime_config.write().unwrap() = maker;
     let turn =
-        crate::turn::TurnAccess::for_tests(state, session.id, PermissionPreset::TakesWhatItNeeds);
+        crate::turn::TurnAccess::for_tests(state, session_id, PermissionPreset::TakesWhatItNeeds);
     *state.runtime_config.write().unwrap() = destination;
-    (turn, topic_id, session.id)
+    turn
+}
+
+/// A schedule that goes on in a conversation started for a task has what the
+/// person allowed that task, for as long as they do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_continuing_a_tasks_conversation_has_what_the_task_was_allowed() {
+    use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+    use swage_protocol::client::resource::Standing;
+    use swage_storage::{ApprovalStore, TaskDefinitionStore};
+
+    let _env = crate::secret::tests::with_secret_env().await;
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    crate::security_settings::record_install_settings_in_force(state)
+        .await
+        .unwrap();
+    let resources = reviewed_resources(&fixture).await;
+    let (_, topic_id, _) = making_turn(&fixture, &resources).await;
+    fixture
+        .storage
+        .upsert_task_definition(swage_storage::NewTaskDefinition {
+            id: "backups".into(),
+            instructions: "Look after the backups.".into(),
+            model_id: None,
+            tool_permissions: None,
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
+    let session = fixture
+        .storage
+        .create_session_with_dispatch_bounds(
+            swage_storage::NewSession {
+                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::new_session(topic_id)
+            },
+            swage_storage::SessionDispatchBounds {
+                task_definition_id: Some("backups".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let maker = reviewing_turn(state, &resources, session.id);
+    let photos = &resources[2];
+    let answer = fixture
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::for_resource(photos),
+                remembered_for: RememberedFor::Task {
+                    task_id: "backups".into(),
+                },
+                leaves_out: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let mut schedule = request("echo ready", ScriptFollowUp::DeliverOutput);
+    schedule.session = SessionPolicy::Continuation {
+        session_id: session.id,
+    };
+    let id = crate::schedule::create_schedule_change(
+        state,
+        schedule,
+        ScheduleCreator::Agent {
+            agent_id: "gateway".into(),
+        },
+        "test",
+        None,
+        maker.hand_on().await,
+    )
+    .await
+    .unwrap()
+    .id;
+    let standing = async || next_run_access(state, id).await.standing(photos);
+    assert_eq!(standing().await, Standing::Has);
+    fixture
+        .storage
+        .forget_answer(answer.id, "operator_http", None)
+        .await
+        .unwrap();
+    assert_eq!(standing().await, Standing::MustAsk);
 }
 
 /// An answer already held by the maker, editor or agent resuming a
@@ -3518,6 +3781,121 @@ async fn forgetting_an_answer_older_than_the_first_handover_stops_the_script() {
     }
 }
 
+/// However often agents pause and resume a schedule, it keeps one copy of what
+/// they were held to, and an answer taken back opens nothing in any of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_a_schedule_again_and_again_gathers_nothing() {
+    use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+    use swage_protocol::client::resource::Standing;
+    use swage_storage::ApprovalStore;
+
+    let _env = crate::secret::tests::with_secret_env().await;
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    crate::security_settings::record_install_settings_in_force(state)
+        .await
+        .unwrap();
+    let resources = reviewed_resources(&fixture).await;
+    let (maker, topic_id, _) = making_turn(&fixture, &resources).await;
+    let shell = &resources[0];
+    let id = first_handover(
+        state,
+        topic_id,
+        FirstHandover::Create,
+        maker.hand_on().await,
+    )
+    .await;
+    let mut sizes = Vec::new();
+    for round in 0..8 {
+        // Every other time by an agent that had the answer.
+        let answer = if round % 2 == 0 {
+            let answer = RememberedAnswer {
+                subject: QuestionSubject::for_resource(shell),
+                remembered_for: RememberedFor::Everywhere,
+                leaves_out: Vec::new(),
+            };
+            Some(fixture.storage.remember_answer(answer, None).await.unwrap())
+        } else {
+            None
+        };
+        crate::schedule::pause_schedule(state, id).await.unwrap();
+        crate::schedule::resume_schedule_change(state, id, "test", None, maker.hand_on().await)
+            .await
+            .unwrap();
+        let standing = async || next_run_access(state, id).await.standing(shell);
+        if let Some(answer) = answer {
+            assert_eq!(standing().await, Standing::Has, "round {round}");
+            fixture
+                .storage
+                .forget_answer(answer.id, "operator_http", None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(standing().await, Standing::MustAsk, "round {round}");
+        let stored = state.storage.get_schedule(id).await.unwrap().unwrap();
+        sizes.push(stored.limits_handed_on.unwrap().to_string().len());
+    }
+    // What is kept is no longer after eight rounds than after two, but for
+    // how long a time of day is as text.
+    assert!(sizes[7] < sizes[1] + 40, "{sizes:?}");
+}
+
+/// Remembered answers that cannot be read say nothing of what the person
+/// allowed. The change is refused, and the schedule keeps what it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_that_cannot_be_read_take_nothing_from_a_schedule() {
+    use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+    use swage_protocol::client::resource::Standing;
+    use swage_storage::ApprovalStore;
+
+    let _env = crate::secret::tests::with_secret_env().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("answers.db");
+    let storage = Arc::new(SqliteStorage::open(&path).unwrap());
+    let fixture = fixture_on(dir, storage, 0, |_| {});
+    let state = &fixture.state;
+    crate::security_settings::record_install_settings_in_force(state)
+        .await
+        .unwrap();
+    let resources = reviewed_resources(&fixture).await;
+    let (maker, topic_id, _) = making_turn(&fixture, &resources).await;
+    let shell = &resources[0];
+    fixture
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::for_resource(shell),
+                remembered_for: RememberedFor::Everywhere,
+                leaves_out: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let limits = maker.hand_on().await;
+    let id = first_handover(state, topic_id, FirstHandover::Create, limits.clone()).await;
+    crate::schedule::pause_schedule(state, id).await.unwrap();
+
+    let elsewhere = rusqlite::Connection::open(&path).unwrap();
+    let hide = |from: &str, to: &str| {
+        elsewhere
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    hide("remembered_answers", "answers_out_of_reach");
+    crate::schedule::resume_schedule_change(state, id, "test", None, limits.clone())
+        .await
+        .unwrap_err();
+    hide("answers_out_of_reach", "remembered_answers");
+    crate::schedule::resume_schedule_change(state, id, "test", None, limits)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_run_access(state, id).await.standing(shell),
+        Standing::Has
+    );
+}
+
 /// An agent can have another agent make the schedule. The permission
 /// the first agent had by an answer stays subject to Forget.
 #[tokio::test(flavor = "multi_thread")]
@@ -3569,4 +3947,44 @@ async fn a_worker_making_a_schedule_cannot_keep_the_senders_forgotten_answer() {
         Standing::MustAsk
     );
     assert!(fixture.run(id).await.script.unwrap().problem.is_some());
+}
+
+/// A yes given for one turn lets the agent that turn hands work to use what
+/// was allowed. What that agent saves for later goes without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_making_a_schedule_cannot_keep_a_yes_for_the_senders_turn() {
+    use swage_protocol::client::question::AnswerScope;
+    use swage_protocol::client::resource::Standing;
+    use swage_storage::Decision;
+
+    let _env = crate::secret::tests::with_secret_env().await;
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    crate::security_settings::record_install_settings_in_force(state)
+        .await
+        .unwrap();
+    let resources = reviewed_resources(&fixture).await;
+    let (sender, topic_id, session_id) = making_turn(&fixture, &resources).await;
+    let site = &resources[2];
+    sender
+        .keep(site.clone(), &Decision::Allowed(AnswerScope::Once))
+        .await;
+    let kept = sender.hand_on().await.stored();
+    let worker =
+        crate::turn::TurnAccess::for_tests(state, session_id, PermissionPreset::TakesWhatItNeeds)
+            .under(Limits::from_stored(kept.as_ref()).unwrap());
+    assert!(worker.now().await.standing(site) <= Standing::CanTake);
+    worker.keep(site.clone(), &Decision::Taken).await;
+
+    let id = first_handover(
+        state,
+        topic_id,
+        FirstHandover::Create,
+        worker.hand_on().await,
+    )
+    .await;
+    assert_eq!(
+        next_run_access(state, id).await.standing(site),
+        Standing::MustAsk
+    );
 }

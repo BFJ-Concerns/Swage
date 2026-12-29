@@ -53,7 +53,7 @@ A run progresses through these states:
 | `completed` | The script returned a value. |
 | `failed` | The script threw an error. A handover record preserves diagnostic context. |
 | `cancelled` | An external cancellation stopped the run. |
-| `interrupted` | The gateway shut down mid-run. Relaunched automatically on restart. |
+| `interrupted` | The gateway tries to resume the run automatically. If the [terminal account](#terminal-account) reports `interrupted_without_resume`, read `run.terminal_account.ending.reason`. Restarting alone will not help. |
 | `parked` | The run is waiting with nothing else in it live, so its engine was torn down. It waits on one of three things: a timer of a minute or more, relaunched when due (the run detail's `timer_wake_at` gives when); an event, relaunched when one is posted to the run; or a decision hold, relaunched when the hold is answered (the run page shows each open hold and takes its answer). See [Durable run parking](#durable-run-parking), [Waiting for an event](#waiting-for-an-event) and [Decision holds](#decision-holds). |
 
 Start a run over HTTP with inline source (`POST
@@ -72,17 +72,15 @@ its output; a failed run exposes its error and handover.
 
 ### Starting a first run
 
-The shortest route is inline source against a topic. A run belongs to a
-topic, so first find the topic's ID in `GET /api/topics`: General, the
-default scope, is `general.id` in the response, and each other topic is an
-entry under `topics` with its own `id`.
-
-Then start the run. From the gateway's machine, with the gateway at its
-default address (another machine also sends the gateway's token; see
-[Pairing beyond loopback](interfaces-and-tooling.md#pairing-beyond-loopback)):
+This example uses `curl` and `jq` on the gateway's machine at the default
+address. From another machine, send the gateway's token too (see
+[Pairing beyond loopback](interfaces-and-tooling.md#pairing-beyond-loopback)).
+It selects General from the topic listing. For another topic, use its
+`id` from the response's `topics` array instead.
 
 ```sh
-curl -X POST http://127.0.0.1:3000/api/topics/<topic-id>/workflow-runs \
+topic_id=$(curl -fsS http://127.0.0.1:3000/api/topics | jq -er '.general.id') &&
+curl -fsS -X POST "http://127.0.0.1:3000/api/topics/${topic_id}/workflow-runs" \
   -H 'Content-Type: application/json' \
   -d '{"source": "export const meta = { name: \"hello\" };\nreturn { greeting: `hello ${args.who}` };", "args": {"who": "world"}}'
 ```
@@ -468,11 +466,11 @@ broken call is never reported as a failed worker slot.
 ## Journal and replay
 
 The gateway stores a `started` intent before a journalled host call begins. It
-settles the row as `completed` or `failed`. When the run ends, however it
-ends, the gateway settles each entry still open as `failed` with the reason it
-was cut off, and shows it as `cut_short` in the run detail. If the gateway
-crashes before settlement, replay re-executes work whose row is still
-`started`.
+settles the row as `completed` or `failed`. When a run finishes, fails or is cancelled,
+the gateway marks open entries `failed` with the reason the work was cut
+short. They appear as `cut_short` in the run detail. After a crash, replay
+can pick up work whose entry is still `started`. If the gateway cannot
+resume the run, those entries stay `started`.
 
 ### Replay matching
 
@@ -499,7 +497,7 @@ asked for nothing for 30 seconds, whatever else it is waiting for reaches it.
 
 An armed timer has a `started` entry in the journal. It becomes `completed`
 only if the timer wins its `wait()`; a timer that lost to a worker finishing
-stays `started` until the run ends, and is then shown as `cut_short`.
+stays `started` until the gateway settles the entry as `cut_short`.
 
 ## Budget partitions
 
@@ -739,9 +737,9 @@ review. The script checks the answer itself. A supplied note must be text.
 The page shows the answer as sent until the script has read it.
 
 Assembly is a shipped skill, switched off until you switch it on, whose
-workflows build a piece of work and have it reviewed. When a review has
-findings, the run asks you what to do. Choose one of these beside each
-finding:
+build and documentation workflows ask you to decide after review and any
+automatic repairs. Even a clean review waits for your **land** before the
+work can go ahead. For each finding you can choose one of the following.
 
 - **Fix** sends it back to be repaired and reviewed again, after which the run
   asks you afresh.
@@ -749,10 +747,16 @@ finding:
 - **Contract question** says it can't be settled without a decision about what
   was asked for.
 
-Then choose an answer for the whole. **fix** starts the repairs. **land**
-finishes the work, once each severe finding is accepted with a note. **park**
-stops the run there, and is the only answer that goes with a contract
-question. The page shows what was chosen, and why, beside each finding.
+Choose **park** to end the run without checking individual choices. This
+is the only option for a contract question. Choose **fix** to send back at
+least one finding for repair. To proceed with **land**, decide every severe
+finding. If you asked for any repairs, even **land** sends the work back
+for another review and a fresh decision.
+
+After five rounds of repairs, including automatic ones, the workflow refuses
+any request for more. If the question comes back, check the run's log for
+the reason. You can accept the remaining severe findings with notes and
+choose **land**, or **park** the work.
 
 For events in any other form, post the event yourself or ask an agent.
 
@@ -832,14 +836,29 @@ have been sent. If the question is still open, answer again. An answer the
 gateway refused, such as one that came too late, is still said plainly to
 have been refused.
 
-The same answer can be sent over HTTP, with the hold's ID and one of its
-verdicts; `GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`,
-and `note` is optional:
+To answer over HTTP, copy the ID of a run waiting on a decision from its
+page address. In a terminal with `curl` and `jq`, enter that ID when asked
+to list the open holds.
 
 ```sh
-curl -X POST http://127.0.0.1:3000/api/workflow-runs/<run-id>/holds \
-  -H 'Content-Type: application/json' \
-  -d '{"hold_id": "<hold-id>", "verdict": "approve", "note": "after the release"}'
+printf 'Run ID: '
+read -r run_id
+curl -fsS "http://127.0.0.1:3000/api/workflow-runs/${run_id}" |
+  jq '.holds[] | select(.state == "open") | {id, content, verdicts}'
+```
+
+Check the question. In the same terminal enter its hold ID and one of
+the listed verdicts. To include a note, add a `note` string to the JSON
+object.
+
+```sh
+printf 'Hold ID: '
+read -r hold_id
+printf 'Verdict: '
+read -r verdict
+jq -n --arg id "$hold_id" --arg verdict "$verdict" '{hold_id: $id, verdict: $verdict}' |
+  curl -fsS -X POST "http://127.0.0.1:3000/api/workflow-runs/${run_id}/holds" \
+    -H 'Content-Type: application/json' --data-binary @-
 ```
 
 An agent can answer with one of two tools:
@@ -883,7 +902,8 @@ return await agent("Shorten it to one paragraph.", { session: draft.session });
 ```
 
 The session must come from the same run; one from any other run is refused.
-The worker keeps its model, so a continued call that names one is refused too.
+The worker keeps its model. A continued call that selects one directly or
+through a role is refused. You can use a role with no model of its own.
 So is one with a `cwd` or `isolation`, or with `tools` or `skills` other than
 those the worker started with. The script's `defaults` never cause this: what
 they give a new worker is left out of a call that continues one. The session can still be continued after
@@ -918,11 +938,10 @@ carries the parent's Stop until its ending can be written with it.
 A run whose start returned an error never runs: it ends as failed.
 
 A run whose ending fails to write keeps the outcome its script reached and
-writes it again until it succeeds; meanwhile the run stays `running`, with
-nothing of its ending visible, and open views are told it changed. The gateway
-also records that outcome on its own, so a gateway that stops before the
-ending is written writes that same ending the next time the run is taken up,
-and the script never runs again. Only if neither could be written is the run
+tries again until it succeeds. Meanwhile the run still shows as `running`.
+The audit trail can already show the outcome under `ending_reached`. If Swage
+stops after saving this event, it uses the recorded outcome the next time
+it takes up the run, without running the script again. Only if neither could be written is the run
 treated as after a crash: one a cancellation was accepted for, even while its
 last work drained, is ended as cancelled, and any other is replayed from its
 journal. A composed child whose parent has been stopped, has ended, has

@@ -109,10 +109,17 @@ async fn answered_in_words(
     client_id: Option<Uuid>,
     content: &str,
     attachments: &[swage_protocol::client::turn::MessageAttachment],
+    shown_approval_id: Option<Uuid>,
 ) -> Result<Option<ServerEvent>, GatewayError> {
     if attachments.is_empty()
-        && let Some(answered) =
-            crate::question::in_words::answer(state, session_id, thread_id, content).await?
+        && let Some(answered) = crate::question::in_words::answer(
+            state,
+            session_id,
+            thread_id,
+            content,
+            shown_approval_id,
+        )
+        .await?
     {
         return Ok(Some(ServerEvent::MessageAnswered {
             client_id,
@@ -193,7 +200,7 @@ async fn submit_person_turn(
     {
         return send_failed(error);
     }
-    if let Err(error) = crate::question::waiting::let_go(state, session_id).await {
+    if let Err(error) = crate::question::waiting::let_go(state, session_id, found_holding).await {
         tracing::warn!(%session_id, %error, "a turn waits for an answer still, with a message behind it");
     }
 }
@@ -271,6 +278,7 @@ pub(crate) async fn dispatch_client_message(
             attachments,
             thread_id,
             selected_model_id,
+            answering_approval_id,
         } => {
             if state
                 .turn_shutdown_started
@@ -284,27 +292,32 @@ pub(crate) async fn dispatch_client_message(
                 });
                 return;
             }
-            let answered = answered_in_words(
-                state,
-                session_id,
-                thread_id,
-                client_id,
-                &content,
-                &attachments,
-            );
-            match answered.await {
-                Ok(Some(event)) => {
-                    let _ = tx.send(event);
-                    return;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = tx.send(ServerEvent::MessageRefused {
-                        client_id,
-                        code: error_codes::REQUEST_FAILED.to_string(),
-                        message: error.to_string(),
-                    });
-                    return;
+            // Retrying a failed turn ("Try again") repeats that message to the
+            // agent and never answers a pending question.
+            if retry_of.is_none() {
+                let answered = answered_in_words(
+                    state,
+                    session_id,
+                    thread_id,
+                    client_id,
+                    &content,
+                    &attachments,
+                    answering_approval_id,
+                );
+                match answered.await {
+                    Ok(Some(event)) => {
+                        let _ = tx.send(event);
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = tx.send(ServerEvent::MessageRefused {
+                            client_id,
+                            code: error_codes::REQUEST_FAILED.to_string(),
+                            message: error.to_string(),
+                        });
+                        return;
+                    }
                 }
             }
             let model_choice = normalise_selected_model_id(selected_model_id);
@@ -418,7 +431,9 @@ pub(crate) async fn dispatch_client_message(
             approval_id,
             decision,
             scope,
+            alternative,
             reason,
+            allow_after_all,
         } => {
             // The shared wire contract deserialises the identifier as a UUID,
             // so malformed values are rejected before dispatch.
@@ -467,14 +482,16 @@ pub(crate) async fn dispatch_client_message(
                 });
                 return;
             };
-            if let Err(error) = crate::approval_scope::decide_approval(
+            if let Err(error) = crate::approval_scope::decide_approval_with_reopen(
                 state,
                 &approval,
                 swage_agent::ApprovalDecision {
+                    alternative,
                     decision: decision_value,
                     scope,
                     reason: reason.clone(),
                 },
+                allow_after_all,
             )
             .await
             {

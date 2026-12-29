@@ -267,23 +267,12 @@ pub(crate) struct PrivatePlace {
     is_listed: bool,
 }
 
-/// The private places of the turn and the gateway a tool runs in. A context with no
-/// gateway behind it — a device's receiver, a nested tool's — has none:
-/// its own host enforces its roots.
-pub(crate) fn private_places(ctx: &dyn ToolContext) -> Vec<PrivatePlace> {
-    let Some(gateway) = ctx
-        .as_any()
-        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
-    else {
-        return Vec::new();
-    };
-    let Some(state) = gateway.app_state() else {
-        return Vec::new();
-    };
-    let listed = gateway
-        .access()
-        .map(|access| access.listed_folders())
-        .unwrap_or_default();
+/// The private places of the gateway's own host, plus any folders `listed`
+/// that wait for the person's yes by name.
+pub(crate) fn private_places_of(
+    state: &crate::state::AppState,
+    listed: Vec<PathBuf>,
+) -> Vec<PrivatePlace> {
     // As the sandbox places it (`PolicyRoots::from_environment`).
     let data_root = state
         .config_root
@@ -307,6 +296,26 @@ pub(crate) fn private_places(ctx: &dyn ToolContext) -> Vec<PrivatePlace> {
             path,
         }))
         .collect()
+}
+
+/// The private places of the turn and the gateway a tool runs in. A context with no
+/// gateway behind it — a device's receiver, a nested tool's — has none:
+/// its own host enforces its roots.
+pub(crate) fn private_places(ctx: &dyn ToolContext) -> Vec<PrivatePlace> {
+    let Some(gateway) = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+    else {
+        return Vec::new();
+    };
+    let Some(state) = gateway.app_state() else {
+        return Vec::new();
+    };
+    let listed = gateway
+        .access()
+        .map(|access| access.listed_folders())
+        .unwrap_or_default();
+    private_places_of(state, listed)
 }
 
 /// Whether `path`, reached through `root`, is in a private place that root
@@ -396,20 +405,22 @@ fn private_place_note(path: &Path, private: &[PrivatePlace]) -> Option<String> {
 }
 
 /// What a person is told that `path` holds before they open it
-/// ([`private_place_note`]).
-pub(crate) fn what_it_holds(ctx: &dyn ToolContext, path: &Path) -> Option<String> {
-    private_place_note(path, &private_places(ctx))
+/// ([`private_place_note`]), read from the gateway state directly so callers
+/// whose tool context does not carry `GatewayToolContext` (such as an installed
+/// program's action) still warn about private places inside `path`.
+pub(crate) fn what_it_holds_in(state: &crate::state::AppState, path: &Path) -> Option<String> {
+    private_place_note(path, &private_places_of(state, Vec::new()))
 }
 
 /// The question whether a turn may use a location, as the person reads it:
 /// what it holds that they should know is said beneath.
-pub(crate) fn location_question(
-    ctx: &dyn ToolContext,
+pub(crate) fn location_question_in(
+    state: &crate::state::AppState,
     path: &Path,
     access: LocationAccess,
 ) -> String {
     let question = format!("Approval required to {access} location: {}", path.display());
-    match what_it_holds(ctx, path) {
+    match what_it_holds_in(state, path) {
         Some(holds) => format!("{question}\n\n{holds}"),
         None => question,
     }
@@ -490,11 +501,7 @@ fn resolve_existing_path(
     let working_directory = granted_root(ctx, ctx.working_directory())?;
     let allowed_roots = context_roots(ctx, access)?;
 
-    let candidate = if Path::new(requested).is_absolute() {
-        PathBuf::from(requested)
-    } else {
-        working_directory.join(requested)
-    };
+    let candidate = named_path(&working_directory, requested);
     let private = private_places(ctx);
     let mut last_error = None;
     for root in allowed_roots {
@@ -524,11 +531,7 @@ pub fn resolve_new_context_path(
     let working_directory = granted_root(ctx, ctx.working_directory())?;
     let allowed_roots = context_roots(ctx, access)?;
 
-    let candidate = if Path::new(requested).is_absolute() {
-        PathBuf::from(requested)
-    } else {
-        working_directory.join(requested)
-    };
+    let candidate = named_path(&working_directory, requested);
     let private = private_places(ctx);
     let mut last_error = None;
     for root in allowed_roots {
@@ -863,13 +866,18 @@ async fn native_file_write_access(
     }
     let attachments = workspace_attachment_access(ctx, tool_name).await?;
     for requested in paths {
-        let path = Path::new(requested);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            ctx.working_directory().join(path)
-        };
-        let path = normalise_path(&path);
+        // The home folder there is the device's to know, and so whether a
+        // read-only workspace holds the file would be a guess here.
+        if device_owned && requested.starts_with("~/") {
+            return Err(ToolError::ExecutionFailed {
+                name: tool_name.to_owned(),
+                message: format!(
+                    "Nothing was written: give the whole path of {requested}, from `/`. `~/` is \
+                     not read for a file on another device"
+                ),
+            });
+        }
+        let path = normalise_path(&named_path(ctx.working_directory(), requested));
         if device_owned
             && !attachments.iter().any(|access| {
                 path.starts_with(&access.grant.path)
@@ -1677,15 +1685,23 @@ fn sanitise_path_segment(value: &str) -> String {
     }
 }
 
+/// The path `requested` names, before links are followed: as it stands where
+/// it is absolute, in the person's own folder where it starts with `~/`, as a
+/// folder named in `needs` is, and otherwise beneath `working_directory`.
+fn named_path(working_directory: &Path, requested: &str) -> PathBuf {
+    match (requested.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest.trim_start_matches('/')),
+        // Joining an absolute path gives that path.
+        _ => working_directory.join(requested),
+    }
+}
+
 /// The path a tool asked for, absolute and with every link followed.
 fn resolve_request(ctx: &dyn ToolContext, requested: &str) -> Option<PathBuf> {
-    let raw = if Path::new(requested).is_absolute() {
-        PathBuf::from(requested)
-    } else {
-        canonical_existing_root(ctx.working_directory())
-            .ok()?
-            .join(requested)
-    };
+    let raw = named_path(
+        &canonical_existing_root(ctx.working_directory()).ok()?,
+        requested,
+    );
     resolve_existing_prefix(&normalise_path(&raw), requested).ok()
 }
 
@@ -2293,6 +2309,46 @@ mod tests {
         let content = "hello";
         let (_, _, total) = truncate_output(content, 2);
         assert_eq!(total, 5);
+    }
+
+    /// A file named under `~/` is the person's own, for a turn that has the
+    /// folder and for one that is asked about it, and never a folder called
+    /// `~` in the working directory.
+    #[test]
+    fn a_path_under_the_home_folder_leads_there() {
+        let home = std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+        let folder = format!(".swage-test-{}", uuid::Uuid::new_v4());
+        let requested = format!("~/{folder}/settings.toml");
+        let dir = tmp_workspace();
+        let mut ctx = swage_tool::context::MockToolContext {
+            agent_id: "test-agent".into(),
+            session_id: "test-session".into(),
+            working_directory: dir.path().to_path_buf(),
+            allowed_paths: vec![],
+            user_info: None,
+            call_id: None,
+            turn_id: None,
+        };
+        assert!(resolve_new_context_path(&ctx, &requested).is_err());
+        match location_approval_error("file_write", &ctx, &requested, LocationAccess::Write, false)
+        {
+            ToolError::RequiresLocationApproval { request } => {
+                assert_eq!(request.path, home.join(&folder).to_string_lossy());
+            }
+            other => panic!("expected location approval, got {other:?}"),
+        }
+        ctx.allowed_paths.push(home.clone());
+        assert_eq!(
+            resolve_new_context_path(&ctx, &requested).unwrap().path,
+            home.join(&folder).join("settings.toml")
+        );
+        // A folder that really is called `~` can still be named.
+        assert_eq!(
+            resolve_new_context_path(&ctx, "./~/notes.md").unwrap().path,
+            std::fs::canonicalize(dir.path())
+                .unwrap()
+                .join("~/notes.md")
+        );
     }
 
     #[test]
@@ -3063,6 +3119,56 @@ mod regression_tests {
         }
         require_attachment_write_access(&attachments, &moved.join("notes.md"), "file_write")
             .expect("the project's own files");
+    }
+
+    /// A workspace that gives no write keeps that where the file is named
+    /// under `~/`. Another device's home folder is not this machine's, so a
+    /// write there has to give the whole path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_named_under_the_home_folder_is_held_to_its_workspace() {
+        let home = std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+        let folder = format!(".swage-test-{}", uuid::Uuid::new_v4());
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = writable_test_context(dir.path(), vec![home.clone()]);
+        let session = ctx
+            .storage()
+            .get_session(uuid::Uuid::parse_str(ctx.session_id()).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        ctx.storage()
+            .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+                topic_id: session.topic_id,
+                label: "Kept".into(),
+                path: home.join(&folder).display().to_string(),
+                permissions: vec!["read".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        let kept = json!({ "path": format!("~/{folder}/notes.md"), "content": "x" });
+        let refused = require_native_file_write_access("file_write", &kept, &ctx, false)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("Kept"), "{refused}");
+
+        // On a device the same file is refused by its short name, whether or
+        // not a workspace here seems to hold it, and left to the device by its
+        // whole path.
+        let elsewhere = format!("{folder}-elsewhere/notes.md");
+        for (path, is_left_to_the_device) in [
+            (format!("~/{folder}/notes.md"), false),
+            (format!("~/{elsewhere}"), false),
+            (home.join(&elsewhere).display().to_string(), true),
+        ] {
+            let write = json!({ "path": path, "content": "x" });
+            let checked = require_native_file_write_access("file_write", &write, &ctx, true).await;
+            assert_eq!(
+                checked.is_ok(),
+                is_left_to_the_device,
+                "{path}: {checked:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

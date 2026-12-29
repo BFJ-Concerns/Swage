@@ -16,23 +16,40 @@ pub(crate) async fn pending_questions(
     let mut pending = Vec::with_capacity(candidates.len());
     for question in candidates {
         if let QuestionOwner::Session(session_id) = question.owner {
-            match state
-                .storage
-                .refresh_session_question(session_id, question.id)
+            match settle(state, session_id, &question)
                 .await
                 .map_err(|error| ApiError::internal(error.to_string()))?
             {
-                SessionQuestionResult::ExpiredNow => {
-                    announce_expiry(state, session_id, &question).await;
-                    continue;
-                }
-                SessionQuestionResult::Closed => continue,
+                SessionQuestionResult::ExpiredNow | SessionQuestionResult::Closed => continue,
                 SessionQuestionResult::InTime(()) => {}
             }
         }
         pending.push(question);
     }
     Ok(pending)
+}
+
+/// Close `question` if its time is up, and finish what follows from that. The
+/// caller that finds it so may be a page that is closed meanwhile, so it goes
+/// on without one.
+async fn settle(
+    state: &AppState,
+    session_id: Uuid,
+    question: &ApprovalRequest,
+) -> Result<SessionQuestionResult<()>, swage_core::GatewayError> {
+    let (state, question) = (state.clone(), question.clone());
+    tokio::spawn(async move {
+        let found = state
+            .storage
+            .refresh_session_question(session_id, question.id)
+            .await?;
+        if found == SessionQuestionResult::ExpiredNow {
+            announce_expiry(&state, session_id, &question).await;
+        }
+        Ok(found)
+    })
+    .await
+    .map_err(|error| swage_core::GatewayError::RuntimeError(error.to_string()))?
 }
 
 /// Publish a committed ExpiredNow from a timer, decision or pending view.
@@ -95,15 +112,8 @@ pub(crate) fn arm(state: &AppState, question: &ApprovalRequest) {
                     Ok(_) => continue,
                 }
             }
-            match state
-                .storage
-                .refresh_session_question(session_id, question.id)
-                .await
-            {
-                Ok(SessionQuestionResult::ExpiredNow) => {
-                    announce_expiry(&state, session_id, &question).await
-                }
-                Ok(SessionQuestionResult::Closed) => {}
+            match settle(&state, session_id, &question).await {
+                Ok(SessionQuestionResult::ExpiredNow | SessionQuestionResult::Closed) => {}
                 Ok(SessionQuestionResult::InTime(())) => continue,
                 Err(error) => {
                     tracing::warn!(approval_id = %question.id, %error, "could not settle the question deadline")
@@ -115,11 +125,15 @@ pub(crate) fn arm(state: &AppState, question: &ApprovalRequest) {
 }
 
 /// Start the timers of the open questions as the gateway starts, and do what
-/// the answers to settled ones still call for.
+/// the answers to settled ones still call for, once each change the last
+/// gateway left without a question has been undone.
 pub(crate) async fn restore_timers(state: &AppState) -> Result<(), swage_core::StorageError> {
     let due = state.storage.questions_to_follow_up().await?;
     let following = state.clone();
     tokio::spawn(async move {
+        for stayed in super::keep_change::undo_what_nobody_can_answer(&following).await {
+            tracing::warn!("a change nobody was asked about stays: {stayed}");
+        }
         for question in due {
             super::waiting::follow_up(&following, question.id).await;
         }

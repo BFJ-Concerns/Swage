@@ -18,7 +18,7 @@ use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
 use swage_tool::call_stop::CallStop;
 use swage_tool::run_access::NEEDS;
 
-use super::access::tool_named;
+use super::access::{TurnAccess, tool_named};
 use super::configuration::resolve_turn_tool_root;
 use super::workspace::{WaitingFolders, worker_placement_within};
 use super::{
@@ -96,6 +96,9 @@ struct Resolved {
     agent_config: AgentConfig,
     /// Whose answers the command has.
     place: QuestionPlace,
+    /// How freely the place runs of itself; none for a session that has not
+    /// settled it yet.
+    own: Option<PermissionChoice>,
     handed_on: Option<HandedOn>,
 }
 
@@ -125,6 +128,7 @@ pub(crate) async fn run_unattended_command(
         config,
         mut agent_config,
         place,
+        own,
         handed_on,
     } = resolve(state, place, &command).await?;
     let session_id = session.as_ref().map(|session| session.id);
@@ -192,6 +196,12 @@ pub(crate) async fn run_unattended_command(
         if !command.needs.is_empty() {
             arguments[NEEDS] = json!(command.needs);
         }
+        // A yes to something for the schedule's runs is no yes to a change.
+        let waits_for = match (config.ask_before_changes, own) {
+            (false, _) => WaitsFor::AYes,
+            (true, Some(own)) if own.ask_before_changes => WaitsFor::EachChange,
+            (true, _) => WaitsFor::EachChangeOfItsMaker,
+        };
         let call_stop = CallStop::default();
         let context = GatewayToolContext::new(
             &SerializableToolContext {
@@ -234,7 +244,7 @@ pub(crate) async fn run_unattended_command(
         Ok(match answer {
             Some(Ok(output)) => CommandEnding::Ran(output.result),
             Some(Err(_)) | None if stop.is_cancelled() => CommandEnding::Stopped,
-            Some(Err(error)) => CommandEnding::NotRun(refusal_words(&error)),
+            Some(Err(error)) => CommandEnding::NotRun(refusal_words(&error, waits_for)),
             None => CommandEnding::Stopped,
         })
     }
@@ -247,17 +257,45 @@ pub(crate) async fn run_unattended_command(
     ending
 }
 
-/// The limits that `work` puts on what is done for an agent at `place` before
-/// it is woken, and how freely the place then runs. `None` where nobody
-/// handed on the work.
-pub(crate) async fn handed_on_at(
+/// What the runs of the schedule `schedule_id` may use at `place` as things
+/// stand, before any of them has begun.
+pub(crate) async fn access_at(
     state: &AppState,
     place: CommandPlace,
+    schedule_id: Uuid,
     work: &HandedWork,
-) -> Result<Option<(HandedOn, PermissionChoice)>, GatewayError> {
-    let at = configure(state, place, work).await?;
-    let permission = at.config.permission_choice();
-    Ok(at.handed_on.map(|handed_on| (handed_on, permission)))
+) -> Result<TurnAccess, GatewayError> {
+    let Configured {
+        topic,
+        session,
+        agent_id,
+        config,
+        handed_on,
+        ..
+    } = configure(state, place, work).await?;
+    let place = asked_at(session.as_ref(), &topic, &agent_id, schedule_id);
+    Ok(TurnAccess::before_it_begins(
+        state,
+        config,
+        agent_id,
+        (topic.id, session.as_ref()),
+        place,
+        handed_on,
+    ))
+}
+
+/// Where what an agent does there for the schedule `schedule_id` asks.
+fn asked_at(
+    session: Option<&swage_storage::Session>,
+    topic: &swage_storage::model::Topic,
+    agent_id: &str,
+    schedule_id: Uuid,
+) -> QuestionPlace {
+    let schedule = Some(schedule_id);
+    match session {
+        Some(session) => crate::question::session_question_place(session, topic, schedule),
+        None => crate::question::place_without_session(schedule, topic, agent_id, None),
+    }
 }
 
 /// How an agent runs at a place, held to the limits of its work.
@@ -337,11 +375,7 @@ async fn resolve(
         config,
         handed_on,
     } = configure(state, place, command.work).await?;
-    let schedule = Some(command.schedule_id);
-    let place = match &session {
-        Some(session) => crate::question::session_question_place(session, &topic, schedule),
-        None => crate::question::place_without_session(schedule, &topic, &agent_id, None),
-    };
+    let place = asked_at(session.as_ref(), &topic, &agent_id, command.schedule_id);
     if let Some(own) = own {
         let audited_to = command.audited_to(session.as_ref().map(|session| session.id));
         record_held(state, audited_to, own, &config).await?;
@@ -389,6 +423,7 @@ async fn resolve(
         config,
         agent_config,
         place,
+        own,
         handed_on,
     })
 }
@@ -424,18 +459,40 @@ fn needs_a_yes(act: &str, name: &str) -> String {
     )
 }
 
-fn has_to_ask_to_run() -> String {
-    needs_a_yes("run a command", &tool_named("shell").to_string())
+/// What a script waits for that its agent has to ask to run.
+#[derive(Clone, Copy)]
+enum WaitsFor {
+    /// A yes to the shell, which can be given to the schedule beforehand.
+    AYes,
+    /// A yes to each change as it is made, by how its agent runs.
+    EachChange,
+    /// The same, by how whoever made the schedule ran.
+    EachChangeOfItsMaker,
+}
+
+fn has_to_ask_to_run(waits_for: WaitsFor) -> String {
+    const NEVER: &str = "It can't run while its agent has to ask before each change: nobody is \
+                         asked during a script, and a yes given beforehand does not count.";
+    match waits_for {
+        WaitsFor::AYes => needs_a_yes("run a command", &tool_named("shell").to_string()),
+        WaitsFor::EachChange => format!(
+            "{NEVER} To let it run, untick “Ask me before it changes anything” where the agent works."
+        ),
+        WaitsFor::EachChangeOfItsMaker => format!(
+            "{NEVER} That comes from the conversation the schedule was made in. To let it run, \
+             untick “Ask me before it changes anything” there, then edit the schedule yourself."
+        ),
+    }
 }
 
 const NOT_ALLOWED: &str = "Its agent is not allowed to run commands.";
 /// Why a command did not run, for the person whose command it was.
-fn refusal_words(error: &ToolError) -> String {
+fn refusal_words(error: &ToolError, waits_for: WaitsFor) -> String {
     match error {
         ToolError::ExecutionUncertain { source }
         | ToolError::BeforeExecution { source }
-        | ToolError::AfterExecution { source } => refusal_words(source),
-        ToolError::RequiresApproval { .. } => has_to_ask_to_run(),
+        | ToolError::AfterExecution { source } => refusal_words(source, waits_for),
+        ToolError::RequiresApproval { .. } => has_to_ask_to_run(waits_for),
         ToolError::RequiresLocationApproval { request } => {
             let place = Resource::folder(request.path.clone(), request.access);
             needs_a_yes(&format!("reach {}", request.path), &place.to_string())
@@ -447,7 +504,9 @@ fn refusal_words(error: &ToolError) -> String {
         ToolError::ResourceRefused { refusal, .. } => {
             let shell = tool_named("shell").to_string();
             match refusal.lacks.iter().find(|lacked| lacked.name == shell) {
-                Some(lacked) if lacked.standing == Standing::MustAsk => has_to_ask_to_run(),
+                Some(lacked) if lacked.standing == Standing::MustAsk => {
+                    has_to_ask_to_run(waits_for)
+                }
                 Some(_) => NOT_ALLOWED.into(),
                 None => refusal
                     .lacks

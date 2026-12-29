@@ -41,7 +41,10 @@ async fn service_opening_for(
     caller: &RouteCaller,
 ) -> Result<ConversationService, ApiError> {
     let work = crate::work_behind::of_caller(state, caller).await?;
-    let limit = crate::permission_preset::limit_of(state, &work).await?;
+    let limit = crate::permission_preset::narrowest(
+        crate::permission_preset::limit_of(state, &work).await?,
+        caller.agent().and_then(|agent| agent.came_with()),
+    );
     Ok(
         ConversationService::new(state.storage.clone(), state.topic_store.clone())
             .with_broadcast(state.broadcast.clone())

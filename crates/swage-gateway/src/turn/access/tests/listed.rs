@@ -272,6 +272,7 @@ async fn listing_a_thing_ends_the_yes_no_work_has_taken_up() {
     let session_id = turn.ctx.session_id().parse().unwrap();
     let yes_to = async |tool: &str| {
         let question = swage_storage::NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: swage_protocol::client::question::QuestionOwner::Session(session_id),
             agent_id: "agent".into(),
             subject: QuestionSubject::ToolCall {
@@ -290,6 +291,7 @@ async fn listing_a_thing_ends_the_yes_no_work_has_taken_up() {
         };
         let asked = storage.create_approval(question).await.unwrap();
         let yes = swage_storage::model::SessionQuestionDecision::Allow {
+            alternative: None,
             scope: AnswerScope::Once,
             remember: Vec::new(),
             reason: None,

@@ -22,12 +22,16 @@
 
 use uuid::Uuid;
 
-use swage_core::GatewayError;
-use swage_storage::{NewWorkflowScript, WorkflowScriptRecord};
+use swage_core::{GatewayError, StorageError};
+use swage_storage::{
+    LimitsChange, NewWorkflowScript, UpdateWorkflowScript, WorkflowScriptLimits,
+    WorkflowScriptRecord,
+};
 
 use crate::config_change::{ConfigChange, record_config_change};
 use crate::state::AppState;
 use crate::turn::Limits;
+use crate::work_behind::holding_script;
 
 /// The outcome a mutation surface reports: which script changed and a
 /// human-readable account of what happened. The full record is the audit
@@ -51,7 +55,8 @@ pub struct WorkflowScriptDraft {
     pub captured_sources_grant: bool,
     /// The conversation authoring the script, when a model is authoring it.
     pub authoring_session_id: Option<Uuid>,
-    /// What the script's runs are held to: the limits of the agent saving it.
+    /// What the script's runs are held to, with the conversation authoring it:
+    /// the limits of the agent saving it.
     pub(crate) limits: Limits,
 }
 
@@ -67,9 +72,9 @@ pub struct WorkflowScriptEdit {
     /// it began; it is never cleared here, only by an operator re-creating
     /// the script through the operator surface.
     pub authoring_session_id: Option<Uuid>,
-    /// The limits of the agent making the change, which hold the script's
-    /// runs from then on beside those it kept already. A person's change
-    /// lifts them.
+    /// The limits of the agent making the change. They and the conversation
+    /// it is made in hold the script's runs from then on beside what held
+    /// them already. A person's change lifts all of it.
     pub(crate) limits: Limits,
 }
 
@@ -93,7 +98,11 @@ pub async fn create_workflow_script(
 
     let name = draft.name.clone();
     let topic_id = draft.topic_id;
-    let (record, version) = state
+    let held_by = match draft.authoring_session_id {
+        Some(author) => Some(holding_script(state, author, None).await?),
+        None => None,
+    };
+    let (record, _) = state
         .storage
         .create_workflow_script(NewWorkflowScript {
             topic_id,
@@ -104,6 +113,7 @@ pub async fn create_workflow_script(
             captured_sources_grant: draft.captured_sources_grant,
             authoring_session_id: draft.authoring_session_id,
             limits_handed_on: draft.limits.stored_for_later(),
+            held_by,
         })
         .await
         .map_err(GatewayError::from)?;
@@ -119,7 +129,7 @@ pub async fn create_workflow_script(
             session_id,
             summary: &summary,
             prior_state: None,
-            new_state: Some(snapshot(&record, version.version)),
+            new_state: Some(snapshot(&record)),
         },
     )
     .await?;
@@ -127,14 +137,15 @@ pub async fn create_workflow_script(
     Ok(WorkflowScriptChange {
         script_id: record.id,
         name,
-        head_version: version.version,
+        head_version: record.head.version,
         created: true,
         summary,
     })
 }
 
 /// Change a saved workflow script — a new source version, a new description,
-/// a changed grant — recorded with the state it replaced.
+/// a changed grant — recorded with the state it replaced. A person's change
+/// that changes nothing writes nothing: the script is still whoever's it was.
 pub async fn update_workflow_script(
     state: &AppState,
     id: Uuid,
@@ -142,89 +153,75 @@ pub async fn update_workflow_script(
     source_surface: &str,
     session_id: Option<Uuid>,
 ) -> Result<WorkflowScriptChange, GatewayError> {
-    let record = state
-        .storage
-        .get_workflow_script(id)
-        .await
-        .map_err(GatewayError::from)?
-        .ok_or_else(|| {
-            GatewayError::ValidationError(format!("no workflow script {id} exists in this topic"))
-        })?;
-    if edit.delivery_grant.is_some() && edit.authoring_session_id.is_some() {
-        return Err(agent_authored_grant_refusal());
-    }
-    if edit.delivery_grant.is_some() && record.authoring_session_id.is_some() {
-        return Err(GatewayError::ValidationError(
-            "'{name}' was authored by a conversation and cannot be granted delivery; \
-             create the workflow through the operator surface to give it delivery targets"
-                .replace("{name}", &record.name),
-        ));
-    }
-    // A delivering script is the operator's own configuration: a conversation
-    // neither inherits its grant by writing a new version over it nor gets to
-    // silently take delivery away from it.
-    if edit.authoring_session_id.is_some() && record.delivery_grant.is_some() {
-        return Err(GatewayError::ValidationError(
-            "'{name}' carries delivery targets and was not authored in a conversation; \
-             save your workflow under a different name"
-                .replace("{name}", &record.name),
-        ));
-    }
     // An update keeps the existing name. A source header can set its description.
     let source_meta = edit.source.as_deref().map(validate_source).transpose()?;
     let description = source_meta
-        .as_ref()
-        .and_then(|meta| meta.description.as_deref())
-        .or(edit.description.as_deref());
-
-    let prior_version = head_version(state, id).await?;
-    let prior = Some(snapshot(&record, prior_version));
-
-    let limits = edit
-        .limits
-        .kept_for_later(
-            state,
-            record.limits_handed_on.as_ref(),
-            crate::question::workflow_place(state, record.topic_id),
-        )
-        .await?;
-
-    if description.is_some()
-        || edit.delivery_grant.is_some()
-        || edit.captured_sources_grant.is_some()
-        || edit.authoring_session_id.is_some()
-        || limits != record.limits_handed_on
-    {
-        state
+        .and_then(|meta| meta.description)
+        .or(edit.description);
+    let (record, updated) = loop {
+        let record = state
             .storage
-            .update_workflow_script(
-                id,
-                description,
-                edit.delivery_grant,
-                edit.captured_sources_grant,
-                edit.authoring_session_id,
-                Some(limits),
-            )
-            .await
-            .map_err(GatewayError::from)?;
-    }
-    if let Some(source) = &edit.source {
-        state
-            .storage
-            .append_workflow_script_version(id, source)
-            .await
-            .map_err(GatewayError::from)?;
-    }
-
-    let updated = state
-        .storage
-        .get_workflow_script(id)
-        .await
-        .map_err(GatewayError::from)?
-        .ok_or_else(|| {
-            GatewayError::ConfigError(format!("workflow script {id} vanished mid-update"))
-        })?;
-    let new_version = head_version(state, id).await?;
+            .get_workflow_script(id)
+            .await?
+            .ok_or_else(|| {
+                GatewayError::ValidationError(format!(
+                    "no workflow script {id} exists in this topic"
+                ))
+            })?;
+        refuse_delivery_change(
+            &record,
+            edit.delivery_grant.is_some(),
+            edit.authoring_session_id,
+        )?;
+        let limits = match edit.authoring_session_id {
+            Some(author) => {
+                let kept = edit
+                    .limits
+                    .clone()
+                    .kept_for_later(
+                        record.limits_handed_on.as_ref(),
+                        crate::question::SessionAnswers::read_every(state),
+                    )
+                    .await?;
+                LimitsChange::Hold {
+                    to: WorkflowScriptLimits {
+                        limits_handed_on: match kept {
+                            LimitsChange::Hold { to, .. } => Some(to),
+                            LimitsChange::Lift => None,
+                        },
+                        held_by: Some(
+                            holding_script(state, author, record.held_by.as_ref()).await?,
+                        ),
+                    },
+                    worked_out_from: Some(record.limits()),
+                }
+            }
+            None => LimitsChange::Lift,
+        };
+        let update = UpdateWorkflowScript {
+            description: description.clone(),
+            source: edit.source.clone(),
+            delivery_grant: edit.delivery_grant.clone(),
+            captured_sources_grant: edit.captured_sources_grant,
+            authoring_session_id: edit.authoring_session_id,
+            limits,
+        };
+        if edit.authoring_session_id.is_none() && changes_nothing(&update, &record) {
+            return Ok(WorkflowScriptChange {
+                script_id: id,
+                summary: format!("workflow script '{}' is as it was", record.name),
+                name: record.name,
+                head_version: record.head.version,
+                created: false,
+            });
+        }
+        match state.storage.update_workflow_script(id, update).await {
+            // Another agent saved it since the limits were worked out.
+            Err(StorageError::Superseded { .. }) => {}
+            updated => break (record, updated?),
+        }
+    };
+    let new_version = updated.head.version;
     let summary = format!(
         "updated workflow script '{}' to version {new_version}",
         updated.name
@@ -239,8 +236,8 @@ pub async fn update_workflow_script(
             source: source_surface,
             session_id,
             summary: &summary,
-            prior_state: prior,
-            new_state: Some(snapshot(&updated, new_version)),
+            prior_state: Some(snapshot(&record)),
+            new_state: Some(snapshot(&updated)),
         },
     )
     .await?;
@@ -252,6 +249,53 @@ pub async fn update_workflow_script(
         created: false,
         summary,
     })
+}
+
+/// Refuse a change that would let a conversation's script deliver, or let a
+/// conversation write over one that does.
+fn refuse_delivery_change(
+    record: &WorkflowScriptRecord,
+    grants: bool,
+    author: Option<Uuid>,
+) -> Result<(), GatewayError> {
+    if grants && author.is_some() {
+        return Err(agent_authored_grant_refusal());
+    }
+    if grants && record.authoring_session_id.is_some() {
+        return Err(GatewayError::ValidationError(format!(
+            "'{}' was authored by a conversation and cannot be granted delivery; \
+             create the workflow through the operator surface to give it delivery targets",
+            record.name
+        )));
+    }
+    // A delivering script is the operator's own configuration: a conversation
+    // neither inherits its grant by writing a new version over it nor gets to
+    // silently take delivery away from it.
+    if author.is_some() && record.delivery_grant.is_some() {
+        return Err(GatewayError::ValidationError(format!(
+            "'{}' carries delivery targets and was not authored in a conversation; \
+             save your workflow under a different name",
+            record.name
+        )));
+    }
+    Ok(())
+}
+
+/// Whether everything `update` gives is what `record` has already.
+fn changes_nothing(update: &UpdateWorkflowScript, record: &WorkflowScriptRecord) -> bool {
+    fn same<T: PartialEq>(given: Option<&T>, now: Option<&T>) -> bool {
+        given.is_none() || given == now
+    }
+    same(update.description.as_ref(), Some(&record.description))
+        && same(update.source.as_ref(), Some(&record.head.source))
+        && same(
+            update.delivery_grant.as_ref(),
+            record.delivery_grant.as_ref(),
+        )
+        && same(
+            update.captured_sources_grant.as_ref(),
+            Some(&record.captured_sources_grant),
+        )
 }
 
 /// Save a script by name: a new script where the topic has none by that name,
@@ -357,25 +401,16 @@ async fn find_by_name(
         .find(|script| script.name == name))
 }
 
-async fn head_version(state: &AppState, id: Uuid) -> Result<u32, GatewayError> {
-    Ok(state
-        .storage
-        .get_workflow_script_head(id)
-        .await
-        .map_err(GatewayError::from)?
-        .map_or(0, |head| head.version))
-}
-
 /// The script's whole state as the audit record carries it. The source lives
 /// in versions rather than the row, so the snapshot names the version a reader
 /// can fetch rather than inlining a script body into the audit trail.
-fn snapshot(record: &WorkflowScriptRecord, head_version: u32) -> serde_json::Value {
+fn snapshot(record: &WorkflowScriptRecord) -> serde_json::Value {
     serde_json::json!({
         "id": record.id,
         "topic_id": record.topic_id,
         "name": record.name,
         "description": record.description,
-        "head_version": head_version,
+        "head_version": record.head.version,
         "delivery_grant": &record.delivery_grant,
         "captured_sources_grant": record.captured_sources_grant,
         "authoring_session_id": record.authoring_session_id,
@@ -475,11 +510,10 @@ mod tests {
             .storage
             .update_workflow_script(
                 change.script_id,
-                None,
-                Some(serde_json::json!({"targets": ["webhook"]})),
-                None,
-                None,
-                None,
+                swage_storage::UpdateWorkflowScript {
+                    delivery_grant: Some(serde_json::json!({"targets": ["webhook"]})),
+                    ..swage_storage::UpdateWorkflowScript::BY_A_PERSON
+                },
             )
             .await
             .unwrap();
@@ -545,10 +579,11 @@ mod tests {
         assert_eq!(
             state
                 .storage
-                .get_workflow_script_head(first.script_id)
+                .get_workflow_script(first.script_id)
                 .await
                 .unwrap()
                 .unwrap()
+                .head
                 .source,
             "return 2;"
         );
@@ -711,11 +746,10 @@ mod tests {
             .storage
             .update_workflow_script(
                 operator.script_id,
-                None,
-                Some(serde_json::json!({"targets": ["webhook"]})),
-                None,
-                None,
-                None,
+                swage_storage::UpdateWorkflowScript {
+                    delivery_grant: Some(serde_json::json!({"targets": ["webhook"]})),
+                    ..swage_storage::UpdateWorkflowScript::BY_A_PERSON
+                },
             )
             .await
             .unwrap();
@@ -768,10 +802,11 @@ mod tests {
         assert_eq!(
             state
                 .storage
-                .get_workflow_script_head(operator.script_id)
+                .get_workflow_script(operator.script_id)
                 .await
                 .unwrap()
                 .unwrap()
+                .head
                 .source,
             SOURCE,
             "the refused save must not have appended a version"

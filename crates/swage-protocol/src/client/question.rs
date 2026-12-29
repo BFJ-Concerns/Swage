@@ -1,9 +1,11 @@
 //! What a question to the person is, and what an answer to one is
 //! remembered as.
 //!
-//! A question has a subject: the one thing the person is asked to allow.
-//! The subject decides everything else here, so nothing else decides it
-//! again:
+//! A question names the work waiting for a yes. For a remembered yes the
+//! asker may also offer other subjects covering that same work. The person
+//! chooses one of them independently of the scope, or keeps the subject as
+//! asked ([`super::approval::ApprovalDecision::selected_subject`]). Only
+//! that choice expands into grants ([`QuestionSubject::allows`]).
 //!
 //! - which scopes an allowing answer may be given
 //!   ([`QuestionSubject::offered_scopes`]);
@@ -622,6 +624,32 @@ impl QuestionSubject {
         }
     }
 
+    /// An explicit wider answer keeps each machine and login paired. A
+    /// schedule's other needs stay exactly as they were put to the person.
+    pub fn alternatives(&self) -> Vec<Self> {
+        let mut wider = self.clone();
+        let resources = match &mut wider {
+            Self::Resource { resource } => std::slice::from_mut(resource),
+            Self::ScheduleNeeds { needs, .. } => needs.as_mut_slice(),
+            _ => return Vec::new(),
+        };
+        for resource in resources {
+            if let ResourceItem::AdministratorCommand { call } = &mut resource.item {
+                call.command.clear();
+                call.script = None;
+                call.digest = None;
+            }
+        }
+        if &wider == self {
+            return Vec::new();
+        }
+        if let Self::ScheduleNeeds { needs, .. } = &mut wider {
+            let mut seen = std::collections::HashSet::new();
+            needs.retain(|need| seen.insert(need.clone()));
+        }
+        vec![wider]
+    }
+
     pub fn kind(&self) -> QuestionKind {
         match self {
             Self::ToolCall { .. }
@@ -708,7 +736,9 @@ impl QuestionSubject {
                 resource.is_the_limits()
                     || matches!(
                         resource.item,
-                        ResourceItem::Unconfined | ResourceItem::Login { .. }
+                        ResourceItem::Unconfined
+                            | ResourceItem::Login { .. }
+                            | ResourceItem::AdministratorCommand { .. }
                     )
             }
             Self::Skill { .. }

@@ -408,6 +408,7 @@ async fn operator_skill_workflow_runs_by_name_and_authored_source_shadows_it() {
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("authored shadow");

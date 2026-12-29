@@ -312,11 +312,6 @@
     return targets.map((target) => destinationWords(target, addresses)).join(", ") || "Nowhere; it is kept with its runs";
   }
 
-  function gateWords(gate: GateConfig): string {
-    const files = gate.observations?.length ?? 0;
-    return `Checked first by ${gate.model}${files > 0 ? `, which reads ${files} file${files === 1 ? "" : "s"}` : ""}`;
-  }
-
   function follow(event: MouseEvent): void {
     if (!onNavigate || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
     const path = (event.currentTarget as HTMLAnchorElement).getAttribute("href");
@@ -1044,7 +1039,24 @@
               </div>
             {/if}
             {#if schedule.gate}
-              <div><dt>Check</dt><dd>{gateWords(schedule.gate)}</dd></div>
+              <div class="on-its-own-row">
+                <dt>Check</dt>
+                <dd class="check">
+                  <p>Checked first by {schedule.gate.model}</p>
+                  {#if schedule.gate.criteria}
+                    <p>It wakes the agent when this is so:</p>
+                    <p class="criteria">{schedule.gate.criteria}</p>
+                  {:else}
+                    <p>It decides from the instructions and how the last run went.</p>
+                  {/if}
+                  {#if schedule.gate.observations?.length}
+                    <p>It looks at:</p>
+                    <ul>
+                      {#each schedule.gate.observations as observation, at (at)}<li><code>{observation.path}</code></li>{/each}
+                    </ul>
+                  {/if}
+                </dd>
+              </div>
             {/if}
             <div><dt>Output goes to</dt><dd>{destinationsWords(schedule)}</dd></div>
             {#if schedule.status === "active" && schedule.next_run_at}
@@ -1072,7 +1084,7 @@
             <div class="allowed">
               <p>You have allowed every run of it to:</p>
               <ul>
-                {#each schedule.allowed as subject, index (index)}<li>{allowedWords(subject)}</li>{/each}
+                {#each schedule.allowed as subject, index (index)}<li><span>{allowedWords(subject)}</span></li>{/each}
               </ul>
             </div>
           {/if}
@@ -1082,7 +1094,7 @@
               <ul class="refused">
                 {#each refusedById[schedule.id] as question (question.id)}
                   <li>
-                    {allowedWords(question.subject)}
+                    <span>{allowedWords(question.subject)}</span>
                     <AllowAfterAll {question} onAllowed={() => void loadSchedules()} />
                   </li>
                 {/each}
@@ -1241,6 +1253,10 @@
     margin: var(--space-1) 0 0;
     padding-left: 1.2rem;
     overflow-wrap: anywhere;
+  }
+
+  .allowed li > span {
+    white-space: pre-wrap;
   }
 
   .refused li + li {
@@ -1404,6 +1420,24 @@
 
   .schedule-facts dd {
     color: var(--ink-soft);
+  }
+
+  .schedule-facts .on-its-own-row {
+    flex-basis: 100%;
+  }
+
+  .check {
+    display: grid;
+    gap: var(--space-1);
+    overflow-wrap: anywhere;
+  }
+
+  .check .criteria {
+    white-space: pre-wrap;
+  }
+
+  .check ul {
+    padding-left: 1.2rem;
   }
 
   .schedule-facts .with-control {

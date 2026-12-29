@@ -12,6 +12,8 @@ use swage_core::SandboxError;
 use tokio::sync::Mutex;
 
 use crate::bubblewrap::command::build_bwrap_command;
+#[cfg(test)]
+use crate::bubblewrap::command::build_bwrap_command_with_path;
 use crate::config::SandboxConfig;
 use crate::egress::{EgressProxy, EgressSetup};
 use crate::ipc::host;
@@ -121,6 +123,10 @@ pub struct BubblewrapSandbox {
     /// The policy and recorder the egress proxy runs with; `None` leaves the
     /// sandbox with no route to the network.
     egress: Option<EgressSetup>,
+    /// Test-only override for the `bwrap` executable, kept local to this
+    /// sandbox so simulated startup failures never alter process `PATH`.
+    #[cfg(test)]
+    bwrap_path: Option<std::path::PathBuf>,
     // Populated after spawn_agent.
     egress_proxy: Mutex<Option<EgressProxy>>,
     socket_manager: Mutex<Option<SocketManager>>,
@@ -141,6 +147,8 @@ impl BubblewrapSandbox {
         Self {
             config,
             egress: None,
+            #[cfg(test)]
+            bwrap_path: None,
             egress_proxy: Mutex::new(None),
             socket_manager: Mutex::new(None),
             process: Mutex::new(None),
@@ -155,6 +163,13 @@ impl BubblewrapSandbox {
         self
     }
 
+    /// Test-only override for the `bwrap` executable path.
+    #[cfg(test)]
+    pub(crate) fn with_bwrap_path(mut self, path: std::path::PathBuf) -> Self {
+        self.bwrap_path = Some(path);
+        self
+    }
+
     /// Test-only constructor that injects a pre-built transport.
     ///
     /// Allows unit tests to exercise the IPC dispatch loop without spawning a
@@ -164,6 +179,7 @@ impl BubblewrapSandbox {
         Self {
             config,
             egress: None,
+            bwrap_path: None,
             egress_proxy: Mutex::new(None),
             socket_manager: Mutex::new(None),
             process: Mutex::new(None),
@@ -201,6 +217,23 @@ impl BubblewrapSandbox {
 
         // Build the bwrap command with namespace isolation and mount config.
         // The socket paths are injected via --setenv in the command builder.
+        #[cfg(test)]
+        let mut cmd = match &self.bwrap_path {
+            Some(path) => build_bwrap_command_with_path(
+                path,
+                &self.config,
+                &socket_path,
+                egress_proxy.as_ref().map(EgressProxy::socket_path),
+                &agent_binary,
+            )?,
+            None => build_bwrap_command(
+                &self.config,
+                &socket_path,
+                egress_proxy.as_ref().map(EgressProxy::socket_path),
+                &agent_binary,
+            )?,
+        };
+        #[cfg(not(test))]
         let mut cmd = build_bwrap_command(
             &self.config,
             &socket_path,
@@ -512,27 +545,12 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_agent_timeout_kills_spawned_bwrap_child() {
-        let _env_guard = crate::SANDBOX_TEST_ENV_LOCK.lock().await;
         let temp_dir = tempfile::tempdir().unwrap();
-        let (_script_path, pid_file) = write_non_connecting_bwrap_script(temp_dir.path());
-        let previous_path = std::env::var_os("PATH");
-        let test_path = match &previous_path {
-            Some(path) => {
-                let mut paths = vec![temp_dir.path().to_path_buf()];
-                paths.extend(std::env::split_paths(path));
-                std::env::join_paths(paths).unwrap()
-            }
-            None => temp_dir.path().as_os_str().to_owned(),
-        };
-        unsafe { std::env::set_var("PATH", test_path) };
+        let (script_path, pid_file) = write_non_connecting_bwrap_script(temp_dir.path());
 
-        let mut sandbox = BubblewrapSandbox::new(startup_timeout_config());
+        let mut sandbox =
+            BubblewrapSandbox::new(startup_timeout_config()).with_bwrap_path(script_path);
         let result = sandbox.spawn_agent().await;
-
-        match previous_path {
-            Some(value) => unsafe { std::env::set_var("PATH", value) },
-            None => unsafe { std::env::remove_var("PATH") },
-        }
 
         assert!(
             result.is_err(),
@@ -545,34 +563,20 @@ mod tests {
         );
     }
 
-    /// Runs `spawn_agent` with `script` installed as `bwrap` at the front of
-    /// `PATH`, returning the startup result and how long it took.
+    /// Runs `spawn_agent` with `script` as this sandbox's `bwrap` executable,
+    /// returning the startup result and how long it took.
     async fn spawn_with_fake_bwrap(
         script: &str,
     ) -> (Result<(), SandboxError>, std::time::Duration) {
         let temp_dir = tempfile::tempdir().unwrap();
         let script_path = temp_dir.path().join("bwrap");
         crate::fixtures::write_executable(&script_path, script);
-        let previous_path = std::env::var_os("PATH");
-        let test_path = match &previous_path {
-            Some(path) => {
-                let mut paths = vec![temp_dir.path().to_path_buf()];
-                paths.extend(std::env::split_paths(path));
-                std::env::join_paths(paths).unwrap()
-            }
-            None => temp_dir.path().as_os_str().to_owned(),
-        };
-        unsafe { std::env::set_var("PATH", test_path) };
 
-        let mut sandbox = BubblewrapSandbox::new(test_config());
+        let mut sandbox = BubblewrapSandbox::new(test_config()).with_bwrap_path(script_path);
         let started = std::time::Instant::now();
         let result = sandbox.spawn_agent().await;
         let elapsed = started.elapsed();
 
-        match previous_path {
-            Some(value) => unsafe { std::env::set_var("PATH", value) },
-            None => unsafe { std::env::remove_var("PATH") },
-        }
         (result, elapsed)
     }
 
@@ -593,7 +597,6 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_agent_reports_the_exited_sandbox_stderr_without_waiting_out_the_timeout() {
-        let _env_guard = crate::SANDBOX_TEST_ENV_LOCK.lock().await;
         let (result, elapsed) = spawn_with_fake_bwrap(
             "#!/bin/sh\necho 'Error: failed to connect to host socket at /x.sock: No such file or directory' >&2\nexit 1\n",
         )
@@ -603,7 +606,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_start_that_lost_a_file_it_mounts_over_is_tried_once_more() {
-        let _env_guard = crate::SANDBOX_TEST_ENV_LOCK.lock().await;
         let (result, _) = spawn_with_fake_bwrap(
             "#!/bin/sh\necho start >> \"$0.starts\"\n\
              echo \"bwrap: Can't create file /x.sock: Read-only file system\" >&2\n\
@@ -616,7 +618,6 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_agent_reports_the_sandbox_stderr_when_it_exits_after_connecting() {
-        let _env_guard = crate::SANDBOX_TEST_ENV_LOCK.lock().await;
         // Connects to the socket named in bwrap's --setenv arguments, then
         // exits with a diagnostic before ever sending Ready.
         let (result, elapsed) = spawn_with_fake_bwrap(

@@ -867,8 +867,22 @@ impl ReplyAction {
         // or stopped action, or a gateway shutting down, ends it and settles
         // the stored question, as the question's answer or timer would.
         let mut context = json!({ "plugin": self.lifetime.plugin });
+        let call = question
+            .tool_name
+            .clone()
+            .zip(question.tool_arguments.clone());
+        let prompt = crate::question::wording::in_words_for_place(
+            state,
+            self.place.session_id,
+            question.agent_id,
+            self.place.schedule_id,
+            &question.subject,
+            call.as_ref(),
+            question.prompt,
+        )
+        .await;
         let tells = AlsoOpens::told_in(question.context.as_ref());
-        let prompt = AlsoOpens::said_with(&tells, question.prompt);
+        let prompt = AlsoOpens::said_with(&tells, prompt);
         if let Some(detail) = question.context {
             context["tool_question"] = detail;
         }
@@ -1031,6 +1045,7 @@ impl InvocationEffect for QuestionWait {
             .create_approval_as(
                 approval_id,
                 NewApprovalRequest {
+                    alternatives: self.subject.alternatives(),
                     owner: QuestionOwner::ReplyAction(self.owner),
                     agent_id: self.agent_id.clone(),
                     subject: self.subject.clone(),
@@ -1056,6 +1071,7 @@ impl InvocationEffect for QuestionWait {
                     owner: approval.owner,
                     agent_id: approval.agent_id.clone(),
                     subject: approval.subject.clone(),
+                    alternatives: approval.alternatives.clone(),
                     offered: approval.offered.clone(),
                     tool_name: approval.tool_name.clone(),
                     tool_arguments: approval.tool_arguments.clone(),

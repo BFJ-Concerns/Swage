@@ -120,6 +120,7 @@ async fn workflow_launched_by_a_placed_worker_keeps_its_exact_filesystem_authori
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
             limits_handed_on: None,
+            held_by: None,
         })
         .await
         .expect("store workflow");

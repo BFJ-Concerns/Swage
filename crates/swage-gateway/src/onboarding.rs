@@ -179,6 +179,11 @@ pub struct RecoveryScheduleRecord {
     /// where a person made it.
     #[serde(default)]
     pub limits_handed_on: Option<serde_json::Value>,
+    /// The work behind it, whose conversations its runs are no freer than.
+    /// Its session ids are the exporting gateway's, as the policy's are.
+    /// Absent where a person made it, and from an older bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_behind: Option<serde_json::Value>,
 }
 
 fn default_attached_device_kind() -> String {
@@ -461,6 +466,10 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
     let secrets = state.storage.list_secrets().await?;
     let devices = state.storage.list_devices().await?;
     let schedules = state.storage.list_schedules().await?;
+    let mut behind_schedules = Vec::with_capacity(schedules.len());
+    for schedule in &schedules {
+        behind_schedules.push(crate::work_behind::exported(state, schedule).await?);
+    }
     let client_topic_ids: HashMap<Uuid, Option<Uuid>> = topics
         .iter()
         .map(|topic| (topic.id, topic.client_topic_id()))
@@ -562,7 +571,9 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
             .collect(),
         schedules: schedules
             .into_iter()
-            .map(|schedule| RecoveryScheduleRecord {
+            .zip(behind_schedules)
+            .map(|(schedule, work_behind)| RecoveryScheduleRecord {
+                work_behind,
                 id: Some(schedule.id),
                 message: schedule.message,
                 status: schedule.status.to_string(),
@@ -886,6 +897,9 @@ pub async fn import_gateway_recovery_bundle(
             limits_handed_on: schedule.limits_handed_on,
         };
         let schedule_id = imported.id;
+        if let Some(exported) = schedule.work_behind {
+            crate::work_behind::keep_imported(state, schedule_id, exported, &session_map).await?;
+        }
         let summary = format!(
             "imported schedule '{}' from a recovery bundle",
             imported.message

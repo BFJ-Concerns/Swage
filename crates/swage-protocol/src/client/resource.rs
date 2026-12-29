@@ -80,8 +80,47 @@ pub enum ResourceItem {
     LocalService { path: String },
     /// Administrator rights.
     Administrator,
+    /// One invocation, or all invocations for this destination and login
+    /// when both command and script are absent. Only the gateway resolves
+    /// these, never a name supplied in a tool's generic needs.
+    AdministratorCommand {
+        #[serde(flatten)]
+        #[ts(flatten)]
+        call: Box<AdministratorCommand>,
+    },
     /// Running something where Swage's limits do not hold it.
     Unconfined,
+}
+
+/// The machine, login and work covered by one administrator answer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
+#[schemars(inline)]
+pub struct AdministratorCommand {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub login_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub times_marked: Option<u32>,
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub script: Option<String>,
+    /// SHA-384 of the script bytes covered by this answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub digest: Option<String>,
+}
+impl AdministratorCommand {
+    pub fn allows_any_command(&self) -> bool {
+        self.command.is_empty() && self.script.is_none()
+    }
 }
 
 /// How a run stands towards one resource, freest first.
@@ -187,6 +226,23 @@ impl Resource {
 
     const LIMITS: &str = "limits";
 
+    /// Listing or refusing administrator rights or a particular login
+    /// applies to every command using them. Granting either still needs a
+    /// separate yes for the command and destination.
+    pub fn lists(&self, asked: &Self) -> bool {
+        if self.machine != asked.machine {
+            return false;
+        }
+        match (&self.item, &asked.item) {
+            (ResourceItem::Administrator, ResourceItem::AdministratorCommand { .. }) => true,
+            (
+                ResourceItem::Login { id: Some(id), .. },
+                ResourceItem::AdministratorCommand { call },
+            ) => Some(*id) == call.login_id,
+            _ => self.item.covers(&asked.item),
+        }
+    }
+
     /// Whether whoever has `self` has `asked`.
     pub fn covers(&self, asked: &Self) -> bool {
         self.machine == asked.machine && self.item.covers(&asked.item)
@@ -208,6 +264,15 @@ pub fn site_host(host: &str) -> String {
 }
 
 impl ResourceItem {
+    /// The stored login this resource uses, including one used only by sudo.
+    pub fn login_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Login { id, .. } => *id,
+            Self::AdministratorCommand { call } => call.login_id,
+            _ => None,
+        }
+    }
+
     /// Whether whoever has `self` has `asked`, both on one machine. For
     /// folders this is the paths and the access alone: what a private place
     /// or a read-only workspace inside one withholds is
@@ -237,6 +302,18 @@ impl ResourceItem {
             }
             (Self::Login { id: None, .. }, _) => false,
             (
+                Self::AdministratorCommand { call: allowed },
+                Self::AdministratorCommand { call: need },
+            ) => {
+                allowed.destination == need.destination
+                    && allowed.login_id == need.login_id
+                    && allowed.times_marked == need.times_marked
+                    && (allowed.allows_any_command()
+                        || (allowed.command == need.command
+                            && allowed.script == need.script
+                            && allowed.digest == need.digest))
+            }
+            (
                 Self::Folder { .. }
                 | Self::LocalService { .. }
                 | Self::Tool { .. }
@@ -244,6 +321,7 @@ impl ResourceItem {
                 | Self::Setting { .. }
                 | Self::Site { .. }
                 | Self::Administrator
+                | Self::AdministratorCommand { .. }
                 | Self::Unconfined,
                 _,
             ) => self == asked,
@@ -274,6 +352,32 @@ impl fmt::Display for Resource {
             ResourceItem::Site { host } => write!(f, "site:{host}"),
             ResourceItem::LocalService { path } => write!(f, "service:{path}"),
             ResourceItem::Administrator => f.write_str("administrator"),
+            ResourceItem::AdministratorCommand { call } => {
+                let AdministratorCommand {
+                    destination,
+                    login,
+                    command,
+                    script,
+                    digest,
+                    ..
+                } = call.as_ref();
+                let mut declaration = serde_json::json!({});
+                if let Some(host) = destination {
+                    declaration["machine"] = host.clone().into();
+                }
+                if let Some(name) = login {
+                    declaration["login"] = format!("login:{name}").into();
+                }
+                if let Some(path) = script {
+                    declaration["script"] = path.clone().into();
+                } else if !command.is_empty() {
+                    declaration["command"] = serde_json::json!(command);
+                }
+                if let Some(hash) = digest {
+                    declaration["digest"] = hash.clone().into();
+                }
+                write!(f, "administrator_command:{declaration}")
+            }
             ResourceItem::Unconfined => f.write_str("unconfined"),
         }
     }

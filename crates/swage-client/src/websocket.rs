@@ -228,10 +228,12 @@ impl GatewayWebSocket {
         reason: Option<String>,
     ) -> Result<(), ClientError> {
         self.send(ClientEvent::ApprovalDecision {
+            alternative: None,
             approval_id,
             decision,
             scope: AnswerScope::Once,
             reason,
+            allow_after_all: false,
         })
         .await
     }
@@ -245,10 +247,12 @@ impl GatewayWebSocket {
         reason: Option<String>,
     ) -> Result<(), ClientError> {
         self.send(ClientEvent::ApprovalDecision {
+            alternative: None,
             approval_id,
             decision,
             scope,
             reason,
+            allow_after_all: false,
         })
         .await
     }
@@ -721,6 +725,7 @@ mod tests {
             owner: swage_protocol::client::question::QuestionOwner::Turn(parsed_turn_id),
             agent_id,
             subject,
+            alternatives: _,
             offered,
             tool_name,
             tool_arguments,
@@ -813,6 +818,7 @@ mod tests {
             attachments: Vec::new(),
             thread_id: None,
             selected_model_id: None,
+            answering_approval_id: None,
         };
         let json = serde_json::to_string(&event).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -873,10 +879,12 @@ mod tests {
     fn approval_decision_serialises() {
         let approval_id = Uuid::new_v4();
         let event = ClientEvent::ApprovalDecision {
+            alternative: None,
             approval_id,
             decision: "approved".to_string(),
             scope: AnswerScope::Session,
             reason: Some("looks good".to_string()),
+            allow_after_all: false,
         };
         let json = serde_json::to_string(&event).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -890,10 +898,12 @@ mod tests {
     #[test]
     fn approval_decision_omits_none_reason() {
         let event = ClientEvent::ApprovalDecision {
+            alternative: None,
             approval_id: Uuid::new_v4(),
             decision: "rejected".to_string(),
             scope: AnswerScope::Once,
             reason: None,
+            allow_after_all: false,
         };
         let json = serde_json::to_string(&event).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();

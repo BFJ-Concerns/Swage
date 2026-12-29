@@ -298,6 +298,8 @@
     <p class="outcome" role="status">The delegated agent's answer is incomplete.</p>
   {:else if outcomeText}
     <p class="outcome" role="status">{toolCall.status === "waiting" && refusedQuestion ? "Not allowed. The call did not run." : outcomeText}</p>
+  {:else if toolCall.status === "approved" && didNotRun}
+    <p class="outcome" role="status">Allowed afterwards. The call did not run.</p>
   {:else if childWasStopped(toolCall)}
     <p class="outcome stopped" role="status">The agent was stopped.</p>
   {:else if stopText}

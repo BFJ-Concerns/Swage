@@ -2,4 +2,18 @@
 import type { AnswerScope } from "./AnswerScope";
 import type { ApprovalDecisionValue } from "./ApprovalDecisionValue";
 
-export type ApprovalDecisionRequest = { decision: ApprovalDecisionValue, scope?: AnswerScope, reason?: string | null, };
+export type ApprovalDecisionRequest = {
+/**
+ * Whether the person explicitly chose to allow a question that was
+ * already refused or expired.
+ */
+allow_after_all?: boolean, decision: ApprovalDecisionValue, scope?: AnswerScope,
+/**
+ * Zero-based index into the question's alternatives. Omit to allow
+ * the subject as asked. Only a remembered yes can choose another.
+ */
+alternative?: number | null,
+/**
+ * Optional human-readable rationale from the reviewer.
+ */
+reason?: string | null, };

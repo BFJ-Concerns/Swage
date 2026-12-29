@@ -557,6 +557,7 @@ impl Scripted {
                             &person_state,
                             &approval,
                             swage_agent::ApprovalDecision {
+                                alternative: None,
                                 decision,
                                 scope,
                                 reason: None,

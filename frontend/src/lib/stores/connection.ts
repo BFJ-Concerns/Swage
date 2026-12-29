@@ -48,6 +48,7 @@ export interface ConnectionStore {
     attachments?: MessageAttachment[],
     threadId?: string | null,
     clientId?: string,
+    answeringApprovalId?: string | null,
   ): boolean | void;
   /** Give back, with `reason`, each message still waiting for its connection. */
   takeBackMessages?(conversationId: string, reason: string): void;
@@ -265,6 +266,7 @@ export function createConnectionStore(
       attachments?: MessageAttachment[],
       threadId?: string | null,
       clientId?: string,
+      answeringApprovalId?: string | null,
     ): boolean {
       // A message can be for a conversation that was never in view here: the
       // first message of a session the person left while it was being made.
@@ -279,6 +281,7 @@ export function createConnectionStore(
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         ...(threadId ? { thread_id: threadId } : {}),
         ...(selectedModelId ? { selected_model_id: selectedModelId } : {}),
+        ...(answeringApprovalId ? { answering_approval_id: answeringApprovalId } : {}),
       });
     },
 

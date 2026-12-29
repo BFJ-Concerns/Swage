@@ -154,13 +154,33 @@ pub(crate) async fn switched_off_in(
     Ok(config.dangerously_skip_permissions)
 }
 
-/// The answers to keep where `approval` is allowed with `scope`: none for
-/// `Once`. Each is kept as what the question's subject says it allows, so it
-/// covers what was asked, with the access that was asked, and for the place
-/// it was asked in.
+/// Resolve both choices against the question as stored, before a yes can
+/// settle even the call that is waiting now.
+pub(crate) fn offered_subject<'a>(
+    question: &'a ApprovalRequest,
+    decision: &swage_agent::ApprovalDecision,
+) -> Result<&'a QuestionSubject, ApiError> {
+    if decision.is_approved() && !question.offered.contains(&decision.scope) {
+        return Err(ApiError::validation(
+            "this question does not offer an answer with that scope".to_string(),
+        ));
+    }
+    decision
+        .selected_subject(&question.subject, &question.alternatives)
+        .ok_or_else(|| {
+            ApiError::validation(
+                "This question does not offer that choice. Choose again from the answers shown."
+                    .into(),
+            )
+        })
+}
+
+/// Expand only the chosen subject. A schedule may name several things
+/// together in one choice, each remembered for the same scope.
 pub(crate) async fn answers_to_remember(
     state: &AppState,
     approval: &ApprovalRequest,
+    selected: &QuestionSubject,
     scope: AnswerScope,
 ) -> Result<Vec<RememberedAnswer>, ApiError> {
     if scope.is_once() {
@@ -175,8 +195,7 @@ pub(crate) async fn answers_to_remember(
             question_place(state, session_id).await?
         }
     };
-    approval
-        .subject
+    selected
         .allows()
         .into_iter()
         .map(|subject| {
@@ -191,13 +210,9 @@ pub(crate) async fn answers_to_remember(
 
 /// The login `subject` is about, by its id.
 fn login_of(subject: &QuestionSubject) -> Option<Uuid> {
-    use swage_protocol::client::resource::ResourceItem;
     match subject {
         QuestionSubject::Secret { secret_id, .. } => Some(*secret_id),
-        QuestionSubject::Resource { resource } => match resource.item {
-            ResourceItem::Login { id, .. } => id,
-            _ => None,
-        },
+        QuestionSubject::Resource { resource } => resource.item.login_id(),
         _ => None,
     }
 }
@@ -452,7 +467,6 @@ impl SessionAnswers {
     /// place. Work with no session, and a session whose lineage cannot be
     /// read to its end, take no such answer.
     pub(crate) async fn load_at(state: &AppState, place: &QuestionPlace) -> Self {
-        let session_id = Some(place.session_id).filter(|id| !id.is_nil());
         let stored = match state.storage.remembered_answers(place.clone()).await {
             Ok(stored) => stored,
             Err(error) => {
@@ -460,22 +474,62 @@ impl SessionAnswers {
                 return Self::default();
             }
         };
-        let lineage = match session_id {
-            Some(session_id)
-                if stored
-                    .iter()
-                    .any(|stored| !stored.answer.leaves_out.is_empty()) =>
-            {
-                match crate::session_lineage::whole_lineage(state, session_id).await {
-                    Ok(lineage) => lineage,
-                    Err(error) => {
-                        tracing::warn!(%session_id, %error, "cannot read the session's lineage; answers that leave work out are not applied");
-                        None
-                    }
-                }
+        let lineage = match lineage_for(state, place, &stored).await {
+            Ok(lineage) => lineage,
+            Err(error) => {
+                tracing::warn!(session_id = %place.session_id, %error, "cannot read the session's lineage; answers that leave work out are not applied");
+                None
             }
-            _ => None,
         };
+        Self::standing_at(state, place, stored, lineage).await
+    }
+
+    /// As [`Self::load_at`], for what is kept from the answers beyond the run
+    /// that reads them: a reading that fails is an error, and not a place
+    /// where nothing was allowed.
+    pub(crate) async fn read_at(
+        state: &AppState,
+        place: &QuestionPlace,
+    ) -> Result<Self, GatewayError> {
+        let stored = state.storage.remembered_answers(place.clone()).await?;
+        let lineage = lineage_for(state, place, &stored).await?;
+        Ok(Self::standing_at(state, place, stored, lineage).await)
+    }
+
+    /// Every answer there is, whatever work it is for. It says which still
+    /// stand, and never what work may use.
+    pub(crate) async fn read_every(state: &AppState) -> Result<Self, GatewayError> {
+        Ok(Self::of(state.storage.every_remembered_answer().await?))
+    }
+
+    /// These, and those `with` names that still stand though they are kept
+    /// for other work than these are for.
+    pub(crate) async fn and_standing(
+        mut self,
+        state: &AppState,
+        with: &[Uuid],
+    ) -> Result<Self, GatewayError> {
+        if with.is_empty() {
+            return Ok(self);
+        }
+        let every = Self::read_every(state).await?;
+        for (subject, given) in every.allowed.into_iter().zip(every.given) {
+            let known = |id| self.given.iter().any(|given| given.id == Some(id));
+            if given.id.is_some_and(|id| with.contains(&id) && !known(id)) {
+                self.allowed.push(subject);
+                self.given.push(given);
+            }
+        }
+        Ok(self)
+    }
+
+    async fn standing_at(
+        state: &AppState,
+        place: &QuestionPlace,
+        stored: Vec<StoredRememberedAnswer>,
+        lineage: Option<Vec<Uuid>>,
+    ) -> Self {
+        let session_id = Some(place.session_id).filter(|id| !id.is_nil());
         let mut answers = Self::applying(
             stored,
             place,
@@ -507,9 +561,16 @@ impl SessionAnswers {
         place: &QuestionPlace,
         work: AskingWork<'_>,
     ) -> Self {
+        Self::of(
+            answers
+                .into_iter()
+                .filter(|stored| stored.answer.applies(place, work)),
+        )
+    }
+
+    fn of(answers: impl IntoIterator<Item = StoredRememberedAnswer>) -> Self {
         let (allowed, given) = answers
             .into_iter()
-            .filter(|stored| stored.answer.applies(place, work))
             .map(|stored| {
                 let schedule = match stored.answer.remembered_for {
                     RememberedFor::Schedule { schedule_id } => Some(schedule_id),
@@ -671,6 +732,23 @@ impl SessionAnswers {
             .filter(|(path, _)| crate::tool::workspace::led_elsewhere(path).is_none())
             .collect()
     }
+}
+
+/// The lineage of the session at `place`, where an answer among `stored`
+/// leaves work out and so has to be weighed against it.
+async fn lineage_for(
+    state: &AppState,
+    place: &QuestionPlace,
+    stored: &[StoredRememberedAnswer],
+) -> Result<Option<Vec<Uuid>>, GatewayError> {
+    if place.session_id.is_nil()
+        || stored
+            .iter()
+            .all(|stored| stored.answer.leaves_out.is_empty())
+    {
+        return Ok(None);
+    }
+    crate::session_lineage::whole_lineage(state, place.session_id).await
 }
 
 /// Record, before it happens, that `tool` had what `subject` names only

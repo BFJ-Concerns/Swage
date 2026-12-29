@@ -80,7 +80,7 @@ fn timed_out(approval: &ApprovalRequest) -> bool {
 }
 
 /// Put a claimed waiter back in its slot, so a later decision can claim it.
-fn restore_approval_waiter(
+pub(crate) fn restore_approval_waiter(
     state: &AppState,
     approval: &ApprovalRequest,
     sender: tokio::sync::oneshot::Sender<swage_agent::ApprovalDecision>,
@@ -156,12 +156,14 @@ pub(crate) async fn end_sign_in(
         }
     };
     let decision = swage_agent::ApprovalDecision {
+        alternative: None,
         decision,
         scope: AnswerScope::Once,
         reason: (ending == Ending::NotReturned)
             .then(|| "The person finished, but the page stopped answering and closed.".into()),
     };
-    settle(state, question, decision).await
+    settle(state, question, decision, false).await?;
+    Ok(())
 }
 
 /// End a sign-in question without attributing an answer to the person.
@@ -200,15 +202,40 @@ pub(crate) async fn leave_unanswered(
 /// Answer a question as the person decides, or as an agent refuses it.
 /// No yes answers one that asks the person to use an agent's page: that they
 /// have done so is told by their handing it back ([`end_sign_in`]).
+#[cfg(test)]
 pub(crate) async fn decide_approval(
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
 ) -> Result<(), ApiError> {
+    decide_approval_with_reopen(state, approval, decision, false).await
+}
+
+/// Answer a question, reopening a refused or expired one only when the caller
+/// explicitly asks to allow it after all (`allow_after_all`).
+pub(crate) async fn decide_approval_with_reopen(
+    state: &AppState,
+    approval: &ApprovalRequest,
+    decision: swage_agent::ApprovalDecision,
+    allow_after_all: bool,
+) -> Result<(), ApiError> {
+    decide_approval_outcome(state, approval, decision, allow_after_all).await?;
+    Ok(())
+}
+
+/// Like [`decide_approval_with_reopen`], returning for a refused `KeepChange`
+/// whether anything actually went back (`Some(true)`) or whether the person's
+/// later choice stayed (`Some(false)`).
+pub(crate) async fn decide_approval_outcome(
+    state: &AppState,
+    approval: &ApprovalRequest,
+    decision: swage_agent::ApprovalDecision,
+    allow_after_all: bool,
+) -> Result<Option<bool>, ApiError> {
     if decision.is_approved() && matches!(approval.subject, QuestionSubject::SignIn { .. }) {
         return Err(ApiError::validation(HAND_THE_PAGE_BACK.into()));
     }
-    settle(state, approval, decision).await
+    settle(state, approval, decision, allow_after_all).await
 }
 
 /// Storage settlement owns the decision. Delivery and retained scope follow
@@ -220,15 +247,16 @@ async fn settle(
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
-) -> Result<(), ApiError> {
+    allow_after_all: bool,
+) -> Result<Option<bool>, ApiError> {
     use swage_storage::ApprovalState;
 
-    // Allowing after all is a choice made on a question seen refused. One seen
-    // open and closed meanwhile has had its answer.
-    let seen_settled = approval.state != ApprovalState::Pending;
+    // Allowing after all requires an explicit change-of-mind signal from the
+    // caller. A delayed click on an open card that settled meanwhile never
+    // counts as allowing after all.
     let approval = &as_it_stands(state, approval).await?;
     if approval.state != ApprovalState::Pending
-        && !(seen_settled
+        && !(allow_after_all
             && decision.is_approved()
             && crate::question::waiting::allowable_after_all(approval))
     {
@@ -237,12 +265,8 @@ async fn settle(
             approval.state
         )));
     }
-    let offers_scope = !decision.is_approved() || approval.offered.contains(&decision.scope);
-    let refused_scope = || {
-        ApiError::validation("this question does not offer an answer with that scope".to_string())
-    };
     if approval.state != ApprovalState::Pending {
-        return crate::question::waiting::decide(state, approval, decision).await;
+        return crate::question::waiting::decide(state, approval, decision, allow_after_all).await;
     }
     let waiting_turn = match approval.owner {
         QuestionOwner::Turn(id) => Some(id),
@@ -253,23 +277,24 @@ async fn settle(
             if approval.subject
                 != swage_protocol::client::question::QuestionSubject::Unrestricted =>
         {
-            return crate::question::waiting::decide(state, approval, decision).await;
+            return crate::question::waiting::decide(state, approval, decision, allow_after_all)
+                .await;
         }
         QuestionOwner::Session(_) => {
-            return crate::permission_preset::decide(state, approval, decision).await;
+            crate::permission_preset::decide(state, approval, decision).await?;
+            return Ok(None);
         }
     };
     // The waiter is claimed first, so that an answer to a question whose
     // time has run out expires it whatever the answer's scope.
     let sender = claim_approval_waiter(state, approval, waiting_turn).await?;
-    // An allowing answer is given with one of the scopes the question was
-    // raised with. Any other is refused before the decision settles, with
-    // the waiter put back, so the question stays open for an answer it does
-    // offer.
-    if !offers_scope {
-        restore_approval_waiter(state, approval, sender);
-        return Err(refused_scope());
-    }
+    let selected = match crate::question::offered_subject(approval, &decision) {
+        Ok(subject) => subject,
+        Err(error) => {
+            restore_approval_waiter(state, approval, sender);
+            return Err(error);
+        }
+    };
     // Count at the answer, before writing anything. The same count travels
     // with the waiting call and guards any longer-lived grant.
     let login = if decision.is_approved() {
@@ -290,9 +315,17 @@ async fn settle(
     // An answer that cannot be kept still settles the question it was given
     // to, for the one call that waits.
     let (keep, unkept) = if decision.is_approved() {
-        match crate::question::answers_to_remember(state, approval, decision.scope).await {
-            // A turn waits on one thing at a time.
-            Ok(mut keep) => (keep.pop(), None),
+        match crate::question::answers_to_remember(state, approval, selected, decision.scope).await
+        {
+            // A turn waits on one thing at a time. Only durable questions
+            // can ask for a set of grants together.
+            Ok(mut keep) if keep.len() <= 1 => (keep.pop(), None),
+            Ok(_) => {
+                restore_approval_waiter(state, approval, sender);
+                return Err(ApiError::validation(
+                    "Only one permission can be granted here.".into(),
+                ));
+            }
             Err(error) => (None, Some(error)),
         }
     } else {
@@ -305,7 +338,13 @@ async fn settle(
         Some(answer) => {
             state
                 .storage
-                .approve_and_remember(approval.id, decision.reason.as_deref(), answer, login)
+                .approve_and_remember(
+                    approval.id,
+                    decision.reason.as_deref(),
+                    decision.alternative,
+                    answer,
+                    login,
+                )
                 .await
         }
         None => state
@@ -332,7 +371,8 @@ async fn settle(
             .ok_or_else(|| ApiError::not_found("approval", approval.id))?;
         // The gateway is stopping, and has left the question open for later.
         if current.state == ApprovalState::Pending && current.owner != approval.owner {
-            return crate::question::waiting::decide(state, &current, decision).await;
+            return crate::question::waiting::decide(state, &current, decision, allow_after_all)
+                .await;
         }
         return Err(ApiError::conflict(format!(
             "approval request is {}; retry the operation",
@@ -354,6 +394,13 @@ async fn settle(
     if kept {
         state.sandbox_grants.changed();
     }
+    // A yes that could not be kept covers only the waiting call. The
+    // turn also caches the delivered answer for its later calls.
+    let mut decision = decision;
+    if decision.is_approved() && !kept {
+        decision.scope = AnswerScope::Once;
+        decision.alternative = None;
+    }
     sender.send(decision).map_err(|_| {
         ApiError::conflict("approval request expired; retry the operation".to_string())
     })?;
@@ -365,7 +412,7 @@ async fn settle(
             "The login changed. The answer was not kept.".into(),
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Unactionable gates may expire only a pending row.
