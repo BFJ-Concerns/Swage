@@ -82,7 +82,7 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
       if (call.status === "interrupted" && within !== null) {
         inside = within;
       } else if (outcome.stopped !== null) {
-        if (tool === "administrator_command" && !outcome.didNotRun) {
+        if (tool === "administrator_command") {
           stopDetails.add(outcome.stopped);
         } else if (within !== "stop") {
           stoppedCalls.push(tool);
@@ -92,6 +92,7 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
         didNotRun.push(tool);
         inside = "fault";
       } else if (outcome.problem !== null || childLeftIncomplete(call)) {
+        if (tool === "administrator_command" && outcome.problem) stopDetails.add(outcome.problem);
         problems.push(tool);
         if (topLevel) faultsAtTop += 1;
         inside = "fault";
@@ -101,7 +102,8 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
       }
       if (topLevel) {
         settled += 1;
-        if (!outcome.didNotRun && outcome.stopped === null) ran.set(tool, (ran.get(tool) ?? 0) + 1);
+        const startUnknown = tool === "administrator_command" && call.execution?.stage === "unknown";
+        if (!outcome.didNotRun && outcome.stopped === null && !startUnknown) ran.set(tool, (ran.get(tool) ?? 0) + 1);
         if (call.duration_ms != null) durationMs = (durationMs ?? 0) + call.duration_ms;
       }
     }

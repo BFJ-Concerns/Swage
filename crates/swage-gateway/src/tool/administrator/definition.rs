@@ -15,12 +15,12 @@ pub(super) const DESCRIPTION: &str = "Run one command with administrator rights 
      case, carry on with independent work and tell them what is waiting or left undone.\n\n\
      Without `timeout_secs`, the command runs as long as it needs, independently of \
      `shell`'s time limit. Stopping the call, hitting a time limit or losing the gateway \
-     requests an orderly end of the command and processes it started before forcing \
+     requests an orderly end of the command and its group before forcing \
      termination. Check `success` and `exit_code` (null if there was no exit code). \
      `output` holds stdout followed by stderr. `partial` means the command was \
      interrupted, the connection was lost or some output could not be collected. \
      `stopped` marks a stopped call and `timed_out` marks a time limit. When interrupted \
-     or disconnected, `termination` is `ended` (no longer running), `ending` (orderly \
+     or disconnected after launch, `termination` is `ended` (no longer running), `ending` (orderly \
      shutdown was still in progress when the result returned) or `unconfirmed` (Swage \
      could not confirm whether it ended).\n\n\
      After a failure, interruption or lost connection — even if `exit_code` is 0 — check \

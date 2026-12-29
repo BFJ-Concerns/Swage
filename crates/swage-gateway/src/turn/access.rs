@@ -1274,6 +1274,8 @@ impl TurnAccess {
         let access = self.now().await;
         let standing = access.standing(resource);
         let recorded = call.recorded();
+        let mut stop = call.ctx.call_stop().map(|stop| stop.attend());
+        let mut cancelled = false;
         let decision = match standing {
             Standing::CannotHave => Decision::Refused(None),
             Standing::MustAsk => {
@@ -1286,15 +1288,28 @@ impl TurnAccess {
                      your answer, it covers this exact command unless you choose any command \
                      for this computer and login."
                 );
-                self.ask(QuestionSubject::for_resource(resource), prompt, call)
-                    .await
-                    .0
+                let answer = self.ask(QuestionSubject::for_resource(resource), prompt, call);
+                if let Some(stop) = &mut stop {
+                    tokio::select! {
+                        biased;
+                        _ = stop.raised() => {
+                            cancelled = true;
+                            answered(&Err(QuestionError::Gone))
+                        }
+                        result = answer => result.0,
+                    }
+                } else {
+                    answer.await.0
+                }
             }
             Standing::CanTake => Decision::Taken,
             Standing::Has => Decision::Had,
         };
         self.record(resource, standing, &decision, &recorded)
             .await?;
+        if cancelled && let Some(stop) = stop {
+            return Err(stop.cut_off(swage_tool::call_stop::CutOff::NotStarted, call.tool.name()));
+        }
         if let Decision::Refused(because) = decision {
             return Err(self
                 .refused(call, vec![lacked(resource, standing, because)], &access)

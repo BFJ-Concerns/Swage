@@ -19,6 +19,9 @@ use super::workspace::{
     OutputSample, PendingToolOutput, create_pending_tool_output_artifact, tool_output_artifact_path,
 };
 
+type Opening =
+    futures::future::BoxFuture<'static, io::Result<(tokio::fs::File, PendingToolOutput)>>;
+
 pub(super) struct Capture {
     /// How many of the first bytes are kept in memory.
     head_limit: usize,
@@ -33,6 +36,7 @@ pub(super) struct Capture {
     /// Whether the stream is to be saved. From then on `unwritten` holds
     /// every byte read that the file does not hold yet.
     saving: bool,
+    opening: Option<(Opening, String)>,
     artifact: Option<(tokio::fs::File, String, PendingToolOutput)>,
     unwritten: bytes::BytesMut,
     artifact_error: Option<io::Error>,
@@ -62,6 +66,7 @@ impl Capture {
             total_bytes: 0,
             sample: OutputSample::default(),
             saving: false,
+            opening: None,
             artifact: None,
             unwritten: bytes::BytesMut::new(),
             artifact_error: None,
@@ -90,51 +95,47 @@ impl Capture {
         self.total_bytes == 0
     }
 
-    /// A short trailer can straddle the in-memory head and tail.
-    pub(super) fn ends_with(&self, trailer: &[u8]) -> bool {
-        self.head
-            .iter()
-            .chain(&self.tail)
-            .rev()
-            .take(trailer.len())
-            .eq(trailer.iter().rev())
-    }
-
     pub(super) async fn read(
         &mut self,
         ctx: &dyn ToolContext,
         mut reader: impl AsyncReadExt + Unpin,
     ) -> io::Result<()> {
-        let (head_limit, tail_limit) = (self.head_limit, self.tail_limit);
         let mut tmp = [0u8; 8192];
         loop {
             let n = reader.read(&mut tmp).await?;
-            let previous = self.total_bytes;
-            let was_utf8 = !self.not_utf8;
             if n == 0 {
-                break;
+                return Ok(());
             }
-            self.sample.record(&tmp[..n]);
-            self.check_utf8(&tmp[..n]);
-            self.total_bytes += n;
-            let prefix = (head_limit - self.head.len()).min(n);
-            self.head.extend_from_slice(&tmp[..prefix]);
-            let rest = &tmp[prefix..n];
-            let recent = &rest[rest.len().saturating_sub(tail_limit)..];
-            self.tail
-                .drain(..(self.tail.len() + recent.len()).saturating_sub(tail_limit));
-            self.tail.extend(recent);
-
-            let too_long = previous <= self.spill_after && self.total_bytes > self.spill_after;
-            if too_long || (was_utf8 && self.not_utf8) {
-                self.save(previous);
-            }
-            if self.saving && self.artifact_error.is_none() {
-                self.unwritten.extend_from_slice(&tmp[..n]);
-                self.write_pending(ctx).await;
-            }
+            self.push(ctx, &tmp[..n]).await;
         }
-        Ok(())
+    }
+
+    // Keep the entire chunk before the first await, including when the
+    // caller has removed control messages from a stream.
+    pub(super) async fn push(&mut self, ctx: &dyn ToolContext, chunk: &[u8]) {
+        let (head_limit, tail_limit) = (self.head_limit, self.tail_limit);
+        let n = chunk.len();
+        let previous = self.total_bytes;
+        let was_utf8 = !self.not_utf8;
+        self.sample.record(chunk);
+        self.check_utf8(chunk);
+        self.total_bytes += n;
+        let prefix = (head_limit - self.head.len()).min(n);
+        self.head.extend_from_slice(&chunk[..prefix]);
+        let rest = &chunk[prefix..n];
+        let recent = &rest[rest.len().saturating_sub(tail_limit)..];
+        self.tail
+            .drain(..(self.tail.len() + recent.len()).saturating_sub(tail_limit));
+        self.tail.extend(recent);
+
+        let too_long = previous <= self.spill_after && self.total_bytes > self.spill_after;
+        if too_long || (was_utf8 && self.not_utf8) {
+            self.save(previous);
+        }
+        if self.saving && self.artifact_error.is_none() {
+            self.unwritten.extend_from_slice(chunk);
+            self.write_pending(ctx).await;
+        }
     }
 
     /// Mark the stream to be saved, starting with the `previous` bytes read
@@ -172,18 +173,27 @@ impl Capture {
         }
     }
 
-    /// Finish and keep the saved file, answering its reported path, or
+    /// Finish writing the saved file, answering its reported path, or
     /// `None` where it could not be saved.
-    async fn commit_artifact(&mut self, ctx: &dyn ToolContext) -> Option<String> {
+    async fn flush_artifact(&mut self, ctx: &dyn ToolContext) -> Option<String> {
         self.write_pending(ctx).await;
         if let Some((file, _, _)) = &mut self.artifact
             && let Err(error) = file.flush().await
         {
             self.fail(error);
         }
-        let (_, path, pending) = self.artifact.take()?;
-        pending.commit();
-        Some(path)
+        self.artifact.as_ref().map(|(_, path, _)| path.clone())
+    }
+
+    // Only hand off the cleanup guard once the entire result is ready.
+    // A direct caller can lose the future during the second stream too.
+    fn retain(self, ctx: &dyn ToolContext, stream: &str, result: &Value) {
+        let pointer = format!("/{stream}_artifact_path");
+        if let Some((_, path, pending)) = self.artifact
+            && result.pointer(&pointer).and_then(Value::as_str) == Some(&path)
+        {
+            swage_tool::output::keep_with_result(ctx, &pointer, &path, move || pending.commit());
+        }
     }
 
     /// For a stream returned whole whose bytes are not all UTF-8: where the
@@ -198,7 +208,7 @@ impl Capture {
             return;
         }
         result[format!("{stream}_not_utf8")] = json!(true);
-        match self.commit_artifact(ctx).await {
+        match self.flush_artifact(ctx).await {
             Some(path) => result[format!("{stream}_artifact_path")] = json!(path),
             None => {
                 result["partial"] = json!(true);
@@ -218,9 +228,20 @@ impl Capture {
     // advances the buffer by exactly that), so report can finish either.
     async fn write_pending(&mut self, ctx: &dyn ToolContext) {
         if self.saving && self.artifact.is_none() && self.artifact_error.is_none() {
-            let path = tool_output_artifact_path(ctx, self.filename);
-            match create_pending_tool_output_artifact(ctx, &path.absolute).await {
-                Ok((file, pending)) => self.artifact = Some((file, path.reported, pending)),
+            // A cancelled await cannot cancel a blocking open. Keep its
+            // future with the bytes, so a drain or report resumes the same
+            // exclusive creation, even for a fixed turn and call ID.
+            let (opening, _) = self.opening.get_or_insert_with(|| {
+                let path = tool_output_artifact_path(ctx, self.filename);
+                (
+                    Box::pin(create_pending_tool_output_artifact(ctx, &path.absolute)),
+                    path.reported,
+                )
+            });
+            let opened = opening.await;
+            let (_, path) = self.opening.take().expect("opening was just awaited");
+            match opened {
+                Ok((file, pending)) => self.artifact = Some((file, path, pending)),
                 Err(error) => self.fail(error),
             }
         }
@@ -240,7 +261,7 @@ impl Capture {
 
     /// The stream in at most `kept` bytes, and what of it was left out.
     async fn report(
-        mut self,
+        &mut self,
         ctx: &dyn ToolContext,
         stream: &str,
         kept: usize,
@@ -250,7 +271,7 @@ impl Capture {
         self.settle();
         if self.total_bytes <= kept {
             self.report_exact_bytes(ctx, stream, result).await;
-            self.head.extend(self.tail);
+            self.head.extend(self.tail.drain(..));
             let said = shown_to_the_end(&self.head, broken_off);
             return (String::from_utf8_lossy(said).into_owned(), None);
         }
@@ -260,7 +281,7 @@ impl Capture {
         if self.not_utf8 {
             result[format!("{stream}_not_utf8")] = json!(true);
         }
-        if let Some(path) = self.commit_artifact(ctx).await {
+        if let Some(path) = self.flush_artifact(ctx).await {
             result[format!("{stream}_artifact_path")] = json!(path);
             if self.sample.is_text() {
                 result[format!("{stream}_follow_up")] = json!({
@@ -269,13 +290,14 @@ impl Capture {
             }
         } else {
             result["partial"] = json!(true);
-            result[format!("{stream}_artifact_error")] = json!(self.artifact_error.map_or_else(
-                || "Output collection was interrupted".to_owned(),
-                |e| e.to_string()
-            ));
+            result[format!("{stream}_artifact_error")] =
+                json!(self.artifact_error.take().map_or_else(
+                    || "Output collection was interrupted".to_owned(),
+                    |e| e.to_string()
+                ));
         }
 
-        let mut end = Vec::from(self.tail);
+        let mut end = Vec::from(std::mem::take(&mut self.tail));
         if self.head.len() + end.len() == self.total_bytes {
             // Nothing was let go between them.
             end = [self.head.as_slice(), &end].concat();
@@ -311,6 +333,11 @@ impl Capture {
         limit: usize,
         result: &mut Value,
     ) {
+        self.write_leading(ctx, limit, result).await;
+        self.retain(ctx, "stdout", result);
+    }
+
+    async fn write_leading(&mut self, ctx: &dyn ToolContext, limit: usize, result: &mut Value) {
         self.settle();
         let broken_off = result["partial"] == true;
         if self.total_bytes <= limit {
@@ -337,7 +364,7 @@ impl Capture {
         if self.not_utf8 {
             result["stdout_not_utf8"] = json!(true);
         }
-        match self.commit_artifact(ctx).await {
+        match self.flush_artifact(ctx).await {
             Some(path) => {
                 result["stdout_artifact_path"] = json!(path);
                 if self.sample.is_text() {
@@ -351,7 +378,7 @@ impl Capture {
                 result["partial"] = json!(true);
                 result["stdout_artifact_error"] = json!(format!(
                     "The full output could not be saved: {}",
-                    self.artifact_error.map_or_else(
+                    self.artifact_error.take().map_or_else(
                         || "output collection was interrupted".to_owned(),
                         |error| error.to_string()
                     )
@@ -423,8 +450,8 @@ impl swage_python::PrintoutSink for Printout<'_> {
 /// `partial` where the command was cut short.
 pub(super) async fn report_streams(
     ctx: &dyn ToolContext,
-    stdout: Capture,
-    stderr: Capture,
+    mut stdout: Capture,
+    mut stderr: Capture,
     cap: usize,
     result: &mut Value,
 ) {
@@ -452,6 +479,8 @@ pub(super) async fn report_streams(
         note_stream(result, from, output.len(), broken_off, err_left);
     }
     result["output"] = Value::String(output);
+    stdout.retain(ctx, "stdout", result);
+    stderr.retain(ctx, "stderr", result);
 }
 
 /// Say of the stream at `from..to` of the output where it was cut.
@@ -747,5 +776,83 @@ mod tests {
             std::fs::read_to_string(dir.path().join(path)).unwrap(),
             input
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_opens_keep_both_streams_for_the_same_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.call_id = Some("one-command".into());
+        ctx.working_directory = dir.path().into();
+        let mut stdout = Capture::sharing(4, "stdout.txt");
+        let mut stderr = Capture::sharing(4, "stderr.txt");
+        let written = b"progress";
+        let errors = b"diagnostic\xff";
+        {
+            let mut out = Box::pin(stdout.read(&ctx, written.as_slice()));
+            let mut err = Box::pin(stderr.read(&ctx, errors.as_slice()));
+            assert!(futures::poll!(out.as_mut()).is_pending());
+            assert!(futures::poll!(err.as_mut()).is_pending());
+            // Both exclusive creates have happened, but the readers
+            // have not regained control when collection is cut short.
+            let files = ["stdout.txt", "stderr.txt"]
+                .map(|name| tool_output_artifact_path(&ctx, name).absolute);
+            tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+                while !files.iter().all(|path| path.is_file()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let mut result = json!({});
+        report_streams(&ctx, stdout, stderr, 4, &mut result).await;
+        for (stream, bytes) in [
+            ("stdout", written.as_slice()),
+            ("stderr", errors.as_slice()),
+        ] {
+            let path = result[format!("{stream}_artifact_path")]
+                .as_str()
+                .expect("saved stream");
+            assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn losing_a_result_before_recording_removes_both_output_files() {
+        let gateway = crate::question::fixture::started().await;
+        let mut stop = swage_tool::call_stop::CallStop::default();
+        let owner = swage_tool::output::PendingOutputs::track(&mut stop);
+        let dir = tempfile::tempdir().unwrap();
+        let mut base = swage_tool::context::MockToolContext::new("agent", "session");
+        base.working_directory = dir.path().into();
+        base.call_id = Some("call-with-output".into());
+        let ctx = crate::tool_executor::GatewayToolContext::new(
+            &base,
+            tokio::sync::mpsc::unbounded_channel().0,
+            gateway.state.storage.clone(),
+        )
+        .with_call_stop(stop);
+        let mut stdout = Capture::sharing(4, "stdout.txt");
+        let mut stderr = Capture::sharing(4, "stderr.txt");
+        stdout.read(&ctx, b"progress".as_slice()).await.unwrap();
+        stderr.read(&ctx, b"diagnostic".as_slice()).await.unwrap();
+        let mut result = json!({});
+        report_streams(&ctx, stdout, stderr, 4, &mut result).await;
+        for key in ["stdout_artifact_path", "stderr_artifact_path"] {
+            assert!(
+                ctx.working_directory()
+                    .join(result[key].as_str().unwrap())
+                    .is_file()
+            );
+        }
+        drop(owner);
+        for key in ["stdout_artifact_path", "stderr_artifact_path"] {
+            assert!(
+                !ctx.working_directory()
+                    .join(result[key].as_str().unwrap())
+                    .exists()
+            );
+        }
     }
 }

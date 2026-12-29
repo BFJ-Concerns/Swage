@@ -4224,6 +4224,18 @@ impl Agent {
             &execution_outcome,
         ));
         let (settlement, status) = self.stopped_call_settlement(execution.turn_id).await;
+        // A hook or a final file write can be interrupted after the work
+        // finished. The generic interruption says its outcome is unknown.
+        use swage_protocol::client::conversation::ToolCompletion;
+        let settlement = match (settlement, execution_outcome.completion) {
+            (swage_storage::store::INTERRUPTED_TOOL_RESULT, ToolCompletion::Confirmed) => {
+                swage_storage::store::TOOL_RESULT_UNAVAILABLE
+            }
+            (swage_storage::store::INTERRUPTED_TOOL_RESULT, ToolCompletion::NotRun) => {
+                "tool call was interrupted before it ran"
+            }
+            _ => settlement,
+        };
         let result = self.masked_account(
             dispatcher,
             swage_storage::store::cut_short_result(

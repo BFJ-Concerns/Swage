@@ -64,6 +64,7 @@ class LinuxSession(CommandSession):
             raise OSError(error, os.strerror(error))
         with open(self._children, "rb") as children:
             children.read()
+        self._asked_to_exit = set()
         self._pidfds = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
         super().__init__(*args, **kwargs)
 
@@ -76,8 +77,9 @@ class LinuxSession(CommandSession):
 
         True requires another pass, even after a reap. A departing
         child can hand us another child during this pass. False means
-        only detached children or the unreaped leader remain. Use sig
-        zero to check without interrupting a graceful shutdown again.
+        only detached children or the unreaped leader remain. After
+        signalling the group, visit with TERM on every pass. Newly
+        adopted jobs outside the group need their own signal, once.
         """
         if not self.exited():
             raise RuntimeError("the command can still create more children")
@@ -90,12 +92,19 @@ class LinuxSession(CommandSession):
             # waitpid establishes parentage. A live direct child stays
             # ours (even as a zombie) until this supervisor reaps it.
             if os.waitpid(pid, os.WNOHANG)[0]:
+                self._asked_to_exit.discard(pid)
                 again = True
                 continue
             try:
                 if os.getsid(pid) != self._session:
                     continue
-                self._signal_child(pid, sig)
+                if sig == signal.SIGTERM:
+                    if pid not in self._asked_to_exit:
+                        if os.getpgid(pid) != self._session:
+                            self._signal_child(pid, sig)
+                        self._asked_to_exit.add(pid)
+                else:
+                    self._signal_child(pid, sig)
             except ProcessLookupError:
                 # Reap on the next pass, along with any replacements.
                 pass

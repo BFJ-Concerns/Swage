@@ -7219,9 +7219,10 @@ standard input from `/dev/null`. Omit `sudo` and `ssh` prefixes.
 
 SSH uses the gateway account’s `/usr/bin/ssh` in batch mode, strict host key
 checking, no terminal or forwarding. Configure authentication separately.
-The target needs `/bin/sh`, `/bin/bash` and `/usr/bin/sudo`. The account must
+The target needs `/bin/sh`, trusted Python 3.9+ at `/usr/bin/python3` and
+`/usr/bin/sudo`. The account must
 be able to read the executable or script, pass `sudo -k -l` for the command
-and run the Bash supervisor via `sudo`. A rule for the executable alone is
+and run the Python supervisor via `sudo`. A rule for the executable alone is
 insufficient. Password mode uses `-S` for the check and `-A` with a temporary
 askpass executable for the supervisor. Without a login both use `-n`.
 Allow execution in the target’s `${TMPDIR:-/tmp}` for askpass and for a
@@ -7237,8 +7238,9 @@ password must be 1–511 bytes without CR, LF or NUL.
 Exact approval matches SSH destination (or local), login ID and
 `times_marked` (or no login), argument vector, script path and script
 digest where present. It excludes the timeout. Use `script` for a checked
-copy, run by its shebang or `/bin/sh`. In `command` mode Swage checks the
-version of a recognised script again before running the original path.
+copy, run by its shebang or `/bin/sh`. In `command` mode Swage runs
+a checked copy of a recognised script, checking both the original
+command and the invocation with the copy against `sudo` policy.
 The target checks the executable for a shebang and can identify a script
 operand of `sh`, `bash`, `dash`, `ksh` or `zsh`. Do not assume binary
 contents, files read by inline code or dependencies are covered. Only
@@ -7268,12 +7270,14 @@ or loss of contact, read `termination`.
 
 - `ended` confirms exit.
 - `ending` acknowledges the interrupt without confirming exit.
-- `unconfirmed` leaves execution uncertain, including SSH status 255.
+- `unconfirmed` leaves execution uncertain if the target lost contact
+  before reporting exit. A reported exit code of 255 still stands.
 
 Stop, timeout or control stream EOF triggers SIGINT to the process group.
 Allow up to 900 seconds for the command to finish. On exit or expiry the
 supervisor sends SIGTERM to the remaining group, then SIGKILL after up to
-60 seconds. Before repeating interrupted or failed work, check the target,
+60 seconds. Linux also tracks orphaned jobs in the same session.
+Separate sessions are independent. Before repeating interrupted or failed work, check the target,
 including detached services, package state and locks.
 
 ### Shell commands
