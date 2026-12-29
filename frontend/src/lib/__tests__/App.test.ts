@@ -687,7 +687,7 @@ describe("ambient channel control path", () => {
       expect(window.location.pathname + window.location.search).toBe("/library?session=conv-1");
       wsClient.disconnect.mockClear();
 
-      deleting.resolve({ stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [] });
+      deleting.resolve({ stopped_work: false, folders_removed: [], folders_kept: [], changes_kept: [], schedules_deleted: [] });
 
       await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
       await vi.waitFor(() => expect(button("Add to session", library)).toBeUndefined());
@@ -2117,7 +2117,7 @@ describe("ambient channel control path", () => {
       });
       answer.resolve({
         conversations_deleted: 2, conversations_stopped: [], workflow_runs_stopped: [],
-        folders_removed: [], folders_kept: [], schedules_deleted: [],
+        folders_removed: [], folders_kept: [], changes_kept: [], schedules_deleted: [],
       });
 
       await vi.waitFor(() => expect(document.body.textContent).toContain(
@@ -2183,7 +2183,7 @@ describe("ambient channel control path", () => {
       expect(shelf.kept.has("sent:written")).toBe(true);
 
       vi.mocked(deleteConversation).mockResolvedValue({
-        stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [],
+        stopped_work: false, folders_removed: [], folders_kept: [], changes_kept: [], schedules_deleted: [],
       });
       await confirmSessionDeletion();
 
@@ -2210,7 +2210,7 @@ describe("ambient channel control path", () => {
         if (target === "topic") {
           vi.mocked(deleteTopic).mockResolvedValueOnce({
             conversations_deleted: 1, conversations_stopped: ["conv-1"], workflow_runs_stopped: [],
-            folders_removed: [], folders_kept: [], schedules_deleted: [],
+            folders_removed: [], folders_kept: [], changes_kept: [], schedules_deleted: [],
           });
           flushSync(() => document.querySelector<HTMLButtonElement>(`button[title="Open this topic's settings"]`)!.click());
           await vi.waitFor(() => expect(button("Delete topic…")).toBeDefined());
@@ -2220,7 +2220,7 @@ describe("ambient channel control path", () => {
         } else {
           if (target === "missing session") vi.mocked(deleteConversation).mockRejectedValueOnce(missing);
           else vi.mocked(deleteConversation).mockResolvedValueOnce({
-            stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [],
+            stopped_work: false, folders_removed: [], folders_kept: [], changes_kept: [], schedules_deleted: [],
           });
           await confirmSessionDeletion();
           await vi.waitFor(() => expect(window.location.pathname).not.toBe("/conversations/conv-1"));
@@ -2484,7 +2484,7 @@ describe("ambient channel control path", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       answer.resolve({
         conversations_deleted: 2, conversations_stopped: [], workflow_runs_stopped: [],
-        folders_removed: [], folders_kept: [], schedules_deleted: [],
+        folders_removed: [], folders_kept: [], changes_kept: [], schedules_deleted: [],
       });
 
       await vi.waitFor(() => expect(window.location.pathname).toBe("/settings/providers"));

@@ -170,6 +170,9 @@ async fn open_about(
     let pending = state.storage.list_all_pending().await?;
     Ok(pending
         .into_iter()
+        // Whether a change a run made stays is asked for the conversation, which
+        // outlives the schedule.
+        .filter(|question| !matches!(question.subject, QuestionSubject::KeepChange { .. }))
         .filter_map(|question| {
             let about = question.place.as_ref()?.schedule_id?;
             match question.owner {

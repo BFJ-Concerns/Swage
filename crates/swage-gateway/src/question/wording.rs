@@ -13,17 +13,17 @@
 
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 use swage_protocol::client::resource::{Resource, ResourceItem, WaitsForYes};
+use swage_protocol::client::runtime_settings;
 use swage_protocol::client::security_settings::{SecuritySettingsResponse, SettingsScope};
 use swage_protocol::client::settings_labels::{self, SettingLabels};
 use swage_protocol::client::topic::default_workspace_permissions;
 use uuid::Uuid;
 
-use super::keep_change::Changed;
-use crate::conversation_model::Answering;
+use super::keep_change::{Change, PutBack, Way};
 use crate::state::AppState;
 use crate::tool::{agent_definition::changed_tools, tools_question::DefinedTools};
 
@@ -196,83 +196,273 @@ pub(crate) fn schedule_keeps(
 }
 
 /// What was changed, as the person is asked to keep it.
-pub(crate) fn change_words(changed: &Changed) -> String {
-    match changed {
-        Changed::ConversationModel { after, .. } => {
-            format!("{} answering in this conversation", quoted(&after.model))
-        }
-        Changed::Settings { after, .. } => match (after.get("default_model"), after.get("voice")) {
-            (Some(model), None) => format!(
-                "{} answering in new conversations",
-                quoted(model.as_str().unwrap_or_default())
-            ),
-            (None, Some(_)) => "the changed voice".to_owned(),
-            _ => "the changed model and voice".to_owned(),
-        },
+pub(crate) fn change_words(changes: &[Change]) -> String {
+    let has = |wanted: fn(&Way) -> bool| changes.iter().find(|change| wanted(&change.way));
+    if let Some(change) = has(|way| matches!(way, Way::ConversationModel(_))) {
+        return format!(
+            "{} answering in this conversation",
+            quoted(model_of(&change.made))
+        );
+    }
+    let model = has(|way| matches!(way, Way::DefaultModel));
+    let voice = has(|way| matches!(way, Way::Voice(_))).is_some();
+    let behind = has(|way| {
+        matches!(
+            way,
+            Way::Provider(_) | Way::ModelBehind(_) | Way::ModelOffered(_)
+        )
+    })
+    .is_some();
+    match (behind, model, voice) {
+        (true, _, false) => "the changed model settings".to_owned(),
+        (true, _, true) => "the changed model settings and voice".to_owned(),
+        (false, Some(_), true) => "the changed model and voice".to_owned(),
+        (false, Some(change), false) => format!(
+            "{} answering in new conversations",
+            quoted(model_of(&change.made))
+        ),
+        (false, None, _) => "the changed voice".to_owned(),
     }
 }
 
-fn answering_words(answering: &Answering) -> String {
-    let model = quoted(&answering.model);
-    match answering.effort {
+fn model_of(answering: &Value) -> &str {
+    answering["model"].as_str().unwrap_or_default()
+}
+
+fn answering_words(answering: &Value) -> String {
+    let model = quoted(model_of(answering));
+    match answering["effort"].as_str() {
         Some(effort) => format!("{model} at {effort} effort"),
         None => model,
     }
 }
 
-/// The question whether `changed` stays.
-pub(crate) fn keep_change(changed: &Changed, minutes: i64) -> String {
-    let goes_back = match changed {
-        Changed::ConversationModel { before, .. } => {
-            format!("It goes back to {}", answering_words(before))
-        }
-        Changed::Settings { before, after } => {
-            return format!(
-                "Keep {}?\n\nIt is now:\n{}\n\nUnless you say to keep it within {minutes} minutes, \
-                 it goes back to:\n{}",
-                change_words(changed),
-                reach_lines(after),
-                reach_lines(before)
-            );
-        }
+/// The question whether `changes` stay.
+pub(crate) fn keep_change(changes: &[Change], minutes: i64) -> String {
+    let within = if minutes == 1 {
+        "within a minute".to_owned()
+    } else {
+        format!("within {minutes} minutes")
     };
+    if let [
+        Change {
+            way: Way::ConversationModel(_),
+            was,
+            ..
+        },
+    ] = changes
+    {
+        return format!(
+            "Keep {}?\n\nIt goes back to {} unless you say to keep it {within}.",
+            change_words(changes),
+            answering_words(was)
+        );
+    }
     format!(
-        "Keep {}?\n\n{goes_back} unless you say to keep it within {minutes} minutes.",
-        change_words(changed)
+        "Keep {}?\n\nIt is now:\n{}\n\nUnless you say to keep it {within}, it goes back to:\n{}",
+        change_words(changes),
+        value_lines(changes, Side::Made),
+        value_lines(changes, Side::Was)
     )
 }
 
-/// What the person reads once `changed` has been undone.
-pub(crate) fn undone(changed: &Changed) -> String {
-    match changed {
-        Changed::ConversationModel { before, .. } => format!(
-            "This conversation is answered by {} again, since you did not say to keep the change.",
-            answering_words(before)
+/// What the person reads once the changes they did not keep are over: what
+/// went back, and what stays, why, and what they can do. `None` where there
+/// is nothing of either.
+pub(crate) fn not_kept(put_back: &PutBack) -> Option<String> {
+    outcome(put_back, "since you did not say to keep the change")
+}
+
+/// The same of changes the person was never asked about.
+pub(crate) fn never_asked(put_back: &PutBack) -> Option<String> {
+    outcome(
+        put_back,
+        "since Swage could not ask you whether to keep an agent's change",
+    )
+}
+
+fn outcome(put_back: &PutBack, why: &str) -> Option<String> {
+    let mut told = Vec::new();
+    let (here, settings): (Vec<_>, Vec<_>) = put_back
+        .back
+        .iter()
+        .cloned()
+        .partition(|change| matches!(change.way, Way::ConversationModel(_)));
+    told.extend(here.iter().map(|change| {
+        format!(
+            "This conversation is answered by {} again, {why}.",
+            answering_words(&change.made)
+        )
+    }));
+    // Swage chose the default before, and chooses again from what is offered.
+    let (chosen_anew, as_before): (Vec<_>, Vec<_>) = settings.into_iter().partition(|change| {
+        change.way == Way::DefaultModel && model_of(&change.made) != model_of(&change.was)
+    });
+    if !as_before.is_empty() {
+        told.push(format!(
+            "These are as they were again, {why}:\n\n{}",
+            value_lines(&as_before, Side::Was)
+        ));
+    }
+    told.extend(chosen_anew.iter().map(|change| {
+        let now = match model_of(&change.made) {
+            "" => "No model is offered now, so none answers in new conversations. Add one in \
+                   Settings, under Providers"
+                .to_owned(),
+            model => format!("Swage has chosen {} for new conversations", quoted(model)),
+        };
+        match model_of(&change.was) {
+            "" => format!("{now}, {why}."),
+            was => format!("{now}, {why} and {}.", no_longer_offered(was)),
+        }
+    }));
+    told.extend(put_back.stayed.iter().map(stays));
+    (!told.is_empty()).then(|| told.join("\n\n"))
+}
+
+/// Why a model cannot answer again, to stand within a sentence.
+pub(crate) fn no_longer_offered(model: &str) -> String {
+    format!("{} is no longer offered", quoted(model))
+}
+
+/// That a change stays because it could not be put back, with why and what the
+/// person can do.
+pub(crate) fn stays((change, why): &(Change, String)) -> String {
+    let because = match why.trim().trim_end_matches('.') {
+        "" => String::new(),
+        why => format!(", because {why}"),
+    };
+    let model = quoted(model_of(&change.made));
+    match &change.way {
+        Way::ConversationModel(_) => format!(
+            "{model} still answers in this conversation: it could not be changed back{because}. \
+             You can choose another model beneath the message box, or ask for one here."
         ),
-        Changed::Settings { before, .. } => format!(
-            "These are as they were again, since you did not say to keep the change:\n\n{}",
-            reach_lines(before)
+        Way::DefaultModel => format!(
+            "{model} still answers in new conversations: it could not be changed back{because}. \
+             You can choose another default model in Settings, under Providers."
+        ),
+        Way::Voice(_) => format!(
+            "An agent's change to the voice stays: it could not be changed back{because}. You \
+             can change it in Settings, under Voice. It is now:\n{}",
+            value_lines(std::slice::from_ref(change), Side::Made)
+        ),
+        Way::Provider(_) | Way::ModelBehind(_) | Way::ModelOffered(_) => format!(
+            "An agent's change to the settings of a model stays: it could not be changed \
+             back{because}. You can change it in Settings, under Providers. It is now:\n{}",
+            value_lines(std::slice::from_ref(change), Side::Made)
         ),
     }
 }
 
-/// What the person reads where `changed` could not be undone.
-pub(crate) fn not_undone(changed: &Changed, why: &str) -> String {
-    format!(
-        "You did not say to keep {}, and it could not be changed back: {why}",
-        change_words(changed)
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Was,
+    Made,
 }
 
-/// The settings a change of model or voice touched, a line each.
-fn reach_lines(settings: &serde_json::Map<String, Value>) -> String {
-    let mut settings = settings.clone();
-    settings.remove("default_model_automatic");
-    settings.remove("default_provider");
-    setting_lines(
-        &settings_labels::SETTINGS_DOCUMENT,
-        &Value::Object(settings),
-    )
+/// One side of `changes`, a line for each setting that differs between the
+/// two, named as the Settings pages name it. A key is told apart from another
+/// and never shown, and an address is shown by its server alone, since it can
+/// hold a key.
+fn value_lines(changes: &[Change], side: Side) -> String {
+    let labels = &settings_labels::SETTINGS_DOCUMENT;
+    let mut lines = Vec::new();
+    for Change { way, was, made } in changes {
+        let (shown, other) = match side {
+            Side::Was => (was, made),
+            Side::Made => (made, was),
+        };
+        let mut settings = json!({});
+        match way {
+            Way::DefaultModel => {
+                let model = Some(model_of(shown)).filter(|model| !model.is_empty());
+                settings["default_model"] = json!(model);
+            }
+            Way::Voice(field) => {
+                let is_address = runtime_settings::address_fields()
+                    .iter()
+                    .any(|path| path.as_slice() == ["voice", field.as_str()]);
+                settings["voice"][field] = if is_address {
+                    json!(server_of(shown, other, side))
+                } else {
+                    shown.clone()
+                };
+            }
+            Way::ConversationModel(_) => {
+                lines.push(format!(
+                    "- Model of this conversation: {}",
+                    answering_words(shown)
+                ));
+                continue;
+            }
+            Way::ModelBehind(_) if shown.is_null() || other.is_null() => continue,
+            Way::ModelBehind(key) => {
+                for field in ["provider_id", "model_id"] {
+                    if shown[field] != other[field] {
+                        settings["models"][key][field] = shown[field].clone();
+                    }
+                }
+            }
+            Way::ModelOffered(key) if shown.is_null() || other.is_null() => {
+                lines.push(format!("- Model {}: {}", quoted(key), presence(shown)));
+                continue;
+            }
+            Way::ModelOffered(key) => {
+                settings["models"][key]["offered"] = shown["offered"].clone();
+            }
+            Way::Provider(id) if shown.is_null() || other.is_null() => {
+                lines.push(format!("- Provider {}: {}", quoted(id), presence(shown)));
+                continue;
+            }
+            Way::Provider(id) => {
+                for field in ["protocol", "api", "adapter"] {
+                    if shown[field] != other[field] {
+                        settings["providers"][id][field] = shown[field].clone();
+                    }
+                }
+                if shown["base_url"] != other["base_url"] {
+                    settings["providers"][id]["base_url"] =
+                        json!(server_of(&shown["base_url"], &other["base_url"], side));
+                }
+                let key = |row: &Value| {
+                    [
+                        row["api_key_secret_ref"].clone(),
+                        row["api_key_env"].clone(),
+                    ]
+                };
+                if key(shown) != key(other) {
+                    settings["providers"][id]["api_key"] = json!(match side {
+                        _ if key(shown).iter().all(Value::is_null) => "none",
+                        Side::Was => "the one before",
+                        Side::Made => "a new one",
+                    });
+                }
+            }
+        }
+        if settings.as_object().is_some_and(|named| !named.is_empty()) {
+            lines.push(setting_lines(labels, &settings));
+        }
+    }
+    lines.join("\n")
+}
+
+fn presence(row: &Value) -> &'static str {
+    if row.is_null() { "removed" } else { "set up" }
+}
+
+/// The server the address `shown` leads to, told apart from the `other`
+/// address where that is on the same one.
+fn server_of(shown: &Value, other: &Value, side: Side) -> Option<String> {
+    let server = |address: &Value| address.as_str().and_then(crate::settings::told_base_url);
+    let here = server(shown)?;
+    if server(other).as_ref() != Some(&here) {
+        return Some(here);
+    }
+    Some(match side {
+        Side::Was => format!("the address before, at {here}"),
+        Side::Made => format!("another address at {here}"),
+    })
 }
 
 fn each_on_a_line(items: impl Iterator<Item = String>) -> String {

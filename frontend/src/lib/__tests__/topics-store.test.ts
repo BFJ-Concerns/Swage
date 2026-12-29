@@ -276,7 +276,7 @@ describe("createTopic", () => {
 // The gateway's answer for a topic deletion that took nothing else with it.
 const nothingBesides = {
   conversations_deleted: 0, conversations_stopped: [], workflow_runs_stopped: [],
-  folders_removed: [], folders_kept: [], schedules_deleted: [],
+  folders_removed: [], folders_kept: [], changes_kept: [], schedules_deleted: [],
 };
 
 describe("deleteTopic", () => {
@@ -287,7 +287,7 @@ describe("deleteTopic", () => {
     const answer = {
       ...nothingBesides,
       conversations_deleted: 2,
-      schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
+      changes_kept: [], schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
     };
     vi.mocked(api.deleteTopic).mockResolvedValueOnce(answer);
 

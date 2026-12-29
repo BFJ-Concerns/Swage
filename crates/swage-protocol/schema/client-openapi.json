@@ -2835,6 +2835,13 @@
       "ConversationDeletionResponse": {
         "description": "What deleting a conversation did besides removing it and its messages.",
         "properties": {
+          "changes_kept": {
+            "description": "What an agent had changed of the models, the voice or a provider and\nnobody is left to answer for, where it could not be put back: a\nsentence each, saying what stays, why, and where to change it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "folders_kept": {
             "description": "Those of its folders left on the disk, because something else uses\nthem.",
             "items": {
@@ -2865,7 +2872,8 @@
           "stopped_work",
           "folders_removed",
           "folders_kept",
-          "schedules_deleted"
+          "schedules_deleted",
+          "changes_kept"
         ],
         "type": "object"
       },
@@ -17487,6 +17495,13 @@
       "TopicDeletionResponse": {
         "description": "What deleting a topic did besides removing it and its conversations.",
         "properties": {
+          "changes_kept": {
+            "description": "What an agent had changed of the models, the voice or a provider and\nnobody is left to answer for, where it could not be put back: a\nsentence each, saying what stays, why, and where to change it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "conversations_deleted": {
             "description": "How many conversations were deleted with the topic.",
             "format": "uint32",
@@ -17537,7 +17552,8 @@
           "workflow_runs_stopped",
           "folders_removed",
           "folders_kept",
-          "schedules_deleted"
+          "schedules_deleted",
+          "changes_kept"
         ],
         "type": "object"
       },

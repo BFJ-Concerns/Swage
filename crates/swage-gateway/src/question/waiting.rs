@@ -322,7 +322,19 @@ pub(crate) fn allowable_after_all(question: &ApprovalRequest) -> bool {
 
 /// Settle an answer to a question nothing waits on: one that belongs to its
 /// conversation, or one settled earlier that the person now allows after all.
+/// What follows from an answer that was stored is done though its caller goes.
 pub(crate) async fn decide(
+    state: &AppState,
+    question: &ApprovalRequest,
+    decision: ApprovalDecision,
+) -> Result<(), ApiError> {
+    let (state, question) = (state.clone(), question.clone());
+    tokio::spawn(async move { decide_and_follow(&state, &question, decision).await })
+        .await
+        .map_err(|error| ApiError::internal(format!("The answer was not finished: {error}")))?
+}
+
+async fn decide_and_follow(
     state: &AppState,
     question: &ApprovalRequest,
     decision: ApprovalDecision,
@@ -416,16 +428,22 @@ const TRIED_AGAIN_AFTER: [Duration; 3] = [
 
 /// Do what follows from the settled question `id`, unless it has been done.
 /// The answer itself stands: where what follows cannot be done now it is
-/// tried again, and where it never can be, a change that then stays is said
-/// to stay, and anything else is tried as the gateway next starts.
+/// tried again, and again as the gateway next starts. It goes on where its
+/// caller does not, such as a page that is closed.
 pub(crate) fn follow_up(state: &AppState, id: Uuid) -> BoxFuture<'_, ()> {
     // Boxed, since undoing a change may itself settle questions.
+    let state = state.clone();
     Box::pin(async move {
-        let Err(error) = follow(state, id).await else {
-            return;
+        let followed = tokio::spawn({
+            let state = state.clone();
+            async move { follow(&state, id).await }
+        });
+        let error = match followed.await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error,
+            Err(error) => GatewayError::RuntimeError(error.to_string()),
         };
         tracing::warn!(approval_id = %id, %error, "could not do what an answer calls for; trying again");
-        let state = state.clone();
         tokio::spawn(async move {
             let mut last = error;
             for wait in TRIED_AGAIN_AFTER {
@@ -439,9 +457,6 @@ pub(crate) fn follow_up(state: &AppState, id: Uuid) -> BoxFuture<'_, ()> {
                 }
             }
             tracing::error!(approval_id = %id, error = %last, "what an answer calls for was not done");
-            if let Err(error) = super::keep_change::could_not_undo(&state, id, &last).await {
-                tracing::error!(approval_id = %id, %error, "could not say that a change stays");
-            }
         });
     })
 }
@@ -574,8 +589,18 @@ async fn tell_refused(
     conversation: Uuid,
     question: &ApprovalRequest,
 ) -> Result<(), GatewayError> {
+    say_once(state, conversation, question, &refused_message(question)).await
+}
+
+/// Say `content`, which follows from the answer to `question`, in the
+/// conversation that asked, unless it has been said there already.
+pub(super) async fn say_once(
+    state: &AppState,
+    conversation: Uuid,
+    question: &ApprovalRequest,
+    content: &str,
+) -> Result<(), GatewayError> {
     let thread = crate::resumption::thread_of(state, conversation, asked_in(question)).await?;
-    let content = refused_message(question);
     // A gateway may stop between saying it and noting that it was said.
     let said = state.storage.list_messages_by_thread(thread.id).await?;
     if said.iter().any(|message| {
@@ -594,7 +619,7 @@ async fn tell_refused(
             turn_id: None,
             agent_id: question.agent_id.clone(),
             origin: MessageOrigin::Platform,
-            content,
+            content: content.to_owned(),
         },
     )
     .await?;
