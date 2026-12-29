@@ -232,6 +232,7 @@ impl GatewayWebSocket {
             decision,
             scope: AnswerScope::Once,
             reason,
+            allow_after_all: false,
         })
         .await
     }
@@ -249,6 +250,7 @@ impl GatewayWebSocket {
             decision,
             scope,
             reason,
+            allow_after_all: false,
         })
         .await
     }
@@ -813,6 +815,7 @@ mod tests {
             attachments: Vec::new(),
             thread_id: None,
             selected_model_id: None,
+            answering_approval_id: None,
         };
         let json = serde_json::to_string(&event).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -877,6 +880,7 @@ mod tests {
             decision: "approved".to_string(),
             scope: AnswerScope::Session,
             reason: Some("looks good".to_string()),
+            allow_after_all: false,
         };
         let json = serde_json::to_string(&event).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -894,6 +898,7 @@ mod tests {
             decision: "rejected".to_string(),
             scope: AnswerScope::Once,
             reason: None,
+            allow_after_all: false,
         };
         let json = serde_json::to_string(&event).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();

@@ -66,6 +66,7 @@ pub async fn list_approvals(
 
 /// A stored question as the lists of questions give it.
 pub(crate) fn summary(question: ApprovalRequest) -> ApprovalSummary {
+    let tool_call_id = question.tool_call_id().map(str::to_owned);
     let place = question.place.as_ref();
     ApprovalSummary {
         id: question.id,
@@ -73,6 +74,7 @@ pub(crate) fn summary(question: ApprovalRequest) -> ApprovalSummary {
             .owner
             .turn_id()
             .or_else(|| place.and_then(|place| place.turn_id)),
+        tool_call_id,
         schedule_id: place.and_then(|place| place.schedule_id),
         owner: question.owner,
         conversation_id: question.session_id,
@@ -156,7 +158,13 @@ pub async fn decide_approval(
         reason: req.reason.clone(),
     };
     stand_in::to_its_end(async move {
-        crate::approval_scope::decide_approval(&state, &approval, decision).await?;
+        crate::approval_scope::decide_approval_with_reopen(
+            &state,
+            &approval,
+            decision,
+            req.allow_after_all,
+        )
+        .await?;
         stand_in::record(
             &state,
             &caller,

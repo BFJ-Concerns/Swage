@@ -480,7 +480,9 @@ async fn allowing_a_refused_schedule_after_an_edit_needs_a_fresh_yes() {
     .await;
     let decision =
         serde_json::from_value(json!({"decision": "approved", "scope": "schedule"})).unwrap();
-    let result = crate::approval_scope::decide_approval(&gateway.state, &old, decision).await;
+    let result =
+        crate::approval_scope::decide_approval_with_reopen(&gateway.state, &old, decision, true)
+            .await;
     assert!(result.is_err());
     assert!(allowed(&gateway.state, id).await.unwrap().is_empty());
     let [current] = gateway.waiting().await.try_into().unwrap();

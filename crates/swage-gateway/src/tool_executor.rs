@@ -659,6 +659,54 @@ impl GatewayExecutionStrategy {
         naming
     }
 
+    /// The schedule a call belongs to, where it runs for a schedule.
+    async fn schedule_id_for_context(
+        &self,
+        state: &AppState,
+        session_id: uuid::Uuid,
+        turn_id: Option<uuid::Uuid>,
+    ) -> Option<uuid::Uuid> {
+        if let Some(id) = self
+            .access
+            .as_ref()
+            .and_then(|access| access.answer_place(Some(session_id)))
+            .and_then(|place| place.schedule_id)
+        {
+            return Some(id);
+        }
+        match turn_id {
+            Some(turn_id) => crate::question::turn_question_place(state, session_id, Some(turn_id))
+                .await
+                .ok()
+                .and_then(|place| place.schedule_id),
+            None => None,
+        }
+    }
+
+    /// The resources `call` names in `needs` and, for a file tool on this
+    /// host, the places it would find shut.
+    async fn collect_needs(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        ctx: &dyn ToolContext,
+        access: &crate::turn::TurnAccess,
+    ) -> Result<Vec<swage_protocol::client::resource::Resource>, ToolError> {
+        let mut unnamed = params.clone();
+        let mut needs = swage_tool::run_access::take_needs(tool, &mut unnamed)?;
+        let here = self.remote_device().is_none();
+        if here && crate::tool::workspace::asks_for_its_places(tool.name()) {
+            needs.extend(crate::tool::workspace::places_shut_to(
+                tool.name(),
+                &unnamed,
+                access.held().await.as_ref(),
+                access.opened_since(ctx.allowed_paths()),
+                &self.file_access_context(ctx).await,
+            ));
+        }
+        Ok(needs)
+    }
+
     /// Have the question whether the call may have `tool` say what else the
     /// call would ask for.
     async fn tell_what_else_it_needs(
@@ -688,7 +736,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
     /// asked. So is one that would attach a folder by a path leading to
     /// another, since the question names the path the call gives, and one
     /// that would act in the person's place on the agent's own work, which no
-    /// answer allows. A sandboxed call of a skill is asked about as the skill.
+    /// answer allows. A call naming something it cannot have alongside the
+    /// tool is refused here before the person is asked to approve a call that
+    /// cannot run. A sandboxed call of a skill is asked about as the skill.
     async fn review_subject(
         &self,
         tool: &dyn Tool,
@@ -717,6 +767,16 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         }
         if let Some(state) = &self.app_state {
             crate::tool::resource::refuse_own_work(state, tool.name(), params, ctx).await?;
+        }
+        if let Some(access) = &self.access {
+            let needs = self.collect_needs(tool, params, ctx, access).await?;
+            let call = crate::turn::NamingCall {
+                tool,
+                arguments: params,
+                ctx: &self.naming_context(ctx),
+                here: self.remote_device().is_none(),
+            };
+            access.check_for_review(&needs, call).await?;
         }
         let Some(state) = self
             .app_state
@@ -762,26 +822,14 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let Some(access) = &self.access else {
             return Vec::new();
         };
-        let mut unnamed = params.clone();
-        // What is wrong with the names is said as the call runs.
-        let Ok(mut needs) = swage_tool::run_access::take_needs(tool, &mut unnamed) else {
+        let Ok(needs) = self.collect_needs(tool, params, ctx, access).await else {
             return Vec::new();
         };
-        let here = self.remote_device().is_none();
-        if here && crate::tool::workspace::asks_for_its_places(tool.name()) {
-            needs.extend(crate::tool::workspace::places_shut_to(
-                tool.name(),
-                &unnamed,
-                access.held().await.as_ref(),
-                access.opened_since(ctx.allowed_paths()),
-                &self.file_access_context(ctx).await,
-            ));
-        }
         let call = crate::turn::NamingCall {
             tool,
             arguments: params,
             ctx: &self.naming_context(ctx),
-            here,
+            here: self.remote_device().is_none(),
         };
         // What the call is refused is said as it runs.
         access.waiting_among(&needs, call).await.unwrap_or_default()
@@ -798,12 +846,23 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             return None;
         };
         let turn_id = ctx.turn_id();
-        crate::question::waiting::use_answer(state, session_id, turn_id, subject, call, also_opens)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%session_id, %error, "cannot read the answers given earlier; the person is asked");
-                None
-            })
+        let schedule_id = self
+            .schedule_id_for_context(state, session_id, turn_id)
+            .await;
+        crate::question::waiting::use_answer(
+            state,
+            session_id,
+            turn_id,
+            schedule_id,
+            subject,
+            call,
+            also_opens,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%session_id, %error, "cannot read the answers given earlier; the person is asked");
+            None
+        })
     }
 
     async fn give_back_answers(&self, answers: Vec<uuid::Uuid>, ctx: &dyn ToolContext) {
@@ -821,7 +880,10 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
             return false;
         };
-        crate::question::waiting::is_open(state, session_id, subject, call)
+        let schedule_id = self
+            .schedule_id_for_context(state, session_id, ctx.turn_id())
+            .await;
+        crate::question::waiting::is_open(state, session_id, schedule_id, subject, call)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%session_id, %error, "cannot read the questions the person has; they are asked again");
@@ -839,8 +901,19 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
             return asked;
         };
-        crate::question::wording::in_words(state, session_id, ctx.agent_id(), subject, call, asked)
-            .await
+        let schedule_id = self
+            .schedule_id_for_context(state, session_id, ctx.turn_id())
+            .await;
+        crate::question::wording::in_words_for_place(
+            state,
+            session_id,
+            ctx.agent_id(),
+            schedule_id,
+            subject,
+            call,
+            asked,
+        )
+        .await
     }
 
     async fn leave_question(

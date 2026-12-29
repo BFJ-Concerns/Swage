@@ -56,12 +56,17 @@ async fn refused(gateway: &Fixture) -> Vec<Uuid> {
 }
 
 async fn uses_a_yes(gateway: &Fixture) -> bool {
+    let call = (
+        "file_write".to_owned(),
+        json!({"path": "/srv/notes/today.md"}),
+    );
     use_answer(
         &gateway.state,
         gateway.session_id,
         None,
-        &folder(),
         None,
+        &folder(),
+        Some(call),
         &[],
     )
     .await
@@ -102,7 +107,7 @@ async fn a_refused_question_can_be_allowed_after_all() {
     assert_eq!(self::refused(&gateway).await, [refused.id]);
     let decision =
         serde_json::from_value(json!({"decision": "approved", "scope": "once"})).unwrap();
-    crate::approval_scope::decide_approval(&gateway.state, &refused, decision)
+    crate::approval_scope::decide_approval_with_reopen(&gateway.state, &refused, decision, true)
         .await
         .unwrap();
     assert!(
@@ -276,6 +281,7 @@ async fn runs(gateway: &Fixture, command: &str) -> bool {
         &gateway.state,
         gateway.session_id,
         None,
+        None,
         &shell(),
         Some(call),
         &[],
@@ -344,7 +350,9 @@ async fn an_answer_as_a_turn_lets_go_is_followed_once() {
         .await
         .unwrap()
         .unwrap();
-    let_go(&gateway.state, gateway.session_id).await.unwrap();
+    let_go(&gateway.state, gateway.session_id, None)
+        .await
+        .unwrap();
     let decision =
         serde_json::from_value(json!({"decision": "approved", "scope": "once"})).unwrap();
     crate::approval_scope::decide_approval(&gateway.state, &read, decision)
@@ -352,7 +360,21 @@ async fn an_answer_as_a_turn_lets_go_is_followed_once() {
         .unwrap();
     assert!(heard.await.is_err(), "the turn had gone on");
     assert_eq!(gateway.work_told("The user said yes").await, 1);
-    assert!(uses_a_yes(&gateway).await);
+    let call = read.tool_name.zip(read.tool_arguments);
+    assert!(
+        use_answer(
+            &gateway.state,
+            gateway.session_id,
+            None,
+            None,
+            &folder(),
+            call,
+            &[],
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
 }
 
 /// Two that come to one answer at once leave it to the first, and neither
@@ -405,13 +427,38 @@ async fn a_forgotten_answer_allows_nothing_more() {
     }
 }
 
-/// Trying the call again while its question is open puts no second one.
+/// Trying the same call again while its question is open puts no second one;
+/// a different call asking for the same folder puts its own question.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_tried_again_while_its_question_is_open_asks_nothing_more() {
     let gateway = started().await;
     let (id, _heard) = gateway.waits_in_a_turn(folder()).await;
-    let_go(&gateway.state, gateway.session_id).await.unwrap();
-    assert!(matches!(ask(&gateway).await, QuestionError::Waiting));
+    let_go(&gateway.state, gateway.session_id, None)
+        .await
+        .unwrap();
+    let same_call = ToolQuestion {
+        subject: folder(),
+        prompt: "Let the assistant do this?".into(),
+        tool_name: "browser_navigate".into(),
+        arguments: json!({}),
+        context: None,
+        timeout_secs: None,
+        timeout_policy: None,
+        hook_name: None,
+        under_way: None,
+    };
+    assert!(matches!(
+        leave(
+            &gateway.state,
+            gateway.session_id,
+            &gateway.agent_id,
+            None,
+            same_call,
+        )
+        .await
+        .unwrap(),
+        QuestionError::Waiting
+    ));
     let waiting: Vec<_> = gateway.waiting().await.iter().map(|one| one.id).collect();
     assert_eq!(waiting, [id]);
 }
@@ -475,5 +522,96 @@ async fn allowing_after_all_while_the_old_answer_is_being_followed_resumes_once(
         assert!(uses_a_yes(&gateway).await);
         busy.release(swage_storage::TurnState::Cancelled).await;
         assert!(!uses_a_yes(&gateway).await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delayed_click_without_allow_after_all_cannot_reopen_a_refused_question() {
+    let gateway = started().await;
+    ask(&gateway).await;
+    gateway.say("don't allow").await;
+    let [refused] = gateway
+        .state
+        .storage
+        .list_approvals()
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let decision: ApprovalDecision =
+        serde_json::from_value(json!({"decision": "approved", "scope": "once"})).unwrap();
+
+    // Ordinary approval (allow_after_all = false) must NOT reopen a settled question.
+    let err = crate::approval_scope::decide_approval(&gateway.state, &refused, decision.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        swage_protocol::client::error::ErrorCode::Conflict
+    );
+    assert!(!uses_a_yes(&gateway).await);
+
+    // Explicit allow_after_all = true reopens it.
+    crate::approval_scope::decide_approval_with_reopen(&gateway.state, &refused, decision, true)
+        .await
+        .unwrap();
+    assert!(uses_a_yes(&gateway).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn let_go_only_releases_the_holding_turn_and_closes_unsandboxed_and_sign_in() {
+    for is_sign_in in [false, true] {
+        let gateway = started().await;
+        let subject = if is_sign_in {
+            QuestionSubject::SignIn {
+                site: "https://example.org".into(),
+                session_id: gateway.session_id,
+            }
+        } else {
+            QuestionSubject::Unsandboxed
+        };
+        let (id, rx) = gateway.waits_in_a_turn(subject).await;
+        let question = gateway
+            .state
+            .storage
+            .get_approval(id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Passing a different holding turn leaves it untouched.
+        let_go(&gateway.state, gateway.session_id, Some(Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway
+                .state
+                .storage
+                .get_approval(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Pending
+        );
+
+        // Passing the question's own turn closes it as superseded by a message so
+        // the turn resumes without holding the message behind it.
+        let_go(&gateway.state, gateway.session_id, question.owner.turn_id())
+            .await
+            .unwrap();
+        assert!(rx.await.is_err());
+        let row = gateway
+            .state
+            .storage
+            .get_approval(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, ApprovalState::Expired);
+        assert_eq!(
+            row.decision_reason.as_deref(),
+            Some(swage_agent::approval::SUPERSEDED_BY_MESSAGE)
+        );
     }
 }

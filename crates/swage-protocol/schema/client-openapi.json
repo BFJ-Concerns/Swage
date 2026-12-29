@@ -195,6 +195,10 @@
       },
       "ApprovalDecisionRequest": {
         "properties": {
+          "allow_after_all": {
+            "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
+            "type": "boolean"
+          },
           "decision": {
             "$ref": "#/components/schemas/ApprovalDecisionValue"
           },
@@ -347,6 +351,13 @@
           },
           "tool_arguments": {
             "description": "That call's parsed arguments, shown with the question."
+          },
+          "tool_call_id": {
+            "description": "The tool call (`call_id`) that raised this question, where a call did.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "tool_name": {
             "type": [
@@ -2146,6 +2157,14 @@
           {
             "description": "Send a message to the conversation, triggering a provider turn.",
             "properties": {
+              "answering_approval_id": {
+                "description": "The question on show in the view when the person sent this message.\nWhen set, words read as an answer apply only to that question and\nnever fall through to another question waiting behind it.",
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "attachments": {
                 "description": "Content parts submitted beside the text, in order; absent means\ntext only. The same contract as `SubmitTurnRequest.attachments`.",
                 "items": {
@@ -2199,6 +2218,10 @@
           {
             "description": "Human responds to a pending approval request.\n\nThe client sends this event when the user approves or rejects an action\nthat was held for review by the agent's approval gate. The server\nresolves the pending `ApprovalRequired` event and unblocks (or cancels)\nthe agent turn accordingly.",
             "properties": {
+              "allow_after_all": {
+                "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
+                "type": "boolean"
+              },
               "approval_id": {
                 "description": "Identifies the approval request being resolved.",
                 "format": "uuid",

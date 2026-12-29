@@ -3758,27 +3758,39 @@ fn tool_dispatch_result(
 }
 
 /// The status of a call that failed with `error`. One refused for what it
-/// lacked reads as a call refused by its own question does.
+/// lacked, or waiting for the person's yes, reads as a call decided by its own
+/// question does.
 fn failed_status(error: &swage_core::ToolError) -> &'static str {
+    use swage_core::ToolError;
     use swage_protocol::client::resource::RefusedBecause;
 
-    let swage_core::ToolError::ResourceRefused { refusal, .. } = error else {
-        return "error";
-    };
-    let because = |reason| {
-        refusal
-            .lacks
-            .iter()
-            .any(|lacked| lacked.because == Some(reason))
-    };
-    if because(RefusedBecause::Declined) {
-        "rejected"
-    } else if because(RefusedBecause::Unanswered) {
-        "expired"
-    } else if because(RefusedBecause::Waiting) {
-        "waiting"
-    } else {
-        "refused"
+    let mut inner = error;
+    while let ToolError::BeforeExecution { source }
+    | ToolError::AfterExecution { source }
+    | ToolError::ExecutionUncertain { source, .. } = inner
+    {
+        inner = source;
+    }
+    match inner {
+        ToolError::WaitsForYes { .. } => "waiting",
+        ToolError::ResourceRefused { refusal, .. } => {
+            let because = |reason| {
+                refusal
+                    .lacks
+                    .iter()
+                    .any(|lacked| lacked.because == Some(reason))
+            };
+            if because(RefusedBecause::Declined) {
+                "rejected"
+            } else if because(RefusedBecause::Unanswered) {
+                "expired"
+            } else if because(RefusedBecause::Waiting) {
+                "waiting"
+            } else {
+                "refused"
+            }
+        }
+        _ => "error",
     }
 }
 /// Render a tool failure exactly as it will appear in the model's next message.
@@ -4179,6 +4191,7 @@ impl Agent {
 
         self.record_decision(execution, tool, call_id, &subject, &Decision::Asked)
             .await?;
+        let context = swage_storage::model::with_tool_call_id(context, call_id);
         let outcome = self
             .handle_approval_gate(
                 execution,
@@ -4764,6 +4777,54 @@ impl Agent {
 
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_tool_call_in_turn(
+        &self,
+        call: &ToolCall,
+        execution: &TurnExecutionContext,
+        current_context: &[ChatMessage],
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+        approval_scope: &mut TurnApprovalScope,
+        record_id: Option<Uuid>,
+        admission: &swage_tool::admission::Admission,
+        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
+    ) -> Result<ToolDispatchResult, AgentError> {
+        let outcome = Box::pin(self.dispatch_tool_call_in_turn_inner(
+            call,
+            execution,
+            current_context,
+            event_tx,
+            cancel_token,
+            approval_scope,
+            record_id,
+            admission,
+            ending_calls,
+        ))
+        .await;
+        // If this call stopped before running (cancelled, refused at a later
+        // gate, failed before execution, or interrupted), give back any
+        // one-time answers taken for it that are still valid.
+        let did_not_run = match &outcome {
+            Err(_) => true,
+            Ok(result) => {
+                result.execution.completion
+                    == swage_protocol::client::conversation::ToolCompletion::NotRun
+            }
+        };
+        let taken = std::mem::take(&mut approval_scope.taken).answers;
+        if did_not_run
+            && !taken.is_empty()
+            && let Some(dispatcher) = &self.tool_dispatcher
+        {
+            let ids = taken.into_iter().map(|(id, _)| id).collect();
+            dispatcher
+                .give_back_answers(ids, &self.question_context(execution))
+                .await;
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_tool_call_in_turn_inner(
         &self,
         call: &ToolCall,
         execution: &TurnExecutionContext,
@@ -5645,19 +5706,31 @@ impl Agent {
 
         // A question left to the session is no longer the turn's, answered
         // since or not: whatever is said to it is given to the session, and
-        // the turn goes on without the answer.
-        if matches!(gate_result, GateResult::Timeout | GateResult::LetGo) {
-            let left_to_the_session = self
-                .storage
-                .get_approval(approval.id)
-                .await?
-                .is_some_and(|record| record.owner.turn_id().is_none());
-            if left_to_the_session {
+        // the turn goes on without the answer. A turn-only question closed
+        // because the person sent another message also lets the turn go on
+        // without the answer.
+        if matches!(gate_result, GateResult::Timeout | GateResult::LetGo)
+            && let Some(record) = self.storage.get_approval(approval.id).await?
+        {
+            if record.owner.turn_id().is_none() {
                 self.storage
                     .update_turn_state(execution.turn_id, TurnState::Processing)
                     .await?;
                 return Ok(ApprovalGateOutcome::Waiting {
                     feedback: crate::approval::still_waiting_feedback(),
+                });
+            }
+            if matches!(gate_result, GateResult::LetGo)
+                && record.state == ApprovalState::Expired
+                && record.decision_reason.as_deref() == Some(crate::approval::SUPERSEDED_BY_MESSAGE)
+            {
+                self.storage
+                    .update_turn_state(execution.turn_id, TurnState::Processing)
+                    .await?;
+                return Ok(ApprovalGateOutcome::Expired {
+                    feedback: "The person sent another message before answering this question, \
+                               so it was not done."
+                        .into(),
                 });
             }
         }
@@ -5666,14 +5739,14 @@ impl Agent {
         // polled again; that committed answer owns the gate. A dropped sender
         // has nothing more to deliver, and its receiver cannot be read twice.
         let delivers = !matches!(gate_result, GateResult::LetGo);
+        let expiry_reason = match gate_result {
+            GateResult::LetGo => "approval wait ended before a decision",
+            _ => "approval timed out",
+        };
         let gate_result = if matches!(gate_result, GateResult::Timeout | GateResult::LetGo)
             && !self
                 .storage
-                .update_approval_state(
-                    approval.id,
-                    ApprovalState::Expired,
-                    Some("approval timed out"),
-                )
+                .update_approval_state(approval.id, ApprovalState::Expired, Some(expiry_reason))
                 .await?
         {
             match self.storage.get_approval(approval.id).await? {
@@ -5795,6 +5868,16 @@ impl Agent {
                     approval_id: approval.id,
                     timeout_policy: timeout_policy.clone(),
                 });
+                let reason = match gate_result {
+                    GateResult::LetGo => "approval wait ended before a decision",
+                    _ => "approval timed out",
+                };
+                let feedback = match gate_result {
+                    GateResult::LetGo => {
+                        "Tool call did not run: approval wait ended before a decision"
+                    }
+                    _ => "Tool call rejected: approval timed out",
+                };
 
                 match timeout_policy {
                     swage_core::ApprovalTimeoutPolicy::Reject => {
@@ -5804,19 +5887,19 @@ impl Agent {
                                 approval.id,
                                 execution.turn_id,
                                 ApprovalState::Expired,
-                                Some("approval timed out"),
+                                Some(reason),
                             )
                             .await?
                         {
                             return Ok(ApprovalGateOutcome::Interrupted);
                         }
                         Ok(ApprovalGateOutcome::Expired {
-                            feedback: "Tool call rejected: approval timed out".into(),
+                            feedback: feedback.into(),
                         })
                     }
                     swage_core::ApprovalTimeoutPolicy::Interrupt => {
                         // Turn is interrupted — no further processing.
-                        self.interrupt_approval_gate(approval.id, "approval timed out", false)
+                        self.interrupt_approval_gate(approval.id, reason, false)
                             .await
                     }
                 }

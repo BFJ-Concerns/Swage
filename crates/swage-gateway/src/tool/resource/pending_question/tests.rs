@@ -172,3 +172,69 @@ async fn an_agent_cannot_allow_another_conversations_switch_to_unrestricted() {
         Some(PermissionPreset::Unrestricted)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_approval_refusal_matches_how_the_person_answers_each_subject() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let other = super::super::tests::persons_conversation(&state).await;
+    let tool = resource_tool("pending_question");
+    let context = context(&state, session_id);
+
+    for (subject, must_contain, must_not_contain) in [
+        (
+            QuestionSubject::SignIn {
+                site: "https://example.org".into(),
+                session_id: other,
+            },
+            "open the page",
+            "buttons in Swage",
+        ),
+        (QuestionSubject::Unrestricted, "Permissions", "\"allow\""),
+        (
+            QuestionSubject::KeepChange {
+                change: "the model".into(),
+            },
+            "keep it",
+            "\"allow\"",
+        ),
+        (
+            QuestionSubject::ToolCall {
+                tool: "shell".into(),
+                action: None,
+            },
+            "\"allow\"",
+            "keep it",
+        ),
+    ] {
+        let approval = state
+            .storage
+            .create_approval(NewApprovalRequest {
+                owner: QuestionOwner::Session(other),
+                agent_id: "gateway".into(),
+                offered: vec![AnswerScope::Once],
+                subject,
+                tool_name: None,
+                tool_arguments: None,
+                hook_name: None,
+                prompt: "Confirm?".into(),
+                context: None,
+                timeout_at: None,
+                timeout_policy: ApprovalTimeoutPolicy::Reject,
+                place: None,
+            })
+            .await
+            .unwrap();
+        let error = tool
+            .execute(
+                json!({"operation": "answer_pending_question", "path": {"id": approval.id},
+                       "body": {"decision": "approved", "scope": "once"}}),
+                &context,
+            )
+            .await
+            .expect_err("only the person allows anything")
+            .to_string();
+        assert!(error.contains("Only the person"), "{error}");
+        assert!(error.contains(must_contain), "{error}");
+        assert!(!error.contains(must_not_contain), "{error}");
+    }
+}

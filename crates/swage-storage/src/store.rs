@@ -2160,10 +2160,42 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         sessions: Vec<Uuid>,
         turn_id: Option<Uuid>,
+        schedule_id: Option<Uuid>,
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<AlsoOpens>,
     ) -> Result<Option<ApprovalRequest>, StorageError>;
+
+    /// The short speakable chat code assigned to `id`, if one was recorded.
+    async fn chat_code_of(&self, _id: Uuid) -> Result<Option<u64>, StorageError> {
+        Ok(None)
+    }
+
+    /// Record that `approval_id` was sent to the linked chat identified by
+    /// `(integration, account, conversation)` at `sent_at`.
+    async fn record_chat_delivery(
+        &self,
+        _approval_id: Uuid,
+        _integration: &str,
+        _account: &str,
+        _conversation: &str,
+        _sent_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Every question that was actually sent to the linked chat identified by
+    /// `(integration, account, conversation)`, together with its short chat
+    /// code and the time it was sent there.
+    async fn chat_deliveries_for(
+        &self,
+        _integration: &str,
+        _account: &str,
+        _conversation: &str,
+    ) -> Result<Vec<(ApprovalRequest, Option<u64>, chrono::DateTime<chrono::Utc>)>, StorageError>
+    {
+        Ok(Vec::new())
+    }
 
     /// The questions whose yes waits for their work to take it up once
     /// ([`Self::use_answer`]).
@@ -4927,6 +4959,7 @@ mod tests {
         async fn use_answer(
             &self,
             _: Vec<Uuid>,
+            _: Option<Uuid>,
             _: Option<Uuid>,
             _: swage_protocol::client::question::QuestionSubject,
             _: Option<(String, serde_json::Value)>,
