@@ -31,7 +31,7 @@ description: Running a gateway in a container — data volume, bind address and 
   `swage gateway pair` inside the container. `[server] access = "off"` skips
   pairing for everything that can reach the port. See [Access gate beyond
   loopback](interfaces-and-tooling.md#access-gate-beyond-loopback).
-- The container does not replace the sandbox: commands run as the gateway's
+- The container does not replace the sandbox: ordinary commands run as the gateway's
   user beside the mounted data root, which only the sandbox hides. The
   sandbox also refuses the gateway's API and local sockets, as far as the
   host's kernel and the container's seccomp profile allow; the report at start
@@ -41,15 +41,16 @@ description: Running a gateway in a container — data volume, bind address and 
 All presets except `unrestricted` request the sandbox when enabled.
 If it cannot start, an attended turn can ask to continue without it.
 Unattended turns fail unless `sandbox.allow_degraded_execution` permits
-running without isolation. To switch the sandbox off and deny the shell
-and Python tools, set both:
+running without isolation. Deny [`administrator_command`](interfaces-and-tooling.md#administrator-commands)
+separately. It runs outside the sandbox even when enabled. To disable the
+sandbox and deny all three command tools, set both:
 
 ```toml
 [sandbox]
 enabled = false
 
 [tools]
-deny = ["shell", "python_execute"]
+deny = ["shell", "python_execute", "administrator_command"]
 ```
 
 `enabled = false` alone leaves commands free to read and change the data root;
