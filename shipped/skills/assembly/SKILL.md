@@ -1,6 +1,11 @@
 ---
 name: Assembly
 description: Run the mass-build phase of a commissioned project — deliver the implementation volume over the structural spine the maestro phase landed, dispatching builders and their verification through templated cross-family pipelines and tracking completion as proof obligations rather than prose status. Use when the user wants to start, resume, or check on a build run for a project whose spine and ledger exist, to build out the remaining commission work at volume, to operate a run already in flight (dispatch, steer, or replace units, verify and land their output, discharge proof obligations), to drain the annexe task queue's journey items through a run, or to close a run out and settle its ledger. Not for structural or spine work (that is maestro, and units without a covering exemplar route back to it), not for capturing or changing a commission (the commission skill), and not for a single self-contained task an agent could just do.
+tools:
+  - workflow_hold
+  - workflow_list
+  - workflow_run_account
+  - run_event_post
 ---
 
 # Assembly

@@ -35,6 +35,10 @@ impl Tool for WorkflowHoldTool {
         TOOL
     }
 
+    fn comes_with_a_skill(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "List and answer open decisions (holds) on workflow runs in this session's topic. \
          You answer as yourself. To answer in the person's place at their request, use \

@@ -99,7 +99,8 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
             .iter()
             .all(|skill| skill["shipped"] == true)
     );
-    // A fresh install leaves the skills for keeping a code repository off.
+    // A fresh install leaves the skills for keeping a code repository off, and
+    // the one for writing workflows.
     let switched_off = catalogue["skills"]
         .as_array()
         .unwrap()
@@ -114,7 +115,8 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
             "commission",
             "maestro",
             "project-docs",
-            "shakedown"
+            "shakedown",
+            "workflow-authoring"
         ]
     );
 

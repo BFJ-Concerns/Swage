@@ -166,7 +166,7 @@ pub(crate) const SHIPPED_SKILLS: &[ShippedSkill] = &[
         name: "workflow-authoring",
         source: include_str!("../../../shipped/skills/workflow-authoring/SKILL.md"),
         files: WORKFLOW_AUTHORING_FILES,
-        on_by_default: true,
+        on_by_default: false,
     },
 ];
 

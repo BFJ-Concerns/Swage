@@ -45,6 +45,11 @@
 //! it recorded what held a schedule at the upgrade, whenever the agent's part
 //! was. A record it made of an agent's part from before the person's change
 //! is carried as holding the schedule to nobody.
+//!
+//! The skill for writing workflows was on until it was switched off, and in
+//! the next form is off until it is switched on, along with the tools that
+//! work on a saved workflow. It stays on for a person whose store holds a
+//! workflow or a run of one, unless they had settled the switch themselves.
 
 use super::{ColumnValue, LeftBehind, Step};
 
@@ -104,6 +109,12 @@ pub(super) const STEP: Step = Step {
 
 const AFTERWARDS: &str = concat!(
     "
+        INSERT INTO skill_switches (skill_name, switched_on, changed_at)
+        SELECT 'workflow-authoring', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE EXISTS (SELECT 1 FROM workflow_scripts)
+           OR EXISTS (SELECT 1 FROM workflow_runs)
+        ON CONFLICT (skill_name) DO NOTHING;
+
         -- A run parked through the released 0.4.0 upgrade kept its
         -- 0.3.0 journal. Every successful 0.4.0 agent result includes
         -- served_family, even when null. Use the last success because
@@ -246,6 +257,41 @@ mod tests {
                 ],
                 "{version}"
             );
+        }
+    }
+
+    #[test]
+    fn writing_workflows_stays_on_for_whoever_has_one() {
+        let topic = "INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
+                     VALUES ('topic', 'topic', 'topic', 1, 'now', 'now');";
+        let saved = "INSERT INTO workflow_scripts (id, topic_id, name, description, created_at,
+                                                   updated_at)
+                     VALUES ('script', 'topic', 'digest', 'A digest.', 'now', 'now');";
+        let switched_off = "INSERT INTO skill_switches (skill_name, switched_on, changed_at)
+                            VALUES ('workflow-authoring', 0, 'then');";
+        for version in ["0.1.0", "0.2.0", "0.3.0", "0.4.0"] {
+            for (rows, on) in [
+                (topic.to_owned(), None),
+                (format!("{topic}{saved}"), Some(true)),
+                (format!("{topic}{saved}{switched_off}"), Some(false)),
+            ] {
+                let (_directory, store) = carried(version, &rows);
+                let kept: Vec<bool> = store
+                    .prepare(
+                        "SELECT switched_on FROM skill_switches
+                         WHERE skill_name = 'workflow-authoring'",
+                    )
+                    .unwrap()
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert_eq!(
+                    kept,
+                    on.into_iter().collect::<Vec<_>>(),
+                    "{version}: {rows}"
+                );
+            }
         }
     }
 

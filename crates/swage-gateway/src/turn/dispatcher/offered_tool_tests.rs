@@ -278,6 +278,34 @@ async fn a_tool_that_cannot_work_here_is_not_offered() {
     }
 }
 
+/// Most people run workflows and few write them, so the tools for writing and
+/// tending one are sent with the skill that explains them, or to an agent set
+/// up with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_for_writing_workflows_come_with_the_skill_or_by_name() {
+    let writing = [
+        "workflow",
+        "workflow_list",
+        "workflow_save",
+        "workflow_hold",
+        "workflow_question",
+        "workflow_run_account",
+        "run_event_post",
+    ];
+    let told = told_of(allowing(&["*"]), &[]).await;
+    let switched_on = told_of(allowing(&["*"]), &["workflow-authoring"]).await;
+    let named = told_of(allowing(&writing), &[]).await;
+    let has = |told: &[String], tool: &str| told.iter().any(|name| name == tool);
+    for tool in writing {
+        assert!(!has(&told, tool), "{tool}");
+        assert!(has(&switched_on, tool), "{tool}");
+        assert!(has(&named, tool), "{tool}");
+    }
+    for tool in ["workflow_run", "workflow_run_status"] {
+        assert!(has(&told, tool), "{tool}");
+    }
+}
+
 /// What a call may name as its needs is long, and the same for every tool that
 /// takes it, so one of those a request lists explains it and the others say
 /// which. It stays with that one while the request still lists it.
