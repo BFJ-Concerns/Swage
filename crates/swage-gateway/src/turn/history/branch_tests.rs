@@ -54,14 +54,14 @@ async fn branch_from(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn inherited_queued_input_settles_in_branches_without_erasing_lineage() {
-    check_inherited_input(SqliteStorage::in_memory().unwrap()).await;
-    check_inherited_input(crate::test_support::MockStorage::new()).await;
+    check_inherited_input(Arc::new(SqliteStorage::in_memory().unwrap())).await;
+    check_inherited_input(Arc::new(crate::test_support::MockStorage::new())).await;
 }
 
 async fn check_inherited_input(
-    storage: impl swage_storage::Storage + swage_storage::TopicStore + 'static,
+    storage: Arc<impl swage_storage::Storage + swage_storage::TopicStore + 'static>,
 ) {
-    let (storage, service, session, root) = conversation_in(Arc::new(storage)).await;
+    let (storage, service, session, root) = conversation_in(storage).await;
     let accepted_client_id = Uuid::new_v4();
     let vetoed_client_id = Uuid::new_v4();
     for (content, client_id) in [
