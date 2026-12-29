@@ -15,6 +15,10 @@ conversation_id?: string | null, agent_id: string,
  */
 subject: QuestionSubject,
 /**
+ * Other subjects the person may choose to remember, in index order.
+ */
+alternatives?: Array<QuestionSubject>,
+/**
  * The scopes an allowing answer may be given.
  */
 offered: Array<AnswerScope>, tool_name?: string | null,

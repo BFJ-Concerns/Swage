@@ -183,38 +183,41 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         }
         ServerEvent::ApprovalRequired {
             subject,
+            alternatives,
             tool_name,
             tool_arguments,
             prompt,
             context,
             ..
         } => {
-            match subject {
-                QuestionSubject::ToolCall { tool, action } => {
-                    // The action is an argument's value, as the model sent it.
-                    let action_masked = action
-                        .as_mut()
-                        .is_some_and(|action| mask_record_text(action, secrets));
-                    mask_record_text(tool, secrets) || action_masked
-                }
-                QuestionSubject::Skill {
-                    name, directory, ..
-                } => mask_record_text(name, secrets) | mask_record_text(directory, secrets),
-                QuestionSubject::Location { path, .. } => mask_record_text(path, secrets),
-                QuestionSubject::Site { host } => mask_record_text(host, secrets),
-                QuestionSubject::SignIn { site, .. } => mask_record_text(site, secrets),
-                QuestionSubject::Secret { name, site, .. } => {
-                    mask_record_text(name, secrets) | mask_record_text(site, secrets)
-                }
-                QuestionSubject::Resource { resource } => mask_resource(resource, secrets),
-                QuestionSubject::ScheduleNeeds { needs, .. } => {
-                    needs.iter_mut().fold(false, |masked, resource| {
-                        mask_resource(resource, secrets) | masked
-                    })
-                }
-                QuestionSubject::KeepChange { change } => mask_record_text(change, secrets),
-                QuestionSubject::Unsandboxed | QuestionSubject::Unrestricted => false,
-            };
+            for subject in std::iter::once(subject).chain(alternatives) {
+                match subject {
+                    QuestionSubject::ToolCall { tool, action } => {
+                        // The action is an argument's value, as the model sent it.
+                        let action_masked = action
+                            .as_mut()
+                            .is_some_and(|action| mask_record_text(action, secrets));
+                        mask_record_text(tool, secrets) || action_masked
+                    }
+                    QuestionSubject::Skill {
+                        name, directory, ..
+                    } => mask_record_text(name, secrets) | mask_record_text(directory, secrets),
+                    QuestionSubject::Location { path, .. } => mask_record_text(path, secrets),
+                    QuestionSubject::Site { host } => mask_record_text(host, secrets),
+                    QuestionSubject::SignIn { site, .. } => mask_record_text(site, secrets),
+                    QuestionSubject::Secret { name, site, .. } => {
+                        mask_record_text(name, secrets) | mask_record_text(site, secrets)
+                    }
+                    QuestionSubject::Resource { resource } => mask_resource(resource, secrets),
+                    QuestionSubject::ScheduleNeeds { needs, .. } => {
+                        needs.iter_mut().fold(false, |masked, resource| {
+                            mask_resource(resource, secrets) | masked
+                        })
+                    }
+                    QuestionSubject::KeepChange { change } => mask_record_text(change, secrets),
+                    QuestionSubject::Unsandboxed | QuestionSubject::Unrestricted => false,
+                };
+            }
             mask_optional_text(tool_name, secrets);
             mask_optional_payload(tool_arguments, secrets);
             mask_record_text(prompt, secrets);
@@ -279,6 +282,25 @@ fn mask_resource(resource: &mut Resource, secrets: &[String]) -> bool {
         | ResourceItem::Login { name: text, .. }
         | ResourceItem::Setting { name: text }
         | ResourceItem::Site { host: text } => mask_record_text(text, secrets),
+        ResourceItem::AdministratorCommand { call } => {
+            let swage_protocol::client::resource::AdministratorCommand {
+                destination,
+                command,
+                script,
+                login,
+                ..
+            } = call.as_mut();
+            let mut changed = false;
+            for text in command
+                .iter_mut()
+                .chain(destination)
+                .chain(script)
+                .chain(login)
+            {
+                changed |= mask_record_text(text, secrets);
+            }
+            changed
+        }
         ResourceItem::Administrator | ResourceItem::Unconfined => false,
     }
 }

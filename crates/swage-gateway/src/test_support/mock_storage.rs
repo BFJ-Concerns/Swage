@@ -4829,6 +4829,8 @@ impl ApprovalStore for MockStorage {
             agent_id: approval.agent_id,
             subject: approval.subject,
             offered: approval.offered,
+            alternatives: approval.alternatives,
+            alternative: None,
             tool_name: approval.tool_name,
             tool_arguments: approval.tool_arguments,
             hook_name: approval.hook_name,
@@ -4983,6 +4985,7 @@ impl ApprovalStore for MockStorage {
         id: Uuid,
         session_id: Uuid,
         scope: swage_protocol::client::question::AnswerScope,
+        alternative: Option<u32>,
         remember: Vec<swage_protocol::client::question::RememberedAnswer>,
     ) -> Result<bool, StorageError> {
         use swage_protocol::client::question::QuestionOwner;
@@ -5000,6 +5003,7 @@ impl ApprovalStore for MockStorage {
             question.session_id = Some(session_id);
             question.state = ApprovalState::Approved;
             question.allowed_for = Some(scope);
+            question.alternative = alternative;
             question.decided_at = Some(chrono::Utc::now());
         }
         for answer in remember {
@@ -5132,6 +5136,7 @@ impl ApprovalStore for MockStorage {
         &self,
         id: Uuid,
         reason: Option<&str>,
+        alternative: Option<u32>,
         answer: swage_protocol::client::question::RememberedAnswer,
         login: Option<(Uuid, u32)>,
     ) -> Result<Option<bool>, StorageError> {
@@ -5141,6 +5146,13 @@ impl ApprovalStore for MockStorage {
         {
             return Ok(None);
         }
+        self.db
+            .lock()
+            .await
+            .approvals
+            .get_mut(&id)
+            .unwrap()
+            .alternative = alternative;
         match self
             .remember_answer_if_current(answer, Some(id), login)
             .await

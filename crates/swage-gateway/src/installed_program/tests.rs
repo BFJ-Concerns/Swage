@@ -585,6 +585,7 @@ impl Session {
                             &state,
                             &approval,
                             swage_agent::ApprovalDecision {
+                                alternative: None,
                                 decision,
                                 scope: AnswerScope::Once,
                                 reason: None,

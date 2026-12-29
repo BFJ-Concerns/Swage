@@ -35,6 +35,36 @@ it("lists what is allowed without asking, where, and forgets one", async () => {
   expect(lines()).toEqual(["Read /srv/notes in the topic Research"]);
 });
 
+it("distinguishes an unchanged local script from any command with a remote login", async () => {
+  vi.mocked(generated.listRememberedAnswers).mockResolvedValue({ answers: [
+    { id: "a", subject: { kind: "resource", resource: { item: {
+      kind: "administrator_command", command: [], script: "/opt/update", digest: "abcd",
+    } } }, remembered_for: { scope: "everywhere" }, remembered_at: "2026-12-29T10:00:00Z" },
+    { id: "b", subject: { kind: "resource", resource: { item: {
+      kind: "administrator_command", command: [], destination: "sam@nas", login: "Storage", login_id: "internal-id",
+    } } }, remembered_for: { scope: "everywhere" }, remembered_at: "2026-12-29T10:01:00Z" },
+  ] });
+  component = mount(RememberedAnswers, { target: document.body });
+  await settle();
+  const [script, commands] = lines();
+  expect(script).toMatch(/script .*\/opt\/update.*abcd.*this computer.*without a stored login.*unchanged/);
+  expect(commands).toMatch(/any administrator command.*sam@nas.*Storage/);
+  expect(commands).not.toContain("internal-id");
+});
+
+it("shows arguments and the approved version of an executable script", async () => {
+  vi.mocked(generated.listRememberedAnswers).mockResolvedValue({ answers: [
+    { id: "c", subject: { kind: "resource", resource: { item: {
+      kind: "administrator_command", command: ["/usr/sbin/service", "my daemon", "restart"],
+      digest: "123456789abcde", destination: "desk",
+    } } }, remembered_for: { scope: "everywhere" }, remembered_at: "2026-12-29T10:00:00Z" },
+  ] });
+  component = mount(RememberedAnswers, { target: document.body });
+  await settle();
+  const [command] = lines();
+  expect(command).toMatch(/\/usr\/sbin\/service "my daemon" restart.*123456789abc.*desk.*unchanged/);
+});
+
 it("lists a topic's own answers", async () => {
   vi.mocked(generated.listTopicRememberedAnswers).mockResolvedValue({ answers: [] });
   component = mount(RememberedAnswers, { target: document.body, props: { topicId: "t1" } });

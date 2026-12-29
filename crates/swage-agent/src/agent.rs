@@ -488,6 +488,7 @@ mod approval_tests {
                 .unwrap();
             sender
                 .send(crate::approval::ApprovalDecision {
+                    alternative: None,
                     decision: crate::approval::ApprovalDecisionValue::Approved,
                     scope: crate::approval::AnswerScope::Once,
                     reason: None,
@@ -559,6 +560,7 @@ mod approval_tests {
         );
         sender
             .send(crate::approval::ApprovalDecision {
+                alternative: None,
                 decision: crate::approval::ApprovalDecisionValue::Approved,
                 scope: crate::approval::AnswerScope::Once,
                 reason: None,
@@ -667,6 +669,7 @@ mod approval_tests {
             .unwrap();
         sender
             .send(crate::approval::ApprovalDecision {
+                alternative: None,
                 decision: crate::approval::ApprovalDecisionValue::Approved,
                 scope: crate::approval::AnswerScope::Once,
                 reason: None,
@@ -786,6 +789,7 @@ mod approval_tests {
                 .unwrap();
             sender
                 .send(crate::approval::ApprovalDecision {
+                    alternative: None,
                     decision: crate::approval::ApprovalDecisionValue::Approved,
                     scope: crate::approval::AnswerScope::Session,
                     reason: None,
@@ -864,6 +868,7 @@ mod approval_tests {
             );
             sender
                 .send(ApprovalDecision {
+                    alternative: None,
                     decision: if approved {
                         ApprovalDecisionValue::Approved
                     } else {
@@ -930,6 +935,7 @@ mod approval_tests {
                 .expect("registered approval id") = Some(approval_id);
             sender
                 .send(crate::approval::ApprovalDecision {
+                    alternative: None,
                     decision: crate::approval::ApprovalDecisionValue::Rejected,
                     scope: crate::approval::AnswerScope::Once,
                     reason: Some("immediate rejection".into()),
@@ -988,6 +994,7 @@ mod approval_tests {
         let registrar: ApprovalChannelRegistrar = Arc::new(|_approval_id, sender| {
             sender
                 .send(crate::approval::ApprovalDecision {
+                    alternative: None,
                     decision: crate::approval::ApprovalDecisionValue::Rejected,
                     scope: crate::approval::AnswerScope::Once,
                     reason: Some("denied by the user".into()),
@@ -1039,6 +1046,7 @@ mod approval_tests {
         let registrar: ApprovalChannelRegistrar = Arc::new(|_approval_id, sender| {
             sender
                 .send(crate::approval::ApprovalDecision {
+                    alternative: None,
                     decision: crate::approval::ApprovalDecisionValue::Rejected,
                     scope: crate::approval::AnswerScope::Once,
                     reason: Some("not allowed".into()),
@@ -1095,6 +1103,7 @@ mod approval_tests {
         Arc::new(move |_approval_id, sender| {
             sender
                 .send(crate::approval::ApprovalDecision {
+                    alternative: None,
                     decision,
                     scope,
                     reason: reason.map(Into::into),
@@ -5846,6 +5855,7 @@ impl Agent {
             .create_approval_as(
                 approval_id,
                 NewApprovalRequest {
+                    alternatives: subject.alternatives(),
                     owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
                     agent_id: self.config.agent_id.clone(),
                     subject: subject.clone(),
@@ -5889,6 +5899,7 @@ impl Agent {
             turn_id: execution.turn_id,
             agent_id: self.config.agent_id.clone(),
             subject: approval.subject.clone(),
+            alternatives: approval.alternatives.clone(),
             offered: approval.offered.clone(),
             tool_name: approval.tool_name.clone(),
             tool_arguments: approval.tool_arguments.clone(),
@@ -5993,6 +6004,7 @@ impl Agent {
                     ) =>
                 {
                     let recorded = crate::approval::ApprovalDecision {
+                        alternative: None,
                         decision: if record.state == ApprovalState::Approved {
                             crate::approval::ApprovalDecisionValue::Approved
                         } else {
@@ -6057,8 +6069,12 @@ impl Agent {
                 {
                     return Ok(ApprovalGateOutcome::Interrupted);
                 }
-                if !d.scope.is_once() && approval.subject == subject {
-                    approval_scope.remember(subject);
+                if !d.scope.is_once()
+                    && approval.subject == subject
+                    && let Some(selected) =
+                        d.selected_subject(&approval.subject, &approval.alternatives)
+                {
+                    approval_scope.remember(selected.clone());
                 }
                 let _ = event_tx.send(AgentEvent::ApprovalConfirmed {
                     approval_id: approval.id,
@@ -7088,6 +7104,7 @@ mod judge_seam_tests {
                 agent.approval_registrar = Some(Arc::new(|_, sender| {
                     sender
                         .send(crate::approval::ApprovalDecision {
+                            alternative: None,
                             decision: crate::approval::ApprovalDecisionValue::Approved,
                             scope: crate::approval::AnswerScope::Once,
                             reason: None,
@@ -7748,6 +7765,7 @@ mod judge_seam_tests {
         agent.approval_registrar = Some(Arc::new(|_, sender| {
             sender
                 .send(crate::approval::ApprovalDecision {
+                    alternative: None,
                     decision: crate::approval::ApprovalDecisionValue::Approved,
                     scope: crate::approval::AnswerScope::Once,
                     reason: None,
@@ -7875,6 +7893,7 @@ mod judge_seam_tests {
             );
             sender
                 .send(crate::approval::ApprovalDecision {
+                    alternative: None,
                     decision: crate::approval::ApprovalDecisionValue::Approved,
                     scope: crate::approval::AnswerScope::Once,
                     reason: None,
@@ -7924,6 +7943,7 @@ mod judge_seam_tests {
             observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             sender
                 .send(crate::approval::ApprovalDecision {
+                    alternative: None,
                     decision: crate::approval::ApprovalDecisionValue::Approved,
                     scope: crate::approval::AnswerScope::Once,
                     reason: None,

@@ -569,6 +569,7 @@ async fn approval_resumption_keeps_structured_tool_messages() {
 
     approval_sender
         .send(swage_agent::ApprovalDecision {
+            alternative: None,
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
             scope: swage_agent::approval::AnswerScope::Once,
             reason: None,

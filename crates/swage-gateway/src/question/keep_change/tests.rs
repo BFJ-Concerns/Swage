@@ -731,6 +731,7 @@ async fn a_later_model_choice_offers_no_refused_voice_and_respects_a_kept_model(
         let [first] = gateway.waiting().await.try_into().unwrap();
         let decision = if keep {
             SessionQuestionDecision::Allow {
+                alternative: None,
                 scope: swage_protocol::client::question::AnswerScope::Once,
                 remember: Vec::new(),
                 reason: None,
