@@ -12,7 +12,7 @@ use swage_protocol::hosting::SecretProblem;
 use swage_storage::model::{
     ActiveSkillRecord, AgentMessage, AppendMessage, ApprovalRequest, ApprovalState, Attachment,
     AttachmentScopeKind, AttachmentStatus, BackgroundJob, ChannelLink, DeviceRegistration,
-    LoginAnswer, Material, MaterialStatus, MaterialTitle, Message, NewAgentMessage,
+    LimitsChange, LoginAnswer, Material, MaterialStatus, MaterialTitle, Message, NewAgentMessage,
     NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelLink,
     NewDeviceRegistration, NewMaterial, NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun,
     NewSession, NewThread, NewToolCall, NewTopic, NewTurn, NewWorkspaceAttachment,
@@ -271,23 +271,10 @@ impl swage_storage::WorkflowStore for MockStorage {
     > {
         unimplemented!()
     }
-    async fn append_workflow_script_version(
-        &self,
-        _: Uuid,
-        _: &str,
-    ) -> Result<swage_storage::WorkflowScriptVersion, StorageError> {
-        unimplemented!()
-    }
     async fn get_workflow_script(
         &self,
         _: Uuid,
     ) -> Result<Option<swage_storage::WorkflowScriptRecord>, StorageError> {
-        unimplemented!()
-    }
-    async fn get_workflow_script_head(
-        &self,
-        _: Uuid,
-    ) -> Result<Option<swage_storage::WorkflowScriptVersion>, StorageError> {
         unimplemented!()
     }
     async fn get_workflow_script_version(
@@ -299,11 +286,7 @@ impl swage_storage::WorkflowStore for MockStorage {
     async fn update_workflow_script(
         &self,
         _: Uuid,
-        _: Option<&str>,
-        _: Option<serde_json::Value>,
-        _: Option<bool>,
-        _: Option<Uuid>,
-        _: Option<Option<serde_json::Value>>,
+        _: swage_storage::UpdateWorkflowScript,
     ) -> Result<swage_storage::WorkflowScriptRecord, StorageError> {
         unimplemented!()
     }
@@ -313,10 +296,11 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<Vec<swage_storage::WorkflowScriptRecord>, StorageError> {
         unimplemented!()
     }
-    async fn create_workflow_run_for_turn(
+    async fn record_workflow_run(
         &self,
         _: swage_storage::NewWorkflowRun,
         _: Option<Uuid>,
+        _: Option<swage_storage::NewAuditEvent>,
     ) -> Result<swage_storage::WorkflowRunRecord, StorageError> {
         unimplemented!()
     }
@@ -449,15 +433,19 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<(), StorageError> {
         unimplemented!()
     }
-    async fn park_workflow_run_if_no_matching_events(
+    async fn park_waiting_workflow_run(
         &self,
         _: Uuid,
-        _: chrono::DateTime<chrono::Utc>,
+        _: Option<chrono::DateTime<chrono::Utc>>,
         _: &[String],
-    ) -> Result<bool, StorageError> {
+        _: &[Uuid],
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError> {
         unimplemented!()
     }
-    async fn make_parked_workflow_run_due(&self, _: Uuid) -> Result<bool, StorageError> {
+    async fn post_external_workflow_run_event(
+        &self,
+        _: swage_storage::NewWorkflowRunEvent,
+    ) -> Result<Option<(swage_storage::WorkflowRunEventRecord, bool)>, StorageError> {
         unimplemented!()
     }
     async fn list_due_parked_workflow_runs(
@@ -555,14 +543,6 @@ impl swage_storage::WorkflowStore for MockStorage {
         _: Uuid,
     ) -> Result<Vec<swage_storage::WorkflowRunHoldRejectionRecord>, StorageError> {
         Ok(Vec::new())
-    }
-    async fn park_workflow_run_if_hold_open(
-        &self,
-        _: Uuid,
-        _: chrono::DateTime<chrono::Utc>,
-        _: Uuid,
-    ) -> Result<bool, StorageError> {
-        unimplemented!()
     }
     async fn create_workflow_journal_intent(
         &self,
@@ -2298,6 +2278,21 @@ impl ScheduleStore for MockStorage {
                 "schedule destinations changed".into(),
             ));
         }
+        match update.limits_handed_on {
+            None => {}
+            Some(LimitsChange::Lift) => schedule.limits_handed_on = None,
+            Some(LimitsChange::Hold {
+                to,
+                worked_out_from,
+            }) => {
+                if schedule.limits_handed_on != worked_out_from {
+                    return Err(StorageError::Superseded {
+                        entity: "schedule".into(),
+                    });
+                }
+                schedule.limits_handed_on = Some(to);
+            }
+        }
         if let Some(message) = update.message {
             schedule.message = message;
         }
@@ -2324,9 +2319,6 @@ impl ScheduleStore for MockStorage {
         }
         if let Some(last_run_at) = update.last_run_at {
             schedule.last_run_at = last_run_at;
-        }
-        if let Some(limits) = update.limits_handed_on {
-            schedule.limits_handed_on = limits;
         }
         schedule.updated_at = chrono::Utc::now();
         let updated = schedule.clone();
@@ -4837,6 +4829,8 @@ impl ApprovalStore for MockStorage {
             agent_id: approval.agent_id,
             subject: approval.subject,
             offered: approval.offered,
+            alternatives: approval.alternatives,
+            alternative: None,
             tool_name: approval.tool_name,
             tool_arguments: approval.tool_arguments,
             hook_name: approval.hook_name,
@@ -4991,6 +4985,7 @@ impl ApprovalStore for MockStorage {
         id: Uuid,
         session_id: Uuid,
         scope: swage_protocol::client::question::AnswerScope,
+        alternative: Option<u32>,
         remember: Vec<swage_protocol::client::question::RememberedAnswer>,
     ) -> Result<bool, StorageError> {
         use swage_protocol::client::question::QuestionOwner;
@@ -5008,6 +5003,7 @@ impl ApprovalStore for MockStorage {
             question.session_id = Some(session_id);
             question.state = ApprovalState::Approved;
             question.allowed_for = Some(scope);
+            question.alternative = alternative;
             question.decided_at = Some(chrono::Utc::now());
         }
         for answer in remember {
@@ -5045,6 +5041,7 @@ impl ApprovalStore for MockStorage {
         &self,
         sessions: Vec<Uuid>,
         _turn_id: Option<Uuid>,
+        schedule_id: Option<Uuid>,
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<swage_protocol::client::question::AlsoOpens>,
@@ -5058,7 +5055,7 @@ impl ApprovalStore for MockStorage {
                 answer.state == ApprovalState::Approved
                     && answer.used_at.is_none()
                     && matches!(answer.owner, QuestionOwner::Session(id) if sessions.contains(&id))
-                    && answer.allows_once(&asked, call.as_ref(), &also_opens)
+                    && answer.allows_once(&asked, call.as_ref(), &also_opens, schedule_id)
             })
             .collect();
         unused.sort_by_key(|answer| answer.created_at);
@@ -5139,6 +5136,7 @@ impl ApprovalStore for MockStorage {
         &self,
         id: Uuid,
         reason: Option<&str>,
+        alternative: Option<u32>,
         answer: swage_protocol::client::question::RememberedAnswer,
         login: Option<(Uuid, u32)>,
     ) -> Result<Option<bool>, StorageError> {
@@ -5148,6 +5146,13 @@ impl ApprovalStore for MockStorage {
         {
             return Ok(None);
         }
+        self.db
+            .lock()
+            .await
+            .approvals
+            .get_mut(&id)
+            .unwrap()
+            .alternative = alternative;
         match self
             .remember_answer_if_current(answer, Some(id), login)
             .await

@@ -228,7 +228,7 @@ describe("deleteConversation", () => {
       stopped_work: true,
       folders_removed: ["/data/workspaces/conv-99"],
       folders_kept: [{ path: "/data/workspaces/shared", because: "another session was given it to work in" }],
-      schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
+      changes_kept: [], schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
     };
     fetchMock.mockResolvedValueOnce(mockResponse(answer));
 

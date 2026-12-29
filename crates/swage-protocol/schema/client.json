@@ -196,11 +196,26 @@
       "type": "object"
     },
     "ApprovalDecisionRequest": {
+      "description": "The person's answer to a question: the verdict, and how far an allowing\nanswer reaches.",
       "properties": {
+        "allow_after_all": {
+          "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
+          "type": "boolean"
+        },
+        "alternative": {
+          "description": "Zero-based index into the question's alternatives. Omit to allow\nthe subject as asked. Only a remembered yes can choose another.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "decision": {
           "$ref": "#/$defs/ApprovalDecisionValue"
         },
         "reason": {
+          "description": "Optional human-readable rationale from the reviewer.",
           "type": [
             "string",
             "null"
@@ -299,6 +314,13 @@
         "agent_id": {
           "type": "string"
         },
+        "alternatives": {
+          "description": "Other subjects the person may choose to remember, in index order.",
+          "items": {
+            "$ref": "#/$defs/QuestionSubject"
+          },
+          "type": "array"
+        },
         "asked_in_turn": {
           "description": "The turn whose call met the question, which it keeps when the question\nis left to its conversation.",
           "format": "uuid",
@@ -349,6 +371,13 @@
         },
         "tool_arguments": {
           "description": "That call's parsed arguments, shown with the question."
+        },
+        "tool_call_id": {
+          "description": "The tool call (`call_id`) that raised this question, where a call did.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "tool_name": {
           "type": [
@@ -2179,6 +2208,14 @@
         {
           "description": "Send a message to the conversation, triggering a provider turn.",
           "properties": {
+            "answering_approval_id": {
+              "description": "The question on show in the view when the person sent this message.\nWhen set, words read as an answer apply only to that question and\nnever fall through to another question waiting behind it.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "attachments": {
               "description": "Content parts submitted beside the text, in order; absent means\ntext only. The same contract as `SubmitTurnRequest.attachments`.",
               "items": {
@@ -2232,6 +2269,19 @@
         {
           "description": "Human responds to a pending approval request.\n\nThe client sends this event when the user approves or rejects an action\nthat was held for review by the agent's approval gate. The server\nresolves the pending `ApprovalRequired` event and unblocks (or cancels)\nthe agent turn accordingly.",
           "properties": {
+            "allow_after_all": {
+              "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
+              "type": "boolean"
+            },
+            "alternative": {
+              "description": "Zero-based index into the question's alternatives for a\nremembered yes. Omit to allow the subject as asked.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "approval_id": {
               "description": "Identifies the approval request being resolved.",
               "format": "uuid",
@@ -2868,6 +2918,13 @@
     "ConversationDeletionResponse": {
       "description": "What deleting a conversation did besides removing it and its messages.",
       "properties": {
+        "changes_kept": {
+          "description": "What an agent had changed of the models, the voice or a provider and\nnobody is left to answer for, where it could not be put back: a\nsentence each, saying what stays, why, and where to change it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "folders_kept": {
           "description": "Those of its folders left on the disk, because something else uses\nthem.",
           "items": {
@@ -2898,7 +2955,8 @@
         "stopped_work",
         "folders_removed",
         "folders_kept",
-        "schedules_deleted"
+        "schedules_deleted",
+        "changes_kept"
       ],
       "type": "object"
     },
@@ -5219,6 +5277,11 @@
         {
           "const": "conflict",
           "description": "The operation collides with existing state (a duplicate name, an\nimmutable record).",
+          "type": "string"
+        },
+        {
+          "const": "save_unconfirmed",
+          "description": "A write may have taken effect. The caller must reconcile with the file.",
           "type": "string"
         },
         {
@@ -8633,14 +8696,74 @@
     "PluginControlPreview": {
       "description": "The controls of the page a package on disk offers, before installation:\neach with who serves it once the package is installed and enabled as\nasked.",
       "properties": {
+        "disabled_topics": {
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enable": {
+          "$ref": "#/$defs/PluginInstallEnablement",
+          "description": "The effective change and the resulting scopes, including existing overrides."
+        },
+        "enabled_for_install": {
+          "type": "boolean"
+        },
+        "enabled_topics": {
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "grants": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "name": {
           "type": "string"
+        },
+        "package_digest": {
+          "description": "SHA-384 of the package tree, including process commands and helpers.",
+          "type": "string"
+        },
+        "provider_wrappers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "removed_reply_controls": {
+          "items": {
+            "$ref": "#/$defs/ProvidedReplyControl"
+          },
+          "type": "array"
+        },
+        "removed_web_actions": {
+          "items": {
+            "$ref": "#/$defs/ProvidedWebAction"
+          },
+          "type": "array"
+        },
+        "replaced_revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "reply_controls": {
           "items": {
             "$ref": "#/$defs/ProvidedReplyControl"
           },
           "type": "array"
+        },
+        "version": {
+          "type": "string"
         },
         "web_actions": {
           "items": {
@@ -8651,6 +8774,16 @@
       },
       "required": [
         "name",
+        "version",
+        "package_digest",
+        "grants",
+        "provider_wrappers",
+        "enable",
+        "enabled_for_install",
+        "enabled_topics",
+        "disabled_topics",
+        "removed_web_actions",
+        "removed_reply_controls",
         "web_actions",
         "reply_controls"
       ],
@@ -9412,6 +9545,9 @@
         "name": {
           "type": "string"
         },
+        "shared": {
+          "type": "boolean"
+        },
         "text_label": {
           "description": "When present, the button comes with a text field of this label.",
           "type": [
@@ -9428,6 +9564,7 @@
         }
       },
       "required": [
+        "shared",
         "name",
         "label"
       ],
@@ -10386,6 +10523,33 @@
           "required": [
             "kind",
             "tool"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One call against the version the person saw. Even a remembered\nanswer requires both the same arguments and the same inspection.\nNeither digest grants use of the tool by name.",
+          "properties": {
+            "arguments_hash": {
+              "description": "SHA-384 of the canonical call arguments.",
+              "type": "string"
+            },
+            "digest": {
+              "description": "SHA-384 of the tool's account of what the call would act on\nand change, independent of how the question is worded.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "tool_version",
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "tool",
+            "arguments_hash",
+            "digest"
           ],
           "type": "object"
         },
@@ -11590,6 +11754,66 @@
           },
           "required": [
             "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One invocation, or all invocations for this destination and login\nwhen both command and script are absent. Only the gateway resolves\nthese, never a name supplied in a tool's generic needs.",
+          "properties": {
+            "command": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "destination": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "digest": {
+              "description": "SHA-384 of the script bytes covered by this answer.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "administrator_command",
+              "type": "string"
+            },
+            "login": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "login_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "script": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "times_marked": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "command"
           ],
           "type": "object"
         },
@@ -15178,6 +15402,13 @@
               "description": "Agent that raised the gate.",
               "type": "string"
             },
+            "alternatives": {
+              "description": "Other subjects the person may choose to remember, in index order.",
+              "items": {
+                "$ref": "#/$defs/QuestionSubject"
+              },
+              "type": "array"
+            },
             "approval_id": {
               "description": "Unique identifier for this approval request.",
               "format": "uuid",
@@ -16059,6 +16290,10 @@
     "SetupResponse": {
       "description": "Whether a new install still waits for the person to say how its agents\nrun, and what is offered them first.",
       "properties": {
+        "in_force": {
+          "$ref": "#/$defs/PermissionPreset",
+          "description": "How new sessions start now: what an answer already given chose, for a\nwindow whose own comes after it."
+        },
         "offered_first": {
           "$ref": "#/$defs/PermissionPreset",
           "description": "Offered first and already chosen, and what skipping the question\nwrites ([`PermissionPreset::NEW_INSTALL`])."
@@ -16070,7 +16305,8 @@
       },
       "required": [
         "waiting",
-        "offered_first"
+        "offered_first",
+        "in_force"
       ],
       "type": "object"
     },
@@ -17604,6 +17840,13 @@
     "TopicDeletionResponse": {
       "description": "What deleting a topic did besides removing it and its conversations.",
       "properties": {
+        "changes_kept": {
+          "description": "What an agent had changed of the models, the voice or a provider and\nnobody is left to answer for, where it could not be put back: a\nsentence each, saying what stays, why, and where to change it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "conversations_deleted": {
           "description": "How many conversations were deleted with the topic.",
           "format": "uint32",
@@ -17654,7 +17897,8 @@
         "workflow_runs_stopped",
         "folders_removed",
         "folders_kept",
-        "schedules_deleted"
+        "schedules_deleted",
+        "changes_kept"
       ],
       "type": "object"
     },

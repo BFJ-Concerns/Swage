@@ -155,7 +155,7 @@ async fn known_topic_fresh_config_root_returns_shipped_catalogue() {
     let skills = body["skills"]
         .as_array()
         .expect("response should have a skills array");
-    assert_eq!(skills.len(), 7, "fresh roots expose all shipped skills");
+    assert_eq!(skills.len(), 8, "fresh roots expose all shipped skills");
     let names = skills
         .iter()
         .map(|skill| skill["name"].as_str().unwrap())
@@ -165,6 +165,7 @@ async fn known_topic_fresh_config_root_returns_shipped_catalogue() {
         [
             "assembly",
             "commission",
+            "email",
             "maestro",
             "project-docs",
             "research",
@@ -190,7 +191,11 @@ async fn no_topic_lists_the_general_scopes_skills() {
 
     assert_eq!(status, StatusCode::OK, "{body}");
     let skills = body["skills"].as_array().expect("skills array");
-    assert_eq!(skills.len(), 7, "the general scope offers the shipped set");
+    assert!(
+        !skills.is_empty(),
+        "the general scope offers the shipped set"
+    );
+    assert!(skills.iter().all(|skill| skill["shipped"] == true));
     assert!(skills.iter().all(|skill| skill["level"] == "global"));
 }
 

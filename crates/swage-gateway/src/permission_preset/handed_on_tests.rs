@@ -395,6 +395,7 @@ impl Gateway {
                 &self.state,
                 &question,
                 ApprovalDecision {
+                    alternative: None,
                     decision: ApprovalDecisionValue::Approved,
                     scope: AnswerScope::Once,
                     reason: None,
@@ -626,6 +627,52 @@ async fn a_conversation_an_agent_opens_starts_under_that_agents_preset() {
     );
 }
 
+/// A turn doing work handed on by a stricter one opens conversations no freer
+/// than that work, though the conversation it runs in is free by now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_opened_by_a_held_turn_is_no_freer_than_the_turn() {
+    use swage_protocol::client::conversation::CreateConversationRequest;
+    let on = Gateway::new(vec![]).await;
+    let conversation = on.conversation(Unrestricted).await;
+    let handed_on = TurnAccess::for_tests(&on.state, conversation, ASKS_BEFORE_CHANGES)
+        .hand_on()
+        .await;
+    let held = || {
+        RouteCaller::from(AgentCaller {
+            tool: "conversation_turn",
+            session_id: conversation,
+            agent_id: "gateway".into(),
+            turn_id: None,
+            access: Some(Arc::new(
+                TurnAccess::for_tests(&on.state, conversation, Unrestricted)
+                    .under(handed_on.clone()),
+            )),
+            reply_control: None,
+        })
+    };
+    let before = on.sessions().await;
+    crate::handlers::conversations::create_conversation(
+        State(on.state.clone()),
+        held(),
+        Some(crate::error::Json(CreateConversationRequest {
+            permission_preset: Some(Unrestricted),
+            ..Default::default()
+        })),
+    )
+    .await
+    .map(drop)
+    .expect_err("freer than the turn that asks");
+    assert_eq!(on.sessions().await, before);
+
+    crate::handlers::conversations::create_conversation(State(on.state.clone()), held(), None)
+        .await
+        .map(drop)
+        .expect("opened");
+    let mut opened = on.sessions().await;
+    opened.retain(|session| !before.contains(session));
+    assert_eq!(on.stored(opened[0]).await, Some(ASKS_BEFORE_CHANGES));
+}
+
 /// A message an agent sends to a freer conversation is acted on under the
 /// agent's preset, whoever chose the conversation's own. The person's next
 /// message there has the conversation's.
@@ -712,6 +759,137 @@ async fn a_schedule_follows_the_conversation_that_made_it() {
     }
 }
 
+/// A schedule restored from a recovery bundle still follows the conversation
+/// that made it, restored beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_schedule_follows_the_conversation_that_made_it() {
+    let bundle = {
+        let on = Gateway::new(vec![]).await;
+        let conversation = on.conversation(Unrestricted).await;
+        on.schedule(
+            conversation,
+            SessionPolicy::Fresh {
+                topic_id: Some(on.topic),
+                agent_id: "gateway".into(),
+            },
+        )
+        .await;
+        let exported =
+            crate::onboarding::capture_gateway_recovery_export(&on.state, &RouteCaller::default())
+                .await
+                .unwrap();
+        crate::onboarding::get_gateway_recovery_export(&on.state, exported.id)
+            .await
+            .unwrap()
+    };
+
+    let on = Gateway::new(acting_turns(2)).await;
+    crate::onboarding::import_gateway_recovery_bundle(&on.state, bundle)
+        .await
+        .unwrap();
+    let conversation = on.only_session_of("gateway").await;
+    let schedule = on.state.storage.list_schedules().await.unwrap()[0].id;
+    let opened = on.fires(schedule).await;
+    on.finishes(opened, 1).await;
+    assert_eq!(on.acted_in(opened), 1);
+
+    on.person_switches(conversation, ASKS_BEFORE_CHANGES).await;
+    let opened = on.fires(schedule).await;
+    on.finishes(opened, 1).await;
+    assert_eq!(on.acted_in(opened), 0);
+    assert_eq!(on.stored(opened).await, Some(ASKS_BEFORE_CHANGES));
+}
+
+impl Gateway {
+    /// The agent in `author` saves a workflow whose one worker is told to act.
+    async fn saves_workflow(&self, name: &str, source: &str, author: Uuid) -> Uuid {
+        crate::service::save_workflow_script(
+            &self.state,
+            crate::service::WorkflowScriptDraft {
+                topic_id: self.topic,
+                name: name.into(),
+                description: String::new(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: false,
+                authoring_session_id: Some(author),
+                limits: self.agent_in(author).await.limits().await,
+            },
+            "workflow_save",
+            Some(author),
+        )
+        .await
+        .expect("saved")
+        .script_id
+    }
+
+    /// The person starts the workflow. Whether its worker acted, or was made
+    /// to wait for their yes.
+    async fn workflow_acts(&self, script: Uuid) -> bool {
+        let acted = self.acted.lock().unwrap().len();
+        let waiting = self.state.storage.list_all_pending().await.unwrap().len();
+        crate::workflow::start_saved_run(
+            State(self.state.clone()),
+            crate::error::Path(script),
+            crate::error::Json(swage_protocol::client::workflow::StartWorkflowRunRequest {
+                args: serde_json::Value::Null,
+                budget: None,
+            }),
+        )
+        .await
+        .expect("the run starts");
+        tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+            loop {
+                if self.acted.lock().unwrap().len() > acted {
+                    return true;
+                }
+                if self.state.storage.list_all_pending().await.unwrap().len() > waiting {
+                    return false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the worker acts or asks")
+    }
+}
+
+/// A workflow an agent saved runs no more freely than that agent's
+/// conversation does as the person starts it, whether it is started itself or
+/// composed by a workflow of the person's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_workflow_follows_the_conversation_that_saved_it() {
+    let on = Gateway::new(acting_turns(4)).await;
+    let author = on.conversation(Unrestricted).await;
+    let saved = on
+        .saves_workflow("acts", "return await agent('Do it.');", author)
+        .await;
+    let composing = crate::service::create_workflow_script(
+        &on.state,
+        crate::service::WorkflowScriptDraft {
+            topic_id: on.topic,
+            name: "composes".into(),
+            description: String::new(),
+            source: "return await workflow('acts');".into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: None,
+            limits: crate::turn::Limits::NONE,
+        },
+        "operator_http",
+        None,
+    )
+    .await
+    .unwrap()
+    .script_id;
+    assert!(on.workflow_acts(saved).await);
+    assert!(on.workflow_acts(composing).await);
+
+    on.person_switches(author, ASKS_BEFORE_CHANGES).await;
+    assert!(!on.workflow_acts(saved).await, "started itself");
+    assert!(!on.workflow_acts(composing).await, "composed");
+}
+
 /// A yes to what an agent's work asked in a freer conversation lets that one
 /// thing go ahead: more work the agent sends there is held as the turn that
 /// asked was, and the person's own next turn is not.
@@ -723,7 +901,7 @@ async fn work_taken_up_after_a_yes_is_still_held_to_who_started_it() {
     on.sends(on.agent_in(starter).await, freer).await;
     on.finishes(freer, 1).await;
     assert_eq!(on.acted_in(freer), 0, "it waits for the yes");
-    crate::question::in_words::answer(&on.state, freer, None, "allow")
+    crate::question::in_words::answer(&on.state, freer, None, "allow", None)
         .await
         .unwrap()
         .expect("the question takes the answer");

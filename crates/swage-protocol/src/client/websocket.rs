@@ -258,6 +258,12 @@ pub enum ClientEvent {
         thread_id: Option<Uuid>,
         #[serde(skip_serializing_if = "Option::is_none")]
         selected_model_id: Option<String>,
+        /// The question on show in the view when the person sent this message.
+        /// When set, words read as an answer apply only to that question and
+        /// never fall through to another question waiting behind it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, as = "Option<_>")]
+        answering_approval_id: Option<Uuid>,
     },
     /// Human responds to a pending approval request.
     ///
@@ -274,9 +280,18 @@ pub enum ClientEvent {
         #[serde(default, skip_serializing_if = "AnswerScope::is_once")]
         #[ts(optional, as = "Option<_>")]
         scope: AnswerScope,
+        /// Zero-based index into the question's alternatives for a
+        /// remembered yes. Omit to allow the subject as asked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alternative: Option<u32>,
         /// Optional explanation from the human reviewer.
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// Whether the person explicitly chose to allow a question that was
+        /// already refused or expired.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(optional, as = "Option<_>")]
+        allow_after_all: bool,
     },
     /// Subscribe to one or more observability channels by name.
     ///
@@ -775,6 +790,10 @@ pub enum ServerEvent {
         agent_id: String,
         /// What the person is asked to allow.
         subject: QuestionSubject,
+        /// Other subjects the person may choose to remember, in index order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(optional, as = "Option<_>")]
+        alternatives: Vec<QuestionSubject>,
         /// The scopes an allowing answer may be given, narrowest first. The
         /// client offers exactly these; a refusal is always open as well.
         offered: Vec<AnswerScope>,

@@ -61,7 +61,9 @@ sequences by hand:
   gateway built from the tree. Neither `just test`, `just verify` nor CI runs
   them; a build run's shakedown runs them once over everything it landed.
   `just test-e2e -g "<journey title>"` runs one journey through the launcher
-  that gives it its gateway and environment.
+  that gives it its gateway and environment. Whoever changes a control, a
+  sentence or a frame that a journey reads brings the journey along, and shows
+  it with `just test-e2e -g`.
 - `just test-repeat <filter> <count>` for a Rust test that fails by chance. It
   runs the whole Rust workspace `<count>` times, for the load a full gate
   makes, with the temporary directory on a disk and then again with it in

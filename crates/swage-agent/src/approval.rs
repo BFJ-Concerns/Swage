@@ -118,6 +118,11 @@ pub(crate) enum ApprovalGateOutcome {
 /// giving up on what it had asked.
 pub const WORK_STOPPED_REASON: &str = "the work it was about was stopped before it was answered";
 
+/// Why a turn-only question (running without the sandbox, or signing in on
+/// the agent's browser) was closed when the person sent another message: the
+/// turn goes on without that answer so their new message is not held behind it.
+pub const SUPERSEDED_BY_MESSAGE: &str = "the person sent another message before answering";
+
 /// Model-facing tool result for a call the person denied. The decision is
 /// stated in fixed words; the UI's reason string describes which control was
 /// used, not anything the person said, so it never reaches the model.
@@ -237,6 +242,7 @@ mod tests {
     #[test]
     fn approval_decision_approved() {
         let d = ApprovalDecision {
+            alternative: None,
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Once,
             reason: None,
@@ -247,6 +253,7 @@ mod tests {
     #[test]
     fn approval_decision_rejected() {
         let d = ApprovalDecision {
+            alternative: None,
             decision: ApprovalDecisionValue::Rejected,
             scope: AnswerScope::Once,
             reason: Some("too dangerous".to_string()),
@@ -257,6 +264,7 @@ mod tests {
     #[test]
     fn approval_decision_debug_and_clone() {
         let d = ApprovalDecision {
+            alternative: None,
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Once,
             reason: Some("looks good".to_string()),
@@ -271,6 +279,7 @@ mod tests {
     async fn approval_decision_traverses_oneshot_channel() {
         let (tx, rx) = tokio::sync::oneshot::channel::<ApprovalDecision>();
         tx.send(ApprovalDecision {
+            alternative: None,
             decision: ApprovalDecisionValue::Approved,
             scope: AnswerScope::Once,
             reason: None,

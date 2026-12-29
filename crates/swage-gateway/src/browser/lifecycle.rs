@@ -166,6 +166,14 @@ impl BrowserTurn {
         }
     }
 
+    /// Open without a question only the sites `resolved` lists, which the
+    /// limits a turn's work came with can make fewer than it was made with.
+    pub(crate) fn listing_the_sites_of(mut self, resolved: &ResolvedConfig) -> Self {
+        self.allow_hosts
+            .clone_from(&resolved.runtime.tools.browser.allow_hosts);
+        self
+    }
+
     pub(crate) fn for_call(
         &self,
         session_id: &str,

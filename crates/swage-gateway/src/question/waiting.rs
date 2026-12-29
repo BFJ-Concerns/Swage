@@ -52,6 +52,7 @@ pub(crate) fn as_event(question: &ApprovalRequest) -> ServerEvent {
         owner: question.owner,
         agent_id: question.agent_id.clone(),
         subject: question.subject.clone(),
+        alternatives: question.alternatives.clone(),
         offered: question.offered.clone(),
         tool_name: question.tool_name.clone(),
         tool_arguments: question.tool_arguments.clone(),
@@ -103,18 +104,6 @@ pub(crate) async fn leave(
     };
     let call = (question.tool_name, question.arguments);
     let also_opens = AlsoOpens::told_in(question.context.as_ref());
-    let same = |asked: &ApprovalRequest| match &asked.subject {
-        together @ QuestionSubject::ScheduleNeeds { .. } => {
-            let refused = asked.state == ApprovalState::Rejected;
-            together.allows().iter().any(|part| {
-                part.covers(&question.subject) || refused && takes_in(part, &question.subject)
-            })
-        }
-        subject => {
-            *subject == question.subject
-                && asked.allows_once(&question.subject, Some(&call), &also_opens)
-        }
-    };
     let earlier = match place.schedule_id {
         Some(schedule_id) => state
             .storage
@@ -127,13 +116,44 @@ pub(crate) async fn leave(
                     .as_ref()
                     .is_some_and(|place| place.schedule_id == Some(schedule_id))
             })
-            .find(&same),
+            .find(|asked| {
+                let refused = asked.state == ApprovalState::Rejected;
+                let pending = asked.state == ApprovalState::Pending
+                    && matches!(asked.owner, QuestionOwner::Session(_));
+                if !refused && !pending {
+                    return false;
+                }
+                match &asked.subject {
+                    together @ QuestionSubject::ScheduleNeeds { .. } => {
+                        together.allows().iter().any(|part| {
+                            part.covers(&question.subject)
+                                || (refused && takes_in(part, &question.subject))
+                        })
+                    }
+                    subject => {
+                        let matches_subject = subject.covers(&question.subject)
+                            || (refused && takes_in(subject, &question.subject));
+                        if !matches_subject {
+                            return false;
+                        }
+                        refused || {
+                            let told = AlsoOpens::told_in(asked.context.as_ref());
+                            also_opens
+                                .iter()
+                                .all(|needed| told.iter().any(|opens| opens.allows(needed)))
+                        }
+                    }
+                }
+            }),
         None => state
             .storage
             .list_pending_by_session(conversation)
             .await?
             .into_iter()
-            .find(&same),
+            .find(|asked| {
+                asked.subject == question.subject
+                    && asked.allows_once(&question.subject, Some(&call), &also_opens, None)
+            }),
     };
     match earlier.map(|asked| (asked.state, asked.owner)) {
         Some((ApprovalState::Pending, QuestionOwner::Session(_))) => {
@@ -147,9 +167,16 @@ pub(crate) async fn leave(
         // The session that asks ends with its work.
         offered.retain(|scope| *scope != AnswerScope::Session);
     }
+    let mut context = question.context;
+    if let Some(schedule_id) = place.schedule_id
+        && let Some(schedule) = state.storage.get_schedule(schedule_id).await?
+    {
+        context = swage_storage::model::with_schedule_work(context, &schedule);
+    }
     let left = state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: question.subject.alternatives(),
             owner: QuestionOwner::Session(conversation),
             agent_id: agent_id.to_owned(),
             subject: question.subject,
@@ -158,7 +185,7 @@ pub(crate) async fn leave(
             tool_arguments: Some(call.1),
             hook_name: question.hook_name,
             prompt: question.prompt,
-            context: question.context,
+            context,
             timeout_at: question
                 .timeout_secs
                 .and_then(|after| chrono::Duration::try_seconds(after.try_into().ok()?))
@@ -178,7 +205,7 @@ fn takes_in(named: &QuestionSubject, asked: &QuestionSubject) -> bool {
         (named, asked),
         (
             QuestionSubject::ToolCall { tool: named, action: None },
-            QuestionSubject::ToolCall { tool: asked, .. },
+            QuestionSubject::ToolCall { tool: asked, .. } | QuestionSubject::ToolVersion { tool: asked, .. },
         ) if named == asked
     )
 }
@@ -196,10 +223,26 @@ fn outlives_its_turn(question: &ApprovalRequest) -> bool {
 }
 
 /// Let the turn that waits in `session_id` go on without its answer, since
-/// the person has turned to something else. The question stays open.
-pub(crate) async fn let_go(state: &AppState, session_id: Uuid) -> Result<(), GatewayError> {
+/// the person has turned to something else. Questions that outlive their turn
+/// stay open in the conversation; turn-only questions (unsandboxed or sign-in)
+/// are closed so the turn resumes without holding the new message behind them.
+///
+/// When `holding_turn_id` is `Some`, only questions belonging to that turn are
+/// released — a later turn's question is never released by a queued message
+/// that arrived while an earlier turn held the session.
+pub(crate) async fn let_go(
+    state: &AppState,
+    session_id: Uuid,
+    holding_turn_id: Option<Uuid>,
+) -> Result<(), GatewayError> {
     for question in state.storage.list_pending_by_session(session_id).await? {
-        if !outlives_its_turn(&question) {
+        let Some(turn_id) = question.owner.turn_id() else {
+            continue;
+        };
+        if holding_turn_id.is_some_and(|holding| holding != turn_id) {
+            continue;
+        }
+        if question.hook_name.is_some() {
             continue;
         }
         // Taken first, so that no answer can be given to the wait while it
@@ -213,16 +256,63 @@ pub(crate) async fn let_go(state: &AppState, session_id: Uuid) -> Result<(), Gat
         else {
             continue;
         };
-        let left = state
-            .storage
-            .leave_question_waiting(question.id, session_id)
-            .await?;
-        // The gate wakes on this and reads whose the question is now.
-        drop(waiter);
-        // The chats linked to the conversation had the question already.
-        if let Some(left) = left {
+        if outlives_its_turn(&question) {
+            let left = match state
+                .storage
+                .leave_question_waiting(question.id, session_id)
+                .await
+            {
+                Ok(left) => left,
+                Err(error) => {
+                    // Put the waiter back so a failed transfer never drops the
+                    // channel and reads as a timeout.
+                    crate::approval_scope::restore_approval_waiter(state, &question, waiter);
+                    return Err(error.into());
+                }
+            };
+            let Some(left) = left else {
+                crate::approval_scope::restore_approval_waiter(state, &question, waiter);
+                continue;
+            };
+            // The gate wakes on this and reads whose the question is now.
+            drop(waiter);
+            // The chats linked to the conversation had the question already.
             deadline::arm(state, &left);
             state.send_to_session(session_id, &as_event(&left)).await;
+            crate::service::announce_session_updated(&state.broadcast, session_id);
+        } else {
+            // Unsandboxed and sign-in questions cannot outlive their turn.
+            // Close the question with a distinct reason so the gate resumes the
+            // turn without the answer rather than holding the person's message.
+            let closed = match state
+                .storage
+                .update_approval_state(
+                    question.id,
+                    ApprovalState::Expired,
+                    Some(swage_agent::approval::SUPERSEDED_BY_MESSAGE),
+                )
+                .await
+            {
+                Ok(closed) => closed,
+                Err(error) => {
+                    crate::approval_scope::restore_approval_waiter(state, &question, waiter);
+                    return Err(error.into());
+                }
+            };
+            if !closed {
+                crate::approval_scope::restore_approval_waiter(state, &question, waiter);
+                continue;
+            }
+            drop(waiter);
+            state
+                .send_to_session(
+                    session_id,
+                    &ServerEvent::ApprovalExpired {
+                        approval_id: question.id,
+                        timeout_policy: question.timeout_policy.to_string(),
+                    },
+                )
+                .await;
             crate::service::announce_session_updated(&state.broadcast, session_id);
         }
     }
@@ -263,6 +353,7 @@ pub(crate) async fn use_answer(
     state: &AppState,
     session_id: Uuid,
     turn_id: Option<Uuid>,
+    schedule_id: Option<Uuid>,
     asked: &QuestionSubject,
     call: Option<(String, serde_json::Value)>,
     also_opens: &[AlsoOpens],
@@ -271,7 +362,14 @@ pub(crate) async fn use_answer(
     let login_marks = super::login_marks(state, asked).await?;
     Ok(state
         .storage
-        .use_answer(sessions, turn_id, asked.clone(), call, also_opens.to_vec())
+        .use_answer(
+            sessions,
+            turn_id,
+            schedule_id,
+            asked.clone(),
+            call,
+            also_opens.to_vec(),
+        )
         .await?
         .map(|answered| TakenYes {
             id: answered.id,
@@ -284,6 +382,7 @@ pub(crate) async fn use_answer(
 pub(crate) async fn is_open(
     state: &AppState,
     session_id: Uuid,
+    schedule_id: Option<Uuid>,
     asked: &QuestionSubject,
     call: Option<&(String, serde_json::Value)>,
 ) -> Result<bool, GatewayError> {
@@ -295,7 +394,7 @@ pub(crate) async fn is_open(
         if pending.iter().any(|question| {
             matches!(question.owner, QuestionOwner::Session(_))
                 && question.subject == *asked
-                && question.allows_once(asked, call, &[])
+                && question.allows_once(asked, call, &[], schedule_id)
         }) {
             return Ok(true);
         }
@@ -321,33 +420,53 @@ pub(crate) fn allowable_after_all(question: &ApprovalRequest) -> bool {
 }
 
 /// Settle an answer to a question nothing waits on: one that belongs to its
-/// conversation, or one settled earlier that the person now allows after all.
+/// conversation, or one settled earlier that the person explicitly reopens
+/// (`allow_after_all`).
+///
+/// For a refused `KeepChange` question, returns `Some(true)` if the change
+/// went back or `Some(false)` if the person's later choice stayed in place.
+/// What follows from an answer that was stored is done though its caller goes.
 pub(crate) async fn decide(
     state: &AppState,
     question: &ApprovalRequest,
     decision: ApprovalDecision,
-) -> Result<(), ApiError> {
+    allow_after_all: bool,
+) -> Result<Option<bool>, ApiError> {
+    let (state, question) = (state.clone(), question.clone());
+    tokio::spawn(
+        async move { decide_and_follow(&state, &question, decision, allow_after_all).await },
+    )
+    .await
+    .map_err(|error| ApiError::internal(format!("The answer was not finished: {error}")))?
+}
+
+async fn decide_and_follow(
+    state: &AppState,
+    question: &ApprovalRequest,
+    decision: ApprovalDecision,
+    allow_after_all: bool,
+) -> Result<Option<bool>, ApiError> {
     let storage = |error: swage_core::StorageError| ApiError::internal(error.to_string());
     let approved = decision.is_approved();
-    if approved && !question.offered.contains(&decision.scope) {
-        return Err(ApiError::validation(
-            "this question does not offer an answer with that scope".to_string(),
-        ));
-    }
+    let selected = crate::question::offered_subject(question, &decision)?;
     let asked_in = question
         .session_id
         .ok_or_else(|| ApiError::not_found("question owner", question.id))?;
     let conversation = conversation_of(state, asked_in).await?;
+    let schedule_changed = || {
+        ApiError::conflict(
+            "This schedule changed. Nothing was allowed. Review the new question in the conversation that asked."
+                .into(),
+        )
+    };
     if approved {
         if !super::for_schedule::still_current(state, conversation, question).await? {
-            return Err(ApiError::conflict(
-                "This schedule changed. Nothing was allowed. Review the new question in the conversation that asked.".into()
-            ));
+            return Err(schedule_changed());
         }
         super::login_at_answer(state, &question.subject).await?;
     }
     let remember = if approved {
-        super::answers_to_remember(state, question, decision.scope).await?
+        super::answers_to_remember(state, question, selected, decision.scope).await?
     } else {
         Vec::new()
     };
@@ -356,6 +475,7 @@ pub(crate) async fn decide(
     if question.state == ApprovalState::Pending {
         let decided = if approved {
             SessionQuestionDecision::Allow {
+                alternative: decision.alternative,
                 scope: decision.scope,
                 remember,
                 reason: decision.reason.clone(),
@@ -376,17 +496,39 @@ pub(crate) async fn decide(
                 deadline::announce_expiry(state, asked_in, question).await;
                 return Err(closed());
             }
-            SessionQuestionResult::Closed => return Err(closed()),
+            SessionQuestionResult::Closed => {
+                // The schedule may have changed between `still_current` and
+                // the atomic transaction check in storage.
+                if approved
+                    && !super::for_schedule::still_current(state, conversation, question).await?
+                {
+                    return Err(schedule_changed());
+                }
+                return Err(closed());
+            }
         }
     } else {
-        let allowed = approved
+        let allowed = allow_after_all
+            && approved
             && allowable_after_all(question)
             && state
                 .storage
-                .allow_after_all(question.id, conversation, decision.scope, remember)
+                .allow_after_all(
+                    question.id,
+                    conversation,
+                    decision.scope,
+                    decision.alternative,
+                    remember,
+                )
                 .await
                 .map_err(storage)?;
         if !allowed {
+            if allow_after_all
+                && approved
+                && !super::for_schedule::still_current(state, conversation, question).await?
+            {
+                return Err(schedule_changed());
+            }
             return Err(closed());
         }
     }
@@ -403,8 +545,19 @@ pub(crate) async fn decide(
         )
         .await;
     crate::service::announce_session_updated(&state.broadcast, conversation);
-    follow_up(state, question.id).await;
-    Ok(())
+    if asked_in != conversation {
+        crate::service::announce_session_updated(&state.broadcast, asked_in);
+    }
+    if let Some(helper_session) = question
+        .place
+        .as_ref()
+        .map(|place| place.session_id)
+        .filter(|id| !id.is_nil() && *id != conversation && *id != asked_in)
+    {
+        crate::service::announce_session_updated(&state.broadcast, helper_session);
+    }
+    let keep_change_undone = follow_up_with_outcome(state, question.id).await;
+    Ok(keep_change_undone)
 }
 
 /// How long to wait before each further try at what follows from an answer.
@@ -416,16 +569,28 @@ const TRIED_AGAIN_AFTER: [Duration; 3] = [
 
 /// Do what follows from the settled question `id`, unless it has been done.
 /// The answer itself stands: where what follows cannot be done now it is
-/// tried again, and where it never can be, a change that then stays is said
-/// to stay, and anything else is tried as the gateway next starts.
+/// tried again, and again as the gateway next starts. It goes on where its
+/// caller does not, such as a page that is closed.
 pub(crate) fn follow_up(state: &AppState, id: Uuid) -> BoxFuture<'_, ()> {
-    // Boxed, since undoing a change may itself settle questions.
     Box::pin(async move {
-        let Err(error) = follow(state, id).await else {
-            return;
+        let _ = follow_up_with_outcome(state, id).await;
+    })
+}
+
+fn follow_up_with_outcome(state: &AppState, id: Uuid) -> BoxFuture<'_, Option<bool>> {
+    // Boxed, since undoing a change may itself settle questions.
+    let state = state.clone();
+    Box::pin(async move {
+        let followed = tokio::spawn({
+            let state = state.clone();
+            async move { follow(&state, id).await }
+        });
+        let error = match followed.await {
+            Ok(Ok(outcome)) => return outcome,
+            Ok(Err(error)) => error,
+            Err(error) => GatewayError::RuntimeError(error.to_string()),
         };
         tracing::warn!(approval_id = %id, %error, "could not do what an answer calls for; trying again");
-        let state = state.clone();
         tokio::spawn(async move {
             let mut last = error;
             for wait in TRIED_AGAIN_AFTER {
@@ -434,15 +599,13 @@ pub(crate) fn follow_up(state: &AppState, id: Uuid) -> BoxFuture<'_, ()> {
                     () = tokio::time::sleep(wait) => {}
                 }
                 match follow(&state, id).await {
-                    Ok(()) => return,
+                    Ok(_) => return,
                     Err(error) => last = error,
                 }
             }
             tracing::error!(approval_id = %id, error = %last, "what an answer calls for was not done");
-            if let Err(error) = super::keep_change::could_not_undo(&state, id, &last).await {
-                tracing::error!(approval_id = %id, %error, "could not say that a change stays");
-            }
         });
+        None
     })
 }
 
@@ -474,11 +637,12 @@ impl Drop for Following<'_> {
     }
 }
 
-async fn follow(state: &AppState, id: Uuid) -> Result<(), GatewayError> {
+async fn follow(state: &AppState, id: Uuid) -> Result<Option<bool>, GatewayError> {
+    let mut undone = None;
     while let Some(following) = Following::start(state, id) {
         if let Some(question) = due(state, id).await? {
             let final_answer = !allowable_after_all(&question);
-            follow_from(state, question).await?;
+            undone = follow_from(state, question).await?;
             if final_answer {
                 break;
             }
@@ -491,7 +655,7 @@ async fn follow(state: &AppState, id: Uuid) -> Result<(), GatewayError> {
             break;
         }
     }
-    Ok(())
+    Ok(undone)
 }
 
 async fn due(state: &AppState, id: Uuid) -> Result<Option<ApprovalRequest>, GatewayError> {
@@ -501,21 +665,27 @@ async fn due(state: &AppState, id: Uuid) -> Result<Option<ApprovalRequest>, Gate
 
 /// Allow after all can replace a refusal or expiry during its follow-up.
 /// The new approval must reach the work even if its own caller has gone.
-async fn follow_from(state: &AppState, mut question: ApprovalRequest) -> Result<(), GatewayError> {
+async fn follow_from(
+    state: &AppState,
+    mut question: ApprovalRequest,
+) -> Result<Option<bool>, GatewayError> {
     let id = question.id;
     loop {
-        follow_decision(state, &question).await?;
+        let undone = follow_decision(state, &question).await?;
         if state.storage.followed_up(id, question.state).await? {
-            return Ok(());
+            return Ok(undone);
         }
         let Some(next) = due(state, id).await? else {
-            return Ok(());
+            return Ok(undone);
         };
         question = next;
     }
 }
 
-async fn follow_decision(state: &AppState, question: &ApprovalRequest) -> Result<(), GatewayError> {
+async fn follow_decision(
+    state: &AppState,
+    question: &ApprovalRequest,
+) -> Result<Option<bool>, GatewayError> {
     if let Some(asked_in) = question.session_id {
         let conversation = conversation_of(state, asked_in).await?;
         match (&question.subject, question.state.clone()) {
@@ -524,7 +694,7 @@ async fn follow_decision(state: &AppState, question: &ApprovalRequest) -> Result
             | (QuestionSubject::ScheduleNeeds { .. }, ApprovalState::Approved)
             | (QuestionSubject::Unrestricted, _) => {}
             (QuestionSubject::KeepChange { .. }, _) => {
-                super::keep_change::undo(state, question).await?;
+                return super::keep_change::undo(state, question).await;
             }
             (_, ApprovalState::Approved) => take_up_again(state, conversation, question).await?,
             (_, ApprovalState::Rejected) => tell_refused(state, conversation, question).await?,
@@ -532,7 +702,7 @@ async fn follow_decision(state: &AppState, question: &ApprovalRequest) -> Result
             (_, ApprovalState::Expired | ApprovalState::Pending) => {}
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Start the work again where the question was left, now that it is allowed.
@@ -574,8 +744,18 @@ async fn tell_refused(
     conversation: Uuid,
     question: &ApprovalRequest,
 ) -> Result<(), GatewayError> {
+    say_once(state, conversation, question, &refused_message(question)).await
+}
+
+/// Say `content`, which follows from the answer to `question`, in the
+/// conversation that asked, unless it has been said there already.
+pub(super) async fn say_once(
+    state: &AppState,
+    conversation: Uuid,
+    question: &ApprovalRequest,
+    content: &str,
+) -> Result<(), GatewayError> {
     let thread = crate::resumption::thread_of(state, conversation, asked_in(question)).await?;
-    let content = refused_message(question);
     // A gateway may stop between saying it and noting that it was said.
     let said = state.storage.list_messages_by_thread(thread.id).await?;
     if said.iter().any(|message| {
@@ -594,7 +774,7 @@ async fn tell_refused(
             turn_id: None,
             agent_id: question.agent_id.clone(),
             origin: MessageOrigin::Platform,
-            content,
+            content: content.to_owned(),
         },
     )
     .await?;

@@ -523,6 +523,7 @@ impl PluginStore for SqliteStorage {
                 "version": revision.version,
                 "installed_from": revision.installed_from,
                 "install_dir": revision.install_dir,
+                "package_digest": revision.package_digest,
                 "provenance": revision.provenance,
                 "provides": revision.manifest["provides"],
                 "grants": revision.manifest["grants"],
@@ -1137,6 +1138,7 @@ mod tests {
             manifest: serde_json::json!({ "name": name, "provides": { "tools": [] } }),
             installed_from: "/src/plugin".into(),
             provenance: "installed".into(),
+            package_digest: "test-package".into(),
             install_dir: format!("/root/plugins/{name}/{revision}"),
         }
     }

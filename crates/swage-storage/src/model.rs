@@ -2602,6 +2602,7 @@ pub struct PluginRevisionRecord {
 /// number (the next after the plugin's last); the store refuses a repeat.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewPluginRevision {
+    pub package_digest: String,
     pub plugin_name: String,
     pub revision: u32,
     pub version: String,
@@ -2920,6 +2921,7 @@ pub enum SessionQuestionDecision {
     Allow {
         /// How far the yes reaches, kept with the question.
         scope: AnswerScope,
+        alternative: Option<u32>,
         remember: Vec<swage_protocol::client::question::RememberedAnswer>,
         reason: Option<String>,
     },
@@ -2928,6 +2930,47 @@ pub enum SessionQuestionDecision {
         remember: Option<swage_protocol::client::question::RememberedAnswer>,
         reason: Option<String>,
     },
+}
+
+/// A value an agent changed that nobody has settled: what it goes back to
+/// unless the person keeps it, and what the agent made it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnsettledChange {
+    /// Which value it is, in the gateway's words.
+    pub value: String,
+    /// Whether the save that makes the change is still under way. Such a row
+    /// stands beside the one for the changes before it.
+    pub being_saved: bool,
+    pub was: serde_json::Value,
+    pub made: serde_json::Value,
+    /// The conversation the question is put in.
+    pub asked_in: Uuid,
+    /// The question that asks about it; `None` where none was put, or it went
+    /// with its conversation.
+    pub question_id: Option<Uuid>,
+}
+
+/// One write to the values nobody has settled, with what it does to the
+/// questions about them
+/// ([`crate::ApprovalStore::replace_unsettled_changes`]).
+#[derive(Debug, Default)]
+pub struct UnsettledChangesEdit {
+    /// Every row there is to be.
+    pub now: Vec<UnsettledChange>,
+    /// A question to put, under the id the rows it asks about name.
+    pub ask: Option<(Uuid, NewApprovalRequest)>,
+    /// Open questions that ask about less than they did, or about something
+    /// else of the same value: what each now says.
+    pub reworded: Vec<(
+        Uuid,
+        swage_protocol::client::question::QuestionSubject,
+        String,
+    )>,
+    /// Questions with nothing left to ask, each with its session.
+    pub closed: Vec<(Uuid, Uuid)>,
+    /// What the person is to be told came of a refused question, kept with it
+    /// until they have been.
+    pub outcome: Option<(Uuid, String)>,
 }
 
 /// A persisted question to the person — one row in the `approval_requests`
@@ -2949,6 +2992,10 @@ pub struct ApprovalRequest {
     /// The scopes an allowing answer may be given, as the question was
     /// raised with them. A decision with any other scope is refused.
     pub offered: Vec<AnswerScope>,
+    /// Other subjects offered for the same work, each valid for every
+    /// offered scope beyond Once. The order fixes their decision indices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<QuestionSubject>,
     /// The tool whose call raised the question, where a call did.
     pub tool_name: Option<String>,
     /// That call's arguments, for display with the question.
@@ -2975,15 +3022,91 @@ pub struct ApprovalRequest {
     pub used_at: Option<DateTime<Utc>>,
     /// How far the yes to a question that belongs to its session reaches.
     pub allowed_for: Option<AnswerScope>,
+    /// Which alternative was chosen, absent for the original subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternative: Option<u32>,
     /// Where it was asked, kept where the session alone does not say it.
     pub place: Option<QuestionPlace>,
 }
 
+/// The key in [`ApprovalRequest::context`] holding the `call_id` of the tool
+/// call that raised the question.
+pub const TOOL_CALL_ID_KEY: &str = "tool_call_id";
+
+/// The key in [`ApprovalRequest::context`] holding the SHA-384 digest of the
+/// schedule's work (instructions, script and check) at the time the question
+/// was put.
+pub const SCHEDULE_WORK_KEY: &str = "schedule_work";
+
+/// Attach `call_id` to `context` under [`TOOL_CALL_ID_KEY`], preserving any
+/// other fields already present.
+pub fn with_tool_call_id(
+    context: Option<serde_json::Value>,
+    call_id: Option<&str>,
+) -> Option<serde_json::Value> {
+    let Some(call_id) = call_id.filter(|id| !id.is_empty()) else {
+        return context;
+    };
+    let mut map = match context {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(other) => {
+            let mut map = serde_json::Map::new();
+            map.insert("detail".into(), other);
+            map
+        }
+        None => serde_json::Map::new(),
+    };
+    map.insert(
+        TOOL_CALL_ID_KEY.into(),
+        serde_json::Value::String(call_id.to_owned()),
+    );
+    Some(serde_json::Value::Object(map))
+}
+
+/// The SHA-384 digest of a schedule's work (instructions, script and check),
+/// kept on questions about that schedule so an edit invalidates an earlier
+/// card's yes.
+pub fn schedule_work_digest(schedule: &Schedule) -> serde_json::Value {
+    use sha2::{Digest, Sha384};
+    let definition = serde_json::to_vec(&(&schedule.message, &schedule.script, &schedule.gate))
+        .expect("schedule instructions, script and check serialise as JSON");
+    serde_json::json!(Sha384::digest(definition).as_slice())
+}
+
+/// Attach `schedule_work` for `schedule` to `context` under
+/// [`SCHEDULE_WORK_KEY`], preserving any other fields already present.
+pub fn with_schedule_work(
+    context: Option<serde_json::Value>,
+    schedule: &Schedule,
+) -> Option<serde_json::Value> {
+    let mut map = match context {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(other) => {
+            let mut map = serde_json::Map::new();
+            map.insert("detail".into(), other);
+            map
+        }
+        None => serde_json::Map::new(),
+    };
+    map.insert(SCHEDULE_WORK_KEY.into(), schedule_work_digest(schedule));
+    Some(serde_json::Value::Object(map))
+}
+
 impl ApprovalRequest {
-    /// Whether this question, once allowed, allows `asked` this one time. A
-    /// question about a call is allowed for that call as it was shown, tool
-    /// and arguments; any other for the thing it names. What it said a yes
-    /// opens beside is allowed for the call it was raised by.
+    /// The `call_id` of the tool call that raised this question, where recorded.
+    pub fn tool_call_id(&self) -> Option<&str> {
+        self.context
+            .as_ref()?
+            .get(TOOL_CALL_ID_KEY)?
+            .as_str()
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Whether this question, once allowed, allows `asked` this one time for
+    /// work belonging to `schedule_id`. A question raised by a call is allowed
+    /// for that call as it was shown, tool and arguments, so a late yes for a
+    /// folder or a site is never used up by other work in the conversation.
+    /// What it said a yes opens beside is allowed for the call it was raised by.
     ///
     /// `also_opens` is what the question now to be asked would say so. A yes
     /// allows nothing where its own question left one of those out.
@@ -2992,14 +3115,23 @@ impl ApprovalRequest {
         asked: &QuestionSubject,
         call: Option<&(String, serde_json::Value)>,
         also_opens: &[AlsoOpens],
+        schedule_id: Option<Uuid>,
     ) -> bool {
+        let question_schedule = self.place.as_ref().and_then(|place| place.schedule_id);
+        if question_schedule != schedule_id {
+            return false;
+        }
         let raised_by_it = call.is_some_and(|(tool, arguments)| {
             self.tool_name.as_deref() == Some(tool)
                 && self.tool_arguments.as_ref() == Some(arguments)
         });
         let told = AlsoOpens::told_in(self.context.as_ref());
         let covers = if self.subject.covers(asked) {
-            raised_by_it || !self.subject.is_about_the_call()
+            if self.tool_name.is_some() {
+                raised_by_it
+            } else {
+                raised_by_it || !self.subject.is_about_the_call()
+            }
         } else {
             raised_by_it
                 && (told.iter())
@@ -3031,6 +3163,9 @@ pub struct NewApprovalRequest {
     pub agent_id: String,
     pub subject: QuestionSubject,
     pub offered: Vec<AnswerScope>,
+    /// Other subjects offered for the same work, each valid for every
+    /// offered scope beyond Once. The order fixes their decision indices.
+    pub alternatives: Vec<QuestionSubject>,
     pub tool_name: Option<String>,
     pub tool_arguments: Option<serde_json::Value>,
     pub hook_name: Option<String>,
@@ -3327,14 +3462,26 @@ pub struct UpdateSchedule {
     pub expected_delivery_routing: Option<serde_json::Value>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
-    /// `Some(None)` lifts the limits its runs are held to.
-    pub limits_handed_on: Option<Option<serde_json::Value>>,
+    pub limits_handed_on: Option<LimitsChange<serde_json::Value>>,
     /// `Some(None)` removes the script; `Some(Some(_))` replaces it.
     pub script: Option<Option<ScheduleScript>>,
     pub next_run_at: Option<Option<DateTime<Utc>>>,
     pub last_run_at: Option<Option<DateTime<Utc>>>,
     /// An event written with the update, and only where it is made.
     pub beside: Option<NewAuditEvent>,
+}
+
+/// What a change to work kept for later does to the limits its runs are held
+/// to. They are written with the change, in one transaction, so nothing runs
+/// what one maker left under the limits of another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimitsChange<T> {
+    /// A person made the work their own.
+    Lift,
+    /// An agent changed it. The change is refused as
+    /// [`StorageError::Superseded`](swage_core::StorageError::Superseded)
+    /// unless the work is still held to `worked_out_from`.
+    Hold { to: T, worked_out_from: Option<T> },
 }
 
 /// Input for recording a schedule run.
@@ -3661,11 +3808,56 @@ pub struct WorkflowScriptRecord {
     /// `RunAccess`, which every run of it is held to; `None` where a person
     /// did.
     pub limits_handed_on: Option<serde_json::Value>,
+    /// The conversations whose agents last wrote the script, as the gateway's
+    /// list of `HeldBy`. Every run of it is as free as they are at most.
+    /// `None` where a person wrote it.
+    pub held_by: Option<serde_json::Value>,
+    /// The script a run started now runs.
+    pub head: WorkflowScriptVersion,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
+/// What every run of a saved workflow is held to, as
+/// [`WorkflowScriptRecord`] keeps it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkflowScriptLimits {
+    pub limits_handed_on: Option<serde_json::Value>,
+    pub held_by: Option<serde_json::Value>,
+}
+
+/// What a change to a saved workflow writes. A field left out stays as it is.
+#[derive(Clone, Debug)]
+pub struct UpdateWorkflowScript {
+    pub description: Option<String>,
+    /// The script of a new version.
+    pub source: Option<String>,
+    pub delivery_grant: Option<serde_json::Value>,
+    pub captured_sources_grant: Option<bool>,
+    pub authoring_session_id: Option<Uuid>,
+    pub limits: LimitsChange<WorkflowScriptLimits>,
+}
+
+impl UpdateWorkflowScript {
+    /// A person's change, with nothing changed yet.
+    pub const BY_A_PERSON: Self = Self {
+        description: None,
+        source: None,
+        delivery_grant: None,
+        captured_sources_grant: None,
+        authoring_session_id: None,
+        limits: LimitsChange::Lift,
+    };
+}
+
 impl WorkflowScriptRecord {
+    pub fn limits(&self) -> WorkflowScriptLimits {
+        WorkflowScriptLimits {
+            limits_handed_on: self.limits_handed_on.clone(),
+            held_by: self.held_by.clone(),
+        }
+    }
+
     /// The delivery grant a run resolved from this script may actually use.
     ///
     /// Delivery is how a run's effects leave the machine, so a script a model
@@ -3695,6 +3887,8 @@ pub struct NewWorkflowScript {
     pub authoring_session_id: Option<Uuid>,
     /// See [`WorkflowScriptRecord::limits_handed_on`].
     pub limits_handed_on: Option<serde_json::Value>,
+    /// See [`WorkflowScriptRecord::held_by`].
+    pub held_by: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

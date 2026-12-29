@@ -43,13 +43,13 @@ use super::held_worker::{
     complete_worker_open, held_worker_replay_matches, held_worker_staleness_reading,
     resolve_held_worker_open,
 };
-use super::hold::{replay_has_answered_concurrent_hold, settle_answered_hold};
+use super::hold::settle_answered_hold;
 use super::host::{HostCommand, HostCommandAdmission};
 use super::journal::{
     is_agent_call_admission_refusal, journal_entry_at, record_agent_call_refusal, recorded_call,
     settle_agent_call_refusal,
 };
-use super::parking::RunParking;
+use super::parking::{Question, RunParking, Waiting, Wake};
 use super::replay_order::{Answering, ReplayOrder};
 use super::run_event::{
     complete_await_event, complete_event_post, complete_events_delivery, normalise_run_event_kind,
@@ -66,8 +66,6 @@ use crate::workflow_delivery::capability_from_grant;
 
 #[cfg(test)]
 use super::budget::TokenBudgetState;
-#[cfg(test)]
-use super::staged_pauses::{PAUSE_BEFORE_HOLD_PARK, workflow_pause_test_hook};
 
 /// The shortest timer worth tearing an engine down for. Below it, an
 /// in-process sleep is cheaper than a replay; above it, a parked run frees
@@ -370,22 +368,33 @@ async fn run_host_commands_inner(
     // ask it; nothing else reads those truths.
     let mut parking = RunParking::new(Arc::clone(&admission), park, Arc::clone(&replay_order));
     // Every spawned task that writes the journal — agent calls, child
-    // workflows, gate evaluations, the watchers of an event or a hold — is
-    // joined before the loop ends. The terminal handover is assembled only
+    // workflows and gate evaluations — is joined before the loop ends.
+    // The loop itself checks unanswered events and holds. The terminal handover is assembled only
     // after every accepted agent call has settled and registered its failure
     // reference, and nothing still writing can change the journal the run's
     // ending is written against. A timer's firing writes nothing.
     let mut host_tasks = tokio::task::JoinSet::new();
+    let mut watch = tokio::time::interval(std::time::Duration::from_millis(
+        REFUSED_PARK_WATCH_INTERVAL_MS,
+    ));
+    watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         replay_order.reached(seq.load(Ordering::SeqCst));
         let command = match parking.next_deferred() {
             Some(command) => command,
-            None => match commands.recv().await {
-                Some(command) => command,
-                None => break,
+            None => tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => command,
+                    None => break,
+                },
+                _ = watch.tick(), if parking.watching() => {
+                    parking.check_waits(&state, run_id, &mut host_tasks).await;
+                    continue;
+                }
             },
         };
         let (command, heard) = command.attended();
+        parking.track_reply(&heard);
         // Every answer to a journalled command goes through here.
         let answering = |seq| Answering::new(run_id, Arc::clone(&replay_order), seq, heard.clone());
         let command = match command {
@@ -1572,6 +1581,7 @@ async fn run_host_commands_inner(
                     }
                 };
                 timer_entries.insert(timer_id, Some(entry_id));
+                parking.begin_wait(&heard);
                 let due = chrono::Utc::now()
                     + chrono::Duration::milliseconds(effective_ms.min(i64::MAX as u64) as i64);
                 // Once parked, every further timer draining from the queue
@@ -1602,27 +1612,13 @@ async fn run_host_commands_inner(
                 // is due; the waker resumes it by replay, and this same arm
                 // then fires the remainder.
                 let reply = if effective_ms >= park_threshold_ms {
-                    match parking.try_park(&commands) {
-                        Ok(attempt) => {
-                            let park_result =
-                                state.storage.set_workflow_run_parked(run_id, due).await;
-                            let landed = match park_result {
-                                Ok(()) => Some(due),
-                                Err(error) => {
-                                    // Park bookkeeping failed: fall through
-                                    // to an in-process wait — slower, never
-                                    // wrong.
-                                    tracing::warn!(%run_id, %error, "could not park workflow run; keeping its engine");
-                                    None
-                                }
-                            };
-                            match parking.settle_park(attempt, landed, reply) {
-                                None => continue,
-                                Some(reply) => reply,
-                            }
-                        }
-                        Err(_refusal) => reply,
-                    }
+                    let Some(reply) = parking
+                        .park(&state, run_id, &mut commands, Wake::Timer(due), reply)
+                        .await
+                    else {
+                        continue;
+                    };
+                    reply
                 } else {
                     reply
                 };
@@ -1814,102 +1810,20 @@ async fn run_host_commands_inner(
                             continue;
                         }
                     };
-                // Already parked by a sibling wait: this wait joins the park.
-                // A post wakes the parked run, and the replay re-reads here.
-                let mut reply = match parking.join_park(reply) {
-                    Ok(()) => continue,
-                    Err(reply) => reply,
-                };
-                // The same guard a timer or a hold honours (workflow/parking.rs)
-                // — a wait beside live work watches in process instead.
-                if let Ok(attempt) = parking.try_park(&commands) {
-                    let distant = chrono::Utc::now() + chrono::Duration::days(36500);
-                    let park_result = state
-                        .storage
-                        .park_workflow_run_if_no_matching_events(run_id, distant, &kinds)
-                        .await;
-                    let landed = matches!(park_result, Ok(true)).then_some(distant);
-                    let Some(returned) = parking.settle_park(attempt, landed, reply) else {
-                        continue;
-                    };
-                    reply = returned;
-                    match park_result {
-                        Ok(true) => unreachable!("a landed park holds its reply"),
-                        Ok(false) => {
-                            // The pending read and park are deliberately
-                            // separated by script work. The storage CAS
-                            // closes that window: if a matching post won,
-                            // consume it now instead of sleeping past it.
-                            match complete_await_event(
-                                &state,
-                                run_id,
-                                entry_id,
-                                current_seq,
-                                &kinds,
-                            )
-                            .await
-                            {
-                                Ok(Some(result)) => {
-                                    answering(current_seq).answer(
-                                        reply,
-                                        Ok(result),
-                                        &parking,
-                                        &mut host_tasks,
-                                    );
-                                }
-                                Ok(None) => {
-                                    let _ = reply.send(Err(
-                                        "WorkflowCancelledError: run changed state before event wait could park"
-                                            .into(),
-                                    ));
-                                }
-                                Err(error) => {
-                                    let _ = reply.send(Err(error));
-                                }
-                            }
-                            continue;
-                        }
-                        Err(error) => {
-                            let _ = reply.send(Err(error.to_string()));
-                            continue;
-                        }
-                    }
-                }
-                // The guard refused: watch for the post in process. The
-                // watcher ends when the script stops waiting (its receiver
-                // is dropped on cancellation or engine teardown).
-                let watch_state = state.clone();
-                let order = Arc::clone(&replay_order);
-                host_tasks.spawn(async move {
-                    loop {
-                        tokio::select! {
-                            () = reply.closed() => return,
-                            () = tokio::time::sleep(std::time::Duration::from_millis(
-                                REFUSED_PARK_WATCH_INTERVAL_MS,
-                            )) => {}
-                        }
-                        match complete_await_event(
-                            &watch_state,
-                            run_id,
+                parking
+                    .wait_for_answer(
+                        &state,
+                        run_id,
+                        &mut commands,
+                        Waiting {
+                            question: Question::Event { kinds },
                             entry_id,
-                            current_seq,
-                            &kinds,
-                        )
-                        .await
-                        {
-                            Ok(Some(result)) => {
-                                order.turn_of(current_seq).await;
-                                let _ = reply.send(Ok(result));
-                                return;
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                let _ = reply.send(Err(error));
-                                return;
-                            }
-                        }
-                    }
-                });
+                            seq: current_seq,
+                            heard,
+                            reply,
+                        },
+                    )
+                    .await;
             }
             HostCommand::Hold {
                 request,
@@ -2016,112 +1930,23 @@ async fn run_host_commands_inner(
                     }
                     Ok(None) => {}
                 }
-                // Already parked by a sibling wait: this hold joins the park
-                // rather than lowering the run's wake, which nothing but an
-                // answer can bring forward.
-                let reply = match parking.join_park(reply) {
-                    Ok(()) => continue,
-                    Err(reply) => reply,
-                };
-                // Parking honours the guards a durable timer wait does (the
-                // model in workflow/parking.rs), plus one of its own: an
-                // answered sibling must reach the script first, since it may
-                // be the winner of a concurrent race while this hold remains
-                // open. Raising a hold is itself idempotent, so when a guard
-                // refuses the park the engine simply stays up and watches
-                // the decision in process.
-                let answered_concurrent_hold = replay_has_answered_concurrent_hold(
-                    &state,
-                    run_id,
-                    replay.as_ref(),
-                    current_seq,
-                )
-                .await;
-                let admitted = if answered_concurrent_hold {
-                    None
-                } else {
-                    parking.try_park(&commands).ok()
-                };
-                let mut reply = if let Some(attempt) = admitted {
-                    let distant = chrono::Utc::now() + chrono::Duration::days(36500);
-                    #[cfg(test)]
-                    workflow_pause_test_hook::pause(PAUSE_BEFORE_HOLD_PARK, run_id).await;
-                    let park_result = state
-                        .storage
-                        .park_workflow_run_if_hold_open(run_id, distant, hold.id)
-                        .await;
-                    let landed = matches!(park_result, Ok(true)).then_some(distant);
-                    let Some(reply) = parking.settle_park(attempt, landed, reply) else {
-                        continue;
-                    };
-                    match park_result {
-                        Ok(true) => unreachable!("a landed park holds its reply"),
-                        Ok(false) => {
-                            // The storage CAS closes the window between
-                            // opening the hold and parking on it: an answer
-                            // that won the race is taken now instead of
-                            // being slept past.
-                            match settle_answered_hold(&state, entry_id, hold.id).await {
-                                Ok(Some(result)) => {
-                                    answering(current_seq).answer(
-                                        reply,
-                                        Ok(result),
-                                        &parking,
-                                        &mut host_tasks,
-                                    );
-                                }
-                                Ok(None) => {
-                                    let _ = reply.send(Err(
-                                        "WorkflowCancelledError: run changed state before the hold could park"
-                                            .into(),
-                                    ));
-                                }
-                                Err(error) => {
-                                    let _ = reply.send(Err(error));
-                                }
-                            }
-                            continue;
-                        }
-                        Err(error) => {
-                            let _ = reply.send(Err(error.to_string()));
-                            continue;
-                        }
-                    }
-                } else {
-                    reply
-                };
-                let watch_state = state.clone();
-                let order = Arc::clone(&replay_order);
-                let hold_id = hold.id;
-                host_tasks.spawn(async move {
-                    loop {
-                        tokio::select! {
-                            () = cancellation.cancelled() => {
-                                let _ = reply.send(Err(
-                                    "WorkflowCancelledError: hold cancelled".into(),
-                                ));
-                                return;
-                            }
-                            // The script stopped waiting: its engine is gone.
-                            () = reply.closed() => return,
-                            () = tokio::time::sleep(std::time::Duration::from_millis(
-                                REFUSED_PARK_WATCH_INTERVAL_MS,
-                            )) => {}
-                        }
-                        match settle_answered_hold(&watch_state, entry_id, hold_id).await {
-                            Ok(Some(result)) => {
-                                order.turn_of(current_seq).await;
-                                let _ = reply.send(Ok(result));
-                                return;
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                let _ = reply.send(Err(error));
-                                return;
-                            }
-                        }
-                    }
-                });
+                parking
+                    .wait_for_answer(
+                        &state,
+                        run_id,
+                        &mut commands,
+                        Waiting {
+                            question: Question::Hold {
+                                id: hold.id,
+                                cancellation,
+                            },
+                            entry_id,
+                            seq: current_seq,
+                            heard,
+                            reply,
+                        },
+                    )
+                    .await;
             }
             HostCommand::DeliverEvents { selection, reply } => {
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);

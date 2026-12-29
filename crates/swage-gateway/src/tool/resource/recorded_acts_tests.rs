@@ -386,6 +386,7 @@ async fn a_turn_an_agent_stops_says_which_agent_stopped_it() {
     let question = state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             subject: QuestionSubject::ToolCall {

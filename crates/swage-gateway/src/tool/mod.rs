@@ -4,6 +4,7 @@
 //! re-exports them so the rest of the gateway can import from `crate::tool`
 //! without updating every import site.
 
+pub mod administrator;
 pub mod agent_definition;
 pub mod browser;
 mod call_limits;

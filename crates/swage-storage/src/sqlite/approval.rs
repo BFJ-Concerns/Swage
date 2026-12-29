@@ -11,7 +11,7 @@ use swage_protocol::client::question::{
 
 use crate::model::{
     ActingAgent, ApprovalRequest, ApprovalState, NewApprovalRequest, NewAuditEvent,
-    StoredRememberedAnswer,
+    StoredRememberedAnswer, UnsettledChange, UnsettledChangesEdit,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::ApprovalStore;
@@ -77,7 +77,8 @@ fn parse_json(text: &str, col: usize) -> rusqlite::Result<serde_json::Value> {
 /// `row_to_approval` takes them.
 const APPROVAL_COLUMNS: &str = "id, owner, agent_id, subject, offered, tool_name, \
      tool_arguments, hook_name, prompt, context, state, timeout_at, timeout_policy, \
-     decision_reason, created_at, decided_at, session_id, used_at, place, allowed_for";
+     decision_reason, created_at, decided_at, session_id, used_at, place, allowed_for, \
+     alternatives, alternative";
 
 fn parse_typed_json<T: serde::de::DeserializeOwned>(text: &str, col: usize) -> rusqlite::Result<T> {
     serde_json::from_str(text).map_err(|e| {
@@ -133,6 +134,8 @@ fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest>
         agent_id,
         subject: parse_typed_json(&subject_text, 3)?,
         offered: parse_typed_json(&offered_text, 4)?,
+        alternatives: parse_typed_json(&row.get::<_, String>(20)?, 20)?,
+        alternative: row.get(21)?,
         tool_name,
         tool_arguments,
         hook_name,
@@ -291,12 +294,164 @@ fn reaches_the_work_again(answer: &RememberedAnswer) -> bool {
 /// take it up.
 const USED_WHERE_REMEMBERED: &str = "CASE WHEN json_extract(context, '$.also_opens') IS NULL THEN";
 
+/// Canonical JSON string with object keys sorted, for hashing unmasked call
+/// arguments without depending on JSON object key order.
+fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(k, _)| *k);
+            let mut out = String::from("{");
+            for (index, (k, v)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json(v));
+            }
+            out.push('}');
+            out
+        }
+        serde_json::Value::Array(items) => {
+            let mut out = String::from("[");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// SHA-384 hex digest of the canonical unmasked `(tool_name, tool_arguments)`,
+/// computed before secret values are redacted so two calls differing only in
+/// which stored secret they hold never compare equal.
+fn call_digest(tool: Option<&str>, arguments: Option<&serde_json::Value>) -> Option<String> {
+    use sha2::{Digest, Sha384};
+    let (Some(tool), Some(arguments)) = (tool, arguments) else {
+        return None;
+    };
+    let mut hasher = Sha384::new();
+    hasher.update(tool.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(canonical_json(arguments).as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// Update the original `tool_calls` row that raised `approval_id` when a
+/// waiting question settles, so both the live view and a reopened conversation
+/// (including a helper's) show what became of it.
+pub(super) fn sync_tool_call_status(
+    conn: &rusqlite::Connection,
+    approval_id: Uuid,
+    new_status: &str,
+) -> rusqlite::Result<()> {
+    let linked: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT turn_id, json_extract(place, '$.turn_id'), json_extract(context, '$.tool_call_id')
+             FROM approval_requests WHERE id = ?1",
+            params![approval_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((turn_id, place_turn_id, tool_call_id)) = linked else {
+        return Ok(());
+    };
+    let (Some(turn_id), Some(call_id)) = (turn_id.or(place_turn_id), tool_call_id) else {
+        return Ok(());
+    };
+    conn.execute(
+        "UPDATE tool_calls SET status = ?1
+         WHERE turn_id = ?2 AND call_id = ?3 AND status IN ('waiting', 'rejected', 'expired')",
+        params![new_status, turn_id, call_id],
+    )?;
+    Ok(())
+}
+
+/// Verify inside the active transaction that a question tied to a schedule's
+/// work still describes that schedule's current instructions, script and check.
+fn schedule_matches_in_tx(
+    conn: &rusqlite::Connection,
+    approval_id: Uuid,
+) -> rusqlite::Result<bool> {
+    let info: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT json_extract(place, '$.schedule_id'),
+                    json_extract(subject, '$.schedule_id'),
+                    json_extract(context, '$.schedule_work')
+             FROM approval_requests WHERE id = ?1",
+            params![approval_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((place_sched, subject_sched, work_json)) = info else {
+        return Ok(true);
+    };
+    let Some(schedule_id_str) = place_sched.or(subject_sched) else {
+        return Ok(true);
+    };
+    let Some(work_json) = work_json else {
+        return Ok(true);
+    };
+    let schedule_id = parse_uuid(&schedule_id_str)?;
+    let expected: serde_json::Value = parse_json(&work_json, 2)?;
+    let Some(schedule) = super::schedule::get_schedule_in(conn, schedule_id)? else {
+        return Ok(false);
+    };
+    Ok(crate::model::schedule_work_digest(&schedule) == expected)
+}
+
+/// Whether two remembered subjects name the same underlying target, matching
+/// stored logins by id so renaming a login never hides an unused yes from
+/// Forget.
+fn same_remembered_target(a: &QuestionSubject, b: &QuestionSubject) -> bool {
+    use swage_protocol::client::resource::ResourceItem;
+    match (a, b) {
+        (
+            QuestionSubject::Resource { resource: ra },
+            QuestionSubject::Resource { resource: rb },
+        ) => match (&ra.item, &rb.item) {
+            (
+                ResourceItem::Login { id: Some(id_a), .. },
+                ResourceItem::Login { id: Some(id_b), .. },
+            ) => ra.machine == rb.machine && id_a == id_b,
+            _ => ra == rb,
+        },
+        (
+            QuestionSubject::Secret {
+                secret_id: id_a,
+                site: site_a,
+                ..
+            },
+            QuestionSubject::Secret {
+                secret_id: id_b,
+                site: site_b,
+                ..
+            },
+        ) => id_a == id_b && site_a == site_b,
+        _ => a == b,
+    }
+}
+
 /// Keep `approval` as an open question, its parts masked already
-/// ([`SqliteStorage::masked_question`]).
+/// ([`SqliteStorage::masked_question`]), with `call_digest` computed from the
+/// unmasked call beforehand.
 fn insert_question(
     conn: &rusqlite::Connection,
     id: Uuid,
     approval: &NewApprovalRequest,
+    digest: Option<&str>,
 ) -> rusqlite::Result<ApprovalRequest> {
     let now = Utc::now();
     let now_str = now.to_rfc3339();
@@ -325,12 +480,15 @@ fn insert_question(
             rusqlite::Error::ToSqlConversionFailure(Box::new(ParseError(e.to_string())))
         })?;
 
+    conn.execute("INSERT INTO chat_code_sequence DEFAULT VALUES", [])?;
+    let chat_code = conn.last_insert_rowid();
+
     conn.execute(
         "INSERT INTO approval_requests
          (id, owner, agent_id, subject, offered, tool_name, tool_arguments,
           hook_name, prompt, context, state, timeout_at, timeout_policy, created_at,
-          place)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+          place, alternatives, call_digest, chat_code)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             id.to_string(),
             to_json_text(&approval.owner)?,
@@ -347,6 +505,9 @@ fn insert_question(
             &timeout_policy_str,
             &now_str,
             approval.place.as_ref().map(to_json_text).transpose()?,
+            to_json_text(&approval.alternatives)?,
+            digest,
+            chat_code,
         ],
     )?;
 
@@ -375,11 +536,18 @@ fn end_uses_of(conn: &rusqlite::Connection, forgotten: &RememberedAnswer) -> rus
             ..Default::default()
         });
         !scope.is_once()
-            && question.subject.allows().into_iter().any(|subject| {
-                subject == forgotten.subject
-                    && RememberedAnswer::given(subject, scope, &place)
-                        .is_some_and(|given| given.remembered_for == forgotten.remembered_for)
-            })
+            && question
+                .alternative
+                .map_or(&question.subject, |index| {
+                    &question.alternatives[index as usize]
+                })
+                .allows()
+                .into_iter()
+                .any(|subject| {
+                    same_remembered_target(&subject, &forgotten.subject)
+                        && RememberedAnswer::given(subject, scope, &place)
+                            .is_some_and(|given| given.remembered_for == forgotten.remembered_for)
+                })
     })
 }
 
@@ -490,16 +658,18 @@ fn settle(
     id: Uuid,
     state: ApprovalState,
     reason: Option<&str>,
+    alternative: Option<u32>,
 ) -> rusqlite::Result<bool> {
     let settled = conn.execute(
         "UPDATE approval_requests
-         SET state = ?1, decision_reason = ?2, decided_at = ?3
+         SET state = ?1, decision_reason = ?2, decided_at = ?3, alternative = ?5
          WHERE id = ?4 AND state = 'pending' AND owner_session_id IS NULL",
         params![
             state.to_string(),
             reason,
             Utc::now().to_rfc3339(),
-            id.to_string()
+            id.to_string(),
+            alternative,
         ],
     )?;
     Ok(settled > 0)
@@ -520,17 +690,22 @@ impl SqliteStorage {
     /// `approval` with every registered secret's value taken out of it.
     fn masked_question(&self, mut approval: NewApprovalRequest) -> NewApprovalRequest {
         self.mask(&mut approval.prompt);
-        if let QuestionSubject::ToolCall {
-            action: Some(action),
-            ..
-        } = &mut approval.subject
-        {
-            let original = action.clone();
-            self.mask(action);
-            // A masked or missing action cannot identify a reusable grant.
-            if *action != original || action.is_empty() {
-                approval.offered.retain(|scope| scope.is_once());
+        for subject in std::iter::once(&mut approval.subject).chain(&mut approval.alternatives) {
+            if let QuestionSubject::ToolCall {
+                action: Some(action),
+                ..
+            } = subject
+            {
+                let original = action.clone();
+                self.mask(action);
+                // A masked or missing action cannot identify a reusable grant.
+                if *action != original || action.is_empty() {
+                    approval.offered.retain(|scope| scope.is_once());
+                }
             }
+        }
+        if approval.offered.iter().all(AnswerScope::is_once) {
+            approval.alternatives.clear();
         }
         if let Some(arguments) = approval.tool_arguments.as_mut() {
             self.mask_json(arguments);
@@ -541,6 +716,28 @@ impl SqliteStorage {
 
         approval
     }
+}
+
+fn unsettled_changes(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<UnsettledChange>> {
+    conn.prepare(
+        "SELECT value, being_saved, was, made, asked_in, question_id
+         FROM unsettled_changes ORDER BY value, being_saved",
+    )?
+    .query_map([], |row| {
+        let json = |column| parse_str::<serde_json::Value>(&row.get::<_, String>(column)?, column);
+        Ok(UnsettledChange {
+            value: row.get(0)?,
+            being_saved: row.get(1)?,
+            was: json(2)?,
+            made: json(3)?,
+            asked_in: parse_uuid(&row.get::<_, String>(4)?)?,
+            question_id: row
+                .get::<_, Option<String>>(5)?
+                .map(|id| parse_uuid(&id))
+                .transpose()?,
+        })
+    })?
+    .collect()
 }
 
 /// End an open question of the session's for `reason`, with nothing to follow
@@ -604,8 +801,12 @@ impl ApprovalStore for SqliteStorage {
         id: Uuid,
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError> {
+        let digest = call_digest(
+            approval.tool_name.as_deref(),
+            approval.tool_arguments.as_ref(),
+        );
         let approval = self.masked_question(approval);
-        self.with_conn(move |conn| insert_question(conn, id, &approval))
+        self.with_conn(move |conn| insert_question(conn, id, &approval, digest.as_deref()))
             .await
     }
 
@@ -640,69 +841,99 @@ impl ApprovalStore for SqliteStorage {
     ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
         use crate::model::SessionQuestionDecision;
 
-        self.with_conn(move |conn| {
-            super::session_question::while_pending(conn, session_id, id, |tx| {
-                let mut used_at = None;
-                let mut allowed_for = None;
-                // A switch of preset is whole in this write, so nothing is
-                // left to follow it.
-                let follow_up = !matches!(decision, SessionQuestionDecision::AllowPreset { .. });
-                let (outcome, reason) = match decision {
-                    SessionQuestionDecision::Reject { reason } => (ApprovalState::Rejected, reason),
-                    SessionQuestionDecision::Allow {
-                        scope,
-                        remember,
-                        reason,
-                    } => {
-                        allowed_for = Some(scope_column(scope)?);
-                        used_at = remember.iter().any(reaches_the_work_again).then(Utc::now);
-                        for answer in remember {
-                            store_remembered_answer(tx, answer, Some(id))?;
+        let result = self
+            .with_conn(move |conn| {
+                super::session_question::while_pending(conn, session_id, id, |tx| {
+                    let mut used_at = None;
+                    let mut allowed_for = None;
+                    let mut alternative = None;
+                    // A switch of preset is whole in this write, so nothing is
+                    // left to follow it.
+                    let follow_up =
+                        !matches!(decision, SessionQuestionDecision::AllowPreset { .. });
+                    let (outcome, reason) = match decision {
+                        SessionQuestionDecision::Reject { reason } => {
+                            (ApprovalState::Rejected, reason)
                         }
-                        (ApprovalState::Approved, reason)
-                    }
-                    SessionQuestionDecision::AllowPreset {
-                        choice,
-                        remember,
-                        reason,
-                    } => {
-                        if let Some(answer) = remember {
-                            store_remembered_answer(tx, answer, Some(id))?;
+                        SessionQuestionDecision::Allow {
+                            alternative: selected,
+                            scope,
+                            remember,
+                            reason,
+                        } => {
+                            if !schedule_matches_in_tx(tx, id)? {
+                                return Ok(false);
+                            }
+                            allowed_for = Some(scope_column(scope)?);
+                            alternative = selected;
+                            used_at = remember.iter().any(reaches_the_work_again).then(Utc::now);
+                            for answer in remember {
+                                store_remembered_answer(tx, answer, Some(id))?;
+                            }
+                            tx.execute(
+                                "DELETE FROM unsettled_changes WHERE question_id = ?1",
+                                [id.to_string()],
+                            )?;
+                            (ApprovalState::Approved, reason)
                         }
-                        tx.execute(
-                            "UPDATE sessions SET permission_preset = ?1, ask_before_changes = ?2 \
-                             WHERE id = ?3",
-                            params![
-                                super::session::preset_column(choice.preset),
-                                choice.ask_before_changes,
-                                session_id.to_string()
-                            ],
-                        )?;
-                        (ApprovalState::Approved, reason)
-                    }
-                };
-                tx.execute(
-                    &format!(
-                        "UPDATE approval_requests
-                     SET state = ?1, decision_reason = ?2, decided_at = ?3,
-                         used_at = {USED_WHERE_REMEMBERED} ?5 END,
-                         allowed_for = ?6, follow_up_due = ?7
-                     WHERE id = ?4"
-                    ),
-                    params![
-                        outcome.to_string(),
-                        reason,
-                        Utc::now().to_rfc3339(),
-                        id.to_string(),
-                        used_at.map(|at| at.to_rfc3339()),
-                        allowed_for,
-                        follow_up,
-                    ],
-                )?;
-                Ok(())
+                        SessionQuestionDecision::AllowPreset {
+                            choice,
+                            remember,
+                            reason,
+                        } => {
+                            if let Some(answer) = remember {
+                                store_remembered_answer(tx, answer, Some(id))?;
+                            }
+                            tx.execute(
+                                "UPDATE sessions SET permission_preset = ?1, ask_before_changes = ?2 \
+                                 WHERE id = ?3",
+                                params![
+                                    super::session::preset_column(choice.preset),
+                                    choice.ask_before_changes,
+                                    session_id.to_string()
+                                ],
+                            )?;
+                            (ApprovalState::Approved, reason)
+                        }
+                    };
+                    tx.execute(
+                        &format!(
+                            "UPDATE approval_requests
+                         SET state = ?1, decision_reason = ?2, decided_at = ?3,
+                             used_at = {USED_WHERE_REMEMBERED} ?5 END,
+                             allowed_for = ?6, follow_up_due = ?7, alternative = ?8
+                         WHERE id = ?4"
+                        ),
+                        params![
+                            outcome.to_string(),
+                            reason,
+                            Utc::now().to_rfc3339(),
+                            id.to_string(),
+                            used_at.map(|at| at.to_rfc3339()),
+                            allowed_for,
+                            follow_up,
+                            alternative,
+                        ],
+                    )?;
+                    sync_tool_call_status(tx, id, &outcome.to_string())?;
+                    Ok(true)
+                })
             })
+            .await?;
+        Ok(match result {
+            crate::model::SessionQuestionResult::InTime(true) => {
+                crate::model::SessionQuestionResult::InTime(())
+            }
+            crate::model::SessionQuestionResult::InTime(false) => {
+                crate::model::SessionQuestionResult::Closed
+            }
+            crate::model::SessionQuestionResult::ExpiredNow => {
+                crate::model::SessionQuestionResult::ExpiredNow
+            }
+            crate::model::SessionQuestionResult::Closed => {
+                crate::model::SessionQuestionResult::Closed
+            }
         })
-        .await
     }
 
     async fn list_pending_by_agent(
@@ -747,7 +978,7 @@ impl ApprovalStore for SqliteStorage {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {APPROVAL_COLUMNS} FROM session_questions
-                 WHERE session_id = ?1
+                 WHERE session_id = ?1 OR json_extract(place, '$.session_id') = ?1
                  ORDER BY created_at DESC"
             ))?;
             let rows = stmt.query_map(params![session_id.to_string()], row_to_approval)?;
@@ -787,7 +1018,7 @@ impl ApprovalStore for SqliteStorage {
         reason: Option<&str>,
     ) -> Result<bool, StorageError> {
         let reason = reason.map(|s| s.to_owned());
-        self.with_conn(move |conn| settle(conn, id, state, reason.as_deref()))
+        self.with_conn(move |conn| settle(conn, id, state, reason.as_deref(), None))
             .await
     }
 
@@ -839,6 +1070,7 @@ impl ApprovalStore for SqliteStorage {
         id: Uuid,
         session_id: Uuid,
         scope: AnswerScope,
+        alternative: Option<u32>,
         remember: Vec<RememberedAnswer>,
     ) -> Result<bool, StorageError> {
         self.with_conn(move |conn| {
@@ -846,6 +1078,9 @@ impl ApprovalStore for SqliteStorage {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            if !schedule_matches_in_tx(&tx, id)? {
+                return Ok(false);
+            }
             let now = Utc::now().to_rfc3339();
             let used_at = remember.iter().any(reaches_the_work_again).then_some(&now);
             let allowed = tx.execute(
@@ -853,7 +1088,7 @@ impl ApprovalStore for SqliteStorage {
                     "UPDATE approval_requests
                      SET {GIVE_TO_SESSION}, state = 'approved', decision_reason = NULL,
                          decided_at = ?3, used_at = {USED_WHERE_REMEMBERED} ?4 END,
-                         allowed_for = ?5, follow_up_due = 1
+                         allowed_for = ?5, follow_up_due = 1, alternative = ?6
                      WHERE id = ?1 AND state IN ('rejected', 'expired')
                        AND (turn_id IS NOT NULL OR owner_session_id IS NOT NULL)"
                 ),
@@ -862,7 +1097,8 @@ impl ApprovalStore for SqliteStorage {
                     session_id.to_string(),
                     &now,
                     used_at,
-                    scope_column(scope)?
+                    scope_column(scope)?,
+                    alternative,
                 ],
             )?;
             if allowed == 0 {
@@ -871,6 +1107,7 @@ impl ApprovalStore for SqliteStorage {
             for answer in remember {
                 store_remembered_answer(&tx, answer, Some(id))?;
             }
+            sync_tool_call_status(&tx, id, "approved")?;
             tx.commit()?;
             Ok(true)
         })
@@ -881,10 +1118,16 @@ impl ApprovalStore for SqliteStorage {
         &self,
         sessions: Vec<Uuid>,
         turn_id: Option<Uuid>,
+        schedule_id: Option<Uuid>,
         asked: QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<AlsoOpens>,
     ) -> Result<Option<ApprovalRequest>, StorageError> {
+        // Compute the unmasked call digest before masking so two calls
+        // differing only in which stored secret they hold never compare equal.
+        let incoming_digest = call
+            .as_ref()
+            .and_then(|(tool, arguments)| call_digest(Some(tool), Some(arguments)));
         // A question's arguments are kept masked, so the call is compared as
         // it would be kept.
         let call = call.map(|(tool, mut arguments)| {
@@ -898,22 +1141,31 @@ impl ApprovalStore for SqliteStorage {
             )?;
             let unused = {
                 let mut stmt = tx.prepare(&format!(
-                    "SELECT {APPROVAL_COLUMNS} FROM session_questions
+                    "SELECT {APPROVAL_COLUMNS}, call_digest FROM session_questions
                      WHERE state = 'approved' AND used_at IS NULL AND owner_session_id = ?1
                      ORDER BY created_at ASC"
                 ))?;
                 let mut unused = Vec::new();
                 for session in &sessions {
-                    for row in stmt.query_map(params![session.to_string()], row_to_approval)? {
+                    for row in stmt.query_map(params![session.to_string()], |row| {
+                        Ok((
+                            row_to_approval(row)?,
+                            row.get::<_, Option<String>>("call_digest")?,
+                        ))
+                    })? {
                         unused.push(row?);
                     }
                 }
                 unused
             };
-            let Some(mut answer) = unused
-                .into_iter()
-                .find(|answer| answer.allows_once(&asked, call.as_ref(), &also_opens))
-            else {
+            let Some((mut answer, _)) = unused.into_iter().find(|(answer, stored_digest)| {
+                let digest_matches = match (stored_digest.as_deref(), incoming_digest.as_deref()) {
+                    (Some(stored), Some(incoming)) => stored == incoming,
+                    _ => true,
+                };
+                digest_matches
+                    && answer.allows_once(&asked, call.as_ref(), &also_opens, schedule_id)
+            }) else {
                 return Ok(None);
             };
             let now = Utc::now();
@@ -935,6 +1187,80 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
+    async fn chat_code_of(&self, id: Uuid) -> Result<Option<u64>, StorageError> {
+        self.with_conn(move |conn| {
+            let code: Option<Option<i64>> = conn
+                .query_row(
+                    "SELECT chat_code FROM approval_requests WHERE id = ?1",
+                    params![id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(code.flatten().and_then(|c| u64::try_from(c).ok()))
+        })
+        .await
+    }
+
+    async fn record_chat_delivery(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+        sent_at: DateTime<Utc>,
+    ) -> Result<(), StorageError> {
+        let integration = integration.to_owned();
+        let account = account.to_owned();
+        let conversation = conversation.to_owned();
+        let sent_at = sent_at.to_rfc3339();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO approval_chat_deliveries
+                 (approval_id, integration, account, conversation, sent_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    approval_id.to_string(),
+                    integration,
+                    account,
+                    conversation,
+                    sent_at
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn chat_deliveries_for(
+        &self,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+    ) -> Result<Vec<(ApprovalRequest, Option<u64>, DateTime<Utc>)>, StorageError> {
+        let integration = integration.to_owned();
+        let account = account.to_owned();
+        let conversation = conversation.to_owned();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {APPROVAL_COLUMNS}, q.chat_code, d.sent_at
+                 FROM approval_chat_deliveries d
+                 JOIN session_questions q ON q.id = d.approval_id
+                 WHERE d.integration = ?1 AND d.account = ?2 AND d.conversation = ?3
+                 ORDER BY q.created_at ASC"
+            ))?;
+            let rows = stmt.query_map(params![integration, account, conversation], |row| {
+                let question = row_to_approval(row)?;
+                let code = row
+                    .get::<_, Option<i64>>("chat_code")?
+                    .and_then(|c| u64::try_from(c).ok());
+                let sent_at = parse_dt(&row.get::<_, String>("sent_at")?)?;
+                Ok((question, code, sent_at))
+            })?;
+            rows.collect()
+        })
+        .await
+    }
+
     async fn answers_not_ended(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
         self.with_conn(answers_not_ended).await
     }
@@ -945,30 +1271,63 @@ impl ApprovalStore for SqliteStorage {
     }
 
     async fn give_back_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
+        use swage_protocol::client::resource::ResourceItem;
         self.with_conn(move |conn| {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             for id in ids {
-                let given_back = tx
+                let answer: Option<ApprovalRequest> = tx
                     .query_row(
-                        "UPDATE approval_requests SET used_at = NULL
-                         WHERE id = ?1 AND state = 'approved' AND used_at IS NOT NULL
-                           AND ended_at IS NULL
-                         RETURNING id",
-                        params![id.to_string()],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?;
-                if given_back.is_some() {
-                    let answer = tx.query_row(
-                        &format!("SELECT {APPROVAL_COLUMNS} FROM session_questions WHERE id = ?1"),
+                        &format!(
+                            "SELECT {APPROVAL_COLUMNS} FROM session_questions
+                             WHERE id = ?1 AND state = 'approved' AND used_at IS NOT NULL AND ended_at IS NULL"
+                        ),
                         params![id.to_string()],
                         row_to_approval,
-                    )?;
-                    record_use(&tx, &answer, "answer_given_back", answer.session_id, None)?;
+                    )
+                    .optional()?;
+                let Some(answer) = answer else {
+                    continue;
+                };
+                if !schedule_matches_in_tx(&tx, id)? {
+                    continue;
                 }
+                let login_id = match &answer.subject {
+                    QuestionSubject::Secret { secret_id, .. } => Some(*secret_id),
+                    QuestionSubject::Resource { resource } => match resource.item {
+                        ResourceItem::Login { id, .. } => id,
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(login_id) = login_id {
+                    let active: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM secrets
+                         WHERE id = ?1 AND status = 'active' AND ended_at IS NULL)",
+                        params![login_id.to_string()],
+                        |row| row.get(0),
+                    )?;
+                    if !active {
+                        continue;
+                    }
+                }
+                if answer.allowed_for.is_some_and(|scope| !scope.is_once()) {
+                    let still_remembered: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM remembered_answers WHERE approval_id = ?1)",
+                        params![id.to_string()],
+                        |row| row.get(0),
+                    )?;
+                    if !still_remembered {
+                        continue;
+                    }
+                }
+                tx.execute(
+                    "UPDATE approval_requests SET used_at = NULL WHERE id = ?1",
+                    params![id.to_string()],
+                )?;
+                record_use(&tx, &answer, "answer_given_back", answer.session_id, None)?;
             }
             tx.commit()
         })
@@ -1007,6 +1366,10 @@ impl ApprovalStore for SqliteStorage {
         reason: &str,
         question: NewApprovalRequest,
     ) -> Result<Option<ApprovalRequest>, StorageError> {
+        let digest = call_digest(
+            question.tool_name.as_deref(),
+            question.tool_arguments.as_ref(),
+        );
         let (question, reason) = (self.masked_question(question), reason.to_owned());
         self.with_conn(move |conn| {
             let tx = rusqlite::Transaction::new_unchecked(
@@ -1018,9 +1381,83 @@ impl ApprovalStore for SqliteStorage {
                     return Ok(None);
                 }
             }
-            let asked = insert_question(&tx, Uuid::new_v4(), &question)?;
+            let asked = insert_question(&tx, Uuid::new_v4(), &question, digest.as_deref())?;
             tx.commit()?;
             Ok(Some(asked))
+        })
+        .await
+    }
+
+    async fn unsettled_changes(&self) -> Result<Vec<UnsettledChange>, StorageError> {
+        self.with_conn(unsettled_changes).await
+    }
+
+    async fn replace_unsettled_changes(
+        &self,
+        read: Vec<UnsettledChange>,
+        mut edit: UnsettledChangesEdit,
+    ) -> Result<bool, StorageError> {
+        let digest = edit.ask.as_ref().and_then(|(_, question)| {
+            call_digest(
+                question.tool_name.as_deref(),
+                question.tool_arguments.as_ref(),
+            )
+        });
+        edit.ask = edit
+            .ask
+            .map(|(id, question)| (id, self.masked_question(question)));
+        for (_, _, prompt) in &mut edit.reworded {
+            self.mask(prompt);
+        }
+        if let Some((_, outcome)) = &mut edit.outcome {
+            self.mask(outcome);
+        }
+        self.with_conn(move |conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            if unsettled_changes(&tx)? != read {
+                return Ok(false);
+            }
+            if let Some((id, question)) = &edit.ask {
+                insert_question(&tx, *id, question, digest.as_deref())?;
+            }
+            tx.execute("DELETE FROM unsettled_changes", [])?;
+            for row in &edit.now {
+                tx.execute(
+                    "INSERT INTO unsettled_changes
+                     (value, being_saved, was, made, asked_in, question_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        row.value,
+                        row.being_saved,
+                        to_json_text(&row.was)?,
+                        to_json_text(&row.made)?,
+                        row.asked_in.to_string(),
+                        row.question_id.map(|id| id.to_string()),
+                    ],
+                )?;
+            }
+            for (id, subject, prompt) in &edit.reworded {
+                tx.execute(
+                    "UPDATE approval_requests SET subject = ?2, prompt = ?3
+                     WHERE id = ?1 AND state = 'pending'",
+                    params![id.to_string(), to_json_text(subject)?, prompt],
+                )?;
+            }
+            for (session_id, id) in &edit.closed {
+                withdraw(&tx, *session_id, *id, "nothing is left of it to ask")?;
+            }
+            if let Some((id, outcome)) = &edit.outcome {
+                tx.execute(
+                    "UPDATE approval_requests SET context = json_object('outcome', ?2)
+                     WHERE id = ?1",
+                    params![id.to_string(), outcome],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
         })
         .await
     }
@@ -1117,13 +1554,20 @@ impl ApprovalStore for SqliteStorage {
         &self,
         id: Uuid,
         reason: Option<&str>,
+        alternative: Option<u32>,
         answer: RememberedAnswer,
         login: Option<(Uuid, u32)>,
     ) -> Result<Option<bool>, StorageError> {
         let reason = reason.map(str::to_owned);
         self.with_conn(move |conn| {
             let transaction = conn.unchecked_transaction()?;
-            if !settle(&transaction, id, ApprovalState::Approved, reason.as_deref())? {
+            if !settle(
+                &transaction,
+                id,
+                ApprovalState::Approved,
+                reason.as_deref(),
+                alternative,
+            )? {
                 return Ok(None);
             }
             let stands = match login {
@@ -1284,6 +1728,7 @@ mod tests {
                 tool: "shell".to_string(),
                 action: None,
             },
+            alternatives: Vec::new(),
             offered: vec![AnswerScope::Once, AnswerScope::Session],
             tool_name: Some("shell".to_string()),
             tool_arguments: Some(serde_json::json!({"cmd": "rm -rf /tmp/test"})),
@@ -1734,7 +2179,7 @@ mod tests {
             .unwrap();
         let approve = async |id, path, login| {
             storage
-                .approve_and_remember(id, Some("yes"), answer(path), login)
+                .approve_and_remember(id, Some("yes"), None, answer(path), login)
                 .await
                 .unwrap()
         };
@@ -2057,6 +2502,7 @@ mod tests {
             storage.use_answer(
                 vec![session_id],
                 None,
+                None,
                 subject.clone(),
                 Some((tool.clone(), arguments)),
                 Vec::new(),
@@ -2070,6 +2516,7 @@ mod tests {
                     session_id,
                     asked.id,
                     SessionQuestionDecision::Allow {
+                        alternative: None,
                         scope: AnswerScope::Once,
                         remember: Vec::new(),
                         reason: None
@@ -2117,6 +2564,7 @@ mod tests {
             storage.use_answer(
                 vec![session],
                 None,
+                None,
                 subject.clone(),
                 Some(("shell".into(), arguments)),
                 Vec::new(),
@@ -2157,7 +2605,8 @@ mod tests {
         request.subject = read_of("/srv/a");
         let asked = storage.create_approval(request).await.unwrap();
         let session_id = asked.session_id.unwrap();
-        let allow = || storage.allow_after_all(asked.id, session_id, AnswerScope::Once, Vec::new());
+        let allow =
+            || storage.allow_after_all(asked.id, session_id, AnswerScope::Once, None, Vec::new());
         assert!(!allow().await.unwrap(), "it still waits for its answer");
 
         storage
@@ -2165,13 +2614,34 @@ mod tests {
             .await
             .unwrap();
         assert!(allow().await.unwrap());
-        // A folder is allowed whatever the call that comes to use it.
+        // A late yes for a folder raised by a call only allows that call,
+        // never other work in the conversation.
+        let other = Some((
+            "shell".into(),
+            serde_json::json!({"cmd": "rm -rf /tmp/other"}),
+        ));
+        assert!(
+            storage
+                .use_answer(
+                    vec![session_id],
+                    None,
+                    None,
+                    read_of("/srv/a/in"),
+                    other,
+                    Vec::new(),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let original = asked.tool_name.clone().zip(asked.tool_arguments.clone());
         let used = storage
             .use_answer(
                 vec![session_id],
                 None,
-                read_of("/srv/a/in"),
                 None,
+                read_of("/srv/a/in"),
+                original,
                 Vec::new(),
             )
             .await
@@ -2204,7 +2674,7 @@ mod tests {
             .collect();
         assert!(
             storage
-                .allow_after_all(asked.id, session_id, AnswerScope::Agent, remember)
+                .allow_after_all(asked.id, session_id, AnswerScope::Agent, None, remember)
                 .await
                 .unwrap()
         );
@@ -2249,7 +2719,7 @@ mod tests {
             .collect();
         assert!(
             storage
-                .allow_after_all(asked.id, session_id, AnswerScope::Session, remember)
+                .allow_after_all(asked.id, session_id, AnswerScope::Session, None, remember)
                 .await
                 .unwrap()
         );
@@ -2267,7 +2737,14 @@ mod tests {
         let call = asked.tool_name.zip(asked.tool_arguments);
         assert!(
             storage
-                .use_answer(vec![session_id], None, asked.subject, call, Vec::new())
+                .use_answer(
+                    vec![session_id],
+                    None,
+                    None,
+                    asked.subject,
+                    call,
+                    Vec::new()
+                )
                 .await
                 .unwrap()
                 .is_none()
@@ -2288,6 +2765,7 @@ mod tests {
         remember: Vec<RememberedAnswer>,
     ) -> crate::model::SessionQuestionDecision {
         crate::model::SessionQuestionDecision::Allow {
+            alternative: None,
             scope,
             remember,
             reason: None,
@@ -2359,7 +2837,7 @@ mod tests {
             .unwrap();
         assert!(
             storage
-                .allow_after_all(id, session, AnswerScope::Once, Vec::new())
+                .allow_after_all(id, session, AnswerScope::Once, None, Vec::new())
                 .await
                 .unwrap()
         );
@@ -2415,14 +2893,16 @@ mod tests {
             .decide_session_question(session_id, asked.id, allow(AnswerScope::Once, vec![]))
             .await
             .unwrap();
+        let original = asked.tool_name.clone().zip(asked.tool_arguments.clone());
         let turn_id = Uuid::new_v4();
         let take = async || {
             storage
                 .use_answer(
                     vec![session_id],
                     Some(turn_id),
-                    read_of("/srv/a"),
                     None,
+                    read_of("/srv/a"),
+                    original.clone(),
                     Vec::new(),
                 )
                 .await
@@ -2475,10 +2955,18 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let call = asked.tool_name.clone().zip(asked.tool_arguments.clone());
             let take = async || {
                 let sessions = vec![session_id];
                 storage
-                    .use_answer(sessions, None, read_of(path), None, Vec::new())
+                    .use_answer(
+                        sessions,
+                        None,
+                        None,
+                        read_of(path),
+                        call.clone(),
+                        Vec::new(),
+                    )
                     .await
                     .unwrap()
             };
@@ -2529,9 +3017,20 @@ mod tests {
             .try_into()
             .unwrap();
         storage.forget_answer(kept.id, "test", None).await.unwrap();
+        let original = Some((
+            "shell".into(),
+            serde_json::json!({"cmd": "rm -rf /tmp/test"}),
+        ));
         let take = async || {
             storage
-                .use_answer(vec![session_id], None, read_of("/srv/a"), None, Vec::new())
+                .use_answer(
+                    vec![session_id],
+                    None,
+                    None,
+                    read_of("/srv/a"),
+                    original.clone(),
+                    Vec::new(),
+                )
                 .await
                 .unwrap()
                 .is_some()
@@ -2717,5 +3216,289 @@ mod tests {
         assert_eq!(event.session_id, Some(session_id));
         assert_eq!(event.metadata["kind"], "location");
         assert_eq!(event.metadata["subject"]["access"], "read");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_calls_differing_only_in_stored_secret_do_not_share_a_late_yes() {
+        use crate::store::SecretStore;
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (_, session_id) = make_session(&storage, "secret-digest").await;
+        storage
+            .registered_secret_values()
+            .replace(vec!["secret-alpha".into(), "secret-beta".into()]);
+        let subject = QuestionSubject::ToolCall {
+            tool: "shell".into(),
+            action: None,
+        };
+        let asked = storage
+            .create_approval(NewApprovalRequest {
+                owner: swage_protocol::client::question::QuestionOwner::Session(session_id),
+                subject: subject.clone(),
+                tool_name: Some("shell".into()),
+                tool_arguments: Some(serde_json::json!({"command": "curl -H secret-alpha"})),
+                ..tool_request(Uuid::nil())
+            })
+            .await
+            .unwrap();
+        storage
+            .decide_session_question(session_id, asked.id, allow(AnswerScope::Once, Vec::new()))
+            .await
+            .unwrap();
+
+        // Both calls mask to identical `[REDACTED]` arguments, yet the call
+        // holding a different secret must not match the late yes.
+        let other = Some((
+            "shell".into(),
+            serde_json::json!({"command": "curl -H secret-beta"}),
+        ));
+        assert!(
+            storage
+                .use_answer(
+                    vec![session_id],
+                    None,
+                    None,
+                    subject.clone(),
+                    other,
+                    Vec::new(),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let same = Some((
+            "shell".into(),
+            serde_json::json!({"command": "curl -H secret-alpha"}),
+        ));
+        assert_eq!(
+            storage
+                .use_answer(vec![session_id], None, None, subject, same, Vec::new())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            asked.id
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_yes_for_a_schedule_is_never_used_by_a_person_turn() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (_, session_id) = make_session(&storage, "sched-iso").await;
+        let schedule_id = Uuid::new_v4();
+        let call = Some((
+            "shell".into(),
+            serde_json::json!({"cmd": "rm -rf /tmp/test"}),
+        ));
+        let mut req = left_in(session_id, read_of("/srv/sched"));
+        req.place = Some(QuestionPlace {
+            session_id,
+            schedule_id: Some(schedule_id),
+            ..Default::default()
+        });
+        let asked = storage.create_approval(req).await.unwrap();
+        storage
+            .decide_session_question(session_id, asked.id, allow(AnswerScope::Once, Vec::new()))
+            .await
+            .unwrap();
+
+        // A person's own turn (schedule_id = None) cannot take the schedule's yes.
+        assert!(
+            storage
+                .use_answer(
+                    vec![session_id],
+                    None,
+                    None,
+                    read_of("/srv/sched"),
+                    call.clone(),
+                    Vec::new(),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // A run of the same schedule can take it once.
+        assert_eq!(
+            storage
+                .use_answer(
+                    vec![session_id],
+                    None,
+                    Some(schedule_id),
+                    read_of("/srv/sched"),
+                    call,
+                    Vec::new(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            asked.id
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forgetting_a_renamed_login_spends_unused_late_yes_for_it() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (_, session_id) = make_session(&storage, "renamed-login").await;
+        let login_id = Uuid::new_v4();
+        let old_subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Login {
+            id: Some(login_id),
+            name: "old-bank".into(),
+        }));
+        let new_subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Login {
+            id: Some(login_id),
+            name: "new-bank".into(),
+        }));
+        let place = QuestionPlace {
+            session_id,
+            ..Default::default()
+        };
+        let asked = storage
+            .create_approval(left_in(session_id, old_subject.clone()))
+            .await
+            .unwrap();
+        let remember = RememberedAnswer::given(new_subject, AnswerScope::Session, &place)
+            .into_iter()
+            .collect();
+        storage
+            .decide_session_question(session_id, asked.id, allow(AnswerScope::Session, remember))
+            .await
+            .unwrap();
+        let [kept] = storage
+            .remembered_answers(place)
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        storage.forget_answer(kept.id, "test", None).await.unwrap();
+
+        let call = asked.tool_name.zip(asked.tool_arguments);
+        assert!(
+            storage
+                .use_answer(vec![session_id], None, None, old_subject, call, Vec::new())
+                .await
+                .unwrap()
+                .is_none(),
+            "forgetting the renamed login must spend the unused yes for the same login id"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chat_codes_are_monotonic_and_deliveries_record_timestamps() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (_, session_id) = make_session(&storage, "chat-codes").await;
+        let first = storage
+            .create_approval(left_in(session_id, read_of("/srv/1")))
+            .await
+            .unwrap();
+        let second = storage
+            .create_approval(left_in(session_id, read_of("/srv/2")))
+            .await
+            .unwrap();
+        let c1 = storage.chat_code_of(first.id).await.unwrap().unwrap();
+        let c2 = storage.chat_code_of(second.id).await.unwrap().unwrap();
+        assert_eq!(c2, c1 + 1);
+
+        let now = Utc::now();
+        storage
+            .record_chat_delivery(first.id, "dev_dm", "local", "chat-1", now)
+            .await
+            .unwrap();
+        let delivered = storage
+            .chat_deliveries_for("dev_dm", "local", "chat-1")
+            .await
+            .unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0.id, first.id);
+        assert_eq!(delivered[0].1, Some(c1));
+        assert!(
+            storage
+                .chat_deliveries_for("dev_dm", "local", "chat-other")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settling_a_question_updates_original_tool_call_status() {
+        use crate::model::NewToolCall;
+        use crate::store::{ThreadStore, ToolCallStore, TurnStore};
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let turn_id = make_turn(&storage).await;
+        let thread_id = storage.get_turn(turn_id).await.unwrap().unwrap().thread_id;
+        let thread = ThreadStore::get(&storage, thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let conv_id = thread.session_id;
+
+        let tc = storage
+            .create_tool_call(NewToolCall {
+                execution: None,
+                turn_id,
+                agent_id: "assistant".into(),
+                call_id: "call-sync-1".into(),
+                tool: "shell".into(),
+                arguments: r#"{"cmd":"id"}"#.into(),
+                result: None,
+                model_result: None,
+                status: Some("waiting".into()),
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 0,
+                position: 0,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+
+        let mut req = left_in(conv_id, read_of("/srv/sync"));
+        req.place = Some(QuestionPlace {
+            session_id: conv_id,
+            turn_id: Some(turn_id),
+            ..Default::default()
+        });
+        req.context = crate::model::with_tool_call_id(None, Some("call-sync-1"));
+        let asked = storage.create_approval(req).await.unwrap();
+
+        storage
+            .decide_session_question(
+                conv_id,
+                asked.id,
+                crate::model::SessionQuestionDecision::Reject { reason: None },
+            )
+            .await
+            .unwrap();
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .find(|c| c.id == tc.id)
+                .unwrap()
+                .status
+                .as_deref(),
+            Some("rejected")
+        );
+
+        assert!(
+            storage
+                .allow_after_all(asked.id, conv_id, AnswerScope::Once, None, Vec::new())
+                .await
+                .unwrap()
+        );
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .find(|c| c.id == tc.id)
+                .unwrap()
+                .status
+                .as_deref(),
+            Some("approved")
+        );
     }
 }

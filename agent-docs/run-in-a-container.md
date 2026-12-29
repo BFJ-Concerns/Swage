@@ -8,7 +8,7 @@ description: Running a gateway in a container — data volume, bind address and 
 |---|---|
 | `SWAGE_HOME` | A directory on a mounted volume; holds the store, `config.toml`, `secrets/managed-secret.key` and `run/`. With `--foreground` no log file is written: the output is the container's |
 | Binary | A release build (`just install <dir>` or `just release`), which embeds the web UI; a debug build answers a browser with 503 where its build machine's `frontend/dist` is absent. x86-64 with glibc |
-| Launch record | A writable directory outside `SWAGE_HOME`: `$XDG_RUNTIME_DIR/swage-launches`, else `/run/user/<uid>/swage-launches`, else `~/.local/state/swage-launches`. The start is refused where none can be made, or where the last lies in the data root |
+| Launch record | A writable directory outside `SWAGE_HOME`: `$XDG_RUNTIME_DIR/swage-launches`, else `/run/user/<uid>/swage-launches`, else `~/.local/state/swage-launches`. The first candidate outside the data root is used. A failure to resolve or create it stops the start. `/run/user/<uid>` is considered only if it exists |
 | `[server] host`, `port` | `0.0.0.0` and the port to publish. An address in the data root's `service.json` overrides them: `swage gateway clear-defaults`, or `--host` and `--port` on the start |
 | Published port | To the host's loopback only: `-p 127.0.0.1:3000:3000` |
 | Container permissions | Creating user namespaces, which bubblewrap needs and a runtime's default security profile commonly withholds |
@@ -38,7 +38,11 @@ description: Running a gateway in a container — data volume, bind address and 
   names what is not refused. See [Refusing what acts as the
   person](agents-and-permissions.md#refusing-what-acts-as-the-person).
 
-Where the container cannot sandbox, set both:
+All presets except `unrestricted` request the sandbox when enabled.
+If it cannot start, an attended turn can ask to continue without it.
+Unattended turns fail unless `sandbox.allow_degraded_execution` permits
+running without isolation. To switch the sandbox off and deny the shell
+and Python tools, set both:
 
 ```toml
 [sandbox]
@@ -49,7 +53,7 @@ deny = ["shell", "python_execute"]
 ```
 
 `enabled = false` alone leaves commands free to read and change the data root;
-turns record `sandbox_disabled`. The install's `deny` holds for every turn. `ask_before_changes = true` does not replace it (the person can switch it off
-or allow a call, and a topic's own `permission_preset` replaces it), nor does
-`require_approval` (**No limits** and skipping questions both bypass this
-review).
+turns record `sandbox_disabled`. The install's `deny` holds for every turn.
+With `ask_before_changes = true` a person can still allow a call or turn
+that setting off, and a topic's own `permission_preset` replaces it.
+**No limits** and skipping questions both bypass `require_approval`.

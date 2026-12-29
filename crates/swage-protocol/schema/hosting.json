@@ -180,11 +180,26 @@
       ]
     },
     "ApprovalDecisionRequest": {
+      "description": "The person's answer to a question: the verdict, and how far an allowing\nanswer reaches.",
       "properties": {
+        "allow_after_all": {
+          "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
+          "type": "boolean"
+        },
+        "alternative": {
+          "description": "Zero-based index into the question's alternatives. Omit to allow\nthe subject as asked. Only a remembered yes can choose another.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "decision": {
           "$ref": "#/$defs/ApprovalDecisionValue"
         },
         "reason": {
+          "description": "Optional human-readable rationale from the reviewer.",
           "type": [
             "string",
             "null"
@@ -283,6 +298,13 @@
         "agent_id": {
           "type": "string"
         },
+        "alternatives": {
+          "description": "Other subjects the person may choose to remember, in index order.",
+          "items": {
+            "$ref": "#/$defs/QuestionSubject"
+          },
+          "type": "array"
+        },
         "asked_in_turn": {
           "description": "The turn whose call met the question, which it keeps when the question\nis left to its conversation.",
           "format": "uuid",
@@ -333,6 +355,13 @@
         },
         "tool_arguments": {
           "description": "That call's parsed arguments, shown with the question."
+        },
+        "tool_call_id": {
+          "description": "The tool call (`call_id`) that raised this question, where a call did.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "tool_name": {
           "type": [
@@ -3141,6 +3170,33 @@
           "type": "object"
         },
         {
+          "description": "One call against the version the person saw. Even a remembered\nanswer requires both the same arguments and the same inspection.\nNeither digest grants use of the tool by name.",
+          "properties": {
+            "arguments_hash": {
+              "description": "SHA-384 of the canonical call arguments.",
+              "type": "string"
+            },
+            "digest": {
+              "description": "SHA-384 of the tool's account of what the call would act on\nand change, independent of how the question is worded.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "tool_version",
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "tool",
+            "arguments_hash",
+            "digest"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Activation or a direct call to a bundled script. A remembered\nanswer covers the skill in this directory, however its files change.",
           "properties": {
             "digest": {
@@ -3547,6 +3603,66 @@
           },
           "required": [
             "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One invocation, or all invocations for this destination and login\nwhen both command and script are absent. Only the gateway resolves\nthese, never a name supplied in a tool's generic needs.",
+          "properties": {
+            "command": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "destination": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "digest": {
+              "description": "SHA-384 of the script bytes covered by this answer.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "administrator_command",
+              "type": "string"
+            },
+            "login": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "login_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "script": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "times_marked": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "command"
           ],
           "type": "object"
         },

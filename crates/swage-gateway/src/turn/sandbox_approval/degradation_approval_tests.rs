@@ -80,6 +80,7 @@ async fn sandbox_degradation_approval_uses_resolved_hitl_settings() {
         .remove(&approval_id)
         .expect("approval channel should be registered")
         .send(swage_agent::ApprovalDecision {
+            alternative: None,
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
             scope: swage_agent::approval::AnswerScope::Once,
             reason: None,
@@ -195,6 +196,7 @@ async fn sandbox_degradation_rejection_refuses_the_attended_fallback() {
         .remove(&approval_id)
         .expect("approval channel should be registered")
         .send(swage_agent::ApprovalDecision {
+            alternative: None,
             decision: swage_agent::approval::ApprovalDecisionValue::Rejected,
             scope: swage_agent::approval::AnswerScope::Once,
             reason: Some("Keep isolation mandatory".into()),
@@ -409,6 +411,7 @@ async fn the_question_can_be_answered_as_soon_as_it_is_stored() {
             &state,
             &question,
             swage_agent::ApprovalDecision {
+                alternative: None,
                 decision: swage_agent::approval::ApprovalDecisionValue::Approved,
                 scope: question.offered[0],
                 reason: None,

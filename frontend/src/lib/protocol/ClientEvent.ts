@@ -19,7 +19,13 @@ retry_of?: string | null, content: string,
  * Content parts submitted beside the text, in order; absent means
  * text only. The same contract as `SubmitTurnRequest.attachments`.
  */
-attachments?: Array<MessageAttachment>, thread_id?: string | null, selected_model_id?: string | null, } | { "type": "approval_decision",
+attachments?: Array<MessageAttachment>, thread_id?: string | null, selected_model_id?: string | null,
+/**
+ * The question on show in the view when the person sent this message.
+ * When set, words read as an answer apply only to that question and
+ * never fall through to another question waiting behind it.
+ */
+answering_approval_id?: string | null, } | { "type": "approval_decision",
 /**
  * Identifies the approval request being resolved.
  */
@@ -33,6 +39,16 @@ decision: string,
  */
 scope?: AnswerScope,
 /**
+ * Zero-based index into the question's alternatives for a
+ * remembered yes. Omit to allow the subject as asked.
+ */
+alternative?: number | null,
+/**
  * Optional explanation from the human reviewer.
  */
-reason?: string | null, } | { "type": "subscribe", channels: Array<string>, } | { "type": "unsubscribe", channels: Array<string>, } | { "type": "activate_skill", name: string, } | { "type": "deactivate_skill", name: string, } | { "type": "heartbeat" };
+reason?: string | null,
+/**
+ * Whether the person explicitly chose to allow a question that was
+ * already refused or expired.
+ */
+allow_after_all?: boolean, } | { "type": "subscribe", channels: Array<string>, } | { "type": "unsubscribe", channels: Array<string>, } | { "type": "activate_skill", name: string, } | { "type": "deactivate_skill", name: string, } | { "type": "heartbeat" };

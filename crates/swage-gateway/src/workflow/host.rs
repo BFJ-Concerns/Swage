@@ -128,6 +128,8 @@ pub(super) struct ChannelWorkflowHost {
 pub(super) struct HostCommandAdmission {
     pub(super) seq: Arc<AtomicU64>,
     pub(super) legacy_worker_options_through: Option<u64>,
+    /// Present when an engine drives the host. Closed when its thread ends.
+    pub(super) script_idle: Option<tokio::sync::watch::Receiver<bool>>,
     pub(super) state: HostCommandAdmissionState,
     pub(super) deferred: Vec<HostCommand>,
 }

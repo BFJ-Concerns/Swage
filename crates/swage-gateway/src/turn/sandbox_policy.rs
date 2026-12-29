@@ -1712,6 +1712,7 @@ mod tests {
         let approval = state
             .storage
             .create_approval(NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".into(),
                 offered: vec![AnswerScope::Once, AnswerScope::Session],
@@ -1727,14 +1728,19 @@ mod tests {
             })
             .await
             .unwrap();
-        let answer = crate::question::answers_to_remember(&state, &approval, AnswerScope::Session)
-            .await
-            .unwrap()
-            .pop()
-            .expect("an answer for the session is kept");
+        let answer = crate::question::answers_to_remember(
+            &state,
+            &approval,
+            &approval.subject,
+            AnswerScope::Session,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .expect("an answer for the session is kept");
         state
             .storage
-            .approve_and_remember(approval.id, None, answer, None)
+            .approve_and_remember(approval.id, None, None, answer, None)
             .await
             .unwrap();
         state.sandbox_grants.changed();

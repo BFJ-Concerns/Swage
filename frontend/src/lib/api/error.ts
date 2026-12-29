@@ -58,6 +58,7 @@ const ERROR_CODES = [
   "forbidden",
   "not_found",
   "conflict",
+  "save_unconfirmed",
   "turn_in_progress",
   "already_connected",
   "provider_error",

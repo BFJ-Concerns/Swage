@@ -33,6 +33,7 @@ pub(crate) use when::{PendingChecks, before_use, queue_newly_chosen};
 use super::{SettingsEdit, SettingsEntity, change_catalogue_locked};
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
+use crate::question::keep_change::{self, SaveKind};
 use crate::state::AppState;
 
 /// Settle the selected model's API in the catalogue that all parts of
@@ -100,9 +101,7 @@ async fn store_findings(state: &AppState, findings: CheckFindings<'_>) -> Result
         found,
     } = findings;
     let model_id = &connection.model;
-    let guard = std::sync::Arc::clone(&state.config_updates)
-        .lock_owned()
-        .await;
+    let guard = keep_change::writer(state).await;
     let active = state.active_config();
     let keys = ProviderKeys::new(&state.secret_manager);
     let now = match when::Target::saved(&active, provider_id, model_id, keys.clone()).await {
@@ -148,7 +147,7 @@ async fn store_findings(state: &AppState, findings: CheckFindings<'_>) -> Result
         &keys,
         ConfigChangeCaller::MODEL_CHECK,
         SettingsEntity::ModelProvider(provider_id),
-        &[],
+        SaveKind::Following,
         |_, saved, _| {
             *saved = listings;
             Ok(SettingsEdit {

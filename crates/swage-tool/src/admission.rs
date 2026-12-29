@@ -92,16 +92,32 @@ struct Told {
     allowed_at: Option<Instant>,
 }
 
+/// What a call would change, as the question about it says.
+#[derive(Debug, Clone)]
+struct ReviewedChange {
+    change: Value,
+    /// Whether the person was asked and said yes to it.
+    allowed: bool,
+}
+
+struct BoundReview {
+    subject: QuestionSubject,
+    /// Kept with the subject so wording a question never has to inspect
+    /// the version a second time.
+    note: Option<String>,
+}
+
 /// The invocation one raised call was handed to execution as, shared between
 /// the context the dispatcher reports to and the code that settles the call.
 #[derive(Clone, Default)]
 pub struct Admission {
     admitted: Arc<Mutex<Option<ToolInvocation>>>,
-    review: Arc<Mutex<Option<QuestionSubject>>>,
+    review: Arc<Mutex<Option<BoundReview>>>,
     /// For a login review answered in person, its mark count at that yes.
     login_marks: Arc<Mutex<Option<u32>>>,
     /// What the questions about the call say.
     told: Arc<Mutex<Vec<Told>>>,
+    change: Arc<Mutex<Option<ReviewedChange>>>,
     /// Whether the admitted invocation was withdrawn from execution: the
     /// call came back to wait and is kept for its next dispatch, but nothing
     /// of it runs until it is handed over again.
@@ -117,6 +133,7 @@ impl std::fmt::Debug for Admission {
             .field("review", &self.review())
             .field("login_marks", &self.login_marks)
             .field("told", &self.told)
+            .field("change", &self.change)
             .field("withdrawn", &self.withdrawn.load(Ordering::SeqCst))
             .field("recorded", &self.recorded.is_some())
             .finish()
@@ -128,12 +145,21 @@ impl Admission {
     /// wait. A call reviewed more than once, by a hook and then by its
     /// tool's own requirement, is bound to the latest: each review reads the
     /// resource again.
-    pub(crate) fn bind_review(&self, subject: QuestionSubject) {
+    pub(crate) fn bind_review(&self, subject: QuestionSubject, note: Option<String>) {
         let mut review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
-        if review.as_ref() != Some(&subject) {
+        if review.as_ref().map(|r| &r.subject) != Some(&subject) {
             self.set_login_marks(None);
         }
-        *review = Some(subject);
+        *review = Some(BoundReview { subject, note });
+    }
+
+    pub(crate) fn review_note(&self, tool_name: &str) -> Option<String> {
+        let review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
+        let review = review.as_ref()?;
+        match &review.subject {
+            QuestionSubject::ToolVersion { tool, .. } if tool == tool_name => review.note.clone(),
+            _ => None,
+        }
     }
 
     /// Take note that the person was asked about this call and said yes. A
@@ -142,6 +168,32 @@ impl Admission {
     pub fn allow(&self, login_marks: Option<u32>) {
         self.set_login_marks(login_marks);
         self.allow_what_was_told();
+        if let Some(reviewed) = self.lock_change().as_mut() {
+            reviewed.allowed = true;
+        }
+    }
+
+    /// Have the call's review be of `change`, where what the call changes
+    /// depends on what is stored as it is made. Each review reads it again,
+    /// and a yes given before is not to what a later one finds.
+    pub fn bind_change(&self, change: Option<Value>) {
+        *self.lock_change() = change.map(|change| ReviewedChange {
+            change,
+            allowed: false,
+        });
+    }
+
+    /// The change the person was asked about and said yes to. The tool that
+    /// makes it checks that it is still the one the call comes to.
+    pub fn allowed_change(&self) -> Option<Value> {
+        self.lock_change()
+            .as_ref()
+            .filter(|reviewed| reviewed.allowed)
+            .map(|reviewed| reviewed.change.clone())
+    }
+
+    fn lock_change(&self) -> std::sync::MutexGuard<'_, Option<ReviewedChange>> {
+        self.change.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// As [`Self::allow`], where what they were asked about was the tool, and
@@ -211,7 +263,8 @@ impl Admission {
         self.review
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|review| review.subject.clone())
     }
 
     /// The admission of a call raised as `raised_tool` with
@@ -226,6 +279,7 @@ impl Admission {
             review: Arc::default(),
             login_marks: Arc::default(),
             told: Arc::default(),
+            change: Arc::default(),
             withdrawn: Arc::default(),
             recorded: Some(Arc::new(RecordedCall {
                 raised: ToolInvocation {

@@ -1,3 +1,5 @@
-- If you allowed agents to write in your whole home folder, that answer no
-  longer covers your own folders in it, such as Documents. An agent asks for
-  each when it needs it. To allow one ahead of that, attach it to the topic.
+- **Check access to your home folder.** In **Settings → Security → Allowed
+  without asking**, look for permission to write in your home folder. It no
+  longer gives access to personal folders such as Documents. If a job relies
+  on one, attach that folder under **Settings → Topics** in the topic’s
+  **Folders** tab or allow it when asked.

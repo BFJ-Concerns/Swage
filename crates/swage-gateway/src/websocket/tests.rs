@@ -879,15 +879,18 @@ fn client_event_approval_decision_approved_deserialises() {
     let event: ClientEvent = serde_json::from_str(&json).unwrap();
     match event {
         ClientEvent::ApprovalDecision {
+            alternative: None,
             approval_id,
             decision,
             scope,
             reason,
+            allow_after_all,
         } => {
             assert_eq!(approval_id, expected_id);
             assert_eq!(decision, "approved");
             assert_eq!(scope, swage_agent::approval::AnswerScope::Once);
             assert!(reason.is_none(), "reason should be None when absent");
+            assert!(!allow_after_all);
         }
         other => panic!("unexpected variant: {other:?}"),
     }
@@ -902,15 +905,18 @@ fn client_event_approval_decision_rejected_with_reason_deserialises() {
     let event: ClientEvent = serde_json::from_str(&json).unwrap();
     match event {
         ClientEvent::ApprovalDecision {
+            alternative: None,
             approval_id,
             decision,
             scope,
             reason,
+            allow_after_all,
         } => {
             assert_eq!(approval_id, expected_id);
             assert_eq!(decision, "rejected");
             assert_eq!(scope, swage_agent::approval::AnswerScope::Once);
             assert_eq!(reason.as_deref(), Some("too risky"));
+            assert!(!allow_after_all);
         }
         other => panic!("unexpected variant: {other:?}"),
     }
@@ -925,6 +931,7 @@ fn server_event_approval_required_serialises() {
     let approval_id = Uuid::new_v4();
     let turn_id = Uuid::new_v4();
     let event = ServerEvent::ApprovalRequired {
+        alternatives: Vec::new(),
         approval_id,
         owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
         agent_id: "gateway".to_string(),
@@ -964,6 +971,7 @@ fn server_event_approval_required_serialises() {
 #[test]
 fn server_event_approval_required_omits_optional_fields_when_none() {
     let event = ServerEvent::ApprovalRequired {
+        alternatives: Vec::new(),
         approval_id: Uuid::new_v4(),
         owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
         agent_id: "gateway".to_string(),
@@ -1148,6 +1156,7 @@ async fn approval_decision_already_decided_sends_error() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
@@ -1212,6 +1221,7 @@ async fn approval_decision_after_expiry_reports_expired_instead_of_confirmed() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
@@ -1268,6 +1278,7 @@ async fn approval_decision_after_expiry_drops_the_waiting_channel() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
@@ -1480,6 +1491,7 @@ async fn a_socket_over_the_mock_store_is_re_sent_its_sessions_open_question() {
 
     let (state, session_id, _storage) = make_state_with_session_and_storage().await;
     let question = |owner: Uuid, prompt: &str| NewApprovalRequest {
+        alternatives: Vec::new(),
         owner: QuestionOwner::Session(owner),
         agent_id: "gateway".to_string(),
         subject: QuestionSubject::ToolCall {

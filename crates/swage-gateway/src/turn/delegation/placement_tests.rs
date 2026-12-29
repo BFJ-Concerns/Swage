@@ -1241,6 +1241,163 @@ async fn a_helper_gets_a_worktree_only_of_what_its_sender_may_read() {
     }
 }
 
+/// A folder named for a helper is where it works only while the agent whose
+/// work it does may read it, on its first call and on every later one. Any
+/// other work is done in a folder Swage keeps for the helper.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_starts_in_no_folder_its_sender_may_not_read() {
+    use swage_protocol::client::permission::PermissionPreset;
+
+    let fixture = tempfile::tempdir().expect("worktree fixture");
+    let repo = fixture.path().join("repo");
+    std::fs::create_dir(&repo).expect("repository directory");
+    let storage = Arc::new(MockStorage::new());
+    let topic = storage.general_scope().await.expect("default topic");
+    let attachment = storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "folder".into(),
+            path: repo.to_string_lossy().into_owned(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .expect("grant folder");
+    let session = storage
+        .create_session(NewSession {
+            active_workspace_attachment_id: Some(attachment.id),
+            ..new_session(topic.id)
+        })
+        .await
+        .expect("create session");
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create thread");
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create turn");
+    let look = |id: &str| {
+        vec![
+            StreamChunk::ToolUse {
+                call_id: id.into(),
+                name: "look_round".into(),
+                arguments: serde_json::json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]
+    };
+    let done = || {
+        vec![
+            StreamChunk::Delta {
+                content: "done".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]
+    };
+    let provider = MultiRoundMockProvider::new(
+        ["first", "second", "third"]
+            .into_iter()
+            .flat_map(|id| [look(id), done()])
+            .collect(),
+    );
+    let looked = LookRound::default();
+    let started_in = Arc::clone(&looked.0);
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(looked) as Arc<dyn Tool>]),
+        None,
+        fixture.path().join("swage-home"),
+    )
+    .with_worktree_root(fixture.path().join("worker-worktrees"));
+
+    for (runs, there) in [
+        (PermissionPreset::Workspace, false),
+        (PermissionPreset::TakesWhatItNeeds, true),
+        (PermissionPreset::Workspace, false),
+    ] {
+        storage
+            .set_session_permission_preset(session.id, runs.into())
+            .await
+            .unwrap();
+        let access = crate::turn::TurnAccess::for_tests(&state, session.id, runs);
+        GatewayDelegationHandler::new(state.clone(), Arc::new(access))
+            .handle_delegation(
+                "gateway",
+                "look at it",
+                None,
+                None,
+                Some(repo.to_string_lossy().into_owned()),
+                None,
+                None,
+                Some("reviewer"),
+                DispatchContextComposition::default(),
+                &format!("under {runs:?}"),
+                "gateway",
+                turn.id,
+                topic.id,
+                CancellationToken::new(),
+                DelegateCompletionMode::Wait,
+                false,
+            )
+            .await
+            .unwrap();
+        let started_in = started_in.lock().unwrap().pop().expect("the helper looked");
+        assert_eq!(started_in == repo, there, "{runs:?}: {started_in:?}");
+        assert!(started_in.is_dir(), "{runs:?}: {started_in:?}");
+    }
+}
+
+/// Says which folder the calls of whoever is given it start in.
+#[derive(Default)]
+struct LookRound(Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>);
+
+#[async_trait::async_trait]
+impl Tool for LookRound {
+    fn name(&self) -> &str {
+        "look_round"
+    }
+    fn description(&self) -> &str {
+        "Say where this is"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object"})
+    }
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, swage_core::ToolError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(ctx.working_directory().to_path_buf());
+        Ok(serde_json::json!({}))
+    }
+}
+
 /// Change the attachment between two rounds of the same delegated turn.
 struct WithdrawFolder {
     topic: Uuid,

@@ -32,6 +32,11 @@ impl ProcessEnvGuard {
 
 #[cfg(test)]
 impl ProcessEnvGuard<tokio::sync::MutexGuard<'static, ()>> {
+    /// Acquires the async process-environment lock for unit tests.
+    ///
+    /// When a test also holds `test_support::SwageHomeGuard`, acquire
+    /// `SwageHomeGuard` before calling this so concurrent tests cannot
+    /// deadlock on opposite lock orders.
     pub(crate) async fn lock() -> Self {
         static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         Self::holding(LOCK.lock().await)

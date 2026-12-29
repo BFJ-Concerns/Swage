@@ -1008,6 +1008,7 @@ mod tests {
                     .await
                     .unwrap();
                 let _ = sender.send(crate::approval::ApprovalDecision {
+                    alternative: None,
                     decision: answer,
                     scope: crate::approval::AnswerScope::Once,
                     reason: None,

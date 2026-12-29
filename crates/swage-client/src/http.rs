@@ -1017,9 +1017,13 @@ impl GatewayClient {
     ) -> Result<serde_json::Value, ClientError> {
         let url = format!("{}/api/approvals/{approval_id}", self.base_url);
         let body = ApprovalDecisionRequest {
-            decision,
-            scope,
-            reason: reason.map(str::to_owned),
+            answer: swage_protocol::client::approval::ApprovalDecision {
+                alternative: None,
+                decision,
+                scope,
+                reason: reason.map(str::to_owned),
+            },
+            allow_after_all: false,
         };
 
         let response = self

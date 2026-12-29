@@ -1770,6 +1770,9 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(SessionVariableTool),
         Arc::new(crate::tool::session_effort::SessionEffortTool),
         Arc::new(crate::tool::login::LoginTool),
+        Arc::new(crate::tool::administrator::AdministratorTool::new(
+            &config.runtime.tools,
+        )),
         // Knowledge-base tools: the topic's gathered external evidence.
         // Host-only; read, capture authoring, and curation authoring are
         // separately grantable.

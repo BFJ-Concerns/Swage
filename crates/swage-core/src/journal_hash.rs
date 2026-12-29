@@ -9,7 +9,10 @@ use sha2::{Digest, Sha384};
 /// how `serde_json` happens to order a map. A recorded result answers a
 /// replayed call only where the call's hash is its entry's, so the hash
 /// protects what a run does on replay and is SHA-384.
-pub fn journal_args_hash(request: &serde_json::Value) -> String {
+pub use canonical_json_hash as journal_args_hash;
+
+/// Lowercase hex SHA-384 of a JSON value with sorted object keys.
+pub fn canonical_json_hash(request: &serde_json::Value) -> String {
     Sha384::digest(canonical_json_bytes(request))
         .iter()
         .map(|byte| format!("{byte:02x}"))

@@ -228,6 +228,13 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Supply the version and note together for calls whose effect depends
+    /// on what the tool inspects. Declaring this keeps a whole-tool answer
+    /// from lifting the review before the call is known.
+    fn version_review(&self) -> Option<&dyn crate::approval_subject::VersionReview> {
+        None
+    }
+
     /// What a person asked to allow this call needs to know beyond its
     /// arguments: what the call would act on, as the tool finds it now. The
     /// approval question shows it beneath its own line; `None`, the

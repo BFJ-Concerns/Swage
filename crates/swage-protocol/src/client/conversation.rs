@@ -244,6 +244,10 @@ pub struct ConversationDeletionResponse {
     pub folders_kept: Vec<KeptFolder>,
     /// The schedules that ran in the conversation and were deleted with it.
     pub schedules_deleted: Vec<DeletedSchedule>,
+    /// What an agent had changed of the models, the voice or a provider and
+    /// nobody is left to answer for, where it could not be put back: a
+    /// sentence each, saying what stays, why, and where to change it.
+    pub changes_kept: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

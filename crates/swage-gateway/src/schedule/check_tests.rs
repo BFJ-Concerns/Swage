@@ -321,3 +321,130 @@ async fn a_value_longer_than_a_first_reading_of_a_file_is_not_shown() {
         );
     }
 }
+
+/// A yes to the schedule is for every run of it, so its check looks at the
+/// file the person allowed when an agent held to less starts the run, as the
+/// script and the agent do. A file nobody allowed stays out of sight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_reads_what_its_schedule_was_allowed_whoever_starts_it() {
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_protocol::client::question::{
+        LocationAccess, QuestionSubject, RememberedAnswer, RememberedFor,
+    };
+    use swage_storage::ApprovalStore;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    for name in ["post", "private"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join("new.txt"), format!("{name} has news")).unwrap();
+    }
+    let fixture = fixture(0, |config| {
+        config.providers.entries.insert(
+            "mock".into(),
+            swage_config::ProviderEndpointConfig::default(),
+        );
+        config.models.entries.insert(
+            "small".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "mock".into(),
+                model_id: "small-model".into(),
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    let (state, storage) = (&fixture.state, &fixture.storage);
+    let topic_id = storage.general_scope().await.unwrap().id;
+    let new_session = |attachment| swage_storage::NewSession {
+        active_workspace_attachment_id: attachment,
+        agent_id: "gateway".into(),
+        ..swage_storage::fixtures::new_session(topic_id)
+    };
+    let attachment = storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id,
+            label: "folder".into(),
+            path: root.display().to_string(),
+            permissions: vec!["read".into()],
+            is_trusted: true,
+        })
+        .await
+        .unwrap();
+    let session = swage_storage::SessionStore::create_session(
+        storage.as_ref(),
+        new_session(Some(attachment.id)),
+    )
+    .await
+    .unwrap();
+    let starter = swage_storage::SessionStore::create_session(storage.as_ref(), new_session(None))
+        .await
+        .unwrap();
+    let schedule = create_schedule(
+        state,
+        wire::CreateScheduleRequest {
+            gate: Some(GateConfig {
+                model: "small".into(),
+                criteria: None,
+                observations: ["post/new.txt", "private/new.txt"]
+                    .map(|path| GateObservation::File { path: path.into() })
+                    .to_vec(),
+            }),
+            session: SessionPolicy::Continuation {
+                session_id: session.id,
+            },
+            script: None,
+            ..request("true", ScriptFollowUp::WakeAgent)
+        },
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    let post = root.join("post");
+    storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::Location {
+                    path: post.display().to_string(),
+                    access: LocationAccess::Read,
+                },
+                remembered_for: RememberedFor::Schedule {
+                    schedule_id: schedule.id,
+                },
+                leaves_out: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let checker = Arc::new(Checker {
+        replies: Mutex::new([Some(r#"{"decision":"skip","reasoning":"nothing to do"}"#)].into()),
+        asked: Mutex::default(),
+        storage: Arc::clone(storage),
+        unseen: Mutex::default(),
+    });
+    state.replace_provider(Arc::clone(&checker) as _);
+
+    let caller = crate::config_change::AgentCaller {
+        tool: "schedule",
+        session_id: starter.id,
+        agent_id: "gateway".into(),
+        turn_id: None,
+        access: Some(Arc::new(crate::turn::TurnAccess::for_tests(
+            state,
+            starter.id,
+            PermissionPreset::Workspace,
+        ))),
+        reply_control: None,
+    };
+    let run = fire_now(state, schedule.id, caller.into())
+        .await
+        .unwrap()
+        .ended()
+        .await
+        .unwrap();
+    assert_eq!(run.state, ScheduleRunState::Skipped, "{run:?}");
+    let asked = checker.asked.lock().unwrap();
+    assert!(asked[0].contains("post has news"), "{}", asked[0]);
+    assert!(!asked[0].contains("private has news"), "{}", asked[0]);
+}

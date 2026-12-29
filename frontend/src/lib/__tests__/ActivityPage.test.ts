@@ -937,6 +937,33 @@ describe("ActivityPage", () => {
     expect(document.body.textContent).toContain("No setting has been changed.");
   });
 
+  it("can allow any administrator command for each machine and login on one schedule", async () => {
+    const targets = [
+      { destination: "sam@nas", login: "Storage" },
+      { destination: "lee@desktop", login: "Office" },
+    ];
+    const needs = (command: string[]) => targets.map(target => ({
+      item: { kind: "administrator_command" as const, ...target, command },
+    }));
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(makeOverview({ approvals: [{
+      id: "weekly", session_id: "conv-1", agent_id: "gateway", prompt: "Set up weekly updates?",
+      subject: { kind: "schedule_needs", schedule_id: "s1", needs: needs(["/usr/bin/update"]) },
+      alternatives: [{ kind: "schedule_needs", schedule_id: "s1", needs: needs([]) }],
+      offered: ["schedule"],
+    }] }));
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const waiting = sectionHeaded("Waiting on you");
+    const [exact, any] = waiting.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+    expect(exact.checked).toBe(true);
+    expect(waiting.textContent).toContain("/usr/bin/update");
+    expect(any.labels![0].textContent).toMatch(/any administrator command.*sam@nas.*Storage.*any administrator command.*lee@desktop.*Office/i);
+    flushSync(() => any.click());
+    flushSync(() => buttonNamed("Allow")!.click());
+    await settleUi();
+    expect(operatorApi.approvePendingAction).toHaveBeenCalledWith("weekly", "allowed from the activity page", "schedule", 0);
+  });
+
   it("allows a waiting question from the activity page", async () => {
     vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(makeOverview());
     vi.mocked(operatorApi.approvePendingAction).mockResolvedValueOnce();

@@ -673,14 +673,14 @@ async fn a_schedule_asks_for_the_tool_its_agent_must_ask_for() {
     assert_eq!(status, StatusCode::OK, "{answered}");
     assert_eq!(
         calls_of_runs(&storage, id, 2).await,
-        ["waiting", "success"],
-        "the yes takes the work up again"
+        ["approved", "success"],
+        "the yes updates the waiting call and takes the work up again"
     );
 
     run().await;
     assert_eq!(
         calls_of_runs(&storage, id, 3).await,
-        ["waiting", "success", "success"],
+        ["approved", "success", "success"],
         "the next run has what the schedule was allowed"
     );
     assert_eq!(storage.list_approvals().await.unwrap().len(), 1);
@@ -1392,6 +1392,7 @@ async fn pending_approval_re_emitted_on_connect() {
 
         storage
             .create_approval(NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
@@ -1496,6 +1497,7 @@ async fn approvals_for_other_session_not_re_emitted_on_connect() {
 
         storage
             .create_approval(NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
@@ -1968,6 +1970,18 @@ async fn native_file_approval_timeout_records_expired_result_and_takes_a_late_ye
         reqwest::Method::POST,
         &format!("/api/approvals/{approval_id}"),
         Some(json!({"decision": "approved", "scope": "session"})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "an ordinary approval click must not reopen an expired question: {body}"
+    );
+    let (status, body) = live_http_json(
+        addr,
+        reqwest::Method::POST,
+        &format!("/api/approvals/{approval_id}"),
+        Some(json!({"decision": "approved", "scope": "session", "allow_after_all": true})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");

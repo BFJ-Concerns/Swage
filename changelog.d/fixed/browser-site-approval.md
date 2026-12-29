@@ -1,2 +1,3 @@
-- The agent’s browser no longer asks you to approve a private address that
-  only the gateway operator can allow. It explains where to allow the host.
+- Between browser calls, Swage checks a private destination before suggesting
+  you approve it. During a call, the session’s site permissions can allow an
+  address on your network. Swage’s own gateway stays off limits.

@@ -1,12 +1,16 @@
 use axum::extract::State;
 use swage_protocol::client::settings::SettingsChangeRequest;
-use swage_storage::SessionStore;
 use swage_storage::model::SessionQuestionDecision;
+use swage_storage::{SessionStore, TopicStore};
 
 use super::*;
 use crate::config_change::RouteCaller;
 use crate::error::{Json, Path};
 use crate::question::fixture::{Fixture, started};
+
+mod connections;
+mod deletions;
+mod orders;
 
 async fn choose(gateway: &Fixture, caller: RouteCaller, model: &str) {
     let _ = crate::handlers::conversations::set_conversation_model(
@@ -27,6 +31,74 @@ async fn change_settings(gateway: &Fixture, caller: RouteCaller, change: Value) 
     )
     .await
     .unwrap();
+}
+
+/// Answer the question `id` at the approvals route, as a page does.
+async fn answer(gateway: &Fixture, id: Uuid, decision: &str) {
+    let _ = crate::handlers::approvals::decide_approval(
+        State(gateway.state.clone()),
+        RouteCaller::PERSON,
+        Path(id),
+        Json(serde_json::from_value(json!({ "decision": decision })).unwrap()),
+    )
+    .await
+    .unwrap();
+}
+
+async fn run_sql(gateway: &Fixture, sql: &'static str) {
+    gateway
+        .storage
+        .with_conn(move |conn| conn.execute_batch(sql))
+        .await
+        .unwrap();
+}
+
+/// A conversation in `topic`, opened as `origin` says.
+async fn open_in(gateway: &Fixture, topic: Uuid, origin: swage_storage::SessionOrigin) -> Uuid {
+    let session = gateway
+        .storage
+        .create_session(swage_storage::NewSession {
+            origin,
+            ..swage_storage::fixtures::new_session(topic)
+        })
+        .await
+        .unwrap();
+    swage_storage::ThreadStore::create(
+        gateway.storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    session.id
+}
+
+/// Link a chat to the conversation `session_id`.
+async fn link_a_chat(gateway: &Fixture, session_id: Uuid) {
+    let general = gateway.storage.general_scope().await.unwrap();
+    swage_storage::store::ChannelLinkStore::upsert_channel_link(
+        gateway.storage.as_ref(),
+        swage_storage::NewChannelLink {
+            integration: "dev_dm".into(),
+            account: "local".into(),
+            conversation: "family".into(),
+            topic_id: general.id,
+            agent_id: gateway.agent_id.clone(),
+            session_id: Some(session_id),
+            home_target: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// What was sent to linked chats, in order.
+async fn sent(gateway: &Fixture) -> Vec<String> {
+    let mut records = gateway.state.storage.list_delivery_records().await.unwrap();
+    records.sort_by_key(|record| record.delivered_at);
+    records.into_iter().map(|record| record.content).collect()
 }
 
 /// The model that answers in the conversation: the one chosen for it or,
@@ -106,7 +178,7 @@ async fn a_change_nobody_answers_for_goes_back_past_every_change_since() {
     // What the person chose themselves meanwhile stands.
     choose(&gateway, gateway.agent("conversation"), "local:second").await;
     choose(&gateway, RouteCaller::PERSON, "local:third").await;
-    runs_out(&gateway).await;
+    assert!(gateway.waiting().await.is_empty(), "nothing is left to ask");
     assert_eq!(model_of(&gateway).await.as_deref(), Some("local:third"));
 }
 
@@ -378,16 +450,12 @@ async fn a_change_goes_back_as_the_conversation_that_was_asked_is_deleted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_nobody_could_be_asked_about_does_not_stand() {
     let gateway = started().await;
-    gateway
-        .storage
-        .with_conn(|conn| {
-            conn.execute_batch(
-                "CREATE TEMP TRIGGER no_question BEFORE INSERT ON main.approval_requests \
-                 BEGIN SELECT RAISE(FAIL, 'the disk is full'); END",
-            )
-        })
-        .await
-        .unwrap();
+    run_sql(
+        &gateway,
+        "CREATE TEMP TRIGGER no_question BEFORE INSERT ON main.approval_requests \
+         BEGIN SELECT RAISE(FAIL, 'the disk is full'); END",
+    )
+    .await;
     let changed = crate::handlers::settings::change_settings(
         State(gateway.state.clone()),
         gateway.agent("settings"),
@@ -423,48 +491,21 @@ async fn a_change_is_not_asked_about_where_questions_are_switched_off() {
 /// change of it cuts off, so they are asked, about their own chat.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_of_a_linked_chats_model_is_asked_in_that_chat() {
-    use swage_storage::store::{ChannelLinkStore, TopicStore};
     let gateway = started().await;
     let general = gateway.storage.general_scope().await.unwrap();
-    let other = gateway
-        .storage
-        .create_session(swage_storage::fixtures::new_session(general.id))
-        .await
-        .unwrap();
-    swage_storage::ThreadStore::create(
-        gateway.storage.as_ref(),
-        swage_storage::model::NewThread {
-            session_id: other.id,
-            agent_id: other.agent_id.clone(),
-        },
-    )
-    .await
-    .unwrap();
-    gateway
-        .storage
-        .upsert_channel_link(swage_storage::NewChannelLink {
-            integration: "dev_dm".into(),
-            account: "local".into(),
-            conversation: "family".into(),
-            topic_id: general.id,
-            agent_id: gateway.agent_id.clone(),
-            session_id: Some(other.id),
-            home_target: None,
-        })
-        .await
-        .unwrap();
+    let other = open_in(&gateway, general.id, swage_storage::SessionOrigin::Direct).await;
+    link_a_chat(&gateway, other).await;
     let _ = crate::handlers::conversations::set_conversation_model(
         State(gateway.state.clone()),
         gateway.agent("conversation"),
-        Path(other.id),
+        Path(other),
         Json(serde_json::from_value(json!({"model": "local:second"})).unwrap()),
     )
     .await
     .unwrap();
     let [question] = gateway.waiting().await.try_into().unwrap();
-    assert_eq!(question.owner, QuestionOwner::Session(other.id));
-    let sent = gateway.state.storage.list_delivery_records().await.unwrap();
-    assert_eq!(sent.len(), 1, "the chat was not asked");
+    assert_eq!(question.owner, QuestionOwner::Session(other));
+    assert_eq!(sent(&gateway).await.len(), 1, "the chat was not asked");
 }
 
 /// The effort chosen for the conversation, which the agent's model did not
@@ -690,6 +731,7 @@ async fn a_later_model_choice_offers_no_refused_voice_and_respects_a_kept_model(
         let [first] = gateway.waiting().await.try_into().unwrap();
         let decision = if keep {
             SessionQuestionDecision::Allow {
+                alternative: None,
                 scope: swage_protocol::client::question::AnswerScope::Once,
                 remember: Vec::new(),
                 reason: None,

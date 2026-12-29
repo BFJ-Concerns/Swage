@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use serde_json::Value;
 use swage_core::GatewayError;
+use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::resource::{Resource, ResourceItem, ResourceRefusal};
 use swage_protocol::client::schedule::MAX_SCRIPT_TIMEOUT_SECS;
 use swage_storage::{
@@ -467,8 +468,9 @@ fn problem_words(ran: &Value, exit_code: Option<i32>) -> String {
 }
 
 /// What Swage kept a script from, and how a person opens a folder to it.
-/// Without this its own errors blame the machine. Saving the schedule is what
-/// lifts the limits of an agent that made it.
+/// Without this its own errors blame the machine. A script has what it names
+/// that waits for no yes, and is told how to come by the yes where one is
+/// needed; and a schedule the person changes is held to its maker no longer.
 fn kept_from_words(ran: &Value) -> Option<String> {
     let refusal: ResourceRefusal = serde_json::from_value(ran.get(REFUSED)?.clone()).ok()?;
     let (mut folders, mut others) = (Vec::new(), Vec::new());
@@ -480,14 +482,28 @@ fn kept_from_words(ran: &Value) -> Option<String> {
     }
     let mut said = Vec::new();
     if !folders.is_empty() || others.is_empty() {
-        let (at, it) = match folders.len() {
-            0 => ("a folder its output does not name".to_owned(), "it"),
-            1 => (folders.remove(0), "it"),
-            _ => (folders.join(" and "), "them"),
+        let named = |folder: &String| {
+            format!(
+                "`{}`",
+                Resource::folder(folder.as_str(), LocationAccess::Write)
+            )
+        };
+        let (at, it, names) = match folders.as_slice() {
+            [] => (
+                "a folder its output does not name".to_owned(),
+                "it",
+                "that folder, as in `folder:~/notes`,".to_owned(),
+            ),
+            [one] => (one.clone(), "it", named(one)),
+            several => (
+                several.join(" and "),
+                "them",
+                several.iter().map(named).collect::<Vec<_>>().join(" and "),
+            ),
         };
         said.push(format!(
-            "Swage kept it from writing in {at}. To allow {it}, attach {it} to the schedule's \
-             topic so that agents may change files there, then save the schedule again."
+            "Swage kept it from writing in {at}. To allow {it}, edit the schedule and add {names} \
+             under “What it needs”."
         ));
     }
     if !others.is_empty() {

@@ -2,6 +2,8 @@
 //! it names, read from a directory and copied into an install root by name
 //! and revision.
 
+mod identity;
+
 use std::path::{Path, PathBuf};
 
 use crate::manifest::{MANIFEST_FILE, ManifestError, PluginManifest, validate_plugin_name};
@@ -35,6 +37,8 @@ pub enum PackageError {
 pub struct PluginPackage {
     pub root: PathBuf,
     pub manifest: PluginManifest,
+    // Keep the bytes we disclosed, even if the directory changes during inspection.
+    manifest_text: String,
     pub script: Option<String>,
 }
 
@@ -92,6 +96,7 @@ pub fn read_package(root: &Path) -> Result<PluginPackage, PackageError> {
     Ok(PluginPackage {
         root: root.to_path_buf(),
         manifest,
+        manifest_text,
         script,
     })
 }

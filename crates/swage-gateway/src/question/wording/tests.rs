@@ -47,11 +47,15 @@ async fn a_question_names_what_it_is_about_as_the_person_knows_it() {
     }
     assert!(!question.contains(&topic.id.to_string()), "{question}");
 
-    // Told nothing of what it is for, the route gives the folder for changing.
+    // Told nothing of what it is for, the route gives the folder for changing,
+    // and attaching a folder also trusts its instructions.
     for (permissions, words) in [
-        (None, "to read and change"),
-        (Some(json!(["read"])), "to read?"),
-        (Some(json!([])), "to read?"),
+        (None, "to read and change and follow its instructions?"),
+        (
+            Some(json!(["read"])),
+            "to read and follow its instructions?",
+        ),
+        (Some(json!([])), "to read and follow its instructions?"),
     ] {
         let mut attach = json!({
             "operation": "attach_topic_workspace",
@@ -95,7 +99,12 @@ async fn a_question_names_what_it_is_about_as_the_person_knows_it() {
         (
             "update_topic_workspace_trust",
             json!({"is_trusted": true}),
-            "follow",
+            "read and change",
+        ),
+        (
+            "update_topic_workspace_trust",
+            json!({"is_trusted": false}),
+            "taking away access",
         ),
         (
             "relink_topic_workspace",
@@ -373,4 +382,86 @@ async fn a_change_to_what_turns_are_billed_to_says_what_that_is() {
             assert!(question.contains(part), "{question}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preset_schedule_and_schedule_run_questions_describe_what_a_yes_opens() {
+    let gateway = started().await;
+    let limits = QuestionSubject::for_resource(&Resource::the_limits());
+
+    // UnrestrictedButAsks runs commands inside the sandbox, not outside.
+    let switch = json!({
+        "operation": "switch_permission_preset",
+        "path": {"id": gateway.session_id},
+        "body": {"preset": "unrestricted_but_asks"},
+    });
+    let question = asked(&gateway, limits, ("conversation", switch)).await;
+    assert!(question.contains("inside the sandbox"), "{question}");
+    assert!(!question.contains("outside the sandbox"), "{question}");
+
+    // Creating a schedule with a script shows the script, its needs and follow-up.
+    let create = json!({
+        "action": "create",
+        "message": "Check backups",
+        "script": "rsync -a /srv/a /srv/b",
+        "script_needs": ["folder:/srv/b"],
+        "script_timeout_secs": 30,
+        "script_then": "deliver_output",
+        "gate_model": "local:first",
+    });
+    let question = asked(&gateway, tool("schedule"), ("schedule", create)).await;
+    for part in [
+        "Check backups",
+        "rsync -a /srv/a /srv/b",
+        "folder:/srv/b",
+        "30 seconds",
+        "Swage delivers the output directly.",
+        "A check decides whether to wake the agent.",
+    ] {
+        assert!(question.contains(part), "{question}");
+    }
+
+    // Updating a schedule shows the new script and a question from a schedule's run names it.
+    let made = crate::tool::Tool::execute(
+        &crate::tool::schedule::ScheduleTool,
+        json!({
+            "action": "create",
+            "message": "Nightly backup",
+            "timing": "every",
+            "every": "every 1 days",
+            "session": "fresh",
+            "agent_id": gateway.agent_id,
+        }),
+        &gateway.context(),
+    )
+    .await
+    .unwrap();
+    let schedule_id: Uuid = serde_json::from_value(made["schedule"]["id"].clone()).unwrap();
+    let update = json!({
+        "action": "update",
+        "schedule_id": schedule_id,
+        "script": "tar -cf /srv/out.tar /srv/in",
+        "script_needs": ["folder:/srv/out"],
+    });
+    let question = asked(&gateway, tool("schedule"), ("schedule", update)).await;
+    for part in [
+        "“Nightly backup”",
+        "tar -cf /srv/out.tar /srv/in",
+        "folder:/srv/out",
+    ] {
+        assert!(question.contains(part), "{question}");
+    }
+
+    let run_question = in_words_for_place(
+        &gateway.state,
+        gateway.session_id,
+        &gateway.agent_id,
+        Some(schedule_id),
+        &tool("shell"),
+        Some(&("shell".into(), json!({"command": "df -h"}))),
+        "Approval required".into(),
+    )
+    .await;
+    assert!(run_question.contains("“Nightly backup”"), "{run_question}");
+    assert!(run_question.contains("df -h"), "{run_question}");
 }

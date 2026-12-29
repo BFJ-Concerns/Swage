@@ -312,6 +312,12 @@ pub enum StorageError {
     )]
     UnknownSchema { release_schema: Option<String> },
 
+    /// A change was worked out from a reading that something else has since
+    /// replaced (permanent for the change as given: read again, and work it
+    /// out from that).
+    #[error("{entity} was changed by something else first")]
+    Superseded { entity: String },
+
     /// Unique constraint or foreign key violation (permanent).
     #[error("constraint violation: {0}")]
     ConstraintViolation(String),
