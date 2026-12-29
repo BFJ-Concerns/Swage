@@ -121,9 +121,28 @@ fn parse_workflow_params(params: &Value) -> Result<ParsedWorkflowParams, ToolErr
 
 /// Resolve a `workflow_save` call once, reading the script's `meta` header and
 /// any existing topic script identically for both `VersionReview` and `execute`.
+/// Remove the wall-clock `handed_on_at` timestamp from a serialised
+/// `limits_handed_on` value so review identities and change detection compare
+/// the actual limits rather than when `hand_on()` was called.
+pub(crate) fn strip_handed_on_at(value: Option<&Value>) -> Option<Value> {
+    fn strip(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let mut out = map.clone();
+                out.remove("handed_on_at");
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(strip).collect()),
+            other => other.clone(),
+        }
+    }
+    value.map(strip)
+}
+
 async fn resolve_plan(
     state: &AppState,
     session_id: Uuid,
+    limits: &crate::turn::Limits,
     params: &Value,
 ) -> Result<WorkflowSavePlan, ToolError> {
     let ParsedWorkflowParams {
@@ -206,6 +225,39 @@ async fn resolve_plan(
     };
 
     let existing_id = existing.as_ref().map(|script| script.id);
+    if let Some(prev) = &existing
+        && prev.delivery_grant.is_some()
+    {
+        return Err(invalid(format!(
+            "'{}' carries delivery targets and was not authored in a conversation; \
+             save your workflow under a different name",
+            prev.name
+        )));
+    }
+    let resulting_limits = match &existing {
+        Some(prev) => {
+            let kept = limits
+                .clone()
+                .kept_for_later(
+                    prev.limits_handed_on.as_ref(),
+                    crate::question::SessionAnswers::read_every(state),
+                )
+                .await
+                .map_err(failed)?;
+            let held_by =
+                crate::work_behind::holding_script(state, session_id, prev.held_by.as_ref())
+                    .await
+                    .map_err(failed)?;
+            Some(swage_storage::WorkflowScriptLimits {
+                limits_handed_on: match kept {
+                    swage_storage::LimitsChange::Hold { to, .. } => Some(to),
+                    swage_storage::LimitsChange::Lift => None,
+                },
+                held_by: Some(held_by),
+            })
+        }
+        None => None,
+    };
     let identity = json!({
         "action": action,
         "topic_id": session.topic_id,
@@ -213,6 +265,10 @@ async fn resolve_plan(
         "existing": existing.as_ref().map(workflow_script_record_snapshot),
         "resulting_source": resulting_source,
         "resulting_description": resulting_description,
+        "resulting_limits": resulting_limits.as_ref().map(|l| json!({
+            "limits_handed_on": strip_handed_on_at(l.limits_handed_on.as_ref()),
+            "held_by": &l.held_by,
+        })),
     });
 
     let mut note = match &existing {
@@ -227,8 +283,33 @@ async fn resolve_plan(
             " The script’s meta header names it “{resolved_name}” rather than “{given_name}”."
         ));
     }
+    if let Some(prev) = &existing {
+        if prev.captured_sources_grant {
+            note.push_str(
+                "\n\nSaving this ends the workflow’s permission to read captured sources.",
+            );
+        }
+        if prev.authoring_session_id.is_none() {
+            note.push_str(
+                "\n\nSaving this holds future runs of the workflow to this agent’s limits.",
+            );
+        } else if resulting_limits.as_ref().is_some_and(|next| {
+            strip_handed_on_at(next.limits_handed_on.as_ref())
+                != strip_handed_on_at(prev.limits_handed_on.as_ref())
+                || next.held_by != prev.held_by
+        }) {
+            note.push_str(
+                "\n\nSaving this also holds future runs of the workflow to this agent’s limits.",
+            );
+        }
+    }
     if !resulting_description.trim().is_empty() {
         note.push_str(&format!("\n\nDescription: {resulting_description}"));
+    } else if existing
+        .as_ref()
+        .is_some_and(|prev| !prev.description.trim().is_empty())
+    {
+        note.push_str("\n\nDescription: cleared.");
     }
     note.push_str(&format!("\n\nWorkflow script:\n\n{resulting_source}"));
 
@@ -304,7 +385,10 @@ impl VersionReview for WorkflowSaveTool {
             .parse::<Uuid>()
             .map_err(|_| failed("the calling session has no usable id"))?;
         let state = gateway_state(ctx)?;
-        let plan = resolve_plan(state, session_id, params).await?;
+        let limits = AgentCaller::from_tool(WORKFLOW_SAVE_TOOL, ctx)?
+            .limits()
+            .await;
+        let plan = resolve_plan(state, session_id, &limits, params).await?;
         Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
     }
 }
@@ -385,7 +469,7 @@ impl Tool for WorkflowSaveTool {
             .await;
 
         let _write = state.workflow_script_writes.lock().await;
-        let plan = resolve_plan(state, session_id, &params).await?;
+        let plan = resolve_plan(state, session_id, &limits, &params).await?;
         if let Some(reviewed) = ctx.reviewed_version()
             && swage_core::canonical_json_hash(&plan.identity) != reviewed
         {

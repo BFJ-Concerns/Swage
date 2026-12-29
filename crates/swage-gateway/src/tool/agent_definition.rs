@@ -932,12 +932,14 @@ impl Tool for AgentDefinitionTool {
             }
             "create" => {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
-                tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
+                let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
                 let guard = gateway.config_updates.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
-                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
-                if let Some(reviewed) = ctx.reviewed_version() {
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), &approved, ctx)?;
+                if !approved.is_fresh()
+                    && let Some(reviewed) = ctx.reviewed_version()
+                {
                     let current = version_identity(gateway, &params, ctx)
                         .await?
                         .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
@@ -988,11 +990,14 @@ impl Tool for AgentDefinitionTool {
             }
             "update" => {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
+                let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
                 let guard = gateway.config_updates.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
-                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
-                if let Some(reviewed) = ctx.reviewed_version() {
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), &approved, ctx)?;
+                if !approved.is_fresh()
+                    && let Some(reviewed) = ctx.reviewed_version()
+                {
                     let current = version_identity(gateway, &params, ctx)
                         .await?
                         .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
@@ -1070,12 +1075,14 @@ impl Tool for AgentDefinitionTool {
             }
             "delete" => {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
-                tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
+                let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
                 let guard = gateway.config_updates.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
-                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
-                if let Some(reviewed) = ctx.reviewed_version() {
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), &approved, ctx)?;
+                if !approved.is_fresh()
+                    && let Some(reviewed) = ctx.reviewed_version()
+                {
                     let current = version_identity(gateway, &params, ctx)
                         .await?
                         .map(|(identity, _)| swage_core::canonical_json_hash(&identity));

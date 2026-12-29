@@ -80,6 +80,21 @@ pub(crate) async fn changed_by(
     }
 }
 
+/// Whether `yes_to` obtained a fresh approval during execution (replacing any
+/// earlier approval carried in `ctx.allowed_change` / `ctx.reviewed_version()`)
+/// or relied on the approval already attached to the call.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ApprovedLimit {
+    Inherited,
+    Fresh(Value),
+}
+
+impl ApprovedLimit {
+    pub(crate) fn is_fresh(&self) -> bool {
+        matches!(self, Self::Fresh(_))
+    }
+}
+
 /// Have the person's yes to `changed`, what `tool` called with `params`
 /// would make of the tools. Nothing is asked where they stay as they are,
 /// where the yes that let the call run was to that change, or where the
@@ -89,17 +104,18 @@ pub(crate) async fn yes_to(
     tool: &str,
     params: &Value,
     ctx: &dyn ToolContext,
-) -> Result<(), ToolError> {
+) -> Result<ApprovedLimit, ToolError> {
     let Some(changed) = changed else {
-        return Ok(());
+        return Ok(ApprovedLimit::Inherited);
     };
+    let as_change = changed.as_change();
     let allowed = gateway_context(ctx).and_then(|context| context.allowed_change.as_ref());
-    if allowed == Some(&changed.as_change())
+    if allowed == Some(&as_change)
         || session(ctx).is_some_and(|policy| !policy.ask_before_changes && !policy.reviews_calls())
     {
-        return Ok(());
+        return Ok(ApprovedLimit::Inherited);
     }
-    let digest = swage_core::canonical_json_hash(&changed.as_change());
+    let digest = swage_core::canonical_json_hash(&as_change);
     let context = swage_protocol::client::question::keep_reviewed_change_digest(
         &digest,
         swage_storage::model::with_tool_call_id(None, ctx.call_id()),
@@ -118,7 +134,7 @@ pub(crate) async fn yes_to(
     })
     .await
     .map_err(ToolError::before_execution)?;
-    Ok(())
+    Ok(ApprovedLimit::Fresh(as_change))
 }
 
 fn gateway_context(ctx: &dyn ToolContext) -> Option<&crate::tool_executor::GatewayToolContext> {
@@ -177,16 +193,23 @@ pub(super) async fn tell(state: &AppState, ctx: &dyn ToolContext, notice: Option
 }
 
 /// Refuse a write whose effect on the tools is `now` another one than the
-/// person was `asked` about (or approved at dispatch).
+/// person was `asked` about (or approved at dispatch, unless `yes_to` obtained
+/// a fresh yes for `asked`).
 pub(crate) fn still_as_asked(
     tool: &str,
     now: Option<&DefinedTools>,
     asked: Option<&DefinedTools>,
+    approved: &ApprovedLimit,
     ctx: &dyn ToolContext,
 ) -> Result<(), ToolError> {
-    let mismatch = now.is_some() && now != asked
-        || gateway_context(ctx)
-            .and_then(|context| context.allowed_change.as_ref())
+    let expected = match approved {
+        ApprovedLimit::Fresh(fresh) => Some(fresh),
+        ApprovedLimit::Inherited => {
+            gateway_context(ctx).and_then(|context| context.allowed_change.as_ref())
+        }
+    };
+    let mismatch = now != asked
+        || expected
             .is_some_and(|allowed| now.map(DefinedTools::as_change).as_ref() != Some(allowed));
     if mismatch {
         return Err(ToolError::InvalidParameters {
@@ -722,7 +745,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn agent_and_task_definition_reject_stale_before_tools_and_invalid_scope() {
-        use swage_storage::TaskDefinitionStore;
+        use swage_storage::{AgentDefinitionStore, TaskDefinitionStore};
 
         let gateway = started().await;
         let ctx = gateway.context();
@@ -777,23 +800,37 @@ mod tests {
         approved_ctx.allowed_change = Some(reviewed.as_change());
 
         // Concurrent change alters before-tools from A to B while approval is in flight.
-        AgentDefinitionTool
-            .execute(
-                json!({
-                    "action": "update",
-                    "id": "heron",
-                    "tool_permissions": {"allow": ["file_list"], "deny": [], "bundles": {}},
-                }),
-                &ctx,
-            )
+        gateway
+            .storage
+            .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                id: "heron".into(),
+                topic_id: None,
+                display_name: "Heron".into(),
+                description: "Watches the pond.".into(),
+                instructions: "Watch the pond.".into(),
+                model_id: None,
+                tool_permissions: Some(json!({"allow": ["file_list"], "deny": [], "bundles": {}})),
+                skills: vec![],
+                output_schema: None,
+                output_max_retries: None,
+                light_work: false,
+            })
             .await
             .unwrap();
 
+        // Concurrent edit changes before-tools from A to B. Because
+        // `approved_ctx.allowed_change` bound A -> C, `yes_to` refuses to reuse
+        // that approval and asks afresh (failing here since no person approves).
+        let refusing_agent = Person::who(false);
+        let approved_ctx = approved_ctx.with_questions(Some(refusing_agent.clone()));
         let err = AgentDefinitionTool
             .execute(update_to_c, &approved_ctx)
             .await
             .expect_err("concurrent edit to before-tools must block stale update");
-        assert!(err.to_string().contains("saved meanwhile"), "{err}");
+        assert!(
+            !refusing_agent.asked().is_empty(),
+            "stale approval must not be reused: {err}"
+        );
 
         // 3. task_definition upsert rejects stale before-tools too.
         let task_tool = crate::tool::task_definition::TaskDefinitionTool;
@@ -870,7 +907,7 @@ mod tests {
         use std::sync::Arc;
         use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
         use swage_protocol::client::question::AnswerScope;
-        use swage_storage::{ApprovalStore, TaskDefinitionStore};
+        use swage_storage::{AgentDefinitionStore, ApprovalStore, TaskDefinitionStore};
         use swage_tool::admission::Admission;
         use swage_tool::question::ToolQuestion;
 
@@ -996,15 +1033,23 @@ mod tests {
 
             // 2. Stored tools change from A to B while the question waits.
             if is_agent {
-                AgentDefinitionTool
-                    .execute(
-                        json!({
-                            "action": "update",
-                            "id": "finch",
-                            "tool_permissions": {"allow": ["file_list"], "deny": [], "bundles": {}},
-                        }),
-                        &ctx,
-                    )
+                gateway
+                    .storage
+                    .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                        id: "finch".into(),
+                        topic_id: None,
+                        display_name: "Finch".into(),
+                        description: "Checks notes.".into(),
+                        instructions: "Check notes.".into(),
+                        model_id: None,
+                        tool_permissions: Some(
+                            json!({"allow": ["file_list"], "deny": [], "bundles": {}}),
+                        ),
+                        skills: vec![],
+                        output_schema: None,
+                        output_max_retries: None,
+                        light_work: false,
+                    })
                     .await
                     .unwrap();
             } else {
@@ -1066,15 +1111,23 @@ mod tests {
 
             // 5. Restoring stored tools back to A lets the original A -> C yes apply.
             if is_agent {
-                AgentDefinitionTool
-                    .execute(
-                        json!({
-                            "action": "update",
-                            "id": "finch",
-                            "tool_permissions": {"allow": ["file_read"], "deny": [], "bundles": {}},
-                        }),
-                        &ctx,
-                    )
+                gateway
+                    .storage
+                    .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                        id: "finch".into(),
+                        topic_id: None,
+                        display_name: "Finch".into(),
+                        description: "Checks notes.".into(),
+                        instructions: "Check notes.".into(),
+                        model_id: None,
+                        tool_permissions: Some(
+                            json!({"allow": ["file_read"], "deny": [], "bundles": {}}),
+                        ),
+                        skills: vec![],
+                        output_schema: None,
+                        output_max_retries: None,
+                        light_work: false,
+                    })
                     .await
                     .unwrap();
             } else {
@@ -1197,7 +1250,13 @@ mod tests {
                 .execute(task_upsert, &task_ctx)
                 .await
         });
-        tokio::task::yield_now().await;
+        // Wait until both spawned calls have passed `yes_to`, acquired their
+        // per-tool write lock, and parked on `config_updates`.
+        while gateway.state.agent_definition_writes.try_lock().is_ok()
+            || gateway.state.task_definition_writes.try_lock().is_ok()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
 
         // Simulate bundle rename rewriting both stored definitions under config_updates.
         let stored_agent = gateway
@@ -4660,5 +4719,183 @@ mod tests {
             assert!(pn.contains(&sched_n.id.to_string()), "{pn}");
             assert!(ps.contains(&sched_s.id.to_string()), "{ps}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workflow_and_schedule_edit_questions_state_implicit_grant_and_limit_changes() {
+        use std::sync::Arc;
+
+        use swage_protocol::client::schedule::{
+            CreateScheduleRequest, ScheduleSpec, SessionPolicy,
+        };
+        use swage_storage::{NewWorkflowScript, ScheduleCreator, TopicStore, WorkflowStore};
+        use swage_tool::admission::Admission;
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        let topic_id = gateway.storage.general_scope().await.unwrap().id;
+
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        reg.register_builtin(Arc::new(crate::tool::workflow_save::WorkflowSaveTool))
+            .unwrap();
+        reg.register_builtin(Arc::new(crate::tool::schedule::ScheduleTool))
+            .unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![
+                    swage_tool::permission::RequireApprovalEntry {
+                        tool_name: "workflow_save".into(),
+                        ..Default::default()
+                    },
+                    swage_tool::permission::RequireApprovalEntry {
+                        tool_name: "schedule".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+
+        let ask_prompt = |tool_name: &'static str, params: serde_json::Value| {
+            let dispatcher = &dispatcher;
+            let ctx = &ctx;
+            let state = &gateway.state;
+            let session_id = gateway.session_id;
+            let agent_id = gateway.agent_id.as_str();
+            async move {
+                let c = ctx.clone().with_call_admission(Admission::default());
+                let _ = dispatcher
+                    .dispatch(tool_name, params.clone(), &c, agent_id)
+                    .await
+                    .unwrap_err();
+                let raw = dispatcher
+                    .approval_prompt(tool_name, None, &params, &c)
+                    .await;
+                let subject = dispatcher
+                    .review_subject(tool_name, &params, &c)
+                    .await
+                    .unwrap();
+                crate::question::wording::in_words_for_schedule(
+                    state,
+                    session_id,
+                    agent_id,
+                    None,
+                    &subject,
+                    Some(&(tool_name.into(), params)),
+                    raw,
+                )
+                .await
+            }
+        };
+
+        // 1. Operator-authored workflow with captured_sources_grant edited in
+        //    description alone: question must state both that captured-sources
+        //    permission ends and that future runs are held to this agent's limits.
+        gateway
+            .storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id,
+                name: "captured-reader".into(),
+                description: "Original description.".into(),
+                source: "return 1;".into(),
+                delivery_grant: None,
+                captured_sources_grant: true,
+                authoring_session_id: None,
+                limits_handed_on: None,
+                held_by: None,
+            })
+            .await
+            .unwrap();
+        let edit_captured = ask_prompt(
+            "workflow_save",
+            json!({
+                "action": "update",
+                "name": "captured-reader",
+                "description": "Updated description.",
+            }),
+        )
+        .await;
+        assert!(
+            edit_captured.contains("ends the workflow’s permission to read captured sources"),
+            "workflow update question must warn about ending captured_sources_grant: {edit_captured}"
+        );
+        assert!(
+            edit_captured.contains("holds future runs of the workflow to this agent’s limits"),
+            "workflow update question must warn about holding future runs to agent limits: {edit_captured}"
+        );
+
+        // 2. Conversation-authored workflow without captured_sources_grant
+        //    edited again by the same session: neither warning appears.
+        let save_tool = crate::tool::workflow_save::WorkflowSaveTool;
+        swage_tool::tool::Tool::execute(
+            &save_tool,
+            json!({
+                "action": "save",
+                "name": "agent-owned",
+                "description": "Mine.",
+                "source": "return 2;",
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let edit_own = ask_prompt(
+            "workflow_save",
+            json!({
+                "action": "update",
+                "name": "agent-owned",
+                "description": "Still mine.",
+            }),
+        )
+        .await;
+        assert!(
+            !edit_own.contains("captured sources"),
+            "must not mention captured sources when workflow never had it: {edit_own}"
+        );
+        assert!(
+            !edit_own.contains("holds future runs"),
+            "must not mention holding limits when limits do not change: {edit_own}"
+        );
+
+        // 3. Operator-created schedule (no limits_handed_on) edited by an agent:
+        //    question states that future runs are held to this agent's limits.
+        let person_sched = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: "Person schedule".into(),
+                spec: ScheduleSpec::Interval {
+                    every: "every 1 hours".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: gateway.agent_id.clone(),
+                },
+                routing: None,
+                gate: None,
+                script: None,
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+        let edit_sched = ask_prompt(
+            "schedule",
+            json!({
+                "action": "update",
+                "schedule_id": person_sched.id.to_string(),
+                "message": "Agent-edited schedule",
+            }),
+        )
+        .await;
+        assert!(
+            edit_sched.contains("holds future runs of the schedule to this agent’s limits"),
+            "schedule update question must warn when agent edit adds limits: {edit_sched}"
+        );
     }
 }

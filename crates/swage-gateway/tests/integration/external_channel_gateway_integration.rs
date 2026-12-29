@@ -303,12 +303,26 @@ async fn a_later_telegram_refusal_does_not_erase_the_parts_already_received() {
         (1, StatusCode::OK),
     ] {
         let (tx, mut requests) = mpsc::unbounded_channel();
+        let next_id = Arc::new(std::sync::atomic::AtomicI64::new(1));
         let service = telegram_service().route(
             "/bottest/sendMessage",
-            post(move |Json(body): Json<Value>| async move {
-                let text = body["text"].as_str().unwrap();
-                tx.send(text.len()).unwrap();
-                if text == "!" { status } else { StatusCode::OK }
+            post(move |Json(body): Json<Value>| {
+                let next_id = Arc::clone(&next_id);
+                let tx = tx.clone();
+                async move {
+                    let text = body["text"].as_str().unwrap();
+                    tx.send(text.len()).unwrap();
+                    let code = if text == "!" { status } else { StatusCode::OK };
+                    if code == StatusCode::OK {
+                        let id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        (
+                            code,
+                            Json(json!({"ok": true, "result": {"message_id": id}})),
+                        )
+                    } else {
+                        (code, Json(json!({"ok": false, "description": "refused"})))
+                    }
+                }
             }),
         );
         let (service, _server) = start_live_server(service).await;
@@ -424,7 +438,14 @@ async fn inbound_responses_distinguish_unconfirmed_replies_from_failures() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn inbound_responses_keep_confirmed_deliveries_alongside_refusals() {
-    check_inbound_delivery(StatusCode::OK, "sent").await;
+    check_inbound_delivery(
+        (
+            StatusCode::OK,
+            Json(json!({"ok": true, "result": {"message_id": 1}})),
+        ),
+        "sent",
+    )
+    .await;
     check_inbound_delivery(StatusCode::FORBIDDEN, "failed").await;
 }
 
@@ -434,7 +455,15 @@ async fn a_receipt_page_cannot_refuse_a_reply_already_taken() {
     let pages = Router::new()
         .route("/refused", get(|| async { StatusCode::FORBIDDEN }))
         .route("/loop", get(|| async { Redirect::to("/loop") }))
-        .route("/received", get(|| async { StatusCode::OK }));
+        .route(
+            "/received",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({"ok": true, "result": {"message_id": 1}})),
+                )
+            }),
+        );
     let (pages, _server) = start_live_server(pages).await;
     for (page, expected) in [
         (format!("http://{pages}/refused"), "uncertain"),

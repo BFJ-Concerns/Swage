@@ -823,6 +823,7 @@ async fn resolve_create_plan(
 async fn resolve_update_plan(
     state: &AppState,
     params: &Value,
+    limits: &Limits,
 ) -> Result<UpdateSchedulePlan, ToolError> {
     let schedule_id = parse_uuid(
         SCHEDULE_TOOL,
@@ -877,6 +878,17 @@ async fn resolve_update_plan(
         script: script.clone(),
     };
     let before_work_digest = swage_storage::model::schedule_work_digest(&existing);
+    let kept_limits = crate::question::for_schedule::keep_limits(state, &existing, limits.clone())
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+    let resulting_limits = match kept_limits {
+        swage_storage::LimitsChange::Hold { to, .. } => Some(to),
+        swage_storage::LimitsChange::Lift => None,
+    };
+    let resulting_limits_comparable =
+        crate::tool::workflow_save::strip_handed_on_at(resulting_limits.as_ref());
+    let existing_limits_comparable =
+        crate::tool::workflow_save::strip_handed_on_at(existing.limits_handed_on.as_ref());
     let identity = json!({
         "action": "update",
         "schedule_id": schedule_id,
@@ -889,6 +901,7 @@ async fn resolve_update_plan(
         "routing": routing,
         "resulting_gate": resulting_gate,
         "resulting_script": resulting_script,
+        "resulting_limits": resulting_limits_comparable,
         "runs_need": needs.iter().map(ToString::to_string).collect::<Vec<_>>(),
     });
     let mut note = format!("Schedule: {schedule_id}\n\n");
@@ -957,6 +970,17 @@ async fn resolve_update_plan(
                 .join(", ")
         ));
     }
+    if resulting_limits_comparable != existing_limits_comparable {
+        if existing.limits_handed_on.is_none() {
+            note.push_str(
+                "\n\nSaving this holds future runs of the schedule to this agent’s limits.",
+            );
+        } else {
+            note.push_str(
+                "\n\nSaving this also holds future runs of the schedule to this agent’s limits.",
+            );
+        }
+    }
     Ok(UpdateSchedulePlan {
         schedule_id,
         before_work_digest,
@@ -982,7 +1006,8 @@ impl VersionReview for ScheduleTool {
                 Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
             }
             Some("update") => {
-                let plan = resolve_update_plan(state, params).await?;
+                let limits = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?.limits().await;
+                let plan = resolve_update_plan(state, params, &limits).await?;
                 Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
             }
             Some(action @ ("run_now" | "resume" | "remove" | "pause")) => {
@@ -1463,7 +1488,7 @@ impl ScheduleTool {
         turn_id: Option<Uuid>,
         reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
-        let plan = resolve_update_plan(state, params).await?;
+        let plan = resolve_update_plan(state, params, &limits).await?;
         if let Some(reviewed) = reviewed
             && swage_core::canonical_json_hash(&plan.identity) != reviewed
         {

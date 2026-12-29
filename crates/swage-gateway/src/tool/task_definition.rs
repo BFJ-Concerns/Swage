@@ -393,12 +393,14 @@ impl Tool for TaskDefinitionTool {
                 };
                 crate::service::validate_task_definition(&definition).map_err(map)?;
                 let asked = changed_tools(gateway, &params).await?;
-                tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
+                let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.task_definition_writes.lock().await;
                 let guard = gateway.config_updates.lock().await;
                 let now = changed_tools(gateway, &params).await?;
-                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
-                if let Some(reviewed) = ctx.reviewed_version() {
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), &approved, ctx)?;
+                if !approved.is_fresh()
+                    && let Some(reviewed) = ctx.reviewed_version()
+                {
                     let current = version_identity(gateway, &params)
                         .await?
                         .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
@@ -425,12 +427,14 @@ impl Tool for TaskDefinitionTool {
             }
             "delete" => {
                 let asked = changed_tools(gateway, &params).await?;
-                tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
+                let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.task_definition_writes.lock().await;
                 let guard = gateway.config_updates.lock().await;
                 let now = changed_tools(gateway, &params).await?;
-                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), ctx)?;
-                if let Some(reviewed) = ctx.reviewed_version() {
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), &approved, ctx)?;
+                if !approved.is_fresh()
+                    && let Some(reviewed) = ctx.reviewed_version()
+                {
                     let current = version_identity(gateway, &params)
                         .await?
                         .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
