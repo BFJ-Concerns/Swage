@@ -62,26 +62,63 @@ fn helper(destination: Option<&str>, arguments: &[&str]) -> Result<Command, Tool
     Ok(process)
 }
 
-/// The script stays on its machine. Only the digest comes back, and the
-/// helper checks a private snapshot against it before running that copy.
-pub(super) async fn script_digest(
-    destination: Option<&str>,
-    path: &str,
-) -> Result<String, ToolError> {
-    let mut probe = helper(destination, &["digest", path])?;
+/// A shell can read its program from a file instead of the executable
+/// itself. Leave inline commands and stdin alone. The helper runs from /.
+fn shell_operand(command: &[String]) -> &str {
+    let name = command[0].rsplit('/').next().unwrap_or_default();
+    if !matches!(name, "sh" | "bash" | "dash" | "ksh" | "zsh") {
+        return "";
+    }
+    let mut args = command[1..].iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--" => return args.next().map_or("", String::as_str),
+            "-" => break,
+            "-o" | "+o" | "-O" | "+O" => {
+                args.next();
+            }
+            option if option.starts_with("--") => break,
+            option if option.starts_with('-') => {
+                if option.contains(['c', 's']) {
+                    break;
+                }
+            }
+            path => return path,
+        }
+    }
+    ""
+}
+
+/// A script stays on its machine. A command's exact permission includes
+/// the script version as well as the original executable and arguments.
+pub(super) async fn script_digest(request: &Request) -> Result<Option<String>, ToolError> {
+    let arguments = match (&request.command, &request.script) {
+        (Some(command), None) => vec!["inspect", &command[0], shell_operand(command)],
+        (None, Some(path)) => vec!["digest", path.as_str()],
+        _ => return Err(invalid("Expected one command or script.")),
+    };
+    let mut probe = helper(request.machine.as_deref(), &arguments)?;
     let output = tokio::time::timeout(Duration::from_secs(15), probe.output())
         .await
         .map_err(|_| failed("The script check timed out."))?
         .map_err(|e| failed(format!("Could not check the script: {e}")))?;
+    // A schedule may name an offline computer. An unversioned command
+    // can only run a binary: the target checks that again before sudo.
+    if request.machine.is_some() && request.command.is_some() && output.status.code() == Some(255) {
+        return Ok(None);
+    }
     let hash = String::from_utf8_lossy(&output.stdout);
     let hash = hash.split_ascii_whitespace().next().unwrap_or_default();
+    if output.status.success() && request.command.is_some() && hash == "binary" {
+        return Ok(None);
+    }
     if !output.status.success() || hash.len() != 96 || !hash.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(failed(
             "Could not confirm the script version on the target computer.",
         ));
     }
-    Ok(hash.to_owned())
+    Ok(Some(hash.to_owned()))
 }
 
 pub(super) fn command(request: &Request, digest: Option<&str>) -> Result<Command, ToolError> {
@@ -92,8 +129,12 @@ pub(super) fn command(request: &Request, digest: Option<&str>) -> Result<Command
     };
     let mut args = vec![mode];
     match (&request.command, &request.script, digest) {
-        (Some(command), None, None) => {
-            args.push("command");
+        (Some(command), None, version) => {
+            args.extend([
+                "command",
+                version.unwrap_or("binary"),
+                shell_operand(command),
+            ]);
             args.extend(command.iter().map(String::as_str));
         }
         (None, Some(path), Some(hash)) => args.extend(["script", path, hash]),

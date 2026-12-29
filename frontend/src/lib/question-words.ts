@@ -101,12 +101,13 @@ export function resourceWords({ machine, item }: Resource): string {
       const target = item.destination == null ? "this computer" : `${argumentWords(item.destination)} over SSH`;
       const login = item.login == null ? "without a stored login" : `with the login “${item.login}”`;
       const on = `on ${target} ${login}`;
-      if (item.script != null) {
-        const version = item.digest ? ` (version ${item.digest.slice(0, 12)})` : "";
-        return `run the script ${argumentWords(item.script)}${version} as an administrator ${on} (only while the script is unchanged)`;
-      }
-      if (!item.command.length) return `run any administrator command ${on}`;
-      return `run ${item.command.map(argumentWords).join(" ")} as an administrator ${on}`;
+      if (item.script == null && !item.command.length) return `run any administrator command ${on}`;
+      const action = item.script == null
+        ? item.command.map(argumentWords).join(" ")
+        : `the script ${argumentWords(item.script)}`;
+      const version = item.digest ? ` (script version ${item.digest.slice(0, 12)})` : "";
+      const limit = item.script != null || item.digest ? " (only while the script is unchanged)" : "";
+      return `run ${action}${version} as an administrator ${on}${limit}`;
     }
     case "unconfined":
       return `run something outside Swage's limits${where}`;

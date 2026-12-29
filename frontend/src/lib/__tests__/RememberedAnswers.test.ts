@@ -52,6 +52,19 @@ it("distinguishes an unchanged local script from any command with a remote login
   expect(commands).not.toContain("internal-id");
 });
 
+it("shows arguments and the approved version of an executable script", async () => {
+  vi.mocked(generated.listRememberedAnswers).mockResolvedValue({ answers: [
+    { id: "c", subject: { kind: "resource", resource: { item: {
+      kind: "administrator_command", command: ["/usr/sbin/service", "my daemon", "restart"],
+      digest: "123456789abcde", destination: "desk",
+    } } }, remembered_for: { scope: "everywhere" }, remembered_at: "2026-12-29T10:00:00Z" },
+  ] });
+  component = mount(RememberedAnswers, { target: document.body });
+  await settle();
+  const [command] = lines();
+  expect(command).toMatch(/\/usr\/sbin\/service "my daemon" restart.*123456789abc.*desk.*unchanged/);
+});
+
 it("lists a topic's own answers", async () => {
   vi.mocked(generated.listTopicRememberedAnswers).mockResolvedValue({ answers: [] });
   component = mount(RememberedAnswers, { target: document.body, props: { topicId: "t1" } });

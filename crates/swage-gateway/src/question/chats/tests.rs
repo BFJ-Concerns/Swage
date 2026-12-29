@@ -150,8 +150,8 @@ async fn a_chat_can_choose_other_commands_for_one_schedule_by_code() {
                 "session": "fresh",
                 "agent_id": gateway.agent_id,
                 "administrator_commands": [
-                    {"machine": "desk", "command": ["/usr/bin/id"]},
-                    {"machine": "nas", "command": ["/usr/bin/id"]}
+                    {"machine": "desk.invalid", "command": ["/usr/bin/id"]},
+                    {"machine": "nas.invalid", "command": ["/usr/bin/id"]}
                 ]
             }),
             &gateway.context(),
@@ -176,7 +176,12 @@ async fn a_chat_can_choose_other_commands_for_one_schedule_by_code() {
     let receipt = confirmation
         .strip_suffix(&schedule.prompt)
         .unwrap_or(&confirmation);
-    for detail in ["for this schedule", "any command", "desk", "nas"] {
+    for detail in [
+        "for this schedule",
+        "any command",
+        "desk.invalid",
+        "nas.invalid",
+    ] {
         assert!(receipt.contains(detail), "{confirmation}");
     }
     let [waiting] = gateway.waiting().await.try_into().unwrap();
@@ -186,7 +191,7 @@ async fn a_chat_can_choose_other_commands_for_one_schedule_by_code() {
         .await
         .unwrap();
     assert_eq!(kept.len(), 2);
-    for machine in ["desk", "nas"] {
+    for machine in ["desk.invalid", "nas.invalid"] {
         assert!(kept.iter().any(|subject| matches!(
             subject.resource().map(|resource| resource.item),
             Some(ResourceItem::AdministratorCommand { call }) if call.destination.as_deref() == Some(machine) && call.login_id.is_none() && call.allows_any_command()

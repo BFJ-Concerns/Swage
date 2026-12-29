@@ -331,11 +331,8 @@ pub(crate) fn resource_words(resource: &Resource) -> String {
                 || "without a password".to_owned(),
                 |name| format!("with the password from {}", quoted(name)),
             );
-            let action = match script {
-                Some(path) => format!(
-                    "the shell script {path:?} (version {})",
-                    digest.as_deref().unwrap_or_default()
-                ),
+            let mut action = match script {
+                Some(path) => format!("the shell script {path:?}"),
                 None if command.is_empty() => "any command".to_owned(),
                 None => command
                     .iter()
@@ -343,6 +340,9 @@ pub(crate) fn resource_words(resource: &Resource) -> String {
                     .collect::<Vec<_>>()
                     .join(" "),
             };
+            if let Some(version) = digest {
+                action = format!("{action} (script version {version})");
+            }
             format!("run {action} as administrator on {target} {with}")
         }
         ResourceItem::Administrator => "use administrator rights".to_owned(),

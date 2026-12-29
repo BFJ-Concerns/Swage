@@ -16,13 +16,30 @@ digest() {
 
 has_interpreter() {
     # Read the two bytes of #! without putting binary data in a variable.
-    [ "$(od -An -tx1 -N2 < "$1" | tr -d '[:space:]')" = 2321 ]
+    bytes=$(od -An -tx1 -N2 < "$1") || exit 1
+    [ "$(printf '%s' "$bytes" | tr -d '[:space:]')" = 2321 ]
 }
 
-if [ "$1" = digest ]; then
-    digest "$2"
-    exit
-fi
+# A command can itself be a script, or pass a file to a shell. Probe
+# only the paths, never the rest of the arguments or the password.
+command_version() {
+    test -f "$1" && test -r "$1" || exit 1
+    if has_interpreter "$1"; then
+        digest "$1"
+    elif [ -n "$2" ]; then
+        digest "$2"
+    else
+        case $1 in
+            *.sh) digest "$1" ;;
+            *) echo binary ;;
+        esac
+    fi
+}
+
+case $1 in
+    digest) digest "$2"; exit ;;
+    inspect) command_version "$2" "$3"; exit ;;
+esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/swage-command.XXXXXXXX")
 writer=
@@ -72,22 +89,15 @@ if [ "$1" = script ]; then
         set -- /bin/sh "$work/script"
     fi
 else
-    shift
-    # A direct script invocation cannot rely on a remembered argv alone.
-    # Plain shell files can also be named as the operand of a shell.
-    script=false
-    if test -f "$1" && test -r "$1" && has_interpreter "$1"; then
-        script=true
-    fi
-    case ${1##*/} in
-        *.sh) script=true ;;
-        sh|bash|dash|ksh|zsh)
-            case ${2-} in ""|-*) ;; *) script=true ;; esac ;;
-    esac
-    if [ "$script" = true ]; then
-        echo 'A script needs approval for its contents.' >&2
+    # Keep the original executable path for sudoers, $0 and tools that
+    # find their installation relative to it. Check the version again
+    # after the person answers, including a binary replaced by a script.
+    current=$(command_version "$4" "$3")
+    if [ "${current%% *}" != "$2" ]; then
+        echo 'The command changed before it could run.' >&2
         exit 1
     fi
+    shift 3
 fi
 # Ignore any cached authentication and leave none behind for another call.
 /usr/bin/sudo -k "$mode" -- "$@"

@@ -370,9 +370,11 @@ impl fmt::Display for Resource {
                 }
                 if let Some(path) = script {
                     declaration["script"] = path.clone().into();
-                    declaration["digest"] = serde_json::json!(digest);
                 } else if !command.is_empty() {
                     declaration["command"] = serde_json::json!(command);
+                }
+                if let Some(hash) = digest {
+                    declaration["digest"] = hash.clone().into();
                 }
                 write!(f, "administrator_command:{declaration}")
             }

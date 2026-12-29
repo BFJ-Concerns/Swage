@@ -127,6 +127,39 @@ async fn exact_permission_ends_when_an_administrator_script_changes() {
     assert!(!original.covers(&approval().await));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_command_approval_follows_the_script_contents_and_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let gateway = started().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("update packages");
+    let link = dir.path().join("update");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    for argv in [
+        json!([path, "install", "two words"]),
+        json!([link, "install", "two words"]),
+        json!(["/bin/sh", path, "two words"]),
+        json!(["/bin/sh", "-e", "--", path, "two words"]),
+    ] {
+        std::fs::write(&path, "#!/bin/sh\necho first").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let approval = async |command: &Value| {
+            let request = json!({"command": command});
+            QuestionSubject::for_resource(&declaration(&gateway.state, &request).await.unwrap())
+        };
+        let original = approval(&argv).await;
+        assert!(original.covers(&approval(&argv).await));
+        let mut changed = argv.clone();
+        changed.as_array_mut().unwrap().push(json!("another"));
+        assert!(!original.covers(&approval(&changed).await));
+        std::fs::write(&path, "#!/bin/sh\necho second").unwrap();
+        let updated = approval(&argv).await;
+        assert!(!original.covers(&updated));
+        assert!(original.alternatives()[0].covers(&updated));
+    }
+}
+
 #[test]
 fn invalid_administrator_arguments_cannot_select_a_different_target_or_command() {
     for arguments in [
@@ -184,9 +217,9 @@ async fn permission_to_use_sudo_never_gives_the_login_to_another_program() {
         .await
         .unwrap()
     };
-    let command = need("nas", "-u").await;
-    let changed = need("nas", "-g").await;
-    let elsewhere = need("desk", "-u").await;
+    let command = need("nas.invalid", "-u").await;
+    let changed = need("nas.invalid", "-g").await;
+    let elsewhere = need("desk.invalid", "-u").await;
     remember(
         &gateway,
         QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator)),
@@ -209,6 +242,51 @@ async fn permission_to_use_sudo_never_gives_the_login_to_another_program() {
         let mut limited = now.clone();
         limited.refused.push(refused);
         assert_eq!(limited.standing(&command), Standing::CannotHave);
+    }
+}
+
+/// Both containers have /usr/sbin/adduser and a testuser-owned
+/// executable at /run/swage-test/update that prints its arguments.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the two password-protected sudo containers"]
+async fn administrator_script_commands_run_with_the_approved_arguments() {
+    assert!(std::path::Path::new("/.dockerenv").exists());
+    let _key = crate::secret::tests::with_secret_env().await;
+    let gateway = started().await;
+    let run = executor(&gateway);
+    for (account, host) in [("local", None), ("remote", Some("remote"))] {
+        let value = std::fs::read_to_string(format!("/run/swage-test/{account}")).unwrap();
+        login(&gateway, account, value.trim()).await;
+        let program = "/run/swage-test/update";
+        let literal = "a b'$(echo expanded)";
+        let mut args =
+            json!({"command":[program, "--check", literal], "login":format!("login:{account}")});
+        if let Some(host) = host {
+            args["machine"] = host.into();
+        }
+        let person = Arc::new(Person {
+            allow_first: true,
+            ..Default::default()
+        });
+        let execute = async |args: &Value| {
+            let result = call(&gateway, &run, &person, args).await.unwrap();
+            assert_eq!(result["success"], true, "{result}");
+            assert!(!result.to_string().contains(value.trim()));
+            result["output"].as_str().unwrap().trim().to_owned()
+        };
+        let expected = format!("0 {program} --check {literal}");
+        assert_eq!(execute(&args).await, expected);
+        let exact =
+            QuestionSubject::for_resource(&declaration(&gateway.state, &args).await.unwrap());
+        remember(&gateway, exact.clone()).await;
+        assert_eq!(execute(&args).await, expected);
+        args["command"] = json!(["/usr/sbin/adduser", "--version"]);
+        assert!(call(&gateway, &run, &person, &args).await.is_err());
+        remember(&gateway, exact.alternatives().remove(0)).await;
+        assert!(execute(&args).await.contains("adduser"));
+        args["command"] = json!(["/bin/sh", program, "--check", literal]);
+        assert_eq!(execute(&args).await, expected);
+        assert_eq!(person.questions.lock().unwrap().len(), 2);
     }
 }
 

@@ -115,10 +115,7 @@ impl Request {
 
     async fn resolve(&self, state: &AppState) -> Result<Resource, ToolError> {
         let password = self.password(state).await?;
-        let digest = match &self.script {
-            Some(path) => Some(target::script_digest(self.machine.as_deref(), path).await?),
-            None => None,
-        };
+        let digest = target::script_digest(self).await?;
         Ok(Resource::here(ResourceItem::AdministratorCommand {
             call: Box::new(AdministratorCommand {
                 destination: self.machine.clone(),

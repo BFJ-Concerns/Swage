@@ -140,10 +140,10 @@ async fn one_yes_covers_the_exact_commands_on_each_machine_without_granting_the_
     let attic = store_login(&gateway, "Attic", true).await;
     let study = store_login(&gateway, "Study", true).await;
     let commands = json!([
-        {"machine": "nas", "login": "login:Attic", "command": ["/usr/bin/true"]},
-        {"machine": "nas", "login": "login:Attic", "command": ["/usr/bin/true", "second check"]},
-        {"machine": "desk", "login": "login:Study", "command": ["/usr/bin/true"]},
-        {"machine": "nas", "login": "login:Attic", "command": ["/usr/bin/true"]}
+        {"machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true"]},
+        {"machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true", "second check"]},
+        {"machine": "desk.invalid", "login": "login:Study", "command": ["/usr/bin/true"]},
+        {"machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true"]}
     ]);
     let made = call(&gateway, weekly_checks(&gateway, commands.clone())).await;
     assert_eq!(made["asked_for"].as_array().unwrap().len(), 3);
@@ -181,7 +181,7 @@ async fn one_yes_covers_the_exact_commands_on_each_machine_without_granting_the_
     let changed = crate::tool::administrator::declaration(
         &gateway.state,
         &json!({
-            "machine": "nas", "login": "login:Attic", "command": ["/usr/bin/true", "third check"]
+            "machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true", "third check"]
         }),
     )
     .await
@@ -209,7 +209,7 @@ async fn allowing_any_command_for_a_schedule_still_requires_the_same_machine_and
         call(&gateway, params).await
     };
     update(json!([
-        {"machine": "nas", "login": "login:Attic", "command": ["/usr/bin/true"]},
+        {"machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true"]},
         {"login": "login:Study", "command": ["/usr/bin/true"]}
     ]))
     .await;
@@ -231,7 +231,7 @@ async fn allowing_any_command_for_a_schedule_still_requires_the_same_machine_and
     }));
 
     let changed = update(json!([
-        {"machine": "nas", "login": "login:Attic", "command": ["/usr/bin/true", "again"]},
+        {"machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true", "again"]},
         {"login": "login:Study", "command": ["/usr/bin/true", "again"]}
     ]))
     .await;
@@ -239,8 +239,8 @@ async fn allowing_any_command_for_a_schedule_still_requires_the_same_machine_and
     assert!(gateway.waiting().await.is_empty());
 
     let changed = update(json!([
-        {"machine": "desk", "login": "login:Attic", "command": ["/usr/bin/true"]},
-        {"machine": "nas", "login": "login:Study", "command": ["/usr/bin/true"]}
+        {"machine": "desk.invalid", "login": "login:Attic", "command": ["/usr/bin/true"]},
+        {"machine": "nas.invalid", "login": "login:Study", "command": ["/usr/bin/true"]}
     ]))
     .await;
     assert_eq!(changed["asked_for"].as_array().unwrap().len(), 2);
