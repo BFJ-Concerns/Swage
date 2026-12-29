@@ -5,6 +5,7 @@ import { fromStore, writable } from "svelte/store";
 import type { SettingsChoicesResponse } from "../settings-choices";
 import PluginsPanel from "../components/PluginsPanel.svelte";
 import type { GraphPlacement } from "../protocol/GraphPlacement";
+import type { PluginControlPreview } from "../protocol/PluginControlPreview";
 import type { PluginSummary } from "../protocol/PluginSummary";
 import * as client from "../protocol/client";
 
@@ -52,11 +53,14 @@ function packageDirectory() {
   return control;
 }
 
+/** The preview of a package that touches no control of the page. */
+const NOTHING_SHOWN = { name: "package", web_actions: [], reply_controls: [] };
+
 describe("PluginsPanel", () => {
   let component: MountedComponent | undefined;
 
   beforeEach(() => {
-    vi.spyOn(client, "previewPluginControls").mockResolvedValue({ name: "package", web_actions: [] });
+    vi.spyOn(client, "previewPluginControls").mockResolvedValue({ name: "package", web_actions: [], reply_controls: [] });
   });
 
   afterEach(() => {
@@ -76,15 +80,15 @@ describe("PluginsPanel", () => {
     let finish!: () => void;
     vi.mocked(client.previewPluginControls)
       .mockImplementationOnce(() => new Promise(resolve => {
-        finish = () => resolve({ name: "earlier", web_actions: [] });
+        finish = () => resolve({ name: "earlier", web_actions: [], reply_controls: [] });
       }))
-      .mockResolvedValueOnce({ name: "writer", web_actions: actions });
+      .mockResolvedValueOnce({ name: "writer", web_actions: actions, reply_controls: [] });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await vi.waitFor(() => expect(document.querySelector("article")?.textContent).toContain("Copy message"));
     const input = packageDirectory();
     input.value = "/earlier";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await vi.waitFor(() => expect(client.previewPluginControls).toHaveBeenCalledWith({ source_path: "/earlier", enable: { scope: "install" } }));
+    await vi.waitFor(() => expect(client.previewPluginControls).toHaveBeenCalledWith({ source_path: "/earlier", enable: { scope: "install" }, shown_topic_id: null }));
     expect(installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
     input.value = "/writer";
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -105,7 +109,7 @@ describe("PluginsPanel", () => {
     ];
     const installed = plugin("writer", { provides: { tools: [], web_actions: actions } });
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ plugins: [installed] }));
-    vi.mocked(client.previewPluginControls).mockResolvedValue({ name: "writer", web_actions: actions });
+    vi.mocked(client.previewPluginControls).mockResolvedValue({ name: "writer", web_actions: actions, reply_controls: [] });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: "garden" } });
     await vi.waitFor(() => expect(document.querySelector("article")?.textContent).toContain("This topic: plugin writer"));
     expect(fetchSpy).toHaveBeenCalledWith("/api/plugins?topic_id=garden", { method: "GET" });
@@ -113,14 +117,16 @@ describe("PluginsPanel", () => {
     input.value = "/writer";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForPreview();
-    expect(installForm().textContent).not.toContain("This topic: plugin writer");
+    // The topic chosen on the page is answered for whatever the install enables.
+    expect(client.previewPluginControls).toHaveBeenLastCalledWith({ source_path: "/writer", enable: { scope: "install" }, shown_topic_id: "garden" });
+    expect(installForm().textContent).toContain("This topic: plugin writer");
     const scope = installForm().querySelector<HTMLSelectElement>("select")!;
     scope.value = "topic";
     scope.dispatchEvent(new Event("change", { bubbles: true }));
     await tick();
     expect(installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
     await waitForPreview();
-    expect(client.previewPluginControls).toHaveBeenLastCalledWith({ source_path: "/writer", enable: { scope: "topic", topic_id: "garden" } });
+    expect(client.previewPluginControls).toHaveBeenLastCalledWith({ source_path: "/writer", enable: { scope: "topic", topic_id: "garden" }, shown_topic_id: "garden" });
     for (const area of [document.querySelector("article")!, installForm()]) {
       const items = Array.from(area.querySelectorAll("li"), item => item.textContent);
       expect(items.find(text => text?.includes("Copy message"))).toContain("This topic: plugin writer");
@@ -496,8 +502,77 @@ describe("PluginsPanel", () => {
     const post = fetchSpy.mock.calls.find(([, init]) => init?.method === "POST");
     expect(post?.[0]).toBe("/api/plugins");
     expect(readChoices).toHaveBeenCalledOnce();
-    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source_path: "/home/ben/plugins/fresh", enable: { scope: "install" } });
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source_path: "/home/ben/plugins/fresh", enable: { scope: "install" }, shown_topic_id: null, shown: NOTHING_SHOWN });
     expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2");
+  });
+
+  it("shows what a changed package now offers before it is installed", async () => {
+    const copy = { name: "copy_message", label: "Copy message", installation_choice: "plugin fresh" };
+    const download = { name: "download_transcript", label: "Download transcript", installation_choice: "plugin fresh" };
+    // The directory gains a control after the person has looked at it.
+    let offers = [copy];
+    vi.mocked(client.previewPluginControls).mockImplementation(async () => ({ name: "fresh", web_actions: offers, reply_controls: [] }));
+    const installed = plugin("fresh", { provides: { tools: [], web_actions: [copy, download] } });
+    let listed: PluginSummary[] = [];
+    const sent: string[][] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method !== "POST") return jsonResponse({ plugins: listed });
+      const preview: PluginControlPreview = JSON.parse(String(init.body)).shown;
+      const shown = preview.web_actions.map((action) => action.name);
+      sent.push(shown);
+      if (shown.join() !== offers.map((action) => action.name).join()) {
+        return new Response(JSON.stringify({ code: "conflict", message: "The package changed after its controls were shown." }), {
+          status: 409, headers: { "Content-Type": "application/json" },
+        });
+      }
+      listed = [installed];
+      return jsonResponse(installed);
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await vi.waitFor(() => expect(Array.from(document.querySelectorAll("p"), (p) => p.textContent)).toContain("No plugins installed."));
+    const input = packageDirectory();
+    input.value = "/plugins/fresh";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForPreview();
+    expect(installForm().textContent).toContain("Copy message");
+    expect(installForm().textContent).not.toContain("Download transcript");
+
+    offers = [copy, download];
+    const submit = () => installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    flushSync(() => submit().click());
+
+    // Nothing was installed, and the form now lists the control it had not shown.
+    await vi.waitFor(() => expect(installForm().textContent).toContain("Download transcript"));
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("The package changed");
+    expect(document.querySelector('[aria-label="fresh details"]')).toBeNull();
+    expect(packageDirectory().value).toBe("/plugins/fresh");
+
+    // A second press agrees to what is listed now.
+    await waitForPreview();
+    flushSync(() => submit().click());
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')).not.toBeNull());
+    expect(sent).toEqual([["copy_message"], ["copy_message", "download_transcript"]]);
+  });
+
+  it("says who serves a button under a reply, before an install and after, where plugins compete for it", async () => {
+    const draw = "a draw for each conversation between plugin alpha, plugin beta";
+    const clip = (topic_choice: string) => ({ name: "clip", label: "Clip", installation_choice: draw, topic_choice });
+    const alpha = plugin("alpha", { provides: { tools: [], reply_controls: [clip("plugin beta")] } });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ plugins: [alpha] }));
+    vi.mocked(client.previewPluginControls).mockResolvedValue({
+      name: "beta", web_actions: [], reply_controls: [clip("plugin beta")],
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: "garden" } });
+    const account = (area: Element) => Array.from(area.querySelectorAll(".controls li"), item => item.textContent?.replace(/\s+/g, " ").trim());
+    await vi.waitFor(() => expect(account(document.querySelector("article")!)).toEqual([
+      `Clip — installation setting: ${draw} This topic: plugin beta`,
+    ]));
+    const input = packageDirectory();
+    input.value = "/plugins/beta";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForPreview();
+    expect(account(installForm())).toEqual([`Clip — installation setting: ${draw} This topic: plugin beta`]);
+    expect(installForm().textContent).toContain("beta puts these buttons under a reply");
   });
 
   it("installs into the selected topic, or without enabling, when the person chooses", async () => {
@@ -530,8 +605,8 @@ describe("PluginsPanel", () => {
       return JSON.parse(String(post?.[1]?.body));
     };
 
-    expect(await installWith("topic")).toEqual({ source_path: "/plugins/fresh", enable: { scope: "topic", topic_id: "topic-1" } });
-    expect(await installWith("unchanged")).toEqual({ source_path: "/plugins/fresh", enable: { scope: "unchanged" } });
+    expect(await installWith("topic")).toEqual({ source_path: "/plugins/fresh", enable: { scope: "topic", topic_id: "topic-1" }, shown_topic_id: "topic-1", shown: NOTHING_SHOWN });
+    expect(await installWith("unchanged")).toEqual({ source_path: "/plugins/fresh", enable: { scope: "unchanged" }, shown_topic_id: "topic-1", shown: NOTHING_SHOWN });
   });
 
   it("shows where a plugin places itself in the turn and what became of each placement", async () => {

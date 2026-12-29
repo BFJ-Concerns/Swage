@@ -18,12 +18,19 @@ pub struct ProvidedTool {
 }
 
 /// Replacements selected for this conversation, by web action name.
-/// An absent name uses the built-in. A string is the selected base64
+/// An absent name uses the built-in, also while the plugin chosen for the
+/// action is switched off or removed. A string is the selected base64
 /// WebAssembly module. A null entry means the action is unavailable.
 /// Action inputs and results stay in the browser.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
 pub struct WebActionModules {
     pub modules: BTreeMap<String, Option<String>>,
+    /// The plugin whose module serves an action, by web action name, where
+    /// the person's own settings name that plugin. A module chosen by a
+    /// draw has no entry.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub plugins: BTreeMap<String, String>,
 }
 
 /// A control the client can draw on an assistant reply. Its name identifies
@@ -188,6 +195,13 @@ pub struct SavePluginSettingsSection {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub baseline: Option<PluginSettingsSectionValues>,
+    /// Fields of `values` to store as sent. A value equal to the baseline's
+    /// is otherwise taken as unchanged and follows the current section. A
+    /// caller names a field whose baseline may be out of date for it, as
+    /// after a save of its own that was never answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub store_as_sent: Vec<String>,
 }
 
 /// A reply control offered to a conversation, with an opaque binding to its serving revision.
@@ -249,6 +263,35 @@ pub struct ProvidedWebAction {
     pub topic_choice: Option<String>,
 }
 
+/// A button the package puts under an assistant reply, with who serves it.
+/// Where several packages share one button, a conversation gets it from one
+/// of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ProvidedReplyControl {
+    pub name: String,
+    pub label: String,
+    /// When present, the button comes with a text field of this label.
+    pub text_label: Option<String>,
+    /// Who serves the button under installation settings, before topic and
+    /// agent overrides.
+    pub installation_choice: Option<String>,
+    /// Who serves it in the requested topic, before agent overrides.
+    pub topic_choice: Option<String>,
+}
+
+impl From<PluginReplyControl> for ProvidedReplyControl {
+    fn from(control: PluginReplyControl) -> Self {
+        Self {
+            name: control.name,
+            label: control.label,
+            text_label: control.text_label,
+            installation_choice: None,
+            topic_choice: None,
+        }
+    }
+}
+
 /// Include browser control settings for the topic shown in Settings.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
@@ -257,11 +300,14 @@ pub struct PluginListQuery {
     pub topic_id: Option<Uuid>,
 }
 
-/// Browser controls offered by a package on disk, before installation.
+/// The controls of the page a package on disk offers, before installation:
+/// each with who serves it once the package is installed and enabled as
+/// asked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct PluginControlPreview {
     pub name: String,
     pub web_actions: Vec<ProvidedWebAction>,
+    pub reply_controls: Vec<ProvidedReplyControl>,
 }
 
 /// What a plugin provides, by kind.
@@ -288,7 +334,7 @@ pub struct PluginProvides {
     pub hooks: Vec<ProvidedHook>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
-    pub reply_controls: Vec<PluginReplyControl>,
+    pub reply_controls: Vec<ProvidedReplyControl>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub web_actions: Vec<ProvidedWebAction>,
@@ -550,6 +596,18 @@ pub struct InstallPluginRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub enable: PluginInstallEnablement,
+    /// The topic chosen on the page. A preview says who serves each control
+    /// there as well as for the installation, whatever `enable` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub shown_topic_id: Option<Uuid>,
+    /// The preview the person was shown, as it was returned. Given, the
+    /// install is refused where the package it takes would now be previewed
+    /// differently, so that no control changes hands in a way they did not
+    /// see. Absent: nothing is compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub shown: Option<PluginControlPreview>,
 }
 
 /// Where an install enables the plugin it installs.

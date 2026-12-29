@@ -475,7 +475,7 @@ pub async fn discover_models(
     let client = swage_provider::http::build_client_for(&url, |builder| {
         swage_provider::http::under_wrapper(
             wrapper.as_ref(),
-            builder,
+            builder.connect_timeout(swage_provider::call_wrapper::LISTING_CONNECTION_TIME_LIMIT),
             reqwest::redirect::Policy::default(),
         )
     })

@@ -956,3 +956,34 @@ async fn stop_during_preparation(
     assert_eq!(retry_kept(storage, attended).await, None);
     assert_eq!(sweep_at(state, later() + Duration::days(1)).await, 0);
 }
+
+/// The curator's own completion and the pass's turn are one piece of work: a
+/// key refused in the first is not sent again by the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_refused_in_a_pass_is_sent_once() {
+    let (url, received) = crate::test_support::spawn_endpoint_refusing_every_key().await;
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage) = state_over(Arc::new(Answering::default()), root.path());
+    crate::test_support::save_one_model_at(&state, &url).await;
+    super::slot_tests::install_curator(
+        &state,
+        root.path(),
+        r#"swage.provide.slot("curator", async ({ brief }) => {
+            try { await swage.complete({ messages: [{ role: "user", content: brief }] }); }
+            catch (_) {}
+            const turn = await swage.runTurn({ message: brief });
+            return {
+                curator_session_id: turn.session_id,
+                turn_id: turn.turn_id,
+                reply: turn.reply,
+                entries_written: [],
+            };
+        });"#,
+        false,
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+    let pass = apply_instruction(&state, topic.id, "I keep bees.").await;
+    assert!(pass.is_err());
+    assert_eq!(received.load(Ordering::SeqCst), 1);
+}

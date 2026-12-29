@@ -77,6 +77,9 @@ enum Kept {
     Changed,
     Unchanged,
     Superseded,
+    /// The provider's key could not be read, so whose the findings are
+    /// cannot be told, for this reason.
+    KeyUnread(String),
 }
 
 /// Keep `findings`, recording the change in the audit trail. Returns
@@ -101,9 +104,13 @@ async fn store_findings(state: &AppState, findings: CheckFindings<'_>) -> Result
     let guard = keep_change::writer(state).await;
     let active = state.active_config();
     let keys = ProviderKeys::new(&state.secret_manager);
-    let Ok(Some(now)) = when::Target::saved(&active, provider_id, model_id, keys.clone()).await
-    else {
-        return Ok(Kept::Superseded);
+    let now = match when::Target::saved(&active, provider_id, model_id, keys.clone()).await {
+        Ok(Some(now)) => now,
+        Ok(None) => return Ok(Kept::Superseded),
+        Err(swage_core::ProviderError::KeyUnavailable { message, .. }) => {
+            return Ok(Kept::KeyUnread(message));
+        }
+        Err(error) => return Ok(Kept::KeyUnread(error.to_string())),
     };
     if !now.connection.is_described_by(connection) {
         return Ok(Kept::Superseded);

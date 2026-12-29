@@ -270,6 +270,7 @@ impl crate::call_wrapper::ReplyReader for StoppingReader {
         Err(crate::call_wrapper::CallStopped {
             provider: self.0.clone(),
             reason: StopsAtEnd::REASON.to_owned(),
+            address_refused: false,
         })
     }
 }

@@ -2247,6 +2247,7 @@ mod tests {
             Err(crate::call_wrapper::CallStopped {
                 provider,
                 reason: "No evidence for this endpoint.".into(),
+                address_refused: false,
             })
         }
     }

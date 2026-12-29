@@ -3,6 +3,7 @@
 // change the manifest and regenerate.
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
+import type { ActivateTurnGraphRequest } from "./ActivateTurnGraphRequest";
 import type { AllowStoredLoginRequest } from "./AllowStoredLoginRequest";
 import type { AnswerSetupRequest } from "./AnswerSetupRequest";
 import type { AnswerWorkflowRunHoldRequest } from "./AnswerWorkflowRunHoldRequest";
@@ -544,7 +545,7 @@ export async function getTurnGraph(): Promise<TurnGraphResponse> {
   return request<TurnGraphResponse>("GET", `/api/turn-graph`);
 }
 
-/** Propose a revision of the turn graph: validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving. */
+/** Propose a revision of the turn graph: refused unrecorded if `replaces` is not the revision serving, otherwise validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving. */
 export async function proposeTurnGraph(body: ProposeTurnGraphRequest): Promise<TurnGraphRevision> {
   return request<TurnGraphRevision>("POST", `/api/turn-graph/revisions`, body);
 }
@@ -555,8 +556,8 @@ export async function getTurnGraphRevision(revision: string): Promise<TurnGraphR
 }
 
 /** Make a recorded revision the one that serves, re-validated against what is installed now. */
-export async function activateTurnGraphRevision(revision: string): Promise<TurnGraphRevision> {
-  return request<TurnGraphRevision>("POST", `/api/turn-graph/revisions/${encodeURIComponent(revision)}/activate`);
+export async function activateTurnGraphRevision(revision: string, body: ActivateTurnGraphRequest): Promise<TurnGraphRevision> {
+  return request<TurnGraphRevision>("POST", `/api/turn-graph/revisions/${encodeURIComponent(revision)}/activate`, body);
 }
 
 /** What changed from one revision of the turn graph to another. */

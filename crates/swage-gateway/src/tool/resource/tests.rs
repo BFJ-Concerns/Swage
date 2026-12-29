@@ -225,7 +225,7 @@ async fn an_agents_change_is_the_screens_and_is_recorded_against_its_session() {
 
     let proposed = tool
         .execute(
-            json!({"operation": "propose_turn_graph", "body": {"graph": builtin_graph()}}),
+            json!({"operation": "propose_turn_graph", "body": {"graph": builtin_graph(), "replaces": state.turn_graph.active().revision}}),
             &context,
         )
         .await
@@ -263,7 +263,7 @@ async fn a_refusal_from_the_route_is_a_refused_call() {
     let (state, session_id) = make_state_with_session(vec![]).await;
     let error = turn_graph_tool()
         .execute(
-            json!({"operation": "activate_turn_graph_revision", "path": {"revision": 4096}}),
+            json!({"operation": "activate_turn_graph_revision", "path": {"revision": 4096}, "body": {"replaces": state.turn_graph.active().revision}}),
             &context(&state, session_id),
         )
         .await
@@ -2046,5 +2046,47 @@ pub(super) async fn put_to_the_person(
             .await),
         Err(refused) => Err(refused.to_string()),
         Ok(done) => panic!("nobody was asked: {:?}", done.result),
+    }
+}
+
+/// A change made from a graph somebody else has replaced since is refused
+/// and leaves no record, whether it proposes a graph or puts an earlier
+/// revision back; made again from what serves now, it goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_the_turn_graph_does_not_undo_one_made_meanwhile() {
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let tool = turn_graph_tool();
+    let context = context(&state, session_id);
+    let graph: TurnGraph = serde_json::from_value(builtin_graph()).unwrap();
+    let propose = || state.turn_graph.propose(graph.clone(), None);
+    propose().await.unwrap();
+    let read = state.turn_graph.list().await.unwrap();
+    propose().await.unwrap();
+    assert_ne!(state.turn_graph.active().revision, read.active);
+
+    let change = |operation: &str, replaces: u32| match operation {
+        "propose_turn_graph" => json!({
+            "operation": operation,
+            "body": { "graph": graph, "replaces": replaces },
+        }),
+        _ => json!({
+            "operation": operation, "path": { "revision": read.active },
+            "body": { "replaces": replaces },
+        }),
+    };
+    for operation in ["propose_turn_graph", "activate_turn_graph_revision"] {
+        let serving = state.turn_graph.active().revision;
+        let recorded = state.turn_graph.list().await.unwrap().revisions.len();
+        tool.execute(change(operation, read.active), &context)
+            .await
+            .expect_err("made from another revision than the one serving");
+        assert_eq!(state.turn_graph.active().revision, serving);
+        assert_eq!(
+            state.turn_graph.list().await.unwrap().revisions.len(),
+            recorded
+        );
+        tool.execute(change(operation, serving), &context)
+            .await
+            .expect("made from the revision serving");
     }
 }

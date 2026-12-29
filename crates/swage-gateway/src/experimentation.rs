@@ -468,8 +468,10 @@ pub(crate) async fn record_selection_in(
             entity_kind: "experiment_location".to_owned(),
             entity_id: location_id.to_owned(),
             event_kind: "variant_selected".to_owned(),
+            // A choice, which need not be what serves: a plugin chosen here
+            // can be switched off, and [`record_not_served`] then says so.
             summary: format!(
-                "location '{location_id}' served by variant '{}'",
+                "location '{location_id}' chose variant '{}'",
                 decision.variant
             ),
             metadata: serde_json::json!({
@@ -478,6 +480,69 @@ pub(crate) async fn record_selection_in(
                 "turn_id": turn_id,
                 "call_id": call_id,
             }),
+        })
+        .await
+        .map(|_| ())
+}
+
+/// The event that says a location's chosen variant did not serve.
+pub(crate) const NOT_SERVED: &str = "variant_not_served";
+/// The event that says a chosen variant serves again after it could not.
+pub(crate) const SERVED_AGAIN: &str = "variant_served_again";
+
+/// Record that the variant chosen at a location did not serve, why, and
+/// what served in its place where something did. The choice's own record
+/// stands, since the variant serves again once it can.
+pub(crate) async fn record_not_served(
+    storage: &dyn swage_storage::store::Storage,
+    location_id: &str,
+    variant: &str,
+    served_by: Option<&str>,
+    reason: &str,
+    context: SelectionContext,
+) -> Result<(), swage_core::StorageError> {
+    let served = served_by.map_or_else(
+        || "nothing served in its place".to_owned(),
+        |served_by| format!("served by {served_by}"),
+    );
+    storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: context.session_id,
+            entity_kind: "experiment_location".to_owned(),
+            entity_id: location_id.to_owned(),
+            event_kind: NOT_SERVED.to_owned(),
+            summary: format!(
+                "location '{location_id}' {served}: chosen variant '{variant}' did not serve ({reason})"
+            ),
+            metadata: serde_json::json!({
+                "variant": variant,
+                "served_by": served_by,
+                "reason": reason,
+                "turn_id": context.turn_id,
+                "call_id": context.call_id,
+            }),
+        })
+        .await
+        .map(|_| ())
+}
+
+/// Record that a chosen variant serves a session again.
+pub(crate) async fn record_served_again(
+    storage: &dyn swage_storage::store::Storage,
+    location_id: &str,
+    variant: &str,
+    session_id: Uuid,
+) -> Result<(), swage_core::StorageError> {
+    storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session_id),
+            entity_kind: "experiment_location".to_owned(),
+            entity_id: location_id.to_owned(),
+            event_kind: SERVED_AGAIN.to_owned(),
+            summary: format!("location '{location_id}' served by chosen variant '{variant}' again"),
+            metadata: serde_json::json!({ "variant": variant }),
         })
         .await
         .map(|_| ())

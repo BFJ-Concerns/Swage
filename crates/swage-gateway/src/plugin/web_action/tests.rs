@@ -5,18 +5,15 @@ use swage_config::model::ExperimentLocationConfig;
 use swage_storage::SqliteStorage;
 use swage_storage::store::{AuditStore, SessionStore, TopicStore};
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_missing_selection_never_becomes_an_implicit_built_in() {
-    let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-    let topic = storage.general_scope().await.unwrap();
-    let session = storage
-        .create_session(swage_storage::fixtures::new_session(topic.id))
-        .await
-        .unwrap();
-    let plugins = PluginService::new(storage.clone(), root.path().join("plugins"));
+/// Two plugins that both offer to stand in for the same three controls,
+/// installed and switched on for the whole installation.
+async fn two_offering_plugins(
+    root: &std::path::Path,
+    storage: Arc<SqliteStorage>,
+) -> PluginService {
+    let plugins = PluginService::new(storage, root.join("plugins"));
     for name in ["first", "second"] {
-        let path = root.path().join(name);
+        let path = root.join(name);
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("plugin.js"), "").unwrap();
         let manifest = format!(
@@ -39,75 +36,197 @@ async fn a_missing_selection_never_becomes_an_implicit_built_in() {
             .await
             .unwrap();
     }
+    plugins
+}
 
+fn pinned(choices: &[(&str, &str)]) -> ExperimentationConfig {
     let mut config = ExperimentationConfig::default();
-    for (action, variant) in [("heading", "first"), ("caption", "built_in")] {
+    for (action, variant) in choices {
         config.locations.insert(
             format!("web_actions.{action}"),
             ExperimentLocationConfig {
-                forced_variant: Some(variant.into()),
+                forced_variant: Some((*variant).into()),
                 ..Default::default()
             },
         );
     }
+    config
+}
+
+/// What the record says of one control in one conversation, oldest first:
+/// each event's kind with the variant it names and what it says served.
+async fn record_of(
+    storage: &SqliteStorage,
+    session: uuid::Uuid,
+    action: &str,
+) -> Vec<(String, String, String)> {
+    let mut events: Vec<_> = storage
+        .list_audit_events_by_session(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.entity_id == format!("web_actions.{action}"))
+        .collect();
+    events.reverse();
+    events
+        .into_iter()
+        .map(|event| {
+            (
+                event.event_kind.clone(),
+                event.metadata["variant"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                event.metadata["served_by"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_switched_off_gives_its_control_back_until_it_is_on_again() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let plugins = two_offering_plugins(root.path(), storage.clone()).await;
+    let config = pinned(&[("heading", "first"), ("caption", "built_in")]);
     let scope = || plugins.scoped_functions(Some(topic.id));
+    let served = async |functions: &ScopedFunctions, settings: &ExperimentationConfig| {
+        serde_json::to_value(
+            select(&plugins, functions, settings, session.id)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    };
+
+    // The plugin the settings name serves, and is named for what it serves.
     let original = scope();
+    assert_eq!(
+        served(&original, &config).await,
+        serde_json::json!({
+            "modules": { "heading": "AGFzbQEAAAA=" },
+            "plugins": { "heading": "first" },
+        })
+    );
+    // The conversation keeps its choice once the settings stop naming it,
+    // and a choice the settings no longer name goes unnamed.
     let unconfigured = ExperimentationConfig::default();
-    for settings in [&config, &unconfigured] {
-        let ready = select(&plugins, &original, settings, session.id)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(ready).unwrap(),
-            serde_json::json!({ "modules": { "heading": "AGFzbQEAAAA=" } })
-        );
-    }
+    assert_eq!(
+        served(&original, &unconfigured).await,
+        serde_json::json!({ "modules": { "heading": "AGFzbQEAAAA=" }, "plugins": {} })
+    );
 
     plugins
         .set_enablement("first", None, false, None)
         .await
         .unwrap();
-    // A binding from the original scope now fails to resolve. A fresh
-    // scope still offers another plugin, then no plugin at all.
-    let remaining = scope();
-    let unavailable = serde_json::json!({ "modules": { "heading": null } });
-    for functions in [&original, &remaining] {
-        let actions = select(&plugins, functions, &config, session.id)
-            .await
-            .unwrap();
-        assert_eq!(serde_json::to_value(actions).unwrap(), unavailable);
+    // Swage's own takes the control back: no module, and nothing greyed.
+    // Another plugin that offers the control does not take it instead.
+    let own = serde_json::json!({ "modules": {}, "plugins": {} });
+    for functions in [&original, &scope()] {
+        for settings in [&config, &unconfigured] {
+            assert_eq!(served(functions, settings).await, own);
+        }
     }
+    let stood_in = [
+        (
+            "variant_selected".to_owned(),
+            "first".to_owned(),
+            String::new(),
+        ),
+        (
+            "variant_not_served".to_owned(),
+            "first".to_owned(),
+            "Swage’s built-in control".to_owned(),
+        ),
+    ];
+    // Said once, however often the conversation is opened meanwhile.
+    assert_eq!(record_of(&storage, session.id, "heading").await, stood_in);
+
+    // The choice was waiting on the plugin, so it serves again once it is on.
     plugins
-        .set_enablement("second", None, false, None)
+        .set_enablement("first", None, true, None)
         .await
         .unwrap();
-    for settings in [&config, &unconfigured] {
-        let actions = select(&plugins, &scope(), settings, session.id)
-            .await
-            .unwrap();
-        assert_eq!(serde_json::to_value(actions).unwrap(), unavailable);
+    assert_eq!(
+        served(&scope(), &config).await["modules"],
+        serde_json::json!({ "heading": "AGFzbQEAAAA=" })
+    );
+    let mut again = stood_in.to_vec();
+    again.push((
+        "variant_served_again".to_owned(),
+        "first".to_owned(),
+        String::new(),
+    ));
+    assert_eq!(record_of(&storage, session.id, "heading").await, again);
+    assert_eq!(
+        record_of(&storage, session.id, "caption").await,
+        [(
+            "variant_selected".to_owned(),
+            "built_in".to_owned(),
+            String::new()
+        )]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_opened_while_the_named_plugin_is_off_takes_it_up_once_it_is_on() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let plugins = two_offering_plugins(root.path(), storage.clone()).await;
+    plugins
+        .set_enablement("first", None, false, None)
+        .await
+        .unwrap();
+    // One plugin that is off, and one that was never installed.
+    let config = pinned(&[("heading", "first"), ("title", "absent")]);
+    let scope = || plugins.scoped_functions(Some(topic.id));
+
+    let opened = select(&plugins, &scope(), &config, session.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(opened).unwrap(),
+        serde_json::json!({ "modules": {}, "plugins": {} })
+    );
+    // Swage's own is on record as serving, and the conversation has made
+    // no choice that would keep the plugin out later.
+    for (action, plugin) in [("heading", "first"), ("title", "absent")] {
+        assert_eq!(
+            record_of(&storage, session.id, action).await,
+            [(
+                "variant_not_served".to_owned(),
+                plugin.to_owned(),
+                "Swage’s built-in control".to_owned()
+            )]
+        );
     }
 
-    let records = storage
-        .list_audit_events_by_session(session.id)
+    plugins
+        .set_enablement("first", None, true, None)
         .await
         .unwrap();
-    let mut choices: Vec<_> = records
-        .iter()
-        .filter(|event| event.event_kind == "variant_selected")
-        .map(|event| {
-            (
-                event.entity_id.as_str(),
-                event.metadata["variant"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    choices.sort_unstable();
+    let reopened = select(&plugins, &scope(), &config, session.id)
+        .await
+        .unwrap();
     assert_eq!(
-        choices,
-        [
-            ("web_actions.caption", "built_in"),
-            ("web_actions.heading", "first")
-        ]
+        serde_json::to_value(reopened).unwrap(),
+        serde_json::json!({
+            "modules": { "heading": "AGFzbQEAAAA=" },
+            "plugins": { "heading": "first" },
+        })
     );
 }

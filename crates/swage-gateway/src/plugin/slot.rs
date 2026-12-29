@@ -21,6 +21,7 @@ use swage_context::element::ContextElement;
 use swage_context::report::AssemblyOutput;
 use swage_context::succession::{self, SuccessionError};
 use swage_context::tokeniser::Tokeniser;
+use swage_core::json::{all_same, same};
 use swage_core::{ChatMessage, CompletionRequest, UnusableSummary};
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime};
 use swage_protocol::client::context::{SuccessionCall, SuccessionStage};
@@ -351,9 +352,22 @@ use crate::turn_graph::steps::StepFailure;
 /// model reply its notes rest on was cut, refused or filtered. The pass
 /// keeps the second as its own kind; a step around the pass reads both
 /// as the step's failure.
-enum SummaryStepFailure {
+pub(crate) enum SummaryStepFailure {
     Plugin(StepFailure),
     Unusable(SuccessionError),
+}
+
+impl SummaryStepFailure {
+    /// The key a model call of the step's was refused or could not read,
+    /// which ends the turn whatever the step itself did about it.
+    pub(crate) fn key_failure(&self) -> Option<&swage_core::ProviderError> {
+        match self {
+            Self::Unusable(SuccessionError::Provider(error)) if error.is_key_failure() => {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl From<SummaryStepFailure> for SuccessionError {
@@ -540,13 +554,12 @@ impl PluginSlot {
         input: &Value,
         model: Option<String>,
         calls: &mut Vec<SuccessionCall>,
-    ) -> Result<Value, StepFailure> {
+    ) -> Result<Value, SummaryStepFailure> {
         let host = self
             .summary_host(function)
-            .map_err(|error| StepFailure::host(error.to_string()))?;
+            .map_err(|error| SummaryStepFailure::Plugin(StepFailure::host(error.to_string())))?;
         self.invoke_summary_step(function, input, model, calls, host)
             .await
-            .map_err(StepFailure::from)
     }
 
     /// An added step's transform at a site other than succession: the
@@ -764,13 +777,13 @@ impl PluginSlot {
                 let input = message_values(&compaction.input);
                 let output = message_values(&compaction.output);
                 if !contains_run(&composed, &output)
-                    || (input != output && contains_run(&composed, &input))
+                    || (!all_same(&input, &output) && contains_run(&composed, &input))
                 {
                     continue;
                 }
                 if let Some(element) = supplied
                     .iter_mut()
-                    .find(|element| element.rendered_messages == input)
+                    .find(|element| all_same(&element.rendered_messages, &input))
                 {
                     element.rendered_messages = output;
                     element.report.token_count = tokeniser.count_messages(&compaction.output);
@@ -815,8 +828,8 @@ impl PluginSlot {
                             .iter()
                             .zip(&composed)
                             .filter(|(_, value)| {
-                                element.rendered_messages.contains(value)
-                                    || element.messages.contains(value)
+                                contains_message(&element.rendered_messages, value)
+                                    || contains_message(&element.messages, value)
                             })
                             .map(|(message, _)| message.clone())
                             .collect();
@@ -854,7 +867,7 @@ impl PluginSlot {
         let added: Vec<ChatMessage> = messages
             .iter()
             .zip(&composed)
-            .filter(|(_, value)| !handed.contains(value))
+            .filter(|(_, value)| !contains_message(&handed, value))
             .map(|(message, _)| message.clone())
             .collect();
         if !added.is_empty() {
@@ -1304,7 +1317,15 @@ fn message_values(messages: &[ChatMessage]) -> Vec<Value> {
 
 /// Whether `run` appears in `messages` as one unbroken stretch.
 fn contains_run(messages: &[Value], run: &[Value]) -> bool {
-    run.is_empty() || messages.windows(run.len()).any(|window| window == run)
+    run.is_empty()
+        || messages
+            .windows(run.len())
+            .any(|window| all_same(window, run))
+}
+
+/// Whether `messages` holds `message`, as a script hands it back.
+fn contains_message(messages: &[Value], message: &Value) -> bool {
+    messages.iter().any(|held| same(held, message))
 }
 
 /// Who records what a `tool_call` hook did to a call: the audit trail,
@@ -1769,6 +1790,10 @@ pub struct SlotDraw {
     /// there. It stands for the plugin's name in everything the person is
     /// shown, whichever plugin was drawn; the audit trail holds the draw.
     pub stands_at: Option<String>,
+    /// The location drawn at, and the conversation and turn drawn for.
+    drawn_at: String,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
 }
 
 /// The plugin that fills `function` this turn: the revision's named filler, or
@@ -1823,7 +1848,10 @@ pub async fn slot_variant(
             return SlotDraw {
                 name: decision.variant,
                 refusal: None,
-                stands_at: on_trial.then_some(location),
+                stands_at: on_trial.then(|| location.clone()),
+                drawn_at: location,
+                session_id,
+                turn_id,
             };
         }
         Ok(decision) => {
@@ -1842,7 +1870,10 @@ pub async fn slot_variant(
     SlotDraw {
         name: named.to_owned(),
         refusal: Some(refusal),
-        stands_at: on_trial.then_some(location),
+        stands_at: on_trial.then(|| location.clone()),
+        drawn_at: location,
+        session_id,
+        turn_id,
     }
 }
 
@@ -1921,25 +1952,45 @@ fn isolate_slot(
 
 /// [`slot_for_plugin`] for the plugin a draw settled on, which goes unnamed
 /// in what the person is shown where a trial can put another in its place.
-pub(crate) fn slot_for_draw(
+/// Where that plugin cannot serve, the turn's record says so beside the
+/// choice, with what does the work in its place (`otherwise`; none where
+/// the step then fails), so the record never credits a plugin that was off.
+pub(crate) async fn slot_for_draw(
     state: &AppState,
     draw: &SlotDraw,
     context: &InvocationContext,
     topic_id: Option<Uuid>,
+    otherwise: Option<&str>,
 ) -> Result<PluginSlot, String> {
-    match (
-        slot_for_plugin(state, &draw.name, context, topic_id),
-        &draw.stands_at,
-    ) {
-        (Ok(mut slot), stands_at) => {
-            slot.stands_at.clone_from(stands_at);
-            Ok(slot)
+    let reason = match slot_for_plugin(state, &draw.name, context, topic_id) {
+        Ok(mut slot) => {
+            slot.stands_at.clone_from(&draw.stands_at);
+            return Ok(slot);
         }
-        (Err(_), Some(location)) => Err(format!(
-            "the plugin chosen at {location} is not serving or not enabled for this scope"
-        )),
-        (Err(reason), None) => Err(reason),
+        Err(reason) => reason,
+    };
+    if let Err(error) = crate::experimentation::record_not_served(
+        state.storage.as_ref(),
+        &draw.drawn_at,
+        &draw.name,
+        otherwise,
+        &reason,
+        crate::experimentation::SelectionContext {
+            session_id: Some(draw.session_id),
+            turn_id: draw.turn_id,
+            call_id: None,
+        },
+    )
+    .await
+    {
+        tracing::warn!(%error, location = %draw.drawn_at, "a plugin that did not serve could not be recorded");
     }
+    Err(match &draw.stands_at {
+        Some(location) => {
+            format!("the plugin chosen at {location} is not serving or not enabled for this scope")
+        }
+        None => reason,
+    })
 }
 
 /// The context a slot or hook sees for one turn.
@@ -2723,6 +2774,52 @@ mod tests {
         assert_eq!(written.name, "plugin report-composer");
         assert_eq!(written.full_text.as_deref(), Some("composed afresh"));
         assert!(written.token_count > 0);
+    }
+
+    /// A script writes the number `1.0` back as `1`. History it handed on as
+    /// it came is still the history's, and no message the plugin wrote.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_number_written_another_way_makes_no_message_the_composers_own() {
+        let composer = context_report_slot(
+            r#"swage.provide.slot("context_program", (input) => ({
+                messages: input.elements.flatMap((element) => element.rendered_messages),
+            }));"#,
+        )
+        .await;
+        let mut history = vec![ChatMessage::new(Role::User, "zoom in")];
+        history.extend(swage_core::build_tool_round_messages(
+            &[swage_core::ToolCall {
+                call_id: "call_1".into(),
+                name: "zoom".into(),
+                arguments: json!({ "scale": 1.0 }),
+            }],
+            &[swage_core::ToolResult {
+                call_id: "call_1".into(),
+                content: "zoomed".into(),
+                is_error: false,
+            }],
+            "",
+        ));
+        let tokeniser = swage_context::tokeniser::TiktokenTokeniser::new("gpt-4o");
+        let output = composer
+            .context_program(
+                &[Box::new(History(history))],
+                &Default::default(),
+                &tokeniser,
+                "default",
+                &Default::default(),
+                || panic!("no named assembly requested"),
+            )
+            .await
+            .unwrap();
+        let rows: Vec<_> = output
+            .report
+            .elements
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect();
+        assert_eq!(rows, ["history"]);
+        assert!(output.report.declared_omissions.is_empty());
     }
 
     /// A tool round carries its call and result as replay, not as ordinary

@@ -167,7 +167,25 @@ pub async fn send_agent_message(
     ))
 }
 
+/// The delegate and the hooks told of its ending are one piece of work.
 async fn execute_external_delegate_message(
+    state: AppState,
+    delegate_msg: swage_storage::model::AgentMessage,
+    topic_id: Uuid,
+    sender_turn_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    swage_provider::live_work::LiveWork::current()
+        .unwrap_or_default()
+        .within(Box::pin(run_external_delegate(
+            state,
+            delegate_msg,
+            topic_id,
+            sender_turn_id,
+        )))
+        .await
+}
+
+async fn run_external_delegate(
     state: AppState,
     delegate_msg: swage_storage::model::AgentMessage,
     topic_id: Uuid,

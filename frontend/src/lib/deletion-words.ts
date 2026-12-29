@@ -2,21 +2,13 @@
 // the thing, and after it, what the gateway says it left behind or took
 // besides.
 
-import { messagePreview } from "./message-preview";
+import { namedByMessage } from "./message-preview";
 import type { DeletedSchedule } from "./protocol/DeletedSchedule";
 import type { KeptFolder } from "./protocol/KeptFolder";
 import { listed } from "./utils/listed";
 
-// A schedule's message can run to paragraphs; a sentence that names it by
-// that message takes only its opening.
-const NAME_LENGTH = 80;
-
 /** A schedule named by the message it sends, short enough to sit in a sentence. */
-export function scheduleName(message: string): string {
-  const words = messagePreview(message);
-  const shown = words.length > NAME_LENGTH ? `${words.slice(0, NAME_LENGTH - 1).trimEnd()}…` : words;
-  return `“${shown}”`;
-}
+export const scheduleName = namedByMessage;
 
 /** The part of a deletion's answer a person is told of once the thing is gone. */
 export interface DeletionAnswer {

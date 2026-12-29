@@ -423,6 +423,8 @@ async fn a_chat_only_hears_about_a_key_for_a_key_problem() {
         (
             StreamChunk::ProviderFailure(ProviderError::KeyUnavailable {
                 message: "private detail".into(),
+                provider: None,
+                model: None,
             }),
             true,
         ),
@@ -462,6 +464,7 @@ async fn a_chat_hears_that_a_plugin_stopped_the_call_and_the_conversation_keeps_
                 provider: "local".into(),
                 reason: "private detail".into(),
                 sent,
+                address_refused: false,
             }),
         ] {
             let chat = Chat::open().await;

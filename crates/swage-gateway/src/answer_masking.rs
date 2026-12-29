@@ -118,6 +118,7 @@ pub(crate) fn mask_message(message: &mut MessageView, secrets: &[String]) {
     mask_record_text(&mut message.content, secrets);
     mask_optional_text(&mut message.submitted_content, secrets);
     mask_optional_text(&mut message.failure_message, secrets);
+    mask_optional_text(&mut message.refused_because, secrets);
     if let Some(failure) = &mut message.provider_failure {
         failure.mask(|text| {
             mask_record_text(text, secrets);
@@ -380,6 +381,7 @@ mod tests {
                 model: "model-top-secret-value".into(),
                 cause: "Cannot use top-secret-value".into(),
             }),
+            refused_because: Some("Refused over top-secret-value".into()),
             step_failure_notices: vec!["Skipped top-secret-value".into()],
             timestamp: chrono::Utc::now(),
         };

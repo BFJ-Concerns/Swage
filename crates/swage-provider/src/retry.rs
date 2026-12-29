@@ -270,6 +270,7 @@ fn can_correct(error: &ProviderError) -> bool {
         error,
         ProviderError::Auth { .. }
             | ProviderError::KeyUnavailable { .. }
+            | ProviderError::KeyRefusedBefore { .. }
             | ProviderError::ClientUnavailable { .. }
             | ProviderError::CallStopped { .. }
             | ProviderError::Redirect { .. }
@@ -2579,6 +2580,7 @@ mod tests {
                 provider: "test".into(),
                 reason: "vetoed".into(),
                 sent: false,
+                address_refused: false,
             }
         }
     }
@@ -2753,6 +2755,7 @@ mod tests {
                     provider: "test".into(),
                     reason: "whoever asked for the call stopped it while it was in flight".into(),
                     sent: true,
+                    address_refused: false,
                 },
             )]))
         }

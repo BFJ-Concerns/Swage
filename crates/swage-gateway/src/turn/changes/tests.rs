@@ -354,6 +354,71 @@ async fn a_summary_request_handed_back_as_it_came_is_no_change() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_step_that_leaves_out_what_is_not_read_from_it_changed_nothing() {
+    let turn_id = Uuid::new_v4();
+    let message = |text: &str| {
+        json!({
+            "id": "00000000-0000-0000-0000-000000000001", "role": "user",
+            "content": [{ "type": "text", "text": text }],
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+    };
+    let step = |site: &str, input: Value, result: Value| {
+        event(
+            "turn_graph_step",
+            "look",
+            json!({
+                "turn_id": turn_id, "site": site, "outcome": "completed",
+                "step": {
+                    "id": "look", "slot": site, "position": "before",
+                    "filler": { "kind": "plugin", "name": "house" },
+                },
+                "implementation": "plugin house", "location": null,
+                "input": input, "result": result,
+            }),
+        )
+    };
+    let given = json!({
+        "elements": [{
+            "name": "history", "priority": 10,
+            "messages": [message("hi")], "rendered_messages": [message("hi")],
+            "report": { "name": "history", "source": "history", "priority": 10, "token_count": 1 },
+        }],
+        "variables": {}, "assembly_name": "default", "budget": null,
+    });
+    let returned = |priority: i32, said: &str| {
+        json!({
+            "elements": [{
+                "name": "history", "priority": priority, "rendered_messages": [message(said)],
+            }],
+            "variables": {}, "assembly_name": "default",
+        })
+    };
+    // An optional field written out as empty is read as one left out.
+    let mut spelled = message("hi");
+    spelled["name"] = Value::Null;
+    spelled["delivered"] = json!(false);
+    let changes = changes_of(
+        turn_id,
+        vec![
+            step("context_program", given.clone(), returned(10, "hi")),
+            step(
+                "model_call",
+                json!({ "messages": [message("hi")] }),
+                json!({ "messages": [spelled] }),
+            ),
+            step("context_program", given.clone(), returned(20, "hi")),
+            step("context_program", given, returned(10, "hello")),
+        ],
+    )
+    .await;
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert_eq!(changes[0].after["elements"][0]["priority"], 20);
+    let said = &changes[1].after["elements"][0]["rendered_messages"][0]["content"][0]["text"];
+    assert_eq!(said, "hello");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_missing_final_comparison_falls_back_to_the_parts_in_reply_order() {
     let turn = Uuid::new_v4();
     let parts = || {

@@ -86,7 +86,7 @@ pub(crate) enum BuiltKey {
 }
 
 impl BuiltKey {
-    fn of(read: &KeyRead) -> Self {
+    pub(crate) fn of(read: &KeyRead) -> Self {
         match read {
             Ok(key) => Self::Sent(key.as_deref().map(key_mark)),
             Err(_) => Self::Unread,
@@ -561,29 +561,9 @@ pub(crate) async fn follow_key_changes(
     keys.forget_changed().await;
     let config = state.active_config();
     let built = state.keys_built();
-    let mut changed = BTreeSet::new();
-    let recorded = built
-        .chat
-        .iter()
-        .chain(built.voice.as_ref().map(|(id, key)| (id, key)));
-    for (provider_id, was) in recorded {
-        if changed.contains(provider_id) {
-            continue;
-        }
-        let Some(provider) = config.providers.entries.get(provider_id) else {
-            continue;
-        };
-        if BuiltKey::of(&keys.key(provider).await) != *was {
-            changed.insert(provider_id.clone());
-        }
-    }
+    let changed = note_keys_found(state, keys, &config).await;
     if changed.is_empty() {
         return;
-    }
-    for provider_id in &changed {
-        state
-            .provider_standings
-            .key_found_changed(provider_id, &config.providers.entries[provider_id]);
     }
     let stale = Stale {
         chat: changed.iter().any(|id| built.chat.contains_key(id)),
@@ -593,23 +573,38 @@ pub(crate) async fn follow_key_changes(
     state.note_provider_keys_changed();
 }
 
-/// Before the chat providers are built for `config`, note those whose key now
-/// reads otherwise than the running ones were built with.
-pub(crate) async fn note_keys_found_changed(
+/// Note what the key of each of `config`'s providers now reads as, so that
+/// what was met with another key, or while it could not be read, is no longer
+/// said of the provider. One with no model is built for nothing and may still
+/// have been asked for its listing. Gives the providers whose key reads
+/// otherwise than a running one was built with.
+pub(crate) async fn note_keys_found(
     state: &AppState,
     keys: &ProviderKeys,
     config: &swage_config::ResolvedConfig,
-) {
-    for (provider_id, was) in state.keys_built().chat {
-        if let Some(provider) = config.providers.entries.get(&provider_id)
-            && let Ok(key) = keys.key(provider).await
-            && BuiltKey::of(&Ok(key)) != was
+) -> BTreeSet<String> {
+    let built = state.keys_built();
+    let standings = &state.provider_standings;
+    standings.keep_only(&config.providers.entries);
+    let mut changed = BTreeSet::new();
+    for (provider_id, provider) in &config.providers.entries {
+        let mut sent: Vec<&BuiltKey> = built.chat.get(provider_id).into_iter().collect();
+        if let Some((voice, key)) = &built.voice
+            && voice == provider_id
         {
-            state
-                .provider_standings
-                .key_found_changed(&provider_id, provider);
+            sent.push(key);
+        }
+        if sent.is_empty() && !standings.has_met(provider_id, provider) {
+            continue;
+        }
+        let now = BuiltKey::of(&keys.key(provider).await);
+        let replaced = sent.into_iter().any(|was| *was != now);
+        standings.key_found(provider_id, provider, &now, replaced);
+        if replaced {
+            changed.insert(provider_id.clone());
         }
     }
+    changed
 }
 
 /// Whether the running voice provider was built with the key `config`'s

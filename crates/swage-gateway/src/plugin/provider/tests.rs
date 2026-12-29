@@ -1736,3 +1736,75 @@ async fn catalogue_routes_apply_the_same_settings_to_requests_and_replies() {
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
+
+/// A server that keeps its listing from a request with no key is asking for
+/// one, whoever reads the listing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_forbidden_to_a_plugins_provider_without_a_key_asks_for_one() {
+    use swage_protocol::client::error::ErrorCode;
+    let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::FORBIDDEN });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (state, _, _) = gateway_with_package(&url, MANIFEST, SCRIPT).await;
+    let adapter = state.active_config().providers.entries["catalogue-endpoint"]
+        .adapter
+        .clone();
+    for (key, code) in [
+        (None, ErrorCode::ProviderRefusedKey),
+        (Some("a-key"), ErrorCode::ProviderError),
+    ] {
+        let draft = serde_json::from_value(json!({
+            "protocol": "plugin", "adapter": adapter, "base_url": url, "api_key": key,
+        }))
+        .unwrap();
+        let refused = crate::settings::discover_models(&state, "draft".into(), None, Some(draft))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), code, "{refused}");
+        assert_eq!(
+            refused.to_string().contains("this key"),
+            key.is_some(),
+            "{refused}"
+        );
+    }
+    server.abort();
+}
+
+/// A key refused to the first listing is not sent again by another the same
+/// piece of work asks for, and that one too is told as a refused key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_held_back_for_a_refused_key_is_called_a_refused_key() {
+    let (url, received) = crate::test_support::spawn_endpoint_refusing_every_key().await;
+    let (state, _, _) = gateway_with_package(&url, MANIFEST, SCRIPT).await;
+    let adapter = state.active_config().providers.entries["catalogue-endpoint"]
+        .adapter
+        .clone();
+    for draft in [
+        json!({ "protocol": "plugin", "adapter": adapter, "base_url": url, "api_key": "a-key" }),
+        json!({ "protocol": "openai", "base_url": url, "api_key": "a-key" }),
+    ] {
+        let before = received.load(std::sync::atomic::Ordering::SeqCst);
+        swage_provider::live_work::LiveWork::default()
+            .within(async {
+                for _ in 0..2 {
+                    let refused = crate::settings::discover_models(
+                        &state,
+                        "draft".into(),
+                        None,
+                        Some(serde_json::from_value(draft.clone()).unwrap()),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert_eq!(
+                        refused.code(),
+                        swage_protocol::client::error::ErrorCode::ProviderRefusedKey,
+                        "{refused}"
+                    );
+                }
+            })
+            .await;
+        let sent = received.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert_eq!(sent, 1, "{draft}");
+    }
+}

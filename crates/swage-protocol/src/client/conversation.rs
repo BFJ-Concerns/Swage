@@ -648,6 +648,11 @@ pub struct MessageView {
     pub failure_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_failure: Option<ProviderFailure>,
+    /// Why the turn's message was refused before it reached the agent, in
+    /// the words of the hook or plugin that refused it, where that is how
+    /// the turn failed. The full diagnostic remains in the failure message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_because: Option<String>,
     /// The reasons of failed steps whose caller asked for them to be
     /// reported. Each site falls back as it does for any failure; where that
     /// fallback is to fail, the turn fails too.
