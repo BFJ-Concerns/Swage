@@ -18,7 +18,10 @@ use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 use swage_protocol::client::resource::{Resource, ResourceItem, WaitsForYes};
 use swage_protocol::client::runtime_settings;
-use swage_protocol::client::security_settings::{SecuritySettingsResponse, SettingsScope};
+use swage_protocol::client::schedule::{GateConfig, GateObservation};
+use swage_protocol::client::security_settings::{
+    EffectiveSecurityChecks, SecuritySettingsResponse, SettingsScope,
+};
 use swage_protocol::client::settings_labels::{self, SettingLabels};
 use swage_protocol::client::topic::default_workspace_permissions;
 use uuid::Uuid;
@@ -119,7 +122,7 @@ fn describe_run(text: &mut String, schedule: &swage_storage::Schedule) {
     use swage_storage::ScriptFollowUp;
     if let Some(script) = &schedule.script {
         text.push_str("\n\nEach run starts with this script.\n\n");
-        text.push_str(&shown_script(&script.command));
+        text.push_str(&shown_in_full(&script.command, "script"));
         text.push_str("\n\n");
         if !script.needs.is_empty() {
             text.push_str(&format!("The script needs {}. ", script.needs.join(", ")));
@@ -138,20 +141,73 @@ fn describe_run(text: &mut String, schedule: &swage_storage::Schedule) {
     }
 }
 
-/// How much of a schedule's script a question shows, in characters.
-const SCRIPT_SHOWN: usize = 1_500;
+/// How much of a schedule's script or of its check's instructions a question
+/// or a notice shows, in characters.
+const SHOWN: usize = 1_500;
 
-fn shown_script(script: &str) -> String {
-    let left_out = script.chars().count().saturating_sub(SCRIPT_SHOWN);
+/// `text`, called `what` where the end of it is left out.
+fn shown_in_full(text: &str, what: &str) -> String {
+    let left_out = text.chars().count().saturating_sub(SHOWN);
     if left_out == 0 {
-        return script.to_owned();
+        return text.to_owned();
     }
-    let shown: String = script.chars().take(SCRIPT_SHOWN).collect();
+    let shown: String = text.chars().take(SHOWN).collect();
     format!(
-        "{}\n\n(The script goes on for {left_out} more characters. All of it is on the Schedules \
+        "{}\n\n(The {what} goes on for {left_out} more characters. All of it is on the Schedules \
          page.)",
         shown.trim_end()
     )
+}
+
+/// What differs between the check a schedule had and the one it has.
+fn check_changes(was: Option<&GateConfig>, now: Option<&GateConfig>) -> Option<String> {
+    let now = match (was, now) {
+        (was, now) if was == now => return None,
+        (_, None) => return Some("It no longer checks whether the agent needs to wake.".into()),
+        (_, Some(now)) => now,
+    };
+    let mut parts = Vec::new();
+    if was.is_none_or(|was| was.model != now.model) {
+        parts.push(match was {
+            Some(was) => format!(
+                "The check runs on {} in place of {}.",
+                quoted(&now.model),
+                quoted(&was.model)
+            ),
+            None => format!("The check runs on {}.", quoted(&now.model)),
+        });
+    }
+    let had = was.and_then(|was| was.criteria.as_deref());
+    match now.criteria.as_deref() {
+        same if same == had => {}
+        Some(criteria) => parts.push(format!(
+            "The check wakes the agent where this is so.\n\n{}",
+            shown_in_full(criteria, "text")
+        )),
+        None => parts.push(
+            "The check now decides from the schedule’s instructions and how its last run went."
+                .into(),
+        ),
+    }
+    let files = |check: &GateConfig| -> Vec<String> {
+        check
+            .observations
+            .iter()
+            .map(|GateObservation::File { path }| path.clone())
+            .collect()
+    };
+    let (had, has) = (was.map(files).unwrap_or_default(), files(now));
+    if had != has {
+        parts.push(if has.is_empty() {
+            "The check no longer looks at any file.".into()
+        } else {
+            format!(
+                "The check looks at these files.\n\n{}",
+                each_on_a_line(has.into_iter())
+            )
+        });
+    }
+    Some(parts.join("\n\n"))
 }
 
 /// What the person reads when a schedule keeps a yes across a change.
@@ -170,6 +226,10 @@ pub(crate) fn schedule_keeps(
             .is_none_or(|was| was.command != script.command)
     }) {
         format!("The schedule {name} has a new script, and keeps what you allowed it.")
+    } else if schedule.script == before.script && before.gate.is_some() && schedule.gate.is_some() {
+        format!(
+            "The check of the schedule {name} has changed. The schedule keeps what you allowed it."
+        )
     } else {
         format!("The schedule {name} has changed, and keeps what you allowed it.")
     };
@@ -188,8 +248,9 @@ pub(crate) fn schedule_keeps(
             told.push_str("\n\nThe usual time limit for commands now applies.");
         }
     }
-    if before.gate.is_some() && schedule.gate.is_none() {
-        told.push_str("\n\nIt no longer checks whether the agent needs to wake.");
+    if let Some(check) = check_changes(before.gate.as_ref(), schedule.gate.as_ref()) {
+        told.push_str("\n\n");
+        told.push_str(&check);
     }
     describe_run(&mut told, schedule);
     told
@@ -797,11 +858,30 @@ async fn security_words(state: &AppState, session_id: Uuid, arguments: &Value) -
         },
         _ => None,
     };
-    describe_security(state, topic, arguments, None).await
+    let place = limited_place(state, topic).await;
+    if arguments["action"] == "read" {
+        return format!("read what limits agents in {place}");
+    }
+    let mut lines = Vec::new();
+    for (key, value) in arguments.as_object().into_iter().flatten() {
+        match key.as_str() {
+            "scope" | "topic_id" | "action" | "list_baseline" => {}
+            "waits_for_yes" => {
+                let read = &arguments["list_baseline"]["waits_for_yes"];
+                lines.extend(list_words(state, topic, value, read).await);
+            }
+            _ => lines.extend(security_lines(key, value)),
+        }
+    }
+    limits_changed(&place, &lines)
 }
 
-/// Describe only the settings that changed, using the two readings from
-/// the save rather than the list the agent saw earlier.
+/// What a save of the security settings changed, using the two readings from
+/// the save rather than the list the agent saw earlier, or `None` where it
+/// changed nothing. A hand edit can leave what is written apart from what is
+/// in force until a restart loads it. A change to what is written is told as
+/// that, with the part of it that waits for the restart, and so is a change
+/// that brought into force what was written already.
 pub(crate) async fn saved_security(
     state: &AppState,
     before: &SecuritySettingsResponse,
@@ -811,81 +891,149 @@ pub(crate) async fn saved_security(
         SettingsScope::Topic { topic_id } => Some(*topic_id),
         _ => None,
     };
-    let prior = serde_json::json!(before);
-    let now = serde_json::json!(saved);
-    let mut edit = serde_json::json!({});
-    if let Some(settings) = now["effective"].as_object() {
-        for (key, value) in settings {
-            if prior["overrides"][key] != now["overrides"][key] {
-                edit[key] = now["overrides"][key].clone();
-            } else if prior["effective"][key] != *value {
-                edit[key] = value.clone();
+    let was_set = serde_json::json!(before.overrides);
+    let is_set = serde_json::json!(saved.overrides);
+    let was_in_force = serde_json::json!(before.effective);
+    let in_force = serde_json::json!(saved.effective);
+    let is_written = serde_json::json!(written(saved));
+    let mut lines = Vec::new();
+    for (key, now) in in_force.as_object().into_iter().flatten() {
+        let rewritten = was_set[key] != is_set[key];
+        let took_effect = was_in_force[key] != *now;
+        if !rewritten && !took_effect {
+            continue;
+        }
+        if key == "waits_for_yes" {
+            lines.extend(saved_list_changes(before, saved));
+            continue;
+        }
+        let value = if rewritten { &is_set[key] } else { now };
+        let waits = rewritten && is_written[key] != *now;
+        let mut told = security_lines(key, value);
+        match &mut told[..] {
+            _ if !waits => {}
+            // A list told a line to an entry waits as a whole.
+            [_, _, ..] => told.push(format!("- all of these apply {AFTER_A_RESTART}")),
+            told => {
+                let how_much = if took_effect { "all of it " } else { "" };
+                for line in told {
+                    line.push_str(&format!(" ({how_much}{AFTER_A_RESTART})"));
+                }
+            }
+        }
+        lines.extend(told);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let place = limited_place(state, topic).await;
+    Some(limits_changed(&place, &lines))
+}
+
+/// What a restart would put in force, which is what is written.
+fn written(reading: &SecuritySettingsResponse) -> &EffectiveSecurityChecks {
+    reading
+        .after_restart
+        .as_ref()
+        .map_or(&reading.effective, |later| &later.checks)
+}
+
+/// When a change that is written and not yet in force comes to apply.
+const AFTER_A_RESTART: &str = "once you restart Swage";
+
+/// What a save moved on and off the list of what waits for the person's yes,
+/// in what is in force and then in what is written alone, which a restart
+/// loads.
+fn saved_list_changes(
+    before: &SecuritySettingsResponse,
+    saved: &SecuritySettingsResponse,
+) -> Vec<String> {
+    let in_force = &saved.effective.waits_for_yes;
+    let moved = [
+        (true, &before.effective.waits_for_yes, in_force),
+        (
+            false,
+            &written(before).waits_for_yes,
+            &written(saved).waits_for_yes,
+        ),
+    ];
+    let mut told: Vec<&WaitsForYes> = Vec::new();
+    let mut lines = Vec::new();
+    for (now, from, to) in moved {
+        let moves = [(false, from, to), (true, to, from)];
+        for (asks, has, lacks) in moves {
+            for entry in has.iter().filter(|entry| !lacks.contains(entry)) {
+                if told.contains(&entry) {
+                    continue;
+                }
+                told.push(entry);
+                lines.push(match (now, asks) {
+                    (true, asks) => list_line(asks, entry),
+                    (false, asks) => format!(
+                        "- {AFTER_A_RESTART}, agents {} you before they {}{}",
+                        if asks { "ask" } else { "do not ask" },
+                        entry_words(entry),
+                        if in_force.contains(entry) == asks {
+                            ", as now"
+                        } else {
+                            ""
+                        }
+                    ),
+                });
             }
         }
     }
-    let from = &before.effective.waits_for_yes;
-    let to = &saved.effective.waits_for_yes;
-    if edit == serde_json::json!({}) {
-        return None;
+    if lines.is_empty() {
+        lines.push(LIST_STAYS.to_owned());
     }
-    Some(describe_security(state, topic, &edit, Some((from, to))).await)
+    lines
 }
 
-async fn describe_security(
-    state: &AppState,
-    topic: Option<Uuid>,
-    arguments: &Value,
-    saved: Option<(&[WaitsForYes], &[WaitsForYes])>,
-) -> String {
-    let place = match topic {
+/// Where a topic's settings hold, or the installation's.
+async fn limited_place(state: &AppState, topic: Option<Uuid>) -> String {
+    match topic {
         Some(id) => topic_name(state, id)
             .await
             .map_or_else(|| "a topic".to_owned(), |name| format!("the topic {name}")),
         None => "everything in Swage".to_owned(),
-    };
-    if arguments["action"] == "read" {
-        return format!("read what limits agents in {place}");
     }
-    let labels = &*settings_labels::SECURITY_SETTINGS;
-    let mut lines = Vec::new();
-    for (key, value) in arguments.as_object().into_iter().flatten() {
-        match key.as_str() {
-            "scope" | "topic_id" | "action" | "list_baseline" => {}
-            "waits_for_yes" => lines.extend(match saved {
-                Some((before, after)) => list_changes(before, after),
-                None => {
-                    list_words(
-                        state,
-                        topic,
-                        value,
-                        &arguments["list_baseline"]["waits_for_yes"],
-                    )
-                    .await
-                }
-            }),
-            "permission_preset" => {
-                let preset = serde_json::from_value::<PermissionPreset>(value.clone())
-                    .map_or_else(|_| "as they would otherwise be".to_owned(), preset_words);
-                lines.push(format!("- new conversations start with {preset}"));
-            }
-            "ask_before_changes" if value.is_boolean() => lines.push(
-                if value == true {
-                    "- new conversations ask you before an agent changes anything"
-                } else {
-                    "- new conversations do not ask you before each change"
-                }
-                .to_owned(),
-            ),
-            "local_sockets" if value.as_array().is_some_and(|given| !given.is_empty()) => {
-                lines.extend(value.as_array().into_iter().flatten().map(socket_words));
-            }
-            _ => lines.push(setting_lines(labels, &serde_json::json!({ key: value }))),
-        }
-    }
+}
+
+fn limits_changed(place: &str, lines: &[String]) -> String {
     format!(
         "change what limits agents in {place}\n\n{}",
         lines.join("\n")
     )
+}
+
+/// What the security setting `key` does once it is `value`. The list of what
+/// waits for a yes is told by what moves on and off it instead.
+fn security_lines(key: &str, value: &Value) -> Vec<String> {
+    match key {
+        "permission_preset" => {
+            let preset = serde_json::from_value::<PermissionPreset>(value.clone())
+                .map_or_else(|_| "as they would otherwise be".to_owned(), preset_words);
+            vec![format!("- new conversations start with {preset}")]
+        }
+        "ask_before_changes" if value.is_boolean() => vec![
+            if value == true {
+                "- new conversations ask you before an agent changes anything"
+            } else {
+                "- new conversations do not ask you before each change"
+            }
+            .to_owned(),
+        ],
+        "local_sockets" if value.as_array().is_some_and(|given| !given.is_empty()) => value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(socket_words)
+            .collect(),
+        _ => vec![setting_lines(
+            &settings_labels::SECURITY_SETTINGS,
+            &serde_json::json!({ key: value }),
+        )],
+    }
 }
 
 /// What a command is let do by `socket` on the list of those it may reach.
@@ -943,23 +1091,33 @@ async fn list_words(
     list_changes(&before, &after)
 }
 
-fn list_changes(before: &[WaitsForYes], after: &[WaitsForYes]) -> Vec<String> {
-    let words = |entry: &WaitsForYes| match entry {
+const LIST_STAYS: &str = "- what waits for your yes stays as it is";
+
+fn entry_words(entry: &WaitsForYes) -> String {
+    match entry {
         WaitsForYes::PrivatePlaces => {
             "open private keys, stored logins or Swage’s own data".to_owned()
         }
         WaitsForYes::Resource(resource) => resource_words(resource),
-    };
-    let moved = |from: &[WaitsForYes], to: &[WaitsForYes], says: &str| {
-        from.iter()
-            .filter(|entry| !to.contains(entry))
-            .map(|entry| format!("- {says} before they {}", words(entry)))
+    }
+}
+
+fn list_line(asks: bool, entry: &WaitsForYes) -> String {
+    let says = if asks { "ask you" } else { "no longer ask you" };
+    format!("- agents {says} before they {}", entry_words(entry))
+}
+
+fn list_changes(before: &[WaitsForYes], after: &[WaitsForYes]) -> Vec<String> {
+    let moved = |asks: bool, has: &[WaitsForYes], lacks: &[WaitsForYes]| {
+        has.iter()
+            .filter(|entry| !lacks.contains(entry))
+            .map(|entry| list_line(asks, entry))
             .collect::<Vec<_>>()
     };
-    let mut lines = moved(before, after, "agents no longer ask you");
-    lines.extend(moved(after, before, "agents ask you"));
+    let mut lines = moved(false, before, after);
+    lines.extend(moved(true, after, before));
     if lines.is_empty() {
-        lines.push("- what waits for your yes stays as it is".to_owned());
+        lines.push(LIST_STAYS.to_owned());
     }
     lines
 }

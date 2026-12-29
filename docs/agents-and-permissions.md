@@ -112,7 +112,10 @@ limit it to the conversation's topic; the tool cannot target another topic. In
 a conversation without a topic, this option limits it to the general scope. A
 topic-specific definition hides a global definition with the same id there.
 Say which scope you mean when editing or deleting one. Deleting is permanent,
-though the definition can be recreated. The
+though the definition can be recreated. The conversations a deleted agent
+leaves behind take up an agent made again with its id, so where making it
+changes the tools they have, Swage asks you first, or tells you under **No
+limits**. The
 [schedules](interfaces-and-tooling.md#schedules) that run as a deleted agent
 stop running until it is restored where it was; the agent that deletes it
 tells you which.
@@ -715,8 +718,12 @@ takes in a configuration file.
   can do anything you can do on the machine, and asks you only about the short
   list of [what waits for your yes](#what-waits-for-your-yes).
 - **No limits** (`unrestricted`). It runs as you: it can change anything you
-  can, Swage's own files included. It asks nothing. Swage tells you when
-  it changes how freely agents run or what waits for your yes. **Ask me
+  can, Swage's own files included. It asks nothing. When it uses Swage's own
+  tools to change how freely agents run, what waits for your yes, or the tools
+  an agent or a task has, Swage tells you afterwards what changed. An edit it
+  makes to a file such as `config.toml`, with a file tool or a command, changes
+  the same settings and is not told to you. **Activity** shows a change to the
+  security settings made that way once Swage has read the file. **Ask me
   before it changes anything** still applies if you tick it.
 
 The short list starts as administrator rights, running anything outside
@@ -740,8 +747,9 @@ You choose how agents run in these places:
 
 - **As Swage is set up.** The first time you open a new install, it asks how
   your agents should run and saves your answer as the install's own setting.
-  Skipping the question saves the way offered first. An install that was
-  already in use, or whose `config.toml` names a `permission_preset`, is not
+  Skipping the question saves the way offered first. If the question is open
+  in two windows, the first answer stands. The other window says so, and shows
+  how your agents run. An install that was already in use, or whose `config.toml` names a `permission_preset`, is not
   asked.
 - **For the install or a topic**, under **Settings → Security** and in a
   topic's security settings: *How agents run in new sessions*. A topic's
@@ -1729,9 +1737,13 @@ extend to a message you send later in the same conversation. **Forget**
 takes that permission away from later runs.
 
 If the instructions, script, what it needs, what follows it or the check
-changes, the schedule keeps your permission. Swage tells you what changed
-in a conversation and its linked chats. The **Schedules** page shows what
-the schedule may do. If you reconsider a refusal after the work changes,
+changes, the schedule keeps your permission. When an agent made the change,
+Swage tells you what changed in the conversation it was made from, or in one
+of the schedule's, and in its linked chats. If the schedule has no
+conversation, Swage opens one and uses it for every later notice about that
+schedule. A change you make yourself on the **Schedules** page is not told to
+you again: the page shows what the schedule does, the whole of its check
+included, and what it may do. If you reconsider a refusal after the work changes,
 Swage shows you the current work before accepting your permission. A run
 that needs something nobody named asks then, and that answer belongs to
 the schedule too.

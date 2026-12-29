@@ -2803,7 +2803,9 @@ skipped until it has started and finished.
 A schedule that an agent made, changed or resumed runs under the [permission
 preset](agents-and-permissions.md#permission-presets) of the session the agent
 did it in, where that allows less than the run's own. With **Check first**, a
-model you name decides before each run whether there is anything to do.
+model you name decides before each run whether there is anything to do. The
+schedule's card shows the model, what it is told to look for and the files it
+looks at.
 
 A time that passes while Swage is not running is made up once, soon after it
 starts, however many were missed. One that passes while the schedule is paused

@@ -229,6 +229,8 @@ async fn turn_built(
             Arc::new(handed_on::Named("settings")),
             Arc::new(crate::turn::test_support::SecretEchoTool),
             Arc::new(crate::tool::plugin_package::PluginPackageTool),
+            Arc::new(crate::tool::agent_definition::AgentDefinitionTool),
+            Arc::new(crate::tool::task_definition::TaskDefinitionTool),
         ]),
         None,
         data_root,

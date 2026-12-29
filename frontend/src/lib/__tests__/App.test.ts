@@ -133,7 +133,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   // The gateway names nothing for this browser to keep writing under.
   accessStatus: vi.fn(async () => ({ gated: false, mode: "token", admitted: true })),
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
-  getSetup: vi.fn(async () => ({ waiting: false, offered_first: "workspace" })),
+  getSetup: vi.fn(async () => ({ waiting: false, offered_first: "workspace", in_force: "workspace" })),
   getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace", ask_before_changes: false })),
   selectWebActions: vi.fn(async () => ({ modules: {} })),
   listReplyControls: vi.fn(async () => ({ controls: [] })),

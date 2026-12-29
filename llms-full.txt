@@ -899,7 +899,9 @@ A new install asks the person how its agents run (`setup.rs`,
 `host` record, with no `permission_preset` in the install's `config.toml`,
 the gateway records `setup_waiting`; the answer, or
 `PermissionPreset::NEW_INSTALL` where it is skipped, is saved as the install's
-security setting and `setup_answered` recorded. No agent answers it.
+security setting and `setup_answered` recorded. No agent answers it. The first
+answer stands: a later one is refused with 409 and saves nothing. Both the
+`GET` and the `POST` answer with `in_force`, the install's preset now.
 
 `SessionPolicy` (`swage-tool/src/session_policy.rs`) applies it to every
 call after the grants, through the `TurnCallPolicy` attached to the main,
@@ -1122,7 +1124,12 @@ re-exported by `swage-config/src/model.rs`) is:
 
 **No limits** (`unrestricted`) itself asks nothing, even when an agent
 changes the limits or the list of what waits. Swage tells the person what
-changed afterwards. The separate `ask_before_changes` choice still makes
+changed afterwards where the change went through one of its own tools
+(`tools_question::tell`). An edit of `config.toml` by a file tool or a command
+raises no notice; it is recorded when the file is next read
+(`read_security_settings_file`). A notice of a security save compares what is
+written before and after it, and says which of it a restart has yet to load
+(`wording::saved_security`). The separate `ask_before_changes` choice still makes
 each change wait for the person's yes under any preset.
 
 When the turn reviews calls, three things make a call wait, whoever attends:
@@ -1133,11 +1140,14 @@ When the turn reviews calls, three things make a call wait, whoever attends:
 - `Tool::changes_limits`: the call changes what holds an agent. It asks
   each time (`Resource::is_the_limits`) and offers `once` alone. A resource
   tool names such operations in its `limits`. Where only what is stored tells
-  whether a call does so, the tool asks as it runs: `agent_definition` does
-  for a `create` or `delete` that changes the tools an existing agent of that
-  id may call (`changed_tools`), and `task_definition` for an `upsert` of a task
-  that exists. A session that asks before changes asks about such a call as it
-  does about any change, and then about the limits.
+  whether a call does so, the review looks (`tools_question::changed_by`):
+  `agent_definition` does so with a `create` or `delete` that changes the
+  tools an existing agent of that id may call, or the tools of the
+  conversations a deleted one left behind (`changed_tools`), and
+  `task_definition` with an `upsert` of a task that exists. Such a call raises
+  one question, in a session that asks before changes too, and its yes covers
+  the change that the question named. If what is stored has changed by the time
+  the call runs, so that it would leave other tools, the tool asks again.
 - The list `waits_for_yes` (install, topic; `WaitsForYes` in
   `swage-protocol/src/client/resource.rs`): resources by their
   [`Resource`] name, or `private` for the private places together. Shipped:
@@ -1864,7 +1874,8 @@ may be allowed later (`waiting::allowable_after_all`):
 `GET /api/approvals?refused_in={session_id}` lists those of a session and
 `POST /api/approvals/{id}` allows one. `asked_in_turn` says which turn's call
 met it. `GET /api/approvals?refused_to_schedules=true` lists the latest one for
-each thing a schedule asked for and does not have (`for_schedule::refused`). A
+each thing a schedule asked for and does not have (`for_schedule::refused`).
+`agent_id` narrows either listing, as it does the one of what waits. A
 question withdrawn, since it asks for nothing any more, offers no scope and
 cannot be allowed. Remembered answers of every kind are rows of the
 `remembered_answers` table, written by `question::remember_answer` in the
@@ -1986,9 +1997,14 @@ limits it started with.
 A schedule has one open `schedule_needs` question at most. `for_schedule::ask`
 replaces it, in one write, by one with everything still asked for whenever the
 schedule's needs, message or script change, and deleting the schedule withdraws
-it. An agent that changes a schedule's message or script leaves its answers
-standing, and `for_schedule::say_kept` says so in the conversation and the linked
-chats, with the new script.
+it. An agent that changes a schedule's message, script or check leaves its
+answers standing, and `for_schedule::say_kept` says so in a conversation and its
+linked chats, with the new script and what of the check changed
+(`wording::check_changes`). `notice::conversation` picks the conversation: the
+one making the change, else one the schedule continues or came from, else one
+opened for the schedule and named by its `schedule_told_in` audit event, which
+later notices use again. A change through the API is the person's own and is
+told nowhere, since the Schedules page shows all of it.
 
 An undo puts back each value that nobody has set since the agent did, and it is
 over for a value as soon as that value is put back, kept, or set again. The

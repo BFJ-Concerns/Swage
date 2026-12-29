@@ -1,8 +1,9 @@
 <!--
   What a new install asks before it is used: how its agents run. The way
   offered first is already chosen, so Enter alone answers it, and skipping
-  the question writes that one too. An install that has answered, here or in
-  another window, is not asked again.
+  the question writes that one too. An install that has answered is not asked
+  again, and a window whose answer comes after another's is told so, with how
+  agents run now.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
@@ -19,6 +20,8 @@
   let chosen = $state<PermissionPreset>("workspace");
   let busy = $state(false);
   let error = $state<string | null>(null);
+  /** What this window asked for, where an answer already stood. */
+  let tooLate = $state<PermissionPreset | null>(null);
   let dialog: HTMLDialogElement | undefined = $state();
 
   const waiting = $derived(setup?.waiting ?? false);
@@ -49,7 +52,9 @@
       error = cause instanceof Error ? cause.message : "Your choice could not be saved. Try again.";
       // Another window may have answered meanwhile, and its answer stands.
       try {
-        setup = await getSetup();
+        const now = await getSetup();
+        if (!now.waiting) tooLate = preset ?? now.offered_first;
+        setup = now;
       } catch {
         // The failure above is what the person is told.
       }
@@ -57,9 +62,38 @@
       busy = false;
     }
   }
+
+  function close(): void {
+    tooLate = null;
+    onAnswered?.();
+  }
 </script>
 
-{#if waiting}
+{#if setup && tooLate}
+  <dialog
+    {@attach (shown) => (shown as HTMLDialogElement).showModal()}
+    class="float"
+    aria-labelledby="setup-answered-title"
+    aria-describedby="setup-answered"
+    oncancel={(event) => { event.preventDefault(); close(); }}
+  >
+    <form onsubmit={(event) => { event.preventDefault(); close(); }}>
+      <div class="scroll">
+        <h1 id="setup-answered-title">How your agents run was already chosen</h1>
+        <div id="setup-answered">
+          {#if tooLate !== setup.in_force}
+            <p>Another window answered first, so your choice of “{WAYS_OF_RUNNING[tooLate].name}” was not saved.</p>
+          {/if}
+          <p>New sessions start with “{WAYS_OF_RUNNING[setup.in_force].name}”. {WAYS_OF_RUNNING[setup.in_force].meaning}</p>
+          <p>You can change this at any time in Settings, under Security.</p>
+        </div>
+      </div>
+      <div class="actions">
+        <button type="submit" class="btn primary">Continue</button>
+      </div>
+    </form>
+  </dialog>
+{:else if waiting}
   <dialog
     bind:this={dialog}
     class="float"
@@ -125,6 +159,11 @@
     min-height: 0;
     padding: var(--space-5) var(--space-5) var(--space-3);
     overflow-y: auto;
+  }
+
+  #setup-answered {
+    display: grid;
+    gap: var(--space-2);
   }
 
   h1 {
