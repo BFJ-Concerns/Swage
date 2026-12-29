@@ -1223,7 +1223,10 @@ impl swage_python::NestedToolHost for ActionPythonHost {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, swage_python::worker_protocol::WorkerToolError> {
-        let arguments = &arguments;
+        let call =
+            crate::tool::nested_tool_runtime::nested_call(&self.dispatcher, tool_name, arguments)?;
+        let tool_name = call.tool.as_str();
+        let arguments = &call.arguments;
         self.action
             .call_keeping_result(
                 &self.storage,
