@@ -6022,7 +6022,10 @@ impl Agent {
                         feedback: crate::approval::still_waiting_feedback(),
                     });
                 }
-                _ => gate_result,
+                // The gateway can record a timeout before dropping the
+                // sender. A withdrawn target still has its own reason.
+                _ if matches!(gate_result, GateResult::Gone(_)) => gate_result,
+                _ => GateResult::Timeout,
             }
         } else {
             gate_result

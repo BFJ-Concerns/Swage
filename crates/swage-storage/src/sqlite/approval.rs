@@ -2817,10 +2817,18 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let call = asked.tool_name.clone().zip(asked.tool_arguments.clone());
             let take = async || {
                 let sessions = vec![session_id];
                 storage
-                    .use_answer(sessions, None, None, read_of(path), None, Vec::new())
+                    .use_answer(
+                        sessions,
+                        None,
+                        None,
+                        read_of(path),
+                        call.clone(),
+                        Vec::new(),
+                    )
                     .await
                     .unwrap()
             };
