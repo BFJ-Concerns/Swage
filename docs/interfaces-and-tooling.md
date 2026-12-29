@@ -893,12 +893,16 @@ read, answer and send your email in a sentence, as in "what did the plumber
 say about Tuesday?" or "tell Bob that 12:30 is fine". Asked to send, it sends.
 
 The skill has the agent use [Himalaya](https://github.com/pimalaya/himalaya),
-a mail program for the command line. The first time, the agent installs it if
-it is missing, sets it up for your address, and asks you to enter the password
-in Swage. The password is [kept as a login](#logins-in-programs) that Himalaya
-fetches each time, and Himalaya's own settings hold only the login's name. To
-be asked before an agent uses your mail, tick **Ask me before an agent uses
-it** on that login in **Settings → Logins**.
+a mail program for the command line. If you already use version 3 of it and
+your account there can do what you asked, the agent uses that. Otherwise it
+installs a copy of its own in `~/.local/share/swage-email`, sets up your address
+there, and leaves any Himalaya and settings of yours as they are. It asks you to
+enter the password in Swage, which [keeps it as a login](#logins-in-programs)
+that Himalaya fetches each time; the settings hold only the login's name. If
+your own Himalaya settings already fetch a password for that address, the agent
+has its copy fetch it the same way. To be asked before an agent uses a login
+kept in Swage, tick **Ask me before an agent uses it** on it in **Settings →
+Logins**.
 
 Gmail, iCloud, Fastmail and others want a password made for one program, an
 "app password", and not the one you sign in with; you make it in your account
