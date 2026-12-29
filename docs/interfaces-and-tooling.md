@@ -672,7 +672,11 @@ and the reason in `failure_message`, even after the conversation is gone.
 The answer to `DELETE /api/conversations/{id}` says whether work was stopped
 (`stopped_work`), which scratch directories were removed and kept
 (`folders_removed`, `folders_kept` with the reason), and which schedules that
-ran in the session were deleted with it (`schedules_deleted`). The answer to
+ran in the session were deleted with it (`schedules_deleted`). An agent's change
+that nobody was left to [say to
+keep](agents-and-permissions.md#changes-that-go-back-unless-you-keep-them), and
+that could not be put back, is named in `changes_kept`, a sentence each with
+where to change it. The answer to
 `DELETE /api/topics/{id}` says the same of the topic's sessions, with how many
 there were and which of them, and which workflow runs, were stopped.
 

@@ -1820,7 +1820,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `site { host }` | Driving the browser on a site | every one but `once` and `topic` |
 | `resource { resource }` | Anything else an agent names and does not have: something on the list, or a change to what holds agents, which offers `once` alone | every one |
 | `schedule_needs { schedule_id, needs }` | What the runs of a schedule will need, asked as it is made (`question/for_schedule.rs`). One yes is remembered as an answer for each | `schedule` |
-| `keep_change { change }` | Whether a change to the model or the voice stays (`question/keep_change.rs`). A no, or ten minutes without an answer, undoes it | `once` |
+| `keep_change { change }` | Whether a change to the model, what it depends on, or the voice stays (`question/keep_change.rs`). A no, or ten minutes without an answer, undoes it | `once` |
 | `sign_in { site, session_id }` | The person using a page of the agent's browser themselves (`browser_hand_over`). `session_id` is the session whose page it is. Raised under every preset, answered by closing the page ([Pages the person uses](interfaces-and-tooling.md#pages-the-person-uses)), never remembered. Timed by the `site` table | `once` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to **No limits** | `once`, `everywhere` |
@@ -1990,20 +1990,50 @@ it. An agent that changes a schedule's message or script leaves its answers
 standing, and `for_schedule::say_kept` says so in the conversation and the linked
 chats, with the new script.
 
-`keep_change::ask_after_settings` compares the default model and the voice
-settings (`keep_change::ways_in`), with whose choice the model was and the
-default provider, before and after an agent's change;
-`set_conversation_model` asks the same for a conversation's own model. What
-was changed is kept in the question's `context`, so the deadline undoes it
-after a restart too. The default model and each voice setting go back by
-themselves, and one the person has changed since is left alone
-(`keep_change::still_there`). A model goes back with the effort chosen for it. A
-change whose question cannot be put is undone at once and the agent told, and
-one whose conversation is deleted goes back with it.
+An undo puts back each value that nobody has set since the agent did, and it is
+over for a value as soon as that value is put back, kept, or set again. The
+`unsettled_changes` table holds this rule: one row for each value an agent
+changed that nobody has settled, with what it was before the first such change
+(`was`), what the agent made it (`made`), the conversation asked and the
+question that asks. The values are `keep_change::Way`:
+
+- the default model, with whose choice it was and the default provider beside it;
+- each voice setting;
+- a provider's connection, which is its protocol, API, adapter, address and key
+  reference as one value, so that a key never goes back beside an address it was
+  not given for;
+- the provider and the model behind a model's name;
+- whether a model is there and offered;
+- the model of one conversation, with the effort chosen for it.
+
+A change of a provider or a model is asked about where an answer depends on it:
+for the default model, the model chosen for the conversation the agent works in,
+and what an unsettled change goes back to.
+
+| What happens | What becomes of the rows |
+|---|---|
+| An agent saves | A value with a row keeps its `was`; another takes what stood just before. They belong to the new question, and an earlier question asks only about what it has left, by its own deadline. A value that is again what it was has none |
+| Anybody else sets the value | Its row goes, also where they picked what the agent had. Only what the request names counts, or what the save changed (`named_in`, `named_on_a_page`) |
+| Swage follows a listing or a model check | `made` follows; nothing is settled |
+| A yes | The question's rows go in the write that stores the answer |
+| A no, or time up | Each is put back by itself under the settings writer lock, and the rows go in the write that keeps the outcome in the question's `context`. A value no longer as `made` is left alone. Telling the person can be tried again after a restart; the undo is not |
+| The conversation or topic is deleted | The rows lose their question and are undone after the deletion, which they cannot stop. What stays is named in `changes_kept` of the deletion's answer |
+
+`keep_change::Save` wraps every save of the settings and `ModelChoice` every
+choice of a conversation's model. An agent's save writes its rows before
+anything else, marked `being_saved`. One still marked when the lock is free was
+left by a gateway that stopped before it could ask, and
+`undo_what_nobody_can_answer` puts it back as the gateway starts. A change whose
+question cannot be put is undone at once and the agent told. An agent's new key
+for a provider that is asked about is stored as a new secret
+(`Save::keeps_the_key_of`), so the earlier reference can go back. No row holds a
+key's value. A row holds the provider's whole address, as `config.toml` does,
+and the question shows its server alone.
 
 The question goes to the conversation the agent works in, or to a linked chat
 where the change is to that chat's model. A change to the model of any other
-conversation is not asked about.
+conversation is asked about only where a question about that model is open
+already.
 
 ### Timeout and rejection
 

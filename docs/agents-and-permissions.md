@@ -200,7 +200,7 @@ unless you have chosen **No limits** or [skipped questions](#skipping-questions)
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images, whether it takes tools, whether it can make several tool calls in one reply, and which reasoning control it has. For each value in force it says where it comes from: the model's own setting, the provider's settings, the provider's model listing, what Swage found by asking the model, or the protocol's default. It says so where asking the model settled nothing. It refuses replay changes for Codex, Antigravity, Claude subscription and plugin providers, and a new or changed default effort that no request to the model would carry. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
 | `security_settings` | The installation or topic security settings, including the preset for new sessions, the sandbox and the list of what waits for your yes. It can change those settings and clear overrides so they inherit again, and a session that asks about limits asks about each change. It reads the permission preset of the session it runs in; `conversation` changes that. The gateway token check is installation-wide. |
-| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait, to the model that judges requests or to whether Claude Code may run turns on whatever it is set up with follows the same rules as a change to security settings. A change to the default model or the voice is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait, to the model that judges requests or to whether Claude Code may run turns on whatever it is set up with follows the same rules as a change to security settings. A change to the default model, to the voice, or to what the model that answers you depends on is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
 | `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used and where each leads, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. In a session that reviews actions you are asked before it issues one, because a code lets a messaging account talk to an agent as you do. |
 | `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. In a session that reviews actions you are asked before either, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
@@ -1745,11 +1745,31 @@ you have not given fails its run, which says what to ask an agent for.
 A model that does not answer, or a voice that says nothing, could leave you
 with no way to put it right. So when an agent changes the default model, the
 model of your conversation, or the voice settings, the change takes effect and
-Swage asks whether to keep it. Say "keep it" and it stays. Say "put it back",
-or nothing for ten minutes, and it goes back to what it was, also if the
-gateway restarted meanwhile. Each setting goes back by itself, and one you have
-changed since stays as you left it. A change you make yourself in Settings
-stays.
+Swage asks whether to keep it. The same goes for what the model that answers you
+depends on: the address and key of its provider, the provider's model behind its
+name, and whether it is offered at all.
+
+Say "keep it" and the change stays. Say "put it back", or nothing for ten
+minutes, and it goes back to what it was, also if the gateway restarted
+meanwhile. Each setting goes back by itself. Once you have set one yourself, or
+said to keep it, it stays as you left it, even where you picked what the agent
+had picked. If an agent changes something else in the meantime, Swage asks about
+that separately, and the time you have for the first question stays the same.
+
+A key an agent gives a provider that answers you is stored beside the earlier
+one, so that the earlier one can go back. Both are listed under Logins, and you
+can delete the one you no longer need.
+
+A setting sometimes cannot go back, for example because the model that answered
+before has been removed. Swage then tells you, in the conversation and in any
+linked chat, what stays, why, and where you can change it. The rest still goes
+back.
+
+If you delete the conversation or topic the question was asked in, the change
+goes back, unless you have said to keep it. You can always delete them: if
+something cannot go back, Swage tells you what stays. Deleting a schedule leaves
+the question about a change one of its runs made, and you can answer it in that
+run's conversation.
 
 The question is put in the conversation the agent is working in or, where it
 changed the model of a linked chat, in that chat. Nobody is asked about a change
