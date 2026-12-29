@@ -2091,7 +2091,7 @@ async fn a_change_to_the_turn_graph_does_not_undo_one_made_meanwhile() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_wrapper_write_the_agent_cannot_confirm_is_not_reported_as_invalid_arguments() {
     use swage_config::provider_calls::save_steps::{self, SaveStep};
     let (state, session_id, _home) = configured_state().await;
