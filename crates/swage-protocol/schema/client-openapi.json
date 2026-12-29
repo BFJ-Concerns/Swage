@@ -15942,6 +15942,10 @@
       "SetupResponse": {
         "description": "Whether a new install still waits for the person to say how its agents\nrun, and what is offered them first.",
         "properties": {
+          "in_force": {
+            "$ref": "#/components/schemas/PermissionPreset",
+            "description": "How new sessions start now: what an answer already given chose, for a\nwindow whose own comes after it."
+          },
           "offered_first": {
             "$ref": "#/components/schemas/PermissionPreset",
             "description": "Offered first and already chosen, and what skipping the question\nwrites ([`PermissionPreset::NEW_INSTALL`])."
@@ -15953,7 +15957,8 @@
         },
         "required": [
           "waiting",
-          "offered_first"
+          "offered_first",
+          "in_force"
         ],
         "type": "object"
       },

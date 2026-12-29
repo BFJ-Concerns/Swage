@@ -743,8 +743,9 @@ You choose how agents run in these places:
 
 - **As Swage is set up.** The first time you open a new install, it asks how
   your agents should run and saves your answer as the install's own setting.
-  Skipping the question saves the way offered first. An install that was
-  already in use, or whose `config.toml` names a `permission_preset`, is not
+  Skipping the question saves the way offered first. If the question is open
+  in two windows, the first answer stands. The other window says so, and shows
+  how your agents run. An install that was already in use, or whose `config.toml` names a `permission_preset`, is not
   asked.
 - **For the install or a topic**, under **Settings → Security** and in a
   topic's security settings: *How agents run in new sessions*. A topic's

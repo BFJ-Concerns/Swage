@@ -899,7 +899,9 @@ A new install asks the person how its agents run (`setup.rs`,
 `host` record, with no `permission_preset` in the install's `config.toml`,
 the gateway records `setup_waiting`; the answer, or
 `PermissionPreset::NEW_INSTALL` where it is skipped, is saved as the install's
-security setting and `setup_answered` recorded. No agent answers it.
+security setting and `setup_answered` recorded. No agent answers it. The first
+answer stands: a later one is refused with 409 and saves nothing. Both the
+`GET` and the `POST` answer with `in_force`, the install's preset now.
 
 `SessionPolicy` (`swage-tool/src/session_policy.rs`) applies it to every
 call after the grants, through the `TurnCallPolicy` attached to the main,

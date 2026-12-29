@@ -23,8 +23,8 @@ async function settle() {
 }
 
 async function open(offeredFirst: PermissionPreset, waiting = true) {
-  vi.mocked(generated.getSetup).mockResolvedValue({ waiting, offered_first: offeredFirst });
-  vi.mocked(generated.answerSetup).mockResolvedValue({ waiting: false, offered_first: offeredFirst });
+  vi.mocked(generated.getSetup).mockResolvedValue({ waiting, offered_first: offeredFirst, in_force: "workspace" });
+  vi.mocked(generated.answerSetup).mockResolvedValue({ waiting: false, offered_first: offeredFirst, in_force: offeredFirst });
   component = mount(SetupDialog, { target: document.body, props: { onAnswered } });
   await settle();
 }
@@ -75,17 +75,32 @@ it.each(["button", "Escape"])("skips the question by the %s, leaving the default
   expect(dialog()).toBeNull();
 });
 
-it("stays open with the reason where the choice is not saved, and closes where another window answered", async () => {
+it("stays open with the reason where the choice is not saved", async () => {
   await open("workspace");
   vi.mocked(generated.answerSetup).mockRejectedValue(new Error("The disk is full."));
   submit();
   await settle();
   expect(dialog()!.querySelector('[role="alert"]')!.textContent).toBe("The disk is full.");
+  expect(ways()).toHaveLength(4);
+});
 
-  vi.mocked(generated.getSetup).mockResolvedValue({ waiting: false, offered_first: "workspace" });
+it("tells a window that answers second that the first answer stands, and which it was", async () => {
+  await open("workspace");
+  ways().find((way) => way.value === "unrestricted")!.click();
+  await settle();
+  vi.mocked(generated.answerSetup).mockRejectedValue(new Error("Already chosen."));
+  vi.mocked(generated.getSetup).mockResolvedValue({ waiting: false, offered_first: "workspace", in_force: "takes_what_it_needs" });
+  submit();
+  await settle();
+  expect(dialog()!.open).toBe(true);
+  expect(ways()).toHaveLength(0);
+  const told = dialog()!.textContent!;
+  expect(told).toContain(`your choice of “${WAYS_OF_RUNNING.unrestricted.name}” was not saved`);
+  expect(told).toContain(`New sessions start with “${WAYS_OF_RUNNING.takes_what_it_needs.name}”`);
   submit();
   await settle();
   expect(dialog()).toBeNull();
+  expect(onAnswered).toHaveBeenCalledOnce();
 });
 
 it("says so where this machine cannot hold an agent to the way chosen", async () => {

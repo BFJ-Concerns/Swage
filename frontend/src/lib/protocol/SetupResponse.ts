@@ -15,4 +15,9 @@ waiting: boolean,
  * Offered first and already chosen, and what skipping the question
  * writes ([`PermissionPreset::NEW_INSTALL`]).
  */
-offered_first: PermissionPreset, };
+offered_first: PermissionPreset,
+/**
+ * How new sessions start now: what an answer already given chose, for a
+ * window whose own comes after it.
+ */
+in_force: PermissionPreset, };

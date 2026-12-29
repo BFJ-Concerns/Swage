@@ -52,12 +52,13 @@ pub(crate) async fn ask_a_new_install(state: &AppState) -> Result<(), GatewayErr
     .await
 }
 
-/// `GET /api/setup` — whether the question still waits, and what it offers
-/// first.
+/// `GET /api/setup` — whether the question still waits, what it offers first
+/// and how agents run now.
 pub async fn get_setup(State(state): State<AppState>) -> Result<Json<SetupResponse>, ApiError> {
     Ok(Json(SetupResponse {
         waiting: waiting(&state).await?,
         offered_first: PermissionPreset::NEW_INSTALL,
+        in_force: state.active_config().permission_preset,
     }))
 }
 
@@ -72,9 +73,10 @@ pub async fn answer_setup(
     // another writer can change the install's choice.
     let writer = state.config_updates.lock().await;
     if !waiting(&state).await? {
-        return Err(ApiError::conflict(
-            "How agents run has already been chosen. Change it in Settings, under Security.".into(),
-        ));
+        return Err(ApiError::conflict(format!(
+            "How agents run has already been chosen: “{}”. Change it in Settings, under Security.",
+            state.active_config().permission_preset.describe()
+        )));
     }
     let preset = request
         .permission_preset
@@ -243,6 +245,9 @@ mod tests {
         answer(&state, None)
             .await
             .expect_err("an answered question takes no second answer");
+        // The window that came second is shown what the first one chose.
+        let now = get_setup(State(state.clone())).await.unwrap().0;
+        assert_eq!(now.in_force, PermissionPreset::TakesWhatItNeeds);
 
         // Going back to saying nothing is the person's choice, not a new
         // install.
