@@ -136,23 +136,33 @@ impl LlmProvider for ChannelProvider {
     }
 }
 
-/// Install and select an isolate whose handler evaluates the supplied
-/// JavaScript expression for each request.
-pub async fn install_judge(state: &AppState, decision: &str) {
-    use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};
+pub(crate) async fn install_judge_plugin(
+    state: &AppState,
+    name: &str,
+    decision: &str,
+    alternative: bool,
+) {
+    let variant = if alternative {
+        r#"variant_of = ["slot.judge"]"#
+    } else {
+        ""
+    };
     let root = tempfile::tempdir().expect("create a temporary directory");
-    let plugin = root.path().join("request-review");
+    let plugin = root.path().join(name);
     std::fs::create_dir(&plugin).expect("create the plugin folder");
     std::fs::write(
         plugin.join("plugin.toml"),
-        r#"
-        name = "request-review"
+        format!(
+            r#"
+        name = "{name}"
+        {variant}
         version = "1"
         description = "Review requests"
         script = "plugin.js"
         [[provides.slots]]
         name = "judge"
-    "#,
+    "#
+        ),
     )
     .expect("write the plugin manifest");
     std::fs::write(
@@ -167,9 +177,16 @@ pub async fn install_judge(state: &AppState, decision: &str) {
         .expect("install the plugin");
     state
         .plugins
-        .set_enablement("request-review", None, true, None)
+        .set_enablement(name, None, true, None)
         .await
         .expect("enable the plugin");
+}
+
+/// Install and select an isolate whose handler evaluates the supplied
+/// JavaScript expression for each request.
+pub async fn install_judge(state: &AppState, decision: &str) {
+    use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};
+    install_judge_plugin(state, "request-review", decision, false).await;
     let mut graph = TurnGraph::shipped();
     for step in &mut graph.steps {
         step.filler = if step.slot == TurnSlot::Judge {
