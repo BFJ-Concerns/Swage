@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
 use crate::installed_program::{self, program::Program};
+use crate::question::keep_change::{self, SaveKind};
 use crate::secret::{
     CreateSecretRequest, RotateSecretRequest, parse_secret_reference, prepare_secret_creation,
     prepared_secret_reference,
@@ -968,10 +969,14 @@ pub async fn save_settings(
     state: &AppState,
     request: SaveSettingsRequest,
 ) -> Result<SettingsResponse, ApiError> {
-    change_settings_adopting(
+    let names = keep_change::named_on_a_page(&request);
+    change_document(
         state,
         ConfigChangeCaller::OPERATOR_HTTP,
-        &[],
+        SaveKind::Edit {
+            names: &names,
+            adopting: &[],
+        },
         |document, _, prior| {
             let mut request = request;
             if let Some(baseline) = request.runtime_baseline.take() {
@@ -1103,18 +1108,25 @@ pub async fn apply_settings_change_expecting(
                 .to_owned(),
         ));
     }
-    // An address the person names is theirs, even one an agent set first.
-    let adopting: Vec<String> = match made_by {
+    // What the person names is theirs, even one an agent set first.
+    let (names, adopting) = match made_by {
         ChangeMadeBy::Agent => {
             refuse_private_endpoints_an_agent_names(state, &change).await?;
-            Vec::new()
+            (BTreeSet::new(), Vec::new())
         }
-        ChangeMadeBy::Person => endpoints_named(&change)
-            .into_iter()
-            .map(|(setting, _)| setting)
-            .collect(),
+        ChangeMadeBy::Person => (
+            keep_change::named_in(&change),
+            endpoints_named(&change)
+                .into_iter()
+                .map(|(setting, _)| setting)
+                .collect(),
+        ),
     };
-    change_settings_adopting(state, caller, &adopting, |document, listings, _| {
+    let kind = SaveKind::Edit {
+        names: &names,
+        adopting: &adopting,
+    };
+    change_document(state, caller, kind, |document, listings, _| {
         lay_change_over(
             state,
             document,
@@ -1127,39 +1139,38 @@ pub async fn apply_settings_change_expecting(
     .await
 }
 
-/// Put settings back that an agent changed. `still_to_go_back` is asked under
-/// the configuration write lock for the change that does it, so a value
-/// somebody saves meanwhile is seen and left; where it names none, nothing is
-/// saved. Returns whether anything was.
+/// Put settings back that an agent changed, by saving `change` under
+/// `writer`, the settings writer lock its caller holds. Each address setting
+/// in `agents_addresses` goes back to one an agent had chosen before, and
+/// stays theirs.
 pub(crate) async fn put_settings_back(
     state: &AppState,
-    caller: ConfigChangeCaller<'_>,
-    still_to_go_back: impl FnOnce() -> serde_json::Map<String, Value>,
-) -> Result<bool, ApiError> {
-    let mut nothing_left = false;
-    let saved = change_settings_adopting(state, caller, &[], |document, listings, _| {
-        let change = still_to_go_back();
-        if change.is_empty() {
-            nothing_left = true;
-            return Err(ApiError::validation(
-                "Nothing is left of the change to put back.".to_owned(),
-            ));
-        }
-        lay_change_over(
-            state,
-            document,
-            listings,
-            ChangeMadeBy::Person,
-            &change,
-            None,
-        )
-    })
-    .await;
-    match saved {
-        Ok(_) => Ok(true),
-        Err(_) if nothing_left => Ok(false),
-        Err(error) => Err(error),
-    }
+    writer: keep_change::Writer,
+    change: serde_json::Map<String, Value>,
+    agents_addresses: &[String],
+) -> Result<(), ApiError> {
+    let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    Box::pin(change_catalogue_locked(
+        writer,
+        state,
+        &keys,
+        ConfigChangeCaller::NOT_KEPT,
+        SettingsEntity::Document,
+        SaveKind::PuttingBack { agents_addresses },
+        |document, listings, _| {
+            lay_change_over(
+                state,
+                document,
+                listings,
+                ChangeMadeBy::Person,
+                &change,
+                None,
+            )
+        },
+        || {},
+    ))
+    .await
+    .map(drop)
 }
 
 /// Lay `change` over the document a save starts from, unless the document
@@ -1217,7 +1228,9 @@ fn lay_change_over(
         ))
     })?;
     clear_what_a_save_would_keep(document, change)?;
-    settle_the_named_default(document, listings, change)?;
+    let taken_over =
+        made_by == ChangeMadeBy::Agent && document.default_model != config.models.default;
+    settle_the_named_default(document, listings, change, taken_over)?;
     Ok(SettingsEdit {
         action: "change_settings",
         summary: format!("changed {}", named.join(", ")),
@@ -1398,11 +1411,14 @@ fn clear_what_a_save_would_keep(
 /// Settings page does when the person picks one: it is a choice, though it
 /// names the model Swage had chosen, and the default provider is the one
 /// serving it. A change that says outright that the choice is Swage's leaves
-/// it Swage's, so a default an agent took over can be handed back.
+/// it Swage's, so a default an agent took over can be handed back; an agent
+/// that names another default than the one in force has chosen it, whatever it
+/// says (`taken_over`).
 fn settle_the_named_default(
     document: &mut SaveSettingsRequest,
     listings: &mut swage_config::ModelListings,
     change: &serde_json::Map<String, Value>,
+    taken_over: bool,
 ) -> Result<(), ApiError> {
     let Some(named) = change
         .get("default_model")
@@ -1411,7 +1427,7 @@ fn settle_the_named_default(
     else {
         return Ok(());
     };
-    if !change.contains_key("default_model_automatic") {
+    if taken_over || !change.contains_key("default_model_automatic") {
         document.default_model_automatic = false;
     }
     if document.default_model_automatic {
@@ -1933,21 +1949,21 @@ pub(crate) async fn change_catalogue_with_keys(
         keys,
         caller,
         entity,
-        &[],
+        SaveKind::Edit {
+            names: &BTreeSet::new(),
+            adopting: &[],
+        },
         |document, listings, _| edit(document, listings),
         || {},
     ))
     .await
 }
 
-/// [`change_catalogue_on_publish`] for the person's change, which takes the
-/// address each setting in `adopting` holds as their own: an address an
-/// agent set is called wherever it leads once the person has named it
-/// ([`swage_config::agent_set_endpoints`]).
-async fn change_settings_adopting(
+/// [`change_catalogue_on_publish`] for an edit of the whole document.
+async fn change_document(
     state: &AppState,
     caller: ConfigChangeCaller<'_>,
-    adopting: &[String],
+    kind: SaveKind<'_>,
     edit: impl FnOnce(
         &mut SaveSettingsRequest,
         &mut swage_config::ModelListings,
@@ -1960,7 +1976,7 @@ async fn change_settings_adopting(
         &keys,
         caller,
         SettingsEntity::Document,
-        adopting,
+        kind,
         edit,
         || {},
     ))
@@ -1970,14 +1986,16 @@ async fn change_settings_adopting(
 /// The save every settings change goes through. Beside the document it
 /// keeps the record of the service addresses agents set: an address a
 /// change from an agent sets is recorded as the agent's, one the person
-/// sets or names in `adopting` is theirs, and an entry the saved
-/// configuration no longer bears out is dropped.
+/// sets or names is theirs ([`SaveKind::Edit`]), and an entry the saved
+/// configuration no longer bears out is dropped. What an agent changes of
+/// what answers the person is noted before it is saved and asked about after
+/// ([`keep_change::Save`]).
 pub(super) async fn change_catalogue_on_publish(
     state: &AppState,
     keys: &crate::provider_keys::ProviderKeys,
     caller: ConfigChangeCaller<'_>,
     entity: SettingsEntity<'_>,
-    adopting: &[String],
+    kind: SaveKind<'_>,
     edit: impl FnOnce(
         &mut SaveSettingsRequest,
         &mut swage_config::ModelListings,
@@ -1988,16 +2006,14 @@ pub(super) async fn change_catalogue_on_publish(
     // Serialise with every other writer of the configuration: settings
     // saves, security saves and permanent approvals. Owned, so the task
     // that installs the change holds it however this caller ends.
-    let config_update = std::sync::Arc::clone(&state.config_updates)
-        .lock_owned()
-        .await;
+    let config_update = keep_change::writer(state).await;
     Box::pin(change_catalogue_locked(
         config_update,
         state,
         keys,
         caller,
         entity,
-        adopting,
+        kind,
         edit,
         published,
     ))
@@ -2008,12 +2024,12 @@ pub(super) async fn change_catalogue_on_publish(
 /// A model check has to compare the key it sent with the current one
 /// without another save slipping between the comparison and publication.
 async fn change_catalogue_locked(
-    config_update: tokio::sync::OwnedMutexGuard<()>,
+    config_update: keep_change::Writer,
     state: &AppState,
     keys: &crate::provider_keys::ProviderKeys,
     caller: ConfigChangeCaller<'_>,
     entity: SettingsEntity<'_>,
-    adopting: &[String],
+    kind: SaveKind<'_>,
     edit: impl FnOnce(
         &mut SaveSettingsRequest,
         &mut swage_config::ModelListings,
@@ -2023,8 +2039,30 @@ async fn change_catalogue_locked(
 ) -> Result<SettingsResponse, ApiError> {
     let prior_settings = load_settings(state).await?;
     let mut request = saved_document(&prior_settings);
-    let mut listings = state.active_config().models.listings;
+    let previous_config = state.active_config();
+    let mut save = keep_change::Save::of_settings(state, &previous_config, &caller, kind).await?;
+    let mut listings = previous_config.models.listings.clone();
     let SettingsEdit { action, summary } = edit(&mut request, &mut listings, &prior_settings)?;
+    // An agent that goes back to the default its unsettled change replaced
+    // is undoing that, whoever had chosen it. Any other is the agent's.
+    if (&request.default_model, request.default_model_automatic)
+        != (
+            &prior_settings.default_model,
+            prior_settings.default_model_automatic,
+        )
+        && let Some(before) = save.default_before()
+    {
+        if request.default_model != before.model {
+            // One that names no model leaves the choice to Swage.
+            request.default_model_automatic &= request.default_model.is_empty();
+        } else if before.automatic {
+            request.default_model_automatic = true;
+            listings.settled_default = Some(before.model);
+            request.default_provider = before.provider;
+        } else {
+            request.default_model_automatic = false;
+        }
+    }
     let automatic = request.default_model_automatic
         && (request.default_model.is_empty()
             || request.default_model == prior_settings.default_model
@@ -2050,7 +2088,6 @@ async fn change_catalogue_locked(
         runtime,
     } = request;
 
-    let previous_config = state.active_config();
     // A save that does not speak of the Light work model leaves it be.
     let light_model = light_model.unwrap_or_else(|| previous_config.models.light.clone());
     let mut providers = HashMap::new();
@@ -2104,7 +2141,8 @@ async fn change_catalogue_locked(
                 .is_some_and(|prior| prior.api_key_secret_ref == provider.api_key_secret_ref);
         // A turn or model check already under way keeps its endpoint and
         // resolves its reference again. Rotating that reference for another
-        // address would give the old endpoint the new key.
+        // address would give the old endpoint the new key. A key that can go
+        // back is kept too.
         let needs_own_key = |id| {
             let shared = |other: &str, named: &swage_config::ProviderEndpointConfig| {
                 other != provider_id
@@ -2114,11 +2152,12 @@ async fn change_catalogue_locked(
                         .and_then(|name| parse_secret_reference(name).ok())
                         == Some(id)
             };
-            !previous_config
-                .providers
-                .entries
-                .get(provider_id)
-                .is_some_and(|before| same_endpoint(before, &providers[provider_id]))
+            save.keeps_the_key_of(provider_id)
+                || !previous_config
+                    .providers
+                    .entries
+                    .get(provider_id)
+                    .is_some_and(|before| same_endpoint(before, &providers[provider_id]))
                 || providers.iter().any(|(other, named)| shared(other, named))
                 || previous_config
                     .providers
@@ -2449,7 +2488,7 @@ async fn change_catalogue_locked(
         &previous_config,
         &runtime_config,
         caller.made_by_an_agent(),
-        adopting,
+        kind,
     );
     let record_changed = runtime_config.agent_set_endpoints != previous_config.agent_set_endpoints;
     // Written before the configuration, holding what was recorded before
@@ -2481,10 +2520,6 @@ async fn change_catalogue_locked(
     let (source, session_id) = caller.audit_fields();
     let source = source.to_owned();
     let credential_caller = crate::config_change::HeldConfigChangeCaller::from(caller);
-    let confirmation = caller.agent.and_then(|agent| {
-        crate::question::keep_change::settings_change(&previous_config, &runtime_config)
-            .map(|change| (agent.clone(), change))
-    });
     let requesting = crate::work_behind::requesting_change(&state, &caller).await;
     // The caller still owns the save through the last check, including
     // any wait for an installation to release the plugin catalogue.
@@ -2568,51 +2603,63 @@ async fn change_catalogue_locked(
             let entity = entity_id
                 .as_deref()
                 .map_or(SettingsEntity::Document, SettingsEntity::ModelProvider);
-            // A listing belongs to the endpoint that supplied it. Publish the
-            // configuration before discarding the old endpoint's listing, so either
-            // configuration can still start if the save is interrupted.
-            if record_changed {
-                write_config_atomically(&record_path, &record_while_writing.to_json()).await?;
-            }
-            rule_changes.name_both(state).await?;
-            if write_settings && let Err(error) = write_config_atomically(&path, &body).await {
-                rule_changes.undo(state).await;
-                return Err(error);
-            }
-            drop(catalogue);
-            // Trimming the record to what the written file holds is
-            // cleanup: what it was written as covers both files. Where the
-            // file was written, the change is published and recorded
-            // whatever the trim does, and a failed trim is reported after.
-            let mut record_trim_error = None;
-            if record_changed
-                && record_while_writing != runtime_config.agent_set_endpoints
-                && let Err(error) = write_config_atomically(
-                    &record_path,
-                    &runtime_config.agent_set_endpoints.to_json(),
-                )
-                .await
-            {
-                if !write_settings {
+            save.begin(state, &previous_config, &runtime_config).await?;
+            let written = async {
+                // A listing belongs to the endpoint that supplied it. Publish the
+                // configuration before discarding the old endpoint's listing, so either
+                // configuration can still start if the save is interrupted.
+                if record_changed {
+                    write_config_atomically(&record_path, &record_while_writing.to_json()).await?;
+                }
+                rule_changes.name_both(state).await?;
+                if write_settings && let Err(error) = write_config_atomically(&path, &body).await {
+                    rule_changes.undo(state).await;
                     return Err(error);
                 }
-                record_trim_error = Some(error);
+                drop(catalogue);
+                // Trimming the record to what the written file holds is
+                // cleanup: what it was written as covers both files. Where the
+                // file was written, the change is published and recorded
+                // whatever the trim does, and a failed trim is reported after.
+                let mut record_trim_error = None;
+                if record_changed
+                    && record_while_writing != runtime_config.agent_set_endpoints
+                    && let Err(error) = write_config_atomically(
+                        &record_path,
+                        &runtime_config.agent_set_endpoints.to_json(),
+                    )
+                    .await
+                {
+                    if !write_settings {
+                        return Err(error);
+                    }
+                    record_trim_error = Some(error);
+                }
+                let mut listing_write_error = None;
+                if listings_changed
+                    && let Err(error) = write_config_atomically(
+                        &swage_config::ModelListings::path(&state.config_root),
+                        &runtime_config.models.listings.to_json(),
+                    )
+                    .await
+                {
+                    if !write_settings {
+                        return Err(error);
+                    }
+                    // The file now names the new settings. Publish them and their
+                    // credentials even if the derived cache could not be replaced.
+                    listing_write_error = Some(error);
+                }
+                Ok::<_, ApiError>((record_trim_error, listing_write_error))
             }
-            let mut listing_write_error = None;
-            if listings_changed
-                && let Err(error) = write_config_atomically(
-                    &swage_config::ModelListings::path(&state.config_root),
-                    &runtime_config.models.listings.to_json(),
-                )
-                .await
-            {
-                if !write_settings {
+            .await;
+            let (record_trim_error, listing_write_error) = match written {
+                Ok(written) => written,
+                Err(error) => {
+                    save.abandon(state).await;
                     return Err(error);
                 }
-                // The file now names the new settings. Publish them and their
-                // credentials even if the derived cache could not be replaced.
-                listing_write_error = Some(error);
-            }
+            };
             let cleanup = if previous_keys
                 .iter()
                 .any(|key| !runtime_config.models.keys_with_settings().contains(key))
@@ -2729,9 +2776,7 @@ async fn change_catalogue_locked(
             };
             let recorded = audit.record_changes(state, entity).await;
             // Even an audit or cleanup failure leaves the new model or voice live.
-            if let Some((agent, change)) = confirmation {
-                crate::question::keep_change::ask(state, &agent, change, writer).await?;
-            }
+            save.finish(state, writer).await?;
             recorded?;
             cleanup.map_err(|error| ApiError::internal(format!(
                 "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
@@ -3127,8 +3172,9 @@ struct NextCatalogue {
 
 /// The record of the service addresses agents set, once `next` replaces
 /// `previous`: each address the change sets is the agent's where
-/// `by_an_agent`, and the person's otherwise, as is the address of each
-/// setting in `adopting`; an entry `next` no longer bears out is dropped.
+/// `by_an_agent` or where it goes back to one that was, and the person's
+/// otherwise, as is each address they name; an entry `next` no longer bears
+/// out is dropped.
 /// A service of the person's that an agent moves along its own server is
 /// kept within reach
 /// ([`swage_config::AgentSetEndpoints::keep_owners_origins`]).
@@ -3136,15 +3182,20 @@ fn agent_set_endpoints_after(
     previous: &swage_config::ResolvedConfig,
     next: &swage_config::ResolvedConfig,
     by_an_agent: bool,
-    adopting: &[String],
+    kind: SaveKind<'_>,
 ) -> swage_config::AgentSetEndpoints {
+    let (adopting, agents_addresses): (&[String], &[String]) = match kind {
+        SaveKind::Edit { adopting, .. } => (adopting, &[]),
+        SaveKind::PuttingBack { agents_addresses } => (&[], agents_addresses),
+        SaveKind::Following => (&[], &[]),
+    };
     let mut record = previous.agent_set_endpoints.clone();
     let before = previous.service_endpoints();
     for (setting, address) in next.service_endpoints() {
         let set = !before
             .iter()
             .any(|(held, at)| *held == setting && *at == address);
-        if by_an_agent {
+        if by_an_agent || agents_addresses.contains(&setting) {
             if set {
                 record.agent_set(setting, address);
             }

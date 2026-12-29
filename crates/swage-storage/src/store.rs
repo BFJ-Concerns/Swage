@@ -2135,6 +2135,26 @@ pub trait ApprovalStore: Send + Sync {
         ))
     }
 
+    /// Every value an agent changed that nobody has settled. An allowing
+    /// answer ([`Self::decide_session_question`]) takes away the rows of its
+    /// question as it is stored.
+    async fn unsettled_changes(&self) -> Result<Vec<crate::model::UnsettledChange>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Make the rows of [`Self::unsettled_changes`] what `edit` says, with
+    /// its questions, in one write. `false` changes nothing: the rows are no
+    /// longer as they were `read`.
+    async fn replace_unsettled_changes(
+        &self,
+        _read: Vec<crate::model::UnsettledChange>,
+        _edit: crate::model::UnsettledChangesEdit,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::QueryFailed(
+            "keeping unsettled changes is unsupported".into(),
+        ))
+    }
+
     /// Close an open question of `session_id`'s that asks for nothing any
     /// more, for `reason`. Nothing follows from it. Returns whether it was
     /// open.

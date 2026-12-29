@@ -255,9 +255,11 @@ topic in Settings, and for each session from its **Permissions** menu.
 before reaching beyond the folders you gave it. **Gets what it needs** takes
 anything else it names, for that run, and asks only about a short list. **No
 limits, but asks about the short list** can do what you can and asks about the
-same list. **No limits** runs as you and asks nothing. If the agent changes
-how freely agents run or what waits for your yes, Swage tells you afterwards.
-You can select **Ask me before it changes anything** with any of the four.
+same list. **No limits** runs as you and asks nothing. If the agent uses
+Swage's own tools to change how freely agents run or what waits for your yes,
+Swage tells you afterwards. It does not tell you when the agent changes the
+same settings by editing a file such as `config.toml`. You can select **Ask me
+before it changes anything** with any of the four.
 
 The `require_approval` list starts empty. Tools you add to it wait for your
 yes unless you choose **No limits** or skip questions. Work nobody attends

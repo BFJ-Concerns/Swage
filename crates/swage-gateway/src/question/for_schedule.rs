@@ -5,9 +5,9 @@
 //! put to the person as one question. The yes is remembered for the schedule
 //! (`RememberedFor::Schedule`), so it belongs to the schedule and not to the
 //! words it was made with: a schedule whose instructions or script change
-//! keeps it, and the person is told so ([`say_kept`]). A run that comes upon something
-//! nobody named asks for it then, and that answer is the schedule's too
-//! (`super::waiting::leave`).
+//! keeps it, and the person is told so where an agent changed it
+//! ([`say_kept`]). A run that comes upon something nobody named asks for it
+//! then, and that answer is the schedule's too (`super::waiting::leave`).
 
 use serde_json::Value;
 use swage_core::GatewayError;
@@ -162,6 +162,9 @@ async fn open_about(
     let pending = state.storage.list_all_pending().await?;
     Ok(pending
         .into_iter()
+        // Whether a change a run made stays is asked for the conversation, which
+        // outlives the schedule.
+        .filter(|question| !matches!(question.subject, QuestionSubject::KeepChange { .. }))
         .filter_map(|question| {
             let about = question.place.as_ref()?.schedule_id?;
             match question.owner {
@@ -403,13 +406,19 @@ async fn runs_in(state: &AppState, schedule: &Schedule) -> Result<RunsIn, Gatewa
     })
 }
 
-/// Tell the person what changed and what they can take back.
+/// Tell the person what an agent at work in `session_id` changed and what
+/// they can take back. Without one the change is their own, made on the
+/// Schedules page, which shows them all of what the schedule does and what it
+/// is allowed.
 pub(crate) async fn say_kept(
     state: &AppState,
     session_id: Option<Uuid>,
     before: &Schedule,
     schedule: &Schedule,
 ) -> Result<(), GatewayError> {
+    if session_id.is_none() {
+        return Ok(());
+    }
     if schedule.message == before.message
         && schedule.script == before.script
         && schedule.gate == before.gate

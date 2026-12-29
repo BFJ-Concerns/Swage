@@ -2930,6 +2930,47 @@ pub enum SessionQuestionDecision {
     },
 }
 
+/// A value an agent changed that nobody has settled: what it goes back to
+/// unless the person keeps it, and what the agent made it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnsettledChange {
+    /// Which value it is, in the gateway's words.
+    pub value: String,
+    /// Whether the save that makes the change is still under way. Such a row
+    /// stands beside the one for the changes before it.
+    pub being_saved: bool,
+    pub was: serde_json::Value,
+    pub made: serde_json::Value,
+    /// The conversation the question is put in.
+    pub asked_in: Uuid,
+    /// The question that asks about it; `None` where none was put, or it went
+    /// with its conversation.
+    pub question_id: Option<Uuid>,
+}
+
+/// One write to the values nobody has settled, with what it does to the
+/// questions about them
+/// ([`crate::ApprovalStore::replace_unsettled_changes`]).
+#[derive(Debug, Default)]
+pub struct UnsettledChangesEdit {
+    /// Every row there is to be.
+    pub now: Vec<UnsettledChange>,
+    /// A question to put, under the id the rows it asks about name.
+    pub ask: Option<(Uuid, NewApprovalRequest)>,
+    /// Open questions that ask about less than they did, or about something
+    /// else of the same value: what each now says.
+    pub reworded: Vec<(
+        Uuid,
+        swage_protocol::client::question::QuestionSubject,
+        String,
+    )>,
+    /// Questions with nothing left to ask, each with its session.
+    pub closed: Vec<(Uuid, Uuid)>,
+    /// What the person is to be told came of a refused question, kept with it
+    /// until they have been.
+    pub outcome: Option<(Uuid, String)>,
+}
+
 /// A persisted question to the person — one row in the `approval_requests`
 /// table.
 ///

@@ -3463,7 +3463,7 @@ describe("App", () => {
 
   const DELETED_ELSEWHERE = "The session you had open was deleted.";
   const goneFromGateway = () => new ApiError(404, "not_found", `conversation ${reconnectId} not found`);
-  const nothingBesides = { stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [] };
+  const nothingBesides = { stopped_work: false, folders_removed: [], folders_kept: [], changes_kept: [], schedules_deleted: [] };
   const earlierQuestion = {
     id: "earlier-1", thread_id: rootThread, role: "user" as const, origin: "user" as const,
     content: "An earlier question", timestamp: "2026-04-07T11:00:00Z", turn_id: "turn-0", turn_state: "completed" as const,
@@ -3697,7 +3697,7 @@ describe("App", () => {
         stopped_work: false,
         folders_removed: [],
         folders_kept: [{ path: "/data/workspaces/report", because: "another session (conv-other) was given /data/workspaces/report to work in" }],
-        schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }, { id: "schedule-2", message: "Water the plants" }],
+        changes_kept: [], schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }, { id: "schedule-2", message: "Water the plants" }],
       });
 
       await waitForText("The session was deleted.");
@@ -3769,7 +3769,7 @@ describe("App", () => {
         workflow_runs_stopped: [],
         folders_removed: [],
         folders_kept: [{ path: "/data/workspaces/report", because: "you allowed other sessions to use /data/workspaces/report" }],
-        schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
+        changes_kept: [], schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
       });
 
       await vi.waitFor(() => expect(window.location.pathname).toBe("/settings/providers"));
