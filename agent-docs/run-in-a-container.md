@@ -41,7 +41,7 @@ description: Running a gateway in a container — data volume, bind address and 
 All presets except `unrestricted` request the sandbox when enabled.
 If it cannot start, an attended turn can ask to continue without it.
 Unattended turns fail unless `sandbox.allow_degraded_execution` permits
-running without isolation. Deny [`administrator_command`](guides/run-administrator-commands.md)
+running without isolation. Deny [`administrator_command`](interfaces-and-tooling.md#administrator-commands)
 separately. It runs outside the sandbox even when enabled. To disable the
 sandbox and deny all three command tools, set both:
 

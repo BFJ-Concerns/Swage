@@ -1420,7 +1420,7 @@ the tool alone.
 | `unconfined` | In `needs`, for the one command or program | The execution strategy, which runs that call on the host |
 
 In `needs`, `setting:` and `administrator` return `not_offered`. For
-`sudo`, use [administrator_command](guides/run-administrator-commands.md).
+`sudo`, use [administrator_command](interfaces-and-tooling.md#administrator-commands).
 It checks the specific command against `administrator` and any login
 restriction, then runs outside the sandbox. Keeping `unconfined` or
 `private` in `waits_for_yes` does not hold it back. Without `administrator`,

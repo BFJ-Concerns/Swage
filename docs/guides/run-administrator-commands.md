@@ -1,5 +1,6 @@
 ---
 description: Let an agent use sudo on the gateway or over SSH, choose which commands to allow and check what happened after a stop
+unpaired: The hosted agent reference covers this tool under Administrator commands in interfaces-and-tooling.md
 ---
 
 # Run administrator commands
