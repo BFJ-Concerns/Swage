@@ -2601,6 +2601,7 @@ impl Tool for AskingTool {
             context: None,
             timeout_secs: Some(1),
             timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+            hook_name: None,
             under_way: None,
         })
         .await?;
