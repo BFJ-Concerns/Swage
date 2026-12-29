@@ -315,6 +315,13 @@ that actually served the call, and `served_family`, that model's family where
 it is known. Continuation calls ignore `fallbackModel` and never make a
 fallback attempt.
 
+A refused server and key pair cannot be retried within the same
+`LiveWork`, including under a different model or provider ID. Choose
+a fallback on another account. A turn’s workflows and child workflows
+inherit that state, including after parking in the same gateway process.
+It does not survive a gateway restart. Without inherited state, each
+worker call shares refusals across its own attempts and fallback.
+
 A fallback after the provider failed the requested model is admitted against
 the ledger for the fallback model's own route before it runs. A refusal there
 fails the call with the requested model's failure and not with a budget error.
@@ -847,18 +854,19 @@ One minute. A shorter timer runs as an in-process sleep.
 
 ### Parking conditions
 
-A timer parks the run when all four hold:
+A timer with at least one minute remaining, `hold()` or `awaitEvent()`
+can park a run with other open holds and event waits. Otherwise the wait
+continues in process. For every park, check all of the following.
 
-1. At least one minute of the sleep remains.
-2. No other timer is armed.
-3. No agent call, workflow call or wake-gate evaluation is under way.
-4. No host command is queued or deferred, the script has asked again for
-   everything the journal holds an answer to, and it has not ended.
+- The script is idle and still live. No command is queued or deferred.
+- No other timer is armed and no host work is in flight.
+- Replay has reached every command with a recorded answer. The script
+  has taken all available replies, including failures.
+- Every awaited hold is open and no undelivered event matches any
+  awaited kind. SQLite checks both in the update to `parked`.
 
-Conditions 2–4 also apply to `hold()` and `awaitEvent()`; a hold additionally
-does not park while an answered concurrent sibling hold has not yet reached
-the script. Where the conditions do not hold, the engine stays up and waits in
-process.
+Start independent calls before awaiting their results. A worker can run
+alongside an open hold. Holds can settle in either order.
 
 ### How parking works
 
@@ -915,6 +923,11 @@ session's topic: `post_external_run_event` takes that topic as its scope and
 answers a run outside it as not found. `workflow_question` posts to a run in
 any topic through `POST /api/workflow-runs/{id}/events`, in the person's place
 (`stand_in::refuse_own_run`).
+
+Posting an external event to a parked run stores the event and makes
+the run due in one transaction. `wake_provisioned: true` means the run
+was parked. It says nothing about delivery. Even an unrelated event can
+wake a run. Only a matching kind resolves `awaitEvent`.
 
 ### Decision questions
 

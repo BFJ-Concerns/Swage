@@ -54,7 +54,7 @@ A run progresses through these states:
 | `failed` | The script threw an error. A handover record preserves diagnostic context. |
 | `cancelled` | An external cancellation stopped the run. |
 | `interrupted` | The gateway tries to resume the run automatically. If the [terminal account](#terminal-account) reports `interrupted_without_resume`, read `run.terminal_account.ending.reason`. Restarting alone will not help. |
-| `parked` | The run is waiting with nothing else in it live, so its engine was torn down. It waits on one of three things: a timer of a minute or more, relaunched when due (the run detail's `timer_wake_at` gives when); an event, relaunched when one is posted to the run; or a decision hold, relaunched when the hold is answered (the run page shows each open hold and takes its answer). See [Durable run parking](#durable-run-parking), [Waiting for an event](#waiting-for-an-event) and [Decision holds](#decision-holds). |
+| `parked` | The engine has stopped while the run waits. A timer, an event or an answer can wake it. Several waits can be open together. See [Durable run parking](#durable-run-parking), [Waiting for an event](#waiting-for-an-event) and [Decision holds](#decision-holds). |
 
 Start a run over HTTP with inline source (`POST
 /api/topics/{id}/workflow-runs`) or a saved script (`POST
@@ -383,6 +383,12 @@ served it, whatever its task, its agent or the Default names by then. If that
 model has since been switched off or removed, or its key now names another
 model, the turn is refused by the model's name.
 
+For fallback after a key refusal, choose a model on a different account.
+Changing only the model still uses the refused key. Once a server refuses
+a key, Swage holds back further requests with that key to that server
+during the same turn, including the workflows it starts. For a workflow
+started independently, this applies to each worker’s attempts separately.
+
 ### Effort floor
 
 `agent()` and `agentStart()` accept `minEffort`, the least effort the call
@@ -676,19 +682,26 @@ sleeps run in-process.
 
 ### Parking conditions
 
-A timer parks the run only when all four conditions hold:
+Swage can park a run on a long timer, a [decision hold](#decision-holds)
+or an [event wait](#waiting-for-an-event). It checks all the waits
+together. Every hold must still be open and no matching event can be
+ready for any wait. The run detail’s `timer_wake_at` gives the timer’s
+deadline if there is one.
 
-1. The remaining sleep is at least one minute.
-2. No other timer is armed.
-3. No agent call, workflow call or gate evaluation is outstanding.
-4. The script has asked for nothing else in the meantime.
+The script must be idle. Swage keeps the engine running while a worker,
+child workflow, gate or another timer is active, while commands are
+queued, or while the script still has a result or error to pick up. That
+includes results already saved when a run resumes.
 
-A decision hold or an event wait parks under conditions 2–4 as well. When
-any of them fails, the run stays up and waits in process instead; it parks
-on a later wait once the work around it has settled.
+You can answer two holds in either order. To let a worker get on with
+independent work while you decide, start both before waiting for either.
 
-The run is then `parked`. Where it waits on a timer, the run detail's
-`timer_wake_at` says when it is due.
+```js
+const [choice, summary] = await Promise.all([
+  hold({ content: "Include the appendix?", verdicts: ["yes", "no"] }),
+  agent("Summarise the main report.")
+]);
+```
 
 ### The wake loop
 
@@ -726,6 +739,11 @@ letters, digits, `_` and `-`, joined by `.`, `:` or `/` (for example,
 `worker.report` or `decision.needed`). A bare word such as `completion`
 is refused. Calls to the script's `postEvent()` are journalled for replay,
 and the queue assigns events increasing sequence numbers.
+
+Posting an event from outside a parked run makes it due to resume.
+Swage saves the event and the wake time together, so a restart between
+receipt and resumption won’t lose the wake time. Only a matching event
+answers an [event wait](#waiting-for-an-event).
 
 A script that asks for a decision this way, as some shipped workflows do,
 posts `decision.needed` with `{ stage, nonce, content, options }` and waits

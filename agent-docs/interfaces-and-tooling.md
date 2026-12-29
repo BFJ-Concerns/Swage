@@ -1145,21 +1145,28 @@ A listing refused with `provider_refused_key` is said at the key field (**Key
 refused**) while the provider has a key, and beside the models as a key not
 yet entered while it has none. A local failure to read the configured key
 (`provider_key_unavailable`) appears at the key field as **Key unavailable**.
-The heading, closed too, takes what last stopped the gateway using the provider
-from the settings reading's `provider_problems` (`key_refused`,
-`key_unavailable`, `not_reached`, by provider id): **Key refused** (**Key
-needed** with no key), **Key unavailable**, **Cannot connect**. It is held in
-memory for the provider's address and key (`provider_standing.rs`), noted by
-listing reads and completions, each trouble apart from the others. A listing
-read clears all but a refusal a completion met, which an answered completion or
-a replaced key clears. What a listing found is held with the mark of the key it
-was sent, and goes once a save or an hourly read finds another key in force. A
-listing that connects and then times out, is stopped by a provider wrapper or
-answers 403 notes nothing, but for a key whose completions are forbidden too;
-one not connected to within ten seconds is `not_reached`. A 403 to a completion
-whose body gives no reason is `key_refused` until that key has been answered. A
-401 to a listing counts for nothing once a completion is answered in spite of
-it, until a listing is read or the key is replaced.
+Read `provider_problems` in Settings by provider ID. The heading shows
+`key_unavailable` (**Key unavailable**) before `not_reached` (**Cannot
+connect**), then `key_refused` (**Key refused**, or **Key needed** without
+a key). The first two belong to the configuration. Replies belong to the
+`ProviderAccount` (server and key mark) actually used, across provider IDs.
+Changing the file or losing it temporarily does not erase that account’s
+history. This state lasts until gateway restart (`provider_standing.rs`).
+
+- A successful listing clears a listing refusal. Only an answered
+  completion clears a message refusal for that account.
+- A completion answered despite a listing refusal makes further listing
+  refusals inconclusive until the next successful listing.
+- A forbidden listing alone is inconclusive. Before a completion succeeds,
+  an unexplained 403 to a message counts as a key refusal. Forbidding
+  both listing and message also shows a refusal.
+
+Within one turn, `LiveWork` blocks later requests to a refused account,
+including summaries, delegated turns, [workflow workers](workflow-engine.md#agent-model-fallback)
+and end hooks. In-progress checks on that account stop asking further
+questions. Requests already sent may finish. A new independent turn can
+try again. Keep this separate from the provider’s displayed status.
+
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -1513,10 +1520,12 @@ Swage finds what neither a person nor a listing says by asking the model.
   the model or endpoint takes none (`image_refusal.rs`); any other is "could
   not tell". A turn's own Responses requests carry `parallel_tool_calls: false`;
   its Chat Completions requests do not carry the field.
-- **Key.** A check asks with the key in force as it starts, however long it was
-  queued, and keeps to that one until it is done. Findings of a key no longer in
-  force by then are not kept. A request held back because its key was refused earlier in the same turn
-  is not sent, counted or kept as a failure of the model's.
+- **Key.** A check takes the key in force when it starts, after queuing.
+  It keeps findings only for a connection still in force. A key failure
+  stops further questions. `ProviderError::never_sent()` excludes invalid
+  configuration, unavailable key or client, a prior refusal, failure to
+  connect and a stop with `sent: false` from request and failure counts.
+  Leave these questions open. A timeout alone still counts as an attempt.
 - **Reply.** `ModelCheckResponse` gives `requests`, how many were sent, and
   `failures`, why each that failed did, masked of stored secrets.
 - **Record.** Each request is a `completion` event and a model call with purpose

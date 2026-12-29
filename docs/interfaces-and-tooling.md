@@ -1046,9 +1046,24 @@ says so in place of its stored mark, and a new key goes in the same field.
 Swage learns of a refusal as it reads the provider's models: most providers
 answer a key they do not know with HTTP 401, Google answers HTTP 400 and says
 the key is not valid, and OpenRouter, which lists its models for any key, is
-asked about the key itself. HTTP 403 alone does not count: some keys may run
-models and not list them, and the models then need adding by id. An address that wants a key where the
-provider has none says so beside the models, as a step not yet taken.
+asked about the key itself. A 403 without an explanation when listing
+models with a key is inconclusive. Some keys can run models but cannot
+list them. Add those models by ID. An address that wants a key where the
+provider has none says so beside the models.
+
+### When a server refuses a key
+
+Swage stops sending that key to that server for the rest of the turn.
+This includes summaries, delegated work and [workflow
+workers](workflow-engine.md#model-fallback), even under another provider
+name. Model checks already running on the same account stop asking
+further questions. Requests already sent can still finish.
+
+Open **Settings → Providers** and check the address and key. If you
+correct a key in a file, save the provider again so Swage reads it.
+A new message can try again, even in the same conversation.
+
+### Choosing a model
 
 Codex, Antigravity and Claude subscription run each turn in the installed
 program. Leave the address and key to the program. Sign in to Codex on
@@ -1367,10 +1382,13 @@ answer came from. **Check again** asks everything afresh, for example after a
 server was upgraded, and says how many requests it sent and why any of
 them failed. A failure can be an answer in itself, as from a model that takes
 no tools. Your own answer always wins over what a check found.
-Answers belong to the server and account that supplied them. Replacing
-the key starts fresh even if the name of the key stays the same. Each API
-keeps its own answers. If a check stops partway through, answers already
-obtained still count.
+A check uses the key in force when it starts, even if it waited in a
+queue. Answers belong to the server, account and API that supplied them.
+Changing the key in a file can change the account even if the filename
+stays the same. If a check stops partway through, answers already obtained
+can still count for that account. A question Swage knows it never sent
+stays open. For example, a plugin can stop a request before it goes out.
+That adds nothing to the request count or the model’s failures.
 
 A check never guesses. Where the requests failed, or the replies could not
 settle a question, the model's row says **Unknown**, and the setting inside it
@@ -1657,18 +1675,21 @@ again:
   for every provider but those that run their turns in an
   installed program (Codex, Antigravity and Claude subscription).
 
-A closed provider's heading says what last stopped Swage using it, in place of
-where its key comes from: **Key refused**, **Key needed** where it has none,
-**Key unavailable** where the key could not be read, or **Cannot connect**.
-Reading a listing and sending a message both count. Many servers list their
-models to anyone, so a key refused for a message is called good again only once
-a message is answered or the key is replaced, whatever happens to the server
-meanwhile. A server that forbids a new key's messages without saying why has
-refused it. Replacing the key, or putting right the file it is kept in and
-saving, clears what was said of the one before. A listing that is slow, stopped by a plugin or not open to your key
-says nothing against the provider, as it may still answer messages. Open the
-provider to read what went wrong. Swage starts afresh each time the gateway
-does.
+A closed provider’s heading shows **Key unavailable** if Swage could
+not read the key, **Cannot connect** if it could not reach the server,
+or **Key refused** (**Key needed** if none was supplied). Open the
+provider to see what happened.
+
+Swage remembers replies for each server and key until the gateway
+restarts. Two providers using the same account share that history.
+If a missing file returns with the same key, an earlier refusal can
+reappear. A different key has its own history.
+
+Some servers list models for anyone. If the server refused a key for a
+message, a successful listing leaves the refusal in place. An answered
+message clears it. Until a key has worked for a message, a server that
+forbids a message without explaining why counts as refusing the key.
+See [When a server refuses a key](#when-a-server-refuses-a-key).
 
 A Google provider reads the Gemini API's listing (`GET /v1beta/models`) and
 offers the models that serve `generateContent`, with their display name and

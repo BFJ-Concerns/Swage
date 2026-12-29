@@ -1,6 +1,6 @@
-- A provider's row in Settings speaks of the address and key in use now. It
-  could go on saying **Key refused** or **Key unavailable** after the key had
-  been put right in its file and saved. It also says **Key refused** where a
-  server forbids a new key's messages without giving a reason, **Cannot
-  connect** where a server never completes a connection, and nothing where a
-  plugin stopped the model list alone.
+- **Settings → Providers** keeps replies with the server and key that
+  were asked, even if you change the key while waiting for a reply.
+  Saving after correcting a key file updates the status. If the file
+  disappears and returns with the same key, an earlier refusal can
+  reappear. An unexplained refusal of a new key’s first message can
+  show **Key refused** even if the server lists its models.

@@ -3962,21 +3962,28 @@ A listing refused with `provider_refused_key` is said at the key field (**Key
 refused**) while the provider has a key, and beside the models as a key not
 yet entered while it has none. A local failure to read the configured key
 (`provider_key_unavailable`) appears at the key field as **Key unavailable**.
-The heading, closed too, takes what last stopped the gateway using the provider
-from the settings reading's `provider_problems` (`key_refused`,
-`key_unavailable`, `not_reached`, by provider id): **Key refused** (**Key
-needed** with no key), **Key unavailable**, **Cannot connect**. It is held in
-memory for the provider's address and key (`provider_standing.rs`), noted by
-listing reads and completions, each trouble apart from the others. A listing
-read clears all but a refusal a completion met, which an answered completion or
-a replaced key clears. What a listing found is held with the mark of the key it
-was sent, and goes once a save or an hourly read finds another key in force. A
-listing that connects and then times out, is stopped by a provider wrapper or
-answers 403 notes nothing, but for a key whose completions are forbidden too;
-one not connected to within ten seconds is `not_reached`. A 403 to a completion
-whose body gives no reason is `key_refused` until that key has been answered. A
-401 to a listing counts for nothing once a completion is answered in spite of
-it, until a listing is read or the key is replaced.
+Read `provider_problems` in Settings by provider ID. The heading shows
+`key_unavailable` (**Key unavailable**) before `not_reached` (**Cannot
+connect**), then `key_refused` (**Key refused**, or **Key needed** without
+a key). The first two belong to the configuration. Replies belong to the
+`ProviderAccount` (server and key mark) actually used, across provider IDs.
+Changing the file or losing it temporarily does not erase that account’s
+history. This state lasts until gateway restart (`provider_standing.rs`).
+
+- A successful listing clears a listing refusal. Only an answered
+  completion clears a message refusal for that account.
+- A completion answered despite a listing refusal makes further listing
+  refusals inconclusive until the next successful listing.
+- A forbidden listing alone is inconclusive. Before a completion succeeds,
+  an unexplained 403 to a message counts as a key refusal. Forbidding
+  both listing and message also shows a refusal.
+
+Within one turn, `LiveWork` blocks later requests to a refused account,
+including summaries, delegated turns, [workflow workers](workflow-engine.md#agent-model-fallback)
+and end hooks. In-progress checks on that account stop asking further
+questions. Requests already sent may finish. A new independent turn can
+try again. Keep this separate from the provider’s displayed status.
+
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -4330,10 +4337,12 @@ Swage finds what neither a person nor a listing says by asking the model.
   the model or endpoint takes none (`image_refusal.rs`); any other is "could
   not tell". A turn's own Responses requests carry `parallel_tool_calls: false`;
   its Chat Completions requests do not carry the field.
-- **Key.** A check asks with the key in force as it starts, however long it was
-  queued, and keeps to that one until it is done. Findings of a key no longer in
-  force by then are not kept. A request held back because its key was refused earlier in the same turn
-  is not sent, counted or kept as a failure of the model's.
+- **Key.** A check takes the key in force when it starts, after queuing.
+  It keeps findings only for a connection still in force. A key failure
+  stops further questions. `ProviderError::never_sent()` excludes invalid
+  configuration, unavailable key or client, a prior refusal, failure to
+  connect and a stop with `sent: false` from request and failure counts.
+  Leave these questions open. A timeout alone still counts as an attempt.
 - **Reply.** `ModelCheckResponse` gives `requests`, how many were sent, and
   `failures`, why each that failed did, masked of stored secrets.
 - **Record.** Each request is a `completion` event and a model call with purpose
@@ -8477,6 +8486,13 @@ that actually served the call, and `served_family`, that model's family where
 it is known. Continuation calls ignore `fallbackModel` and never make a
 fallback attempt.
 
+A refused server and key pair cannot be retried within the same
+`LiveWork`, including under a different model or provider ID. Choose
+a fallback on another account. A turn’s workflows and child workflows
+inherit that state, including after parking in the same gateway process.
+It does not survive a gateway restart. Without inherited state, each
+worker call shares refusals across its own attempts and fallback.
+
 A fallback after the provider failed the requested model is admitted against
 the ledger for the fallback model's own route before it runs. A refusal there
 fails the call with the requested model's failure and not with a budget error.
@@ -9009,18 +9025,19 @@ One minute. A shorter timer runs as an in-process sleep.
 
 ### Parking conditions
 
-A timer parks the run when all four hold:
+A timer with at least one minute remaining, `hold()` or `awaitEvent()`
+can park a run with other open holds and event waits. Otherwise the wait
+continues in process. For every park, check all of the following.
 
-1. At least one minute of the sleep remains.
-2. No other timer is armed.
-3. No agent call, workflow call or wake-gate evaluation is under way.
-4. No host command is queued or deferred, the script has asked again for
-   everything the journal holds an answer to, and it has not ended.
+- The script is idle and still live. No command is queued or deferred.
+- No other timer is armed and no host work is in flight.
+- Replay has reached every command with a recorded answer. The script
+  has taken all available replies, including failures.
+- Every awaited hold is open and no undelivered event matches any
+  awaited kind. SQLite checks both in the update to `parked`.
 
-Conditions 2–4 also apply to `hold()` and `awaitEvent()`; a hold additionally
-does not park while an answered concurrent sibling hold has not yet reached
-the script. Where the conditions do not hold, the engine stays up and waits in
-process.
+Start independent calls before awaiting their results. A worker can run
+alongside an open hold. Holds can settle in either order.
 
 ### How parking works
 
@@ -9077,6 +9094,11 @@ session's topic: `post_external_run_event` takes that topic as its scope and
 answers a run outside it as not found. `workflow_question` posts to a run in
 any topic through `POST /api/workflow-runs/{id}/events`, in the person's place
 (`stand_in::refuse_own_run`).
+
+Posting an external event to a parked run stores the event and makes
+the run due in one transaction. `wake_provisioned: true` means the run
+was parked. It says nothing about delivery. Even an unrelated event can
+wake a run. Only a matching kind resolves `awaitEvent`.
 
 ### Decision questions
 
