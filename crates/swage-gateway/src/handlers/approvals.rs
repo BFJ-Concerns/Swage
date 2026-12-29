@@ -78,6 +78,7 @@ pub(crate) fn summary(question: ApprovalRequest) -> ApprovalSummary {
         conversation_id: question.session_id,
         agent_id: question.agent_id,
         subject: question.subject,
+        alternatives: question.alternatives,
         offered: question.offered,
         tool_name: question.tool_name,
         tool_arguments: question.tool_arguments,
@@ -136,30 +137,23 @@ pub async fn decide_approval(
     Path(approval_id): Path<Uuid>,
     Json(req): Json<ApprovalDecisionRequest>,
 ) -> Result<Json<ApprovalDecisionResponse>, ApiError> {
-    use swage_agent::ApprovalDecision;
-
     let approval = state
         .storage
         .get_approval(approval_id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("approval", approval_id))?;
-    let allows = req.decision == ApprovalDecisionValue::Approved;
+    let allows = req.answer.decision == ApprovalDecisionValue::Approved;
     if allows && caller.agent().is_some() {
         return Err(ApiError::conflict(
             only_the_person_allows(&approval.subject).into(),
         ));
     }
-    let decision = ApprovalDecision {
-        decision: req.decision,
-        scope: req.scope,
-        reason: req.reason.clone(),
-    };
     stand_in::to_its_end(async move {
         crate::approval_scope::decide_approval_with_reopen(
             &state,
             &approval,
-            decision,
+            req.answer.clone(),
             req.allow_after_all,
         )
         .await?;
@@ -179,15 +173,15 @@ pub async fn decide_approval(
                 ),
                 detail: serde_json::json!({
                     "asking_session_id": approval.session_id,
-                    "decision": req.decision,
-                    "reason": req.reason,
+                    "decision": req.answer.decision,
+                    "reason": req.answer.reason,
                 }),
             },
         )
         .await?;
         Ok(Json(ApprovalDecisionResponse {
             approval_id,
-            decision: req.decision,
+            decision: req.answer.decision,
         }))
     })
     .await

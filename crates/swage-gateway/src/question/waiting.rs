@@ -52,6 +52,7 @@ pub(crate) fn as_event(question: &ApprovalRequest) -> ServerEvent {
         owner: question.owner,
         agent_id: question.agent_id.clone(),
         subject: question.subject.clone(),
+        alternatives: question.alternatives.clone(),
         offered: question.offered.clone(),
         tool_name: question.tool_name.clone(),
         tool_arguments: question.tool_arguments.clone(),
@@ -175,6 +176,7 @@ pub(crate) async fn leave(
     let left = state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: question.subject.alternatives(),
             owner: QuestionOwner::Session(conversation),
             agent_id: agent_id.to_owned(),
             subject: question.subject,
@@ -446,11 +448,7 @@ async fn decide_and_follow(
 ) -> Result<Option<bool>, ApiError> {
     let storage = |error: swage_core::StorageError| ApiError::internal(error.to_string());
     let approved = decision.is_approved();
-    if approved && !question.offered.contains(&decision.scope) {
-        return Err(ApiError::validation(
-            "this question does not offer an answer with that scope".to_string(),
-        ));
-    }
+    let selected = crate::question::offered_subject(question, &decision)?;
     let asked_in = question
         .session_id
         .ok_or_else(|| ApiError::not_found("question owner", question.id))?;
@@ -468,7 +466,7 @@ async fn decide_and_follow(
         super::login_at_answer(state, &question.subject).await?;
     }
     let remember = if approved {
-        super::answers_to_remember(state, question, decision.scope).await?
+        super::answers_to_remember(state, question, selected, decision.scope).await?
     } else {
         Vec::new()
     };
@@ -477,6 +475,7 @@ async fn decide_and_follow(
     if question.state == ApprovalState::Pending {
         let decided = if approved {
             SessionQuestionDecision::Allow {
+                alternative: decision.alternative,
                 scope: decision.scope,
                 remember,
                 reason: decision.reason.clone(),
@@ -514,7 +513,13 @@ async fn decide_and_follow(
             && allowable_after_all(question)
             && state
                 .storage
-                .allow_after_all(question.id, conversation, decision.scope, remember)
+                .allow_after_all(
+                    question.id,
+                    conversation,
+                    decision.scope,
+                    decision.alternative,
+                    remember,
+                )
                 .await
                 .map_err(storage)?;
         if !allowed {

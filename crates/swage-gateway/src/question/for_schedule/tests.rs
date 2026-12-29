@@ -121,6 +121,161 @@ fn id_of(made: &Value) -> Uuid {
     serde_json::from_value(made["schedule"]["id"].clone()).unwrap()
 }
 
+fn weekly_checks(gateway: &Fixture, commands: Value) -> Value {
+    json!({
+        "action": "create",
+        "message": "Weekly machine checks",
+        "timing": "every",
+        "every": "every 7 days",
+        "session": "fresh",
+        "agent_id": gateway.agent_id,
+        "administrator_commands": commands,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_yes_covers_the_exact_commands_on_each_machine_without_granting_the_logins() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let gateway = started().await;
+    let attic = store_login(&gateway, "Attic", true).await;
+    let study = store_login(&gateway, "Study", true).await;
+    let commands = json!([
+        {"machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true"]},
+        {"machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true", "second check"]},
+        {"machine": "desk.invalid", "login": "login:Study", "command": ["/usr/bin/true"]},
+        {"machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true"]}
+    ]);
+    let made = call(&gateway, weekly_checks(&gateway, commands.clone())).await;
+    assert_eq!(made["asked_for"].as_array().unwrap().len(), 3);
+    let [question] = gateway.waiting().await.try_into().unwrap();
+    assert!(
+        !serde_json::to_string(&question)
+            .unwrap()
+            .contains("the value of ")
+    );
+    assert!(!made.to_string().contains("the value of "));
+
+    gateway.say("yes").await;
+    let kept = allowed(&gateway.state, id_of(&made)).await.unwrap();
+    assert_eq!(kept.len(), 3);
+    for command in commands.as_array().unwrap() {
+        let need = crate::tool::administrator::declaration(&gateway.state, command)
+            .await
+            .unwrap();
+        assert!(
+            kept.iter()
+                .any(|answer| answer.covers(&QuestionSubject::for_resource(&need)))
+        );
+    }
+    for (name, id) in [("Attic", attic), ("Study", study)] {
+        let login = Resource::here(ResourceItem::Login {
+            name: name.into(),
+            id: Some(id),
+        });
+        assert!(
+            !kept
+                .iter()
+                .any(|answer| answer.covers(&QuestionSubject::for_resource(&login)))
+        );
+    }
+    let changed = crate::tool::administrator::declaration(
+        &gateway.state,
+        &json!({
+            "machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true", "third check"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !kept
+            .iter()
+            .any(|answer| answer.covers(&QuestionSubject::for_resource(&changed)))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn allowing_any_command_for_a_schedule_still_requires_the_same_machine_and_login() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let gateway = started().await;
+    store_login(&gateway, "Attic", true).await;
+    store_login(&gateway, "Study", true).await;
+    let archive = store_login(&gateway, "Archive", true).await;
+    let made = made(&gateway, &["login:Archive"]).await;
+    let id = id_of(&made);
+    let update = async |commands: Value| {
+        let params = json!({
+            "action": "update", "schedule_id": id, "administrator_commands": commands
+        });
+        call(&gateway, params).await
+    };
+    update(json!([
+        {"machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true"]},
+        {"login": "login:Study", "command": ["/usr/bin/true"]}
+    ]))
+    .await;
+    let [question] = gateway.waiting().await.try_into().unwrap();
+    let decision = serde_json::from_value(json!({
+        "decision": "approved", "scope": "schedule", "alternative": 0
+    }))
+    .unwrap();
+    crate::approval_scope::decide_approval(&gateway.state, &question, decision)
+        .await
+        .unwrap();
+    let kept = allowed(&gateway.state, id).await.unwrap();
+    assert_eq!(kept.len(), 3);
+    assert!(kept.contains(&QuestionSubject::Resource {
+        resource: Resource::here(ResourceItem::Login {
+            name: "Archive".into(),
+            id: Some(archive),
+        }),
+    }));
+
+    let changed = update(json!([
+        {"machine": "nas.invalid", "login": "login:Attic", "command": ["/usr/bin/true", "again"]},
+        {"login": "login:Study", "command": ["/usr/bin/true", "again"]}
+    ]))
+    .await;
+    assert!(changed.get("asked_for").is_none());
+    assert!(gateway.waiting().await.is_empty());
+
+    let changed = update(json!([
+        {"machine": "desk.invalid", "login": "login:Attic", "command": ["/usr/bin/true"]},
+        {"machine": "nas.invalid", "login": "login:Study", "command": ["/usr/bin/true"]}
+    ]))
+    .await;
+    assert_eq!(changed["asked_for"].as_array().unwrap().len(), 2);
+    assert_eq!(gateway.waiting().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_administrator_declarations_leave_schedules_and_questions_untouched() {
+    let gateway = started().await;
+    let storage = &gateway.state.storage;
+    let context = gateway.context();
+    for invalid in [
+        json!({"command": ["/usr/bin/true"]}),
+        json!([{"command": []}]),
+        json!([
+            {"command": ["/usr/bin/true"]},
+            {"command": ["/usr/bin/true"], "login": "login:Missing"}
+        ]),
+    ] {
+        let create = weekly_checks(&gateway, invalid);
+        assert!(ScheduleTool.execute(create, &context).await.is_err());
+    }
+    assert!(storage.list_schedules().await.unwrap().is_empty());
+
+    let made = made(&gateway, &[]).await;
+    let update = json!({
+        "action": "update", "schedule_id": id_of(&made), "message": "Changed",
+        "administrator_commands": [{"command": ["/usr/bin/true"], "login": "login:Missing"}]
+    });
+    assert!(ScheduleTool.execute(update, &context).await.is_err());
+    let stored = storage.get_schedule(id_of(&made)).await.unwrap().unwrap();
+    assert_eq!(stored.message, made["schedule"]["message"]);
+    assert!(gateway.waiting().await.is_empty());
+}
+
 /// A schedule that needs more, or says something else, while its question is
 /// open has one question still, which asks for what it needs now.
 #[tokio::test(flavor = "multi_thread")]

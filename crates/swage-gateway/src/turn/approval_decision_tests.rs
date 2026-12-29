@@ -68,6 +68,7 @@ async fn attended_turn_prompts_and_records_rejected_granted_tool_call() {
         .remove(&approval_id)
         .expect("approval decision channel should be registered")
         .send(swage_agent::ApprovalDecision {
+            alternative: None,
             decision: swage_agent::approval::ApprovalDecisionValue::Rejected,
             scope: swage_agent::approval::AnswerScope::Once,
             reason: Some("operator declined".into()),
@@ -233,9 +234,12 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
                     crate::config_change::RouteCaller::default(),
                     Path(approval_id),
                     Json(crate::handlers::approvals::ApprovalDecisionRequest {
-                        decision: ApprovalDecisionValue::Approved,
-                        scope: AnswerScope::Once,
-                        reason: None,
+                        answer: swage_agent::ApprovalDecision {
+                            alternative: None,
+                            decision: ApprovalDecisionValue::Approved,
+                            scope: AnswerScope::Once,
+                            reason: None,
+                        },
                         allow_after_all: false,
                     }),
                 )
@@ -348,6 +352,7 @@ async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::appro
     let path = root.path().join("outside").to_string_lossy().into_owned();
     let approval = storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             subject: QuestionSubject::Location {
@@ -408,9 +413,12 @@ async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::appro
                 crate::config_change::RouteCaller::default(),
                 Path(approval.id),
                 Json(crate::handlers::approvals::ApprovalDecisionRequest {
-                    decision: ApprovalDecisionValue::Approved,
-                    scope,
-                    reason: None,
+                    answer: swage_agent::ApprovalDecision {
+                        alternative: None,
+                        decision: ApprovalDecisionValue::Approved,
+                        scope,
+                        reason: None,
+                    },
                     allow_after_all: false,
                 }),
             )
@@ -482,6 +490,7 @@ async fn waiting_question(
     assert_eq!(place.topic_id, None, "the fixture's session has no topic");
     let approval = storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             offered: subject.offered_scopes(&place),
@@ -519,9 +528,12 @@ async fn an_answer_the_question_does_not_offer_is_refused_and_the_question_stays
         crate::config_change::RouteCaller::default(),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
-            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-            scope: AnswerScope::Topic,
-            reason: None,
+            answer: swage_agent::ApprovalDecision {
+                alternative: None,
+                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                scope: AnswerScope::Topic,
+                reason: None,
+            },
             allow_after_all: false,
         }),
     )
@@ -550,9 +562,12 @@ async fn an_answer_the_question_does_not_offer_is_refused_and_the_question_stays
         crate::config_change::RouteCaller::default(),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
-            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-            scope: AnswerScope::Session,
-            reason: None,
+            answer: swage_agent::ApprovalDecision {
+                alternative: None,
+                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                scope: AnswerScope::Session,
+                reason: None,
+            },
             allow_after_all: false,
         }),
     )
@@ -577,9 +592,12 @@ async fn a_location_allowed_for_reading_is_remembered_with_that_access_alone() {
         crate::config_change::RouteCaller::default(),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
-            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-            scope: AnswerScope::Session,
-            reason: None,
+            answer: swage_agent::ApprovalDecision {
+                alternative: None,
+                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                scope: AnswerScope::Session,
+                reason: None,
+            },
             allow_after_all: false,
         }),
     )
@@ -735,9 +753,12 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
             crate::config_change::RouteCaller::default(),
             Path(approval_id),
             Json(crate::handlers::approvals::ApprovalDecisionRequest {
-                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-                scope: swage_agent::approval::AnswerScope::Topic,
-                reason: None,
+                answer: swage_agent::ApprovalDecision {
+                    alternative: None,
+                    decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                    scope: swage_agent::approval::AnswerScope::Topic,
+                    reason: None,
+                },
                 allow_after_all: false,
             }),
         )
@@ -798,9 +819,12 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
                 crate::config_change::RouteCaller::default(),
                 Path(approval_id),
                 Json(crate::handlers::approvals::ApprovalDecisionRequest {
-                    decision: ApprovalDecisionValue::Approved,
-                    scope: AnswerScope::Once,
-                    reason: None,
+                    answer: swage_agent::ApprovalDecision {
+                        alternative: None,
+                        decision: ApprovalDecisionValue::Approved,
+                        scope: AnswerScope::Once,
+                        reason: None,
+                    },
                     allow_after_all: false,
                 }),
             )
@@ -830,6 +854,7 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
             .unwrap();
         let approval = storage
             .create_approval(NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".into(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
@@ -1144,9 +1169,12 @@ async fn answer_browser_review(scope: AnswerScope, mark_during_write: bool) {
             crate::config_change::RouteCaller::default(),
             crate::error::Path(approval_id),
             crate::error::Json(crate::handlers::approvals::ApprovalDecisionRequest {
-                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-                scope,
-                reason: None,
+                answer: swage_agent::ApprovalDecision {
+                    alternative: None,
+                    decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                    scope,
+                    reason: None,
+                },
                 allow_after_all: false,
             }),
         );
@@ -1365,6 +1393,7 @@ async fn a_login_marked_during_a_turn_is_entered_only_on_a_yes_given_since() {
             .remove(&approval_id)
             .expect("the question waits for an answer")
             .send(swage_agent::ApprovalDecision {
+                alternative: None,
                 decision: swage_agent::approval::ApprovalDecisionValue::Rejected,
                 scope: AnswerScope::Once,
                 reason: None,
@@ -1489,6 +1518,7 @@ async fn a_marked_login_is_asked_about_before_it_is_entered() {
             .remove(&approval_id)
             .expect("the question waits for an answer")
             .send(swage_agent::ApprovalDecision {
+                alternative: None,
                 decision: answers.next().expect("two questions are asked"),
                 scope: AnswerScope::Once,
                 reason: None,

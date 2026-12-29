@@ -1486,6 +1486,7 @@ mod tests {
             &fixture.state,
             &approval,
             swage_protocol::client::approval::ApprovalDecision {
+                alternative: None,
                 decision,
                 scope,
                 reason: None,

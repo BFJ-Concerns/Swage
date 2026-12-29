@@ -104,6 +104,7 @@ pub(super) async fn request_sandbox_degradation_approval(
         .create_approval_as(
             approval_id,
             NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
                 agent_id: agent_id.to_owned(),
                 subject: subject.clone(),
@@ -125,6 +126,7 @@ pub(super) async fn request_sandbox_degradation_approval(
         owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
         agent_id: agent_id.to_owned(),
         subject,
+        alternatives: approval.alternatives.clone(),
         offered,
         tool_name: None,
         tool_arguments: None,

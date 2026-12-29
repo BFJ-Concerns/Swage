@@ -515,6 +515,7 @@ mod tests {
             .unwrap();
         storage
             .create_approval(NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: crate::fixtures::FIXTURE_AGENT_ID.into(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {

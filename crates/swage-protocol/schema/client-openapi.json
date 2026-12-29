@@ -209,15 +209,26 @@
         "type": "object"
       },
       "ApprovalDecisionRequest": {
+        "description": "The person's answer to a question: the verdict, and how far an allowing\nanswer reaches.",
         "properties": {
           "allow_after_all": {
             "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
             "type": "boolean"
           },
+          "alternative": {
+            "description": "Zero-based index into the question's alternatives. Omit to allow\nthe subject as asked. Only a remembered yes can choose another.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "decision": {
             "$ref": "#/components/schemas/ApprovalDecisionValue"
           },
           "reason": {
+            "description": "Optional human-readable rationale from the reviewer.",
             "type": [
               "string",
               "null"
@@ -315,6 +326,13 @@
         "properties": {
           "agent_id": {
             "type": "string"
+          },
+          "alternatives": {
+            "description": "Other subjects the person may choose to remember, in index order.",
+            "items": {
+              "$ref": "#/components/schemas/QuestionSubject"
+            },
+            "type": "array"
           },
           "asked_in_turn": {
             "description": "The turn whose call met the question, which it keeps when the question\nis left to its conversation.",
@@ -2267,6 +2285,15 @@
               "allow_after_all": {
                 "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
                 "type": "boolean"
+              },
+              "alternative": {
+                "description": "Zero-based index into the question's alternatives for a\nremembered yes. Omit to allow the subject as asked.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "approval_id": {
                 "description": "Identifies the approval request being resolved.",
@@ -11638,6 +11665,66 @@
             "type": "object"
           },
           {
+            "description": "One invocation, or all invocations for this destination and login\nwhen both command and script are absent. Only the gateway resolves\nthese, never a name supplied in a tool's generic needs.",
+            "properties": {
+              "command": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "destination": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "digest": {
+                "description": "SHA-384 of the script bytes covered by this answer.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "administrator_command",
+                "type": "string"
+              },
+              "login": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "login_id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "script": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "times_marked": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "command"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Running something where Swage's limits do not hold it.",
             "properties": {
               "kind": {
@@ -15221,6 +15308,13 @@
               "agent_id": {
                 "description": "Agent that raised the gate.",
                 "type": "string"
+              },
+              "alternatives": {
+                "description": "Other subjects the person may choose to remember, in index order.",
+                "items": {
+                  "$ref": "#/components/schemas/QuestionSubject"
+                },
+                "type": "array"
               },
               "approval_id": {
                 "description": "Unique identifier for this approval request.",

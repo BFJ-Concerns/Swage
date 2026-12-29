@@ -134,6 +134,12 @@ pub struct ScheduleTool;
 
 const SCHEDULE_TOOL: &str = swage_tool::configuration::SCHEDULE.kind();
 
+const ADMINISTRATOR_COMMANDS_DESCRIPTION: &str = "For create and update, give one `administrator_command` argument object per command \
+     and destination, with that machine's `login` where needed. Swage asks about all \
+     of them together at setup without running them. In `message`, tell the \
+     scheduled agent when to call `administrator_command` and give it the exact arguments \
+     to use. The schedule's own `script` runs before the agent and cannot make these calls.";
+
 /// How long `run_now` waits for a run to begin, its script included, before
 /// it answers with the run as it stands.
 const RUN_NOW_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -243,13 +249,12 @@ impl Tool for ScheduleTool {
          Creating a schedule writes a durable record attributed to you (the calling agent) and \
          starts the clock immediately; each run is recorded in the schedule's run history. \
          Removing one is permanent. Cron expressions are evaluated in UTC.\n\n\
-         Nobody is there to answer while a run works. So before you create a schedule, think \
-         through what its runs will do and name in `runs_need` everything they will use that \
-         waits for the person's yes. Swage then asks the person about all of it once, for every \
-         run from then on. Tell them, as a statement beside Swage's own question, what they are \
-         being asked to allow and what the runs use it for. Something you leave out is asked \
-         about when a run comes to it, and that part of the run is left undone until they \
-         answer."
+         Nobody is there to answer while a run works. When creating or updating a schedule, \
+         declare the administrator commands its agent will need in `administrator_commands` \
+         and name anything else that may need approval in `runs_need`. Swage asks the person \
+         once for all the runs. Explain what the runs need and why alongside Swage's own \
+         question. If a run needs approval for something you left out, Swage asks then and \
+         that part of the work waits for the answer."
     }
 
     fn parameters(&self) -> Value {
@@ -395,13 +400,19 @@ impl Tool for ScheduleTool {
                     "description": "For session=continuation: the UUID of the existing session \
                                     every run continues."
                 },
+                "administrator_commands": {
+                    "type": "array",
+                    "items": crate::tool::administrator::definition::parameters(),
+                    "description": ADMINISTRATOR_COMMANDS_DESCRIPTION
+                },
                 "runs_need": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "For create and update: everything the runs will use that may \
-                                    wait for the person's yes, each by its name. \
-                                    `administrator`: administrator rights, as `sudo` \
-                                    gives. `unconfined`: running something outside Swage's \
+                    "description": "For create and update, name what may need the person's yes \
+                                    beyond the commands and logins in `administrator_commands`. \
+                                    `administrator` asks for general administrator rights. \
+                                    For specific commands use `administrator_commands` alone. \
+                                    `unconfined`: running something outside Swage's \
                                     limits. `login:<name>`: a stored login, by the name the \
                                     person gave it. `folder:<absolute path>`: a folder to \
                                     change files in, or `folder.read:<absolute path>` to read \
@@ -693,7 +704,7 @@ impl ScheduleTool {
         .await?;
         let gate = build_gate(params)?;
         let routing = build_routing(params)?;
-        let needs = runs_need(params)?;
+        let needs = runs_need(state, params).await?;
 
         let request = wire::CreateScheduleRequest {
             message,
@@ -784,7 +795,7 @@ impl ScheduleTool {
             .map(str::to_owned);
         let gate = build_gate_update(params)?;
         let routing = build_routing(params)?;
-        let needs = runs_need(params)?;
+        let needs = runs_need(state, params).await?;
         let script = build_script_update(state, params, schedule_id).await?;
 
         let changed_agent = params
@@ -1016,8 +1027,25 @@ fn schedule_id(params: &Value) -> Result<Uuid, ToolError> {
     )
 }
 
-/// What the call says the schedule's runs will use.
-fn runs_need(params: &Value) -> Result<Vec<Resource>, ToolError> {
+/// Resolve the declarations before saving the schedule. A command's login
+/// belongs to that command alone, so it needs no separate login grant.
+async fn runs_need(state: &AppState, params: &Value) -> Result<Vec<Resource>, ToolError> {
+    let mut needs = named_needs(params)?;
+    if let Some(commands) = params.get("administrator_commands") {
+        let commands = commands.as_array().ok_or_else(|| {
+            invalid(
+                SCHEDULE_TOOL,
+                "'administrator_commands' is a list of commands",
+            )
+        })?;
+        for command in commands {
+            needs.push(crate::tool::administrator::declaration(state, command).await?);
+        }
+    }
+    Ok(needs)
+}
+
+fn named_needs(params: &Value) -> Result<Vec<Resource>, ToolError> {
     let Some(names) = params.get("runs_need") else {
         return Ok(Vec::new());
     };

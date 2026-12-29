@@ -505,11 +505,7 @@ pub(crate) async fn decide(
         return Err(closed_confirmation());
     }
     let approved = decision.is_approved();
-    if approved && !question.offered.contains(&decision.scope) {
-        return Err(ApiError::validation(
-            "this question does not offer an answer with that scope".to_string(),
-        ));
-    }
+    let selected = crate::question::offered_subject(question, &decision)?;
     let (switched, stored_decision) = if approved {
         let session = read_session(state, session_id).await?;
         let prior = session_choice(state, &session).await?;
@@ -519,12 +515,13 @@ pub(crate) async fn decide(
         } else {
             let place = question_place(state, session_id).await?;
             Some(
-                RememberedAnswer::given(question.subject.clone(), decision.scope, &place)
-                    .ok_or_else(|| {
+                RememberedAnswer::given(selected.clone(), decision.scope, &place).ok_or_else(
+                    || {
                         ApiError::validation(
                             "this answer cannot be remembered for that scope here".to_string(),
                         )
-                    })?,
+                    },
+                )?,
             )
         };
         if next.narrows(prior) {
@@ -656,6 +653,7 @@ async fn ask_confirmation(
     let question = state
         .storage
         .create_approval(NewApprovalRequest {
+            alternatives: Vec::new(),
             owner: QuestionOwner::Session(session.id),
             agent_id: session.agent_id.clone(),
             subject,
@@ -853,6 +851,7 @@ mod tests {
             state,
             &question,
             ApprovalDecision {
+                alternative: None,
                 decision,
                 scope,
                 reason: None,
@@ -1280,6 +1279,7 @@ mod tests {
         let (state, storage, session_id, _root) = fixture(PermissionPreset::Workspace).await;
         let persisted = storage
             .create_approval(NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: QuestionOwner::Session(session_id),
                 agent_id: "gateway".into(),
                 subject: QuestionSubject::Unrestricted,

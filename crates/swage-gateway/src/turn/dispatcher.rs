@@ -1638,6 +1638,9 @@ fn scoped_builtin_registry(
         || settings.max_output_bytes != installed.max_output_bytes
     {
         use crate::tool::shell::{ShellEnvironment, ShellTool};
+        replacements.push(Arc::new(
+            crate::tool::administrator::AdministratorTool::new(settings),
+        ));
         replacements.push(Arc::new(ShellTool::new(
             settings,
             ShellEnvironment::Constructed,

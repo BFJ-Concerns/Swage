@@ -1084,7 +1084,7 @@
             <div class="allowed">
               <p>You have allowed every run of it to:</p>
               <ul>
-                {#each schedule.allowed as subject, index (index)}<li>{allowedWords(subject)}</li>{/each}
+                {#each schedule.allowed as subject, index (index)}<li><span>{allowedWords(subject)}</span></li>{/each}
               </ul>
             </div>
           {/if}
@@ -1094,7 +1094,7 @@
               <ul class="refused">
                 {#each refusedById[schedule.id] as question (question.id)}
                   <li>
-                    {allowedWords(question.subject)}
+                    <span>{allowedWords(question.subject)}</span>
                     <AllowAfterAll {question} onAllowed={() => void loadSchedules()} />
                   </li>
                 {/each}
@@ -1253,6 +1253,10 @@
     margin: var(--space-1) 0 0;
     padding-left: 1.2rem;
     overflow-wrap: anywhere;
+  }
+
+  .allowed li > span {
+    white-space: pre-wrap;
   }
 
   .refused li + li {

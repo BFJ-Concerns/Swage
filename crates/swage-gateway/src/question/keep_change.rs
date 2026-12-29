@@ -749,6 +749,7 @@ async fn put_question(
                 change: wording::change_words(&asked),
             };
             NewApprovalRequest {
+                alternatives: Vec::new(),
                 owner: QuestionOwner::Session(conversation),
                 agent_id: agent.agent_id.to_string(),
                 offered: subject.offered_scopes(&place),

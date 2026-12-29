@@ -965,6 +965,7 @@ async fn approved_metadata_result() -> (swage_storage::model::ToolCallRecord, se
         .approval_registrar(Arc::new(|_, sender| {
             sender
                 .send(ApprovalDecision {
+                    alternative: None,
                     decision: ApprovalDecisionValue::Approved,
                     scope: AnswerScope::Once,
                     reason: None,
@@ -4606,6 +4607,7 @@ async fn turn_whose_wait_ends_with_its_question_allowed(left_to_the_session: boo
                             .expect("store write")
                             .expect("the question is still open");
                         let allow = SessionQuestionDecision::Allow {
+                            alternative: None,
                             scope: swage_protocol::client::question::AnswerScope::Once,
                             remember: Vec::new(),
                             reason: None,
@@ -4752,6 +4754,7 @@ async fn no_limits_allows_a_running_tools_change_without_a_question() {
                 asked.fetch_add(1, Ordering::SeqCst);
                 sender
                     .send(swage_agent::approval::ApprovalDecision {
+                        alternative: None,
                         decision: swage_agent::approval::ApprovalDecisionValue::Approved,
                         reason: None,
                         scope: swage_agent::approval::AnswerScope::Once,

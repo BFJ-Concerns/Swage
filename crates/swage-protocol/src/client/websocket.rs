@@ -280,6 +280,10 @@ pub enum ClientEvent {
         #[serde(default, skip_serializing_if = "AnswerScope::is_once")]
         #[ts(optional, as = "Option<_>")]
         scope: AnswerScope,
+        /// Zero-based index into the question's alternatives for a
+        /// remembered yes. Omit to allow the subject as asked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alternative: Option<u32>,
         /// Optional explanation from the human reviewer.
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -786,6 +790,10 @@ pub enum ServerEvent {
         agent_id: String,
         /// What the person is asked to allow.
         subject: QuestionSubject,
+        /// Other subjects the person may choose to remember, in index order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(optional, as = "Option<_>")]
+        alternatives: Vec<QuestionSubject>,
         /// The scopes an allowing answer may be given, narrowest first. The
         /// client offers exactly these; a refusal is always open as well.
         offered: Vec<AnswerScope>,
