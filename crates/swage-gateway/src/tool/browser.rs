@@ -261,16 +261,16 @@ async fn ask_for_site(
     answer.map(drop)
 }
 
-/// Record that the site `question` would have asked about was refused with
+/// Record that the site `subject` would have asked about was refused with
 /// nobody asked.
 async fn refuse_site_unasked(
-    question: &ToolQuestion,
+    subject: &QuestionSubject,
     standing: Standing,
     because: Option<RefusedBecause>,
     access: &TurnAccess,
     call: &RecordedCall,
 ) {
-    let Some(site) = question.subject.resource() else {
+    let Some(site) = subject.resource() else {
         return;
     };
     let refused = Decision::Refused(because);
@@ -416,14 +416,28 @@ async fn with_site_decisions<T>(
                 && let Err(error) = crate::browser::check_destination(&target, tool_name).await
             {
                 let call = RecordedCall::new(tool_name, ctx);
-                refuse_site_unasked(&question, Standing::CannotHave, None, &access, &call).await;
+                refuse_site_unasked(
+                    &question.subject,
+                    Standing::CannotHave,
+                    None,
+                    &access,
+                    &call,
+                )
+                .await;
                 request.answer(Err(refusal_reason(error)));
                 continue;
             }
             let Some(person) = ctx.questions() else {
                 let call = RecordedCall::new(tool_name, ctx);
                 let because = Some(RefusedBecause::NobodyToAsk);
-                refuse_site_unasked(&question, Standing::MustAsk, because, &access, &call).await;
+                refuse_site_unasked(
+                    &question.subject,
+                    Standing::MustAsk,
+                    because,
+                    &access,
+                    &call,
+                )
+                .await;
                 request.answer(Err(QuestionError::Unavailable.to_string()));
                 continue;
             };
