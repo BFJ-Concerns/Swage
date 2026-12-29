@@ -586,8 +586,8 @@ async fn naming_an_old_server_connects_to_it_until_it_is_removed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id, _home) = configured_state().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     crate::settings::apply_settings_change(
         &state,
         crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
@@ -871,8 +871,8 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id, _home) = configured_state().await;
+    let _key = crate::secret::tests::with_secret_env().await;
     let context = context(&state, session_id);
     let stored = state
         .secret_manager
@@ -2089,4 +2089,28 @@ async fn a_change_to_the_turn_graph_does_not_undo_one_made_meanwhile() {
             .await
             .expect("made from the revision serving");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrapper_write_the_agent_cannot_confirm_is_not_reported_as_invalid_arguments() {
+    use swage_config::provider_calls::save_steps::{self, SaveStep};
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let path = swage_config::ProviderCallPlacement::path(&state.config_root);
+    let request = replace_unreadable_wrappers(tool.as_ref(), &context, &path).await;
+    save_steps::on_attempt(&state.config_root, SaveStep::ReadBack, || {
+        Err(std::io::Error::other("read failed"))
+    });
+    let error = tool.execute(request, &context).await.unwrap_err();
+    assert!(
+        matches!(error, ToolError::ExecutionFailed { .. }),
+        "{error:?}"
+    );
+    let changes = changes_by(&state, "settings").await;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].session_id, Some(session_id));
+    assert_eq!(changes[0].metadata["outcome"], "uncertain");
+    assert!(changes[0].metadata["new_state"].is_null());
+    assert!(!changes[0].metadata.to_string().contains(UNFINISHED));
 }

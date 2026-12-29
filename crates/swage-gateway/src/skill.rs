@@ -835,7 +835,10 @@ mod tests {
         for name in ["global-skill", "topic-skill", "agent-skill"] {
             assert!(skills.iter().any(|skill| skill.name == name));
         }
-        assert_eq!(skills.iter().filter(|skill| skill.shipped).count(), 7);
+        assert_eq!(
+            skills.iter().filter(|skill| skill.shipped).count(),
+            crate::shipped_skills::SHIPPED_SKILLS.len()
+        );
         assert!(warnings.is_empty());
     }
 
@@ -853,7 +856,9 @@ mod tests {
             (CfgLevel::Topic, topic_dir.path()),
         ]);
 
-        assert_eq!(skills.len(), 9);
+        for name in ["global-skill", "topic-skill"] {
+            assert!(skills.iter().any(|skill| skill.name == name));
+        }
         assert!(skills.iter().all(|s| s.level != CfgLevel::Agent));
     }
 

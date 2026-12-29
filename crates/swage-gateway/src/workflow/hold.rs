@@ -12,8 +12,8 @@ use swage_protocol::client::workflow::{
     WorkflowRunHold, WorkflowRunHoldRejection, WorkflowRunHoldState,
 };
 use swage_storage::{
-    NewWorkflowRunHoldRejection, WorkflowJournalRecord, WorkflowRunHoldAnswer,
-    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
+    NewWorkflowRunHoldRejection, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord,
 };
 use uuid::Uuid;
 
@@ -30,56 +30,6 @@ use crate::websocket::ServerEvent;
 
 #[cfg(test)]
 use super::staged_pauses::{PAUSE_AFTER_HOLD_SETTLEMENT, workflow_pause_test_hook};
-
-/// Whether this replayed hold has an answered sibling that was open alongside
-/// it. The answer is runnable work: keeping the engine alive lets it reach
-/// the script and win any concurrent composition it belongs to. A sibling
-/// settled before this hold was raised is sequential, not concurrent — its
-/// answer already reaches the script through its own completed entry, so a
-/// hold raised after it can park normally. Storage uncertainty refuses the
-/// durable park because parking could hide a valid answer behind an open
-/// sibling.
-pub(super) async fn replay_has_answered_concurrent_hold(
-    state: &AppState,
-    run_id: Uuid,
-    replay: &[WorkflowJournalRecord],
-    current_seq: u64,
-) -> bool {
-    let Some(current) = replay
-        .iter()
-        .find(|entry| entry.seq == current_seq && entry.kind == "hold")
-    else {
-        return false;
-    };
-    let settled_before_this_hold = |entry: &WorkflowJournalRecord| {
-        entry.status == "completed"
-            && entry
-                .completed_at
-                .is_some_and(|completed_at| completed_at <= current.started_at)
-    };
-    let sibling_hold_entries = replay
-        .iter()
-        .filter(|entry| entry.seq != current_seq && entry.kind == "hold")
-        .filter(|entry| !settled_before_this_hold(entry))
-        .map(|entry| entry.id)
-        .collect::<std::collections::HashSet<_>>();
-    if sibling_hold_entries.is_empty() {
-        return false;
-    }
-    match state.storage.list_workflow_run_holds(run_id).await {
-        Ok(holds) => holds.iter().any(|hold| {
-            hold.state == "answered" && sibling_hold_entries.contains(&hold.journal_entry_id)
-        }),
-        Err(error) => {
-            tracing::warn!(
-                %run_id,
-                %error,
-                "could not inspect answered replay holds; keeping the workflow engine"
-            );
-            true
-        }
-    }
-}
 
 /// What a settled hold resolves to in the script.
 fn hold_answer_value(hold: &WorkflowRunHoldRecord) -> Value {

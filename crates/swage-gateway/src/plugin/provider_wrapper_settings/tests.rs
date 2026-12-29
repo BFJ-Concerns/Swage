@@ -255,3 +255,38 @@ async fn a_save_is_refused_while_another_program_holds_the_files_lock() {
     .await
     .expect("saved once the lock is let go");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_write_is_attributed_and_settings_are_refreshed() {
+    let f = Fixture::new().await;
+    let mut events = f.state.broadcast.subscribe();
+    save_steps::on_attempt(&f.state.config_root, SaveStep::ReadBack, || {
+        Err(std::io::Error::other("read failed"))
+    });
+    let error = save(
+        &f.state,
+        Fixture::request(),
+        RouteCaller::default().config_change(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        read(&f.state).await.unwrap().saved[0].plugin,
+        "guarded-calls"
+    );
+    let record = f
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.entity_kind == PLACEMENT_ENTITY)
+        .expect("record the uncertain write");
+    assert_eq!(record.metadata["source"], "operator_http");
+    assert_eq!(record.metadata["outcome"], "uncertain");
+    assert_eq!(error.status(), StatusCode::CONFLICT);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
+    ));
+}

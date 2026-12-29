@@ -107,9 +107,9 @@ pub(crate) async fn post_external_run_event(
             run.state
         )));
     }
-    let record = state
+    let (record, wake_provisioned) = state
         .storage
-        .create_workflow_run_event(NewWorkflowRunEvent {
+        .post_external_workflow_run_event(NewWorkflowRunEvent {
             run_id,
             journal_entry_id: Uuid::new_v4(),
             kind,
@@ -120,12 +120,8 @@ pub(crate) async fn post_external_run_event(
             source_turn_id: source.turn_id,
         })
         .await
-        .map_err(internal)?;
-    let wake_provisioned = state
-        .storage
-        .make_parked_workflow_run_due(run_id)
-        .await
-        .map_err(internal)?;
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::conflict(format!("workflow run {run_id} has ended")))?;
     let _ = state
         .broadcast
         .send(ServerEvent::WorkflowRunUpdated { run_id });

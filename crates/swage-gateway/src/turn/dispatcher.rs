@@ -1703,6 +1703,9 @@ fn scoped_builtin_registry(
     {
         use crate::tool::looking_shell::{LookingShellTool, Sees};
         use crate::tool::shell::{ShellEnvironment, ShellTool};
+        replacements.push(Arc::new(
+            crate::tool::administrator::AdministratorTool::new(settings),
+        ));
         replacements.push(Arc::new(ShellTool::new(
             settings,
             ShellEnvironment::Constructed,

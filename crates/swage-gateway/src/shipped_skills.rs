@@ -80,6 +80,11 @@ const COMMISSION_FILES: &[ShippedFile] = &[
     shipped_file!("commission/workflows/preservation.js"),
 ];
 
+const EMAIL_FILES: &[ShippedFile] = &[
+    shipped_file!("email/SKILL.md"),
+    shipped_file!("email/references/setup.md"),
+];
+
 const MAESTRO_FILES: &[ShippedFile] = &[
     shipped_file!("maestro/SKILL.md"),
     shipped_file!("maestro/references/build-ledger.md"),
@@ -136,6 +141,12 @@ pub(crate) const SHIPPED_SKILLS: &[ShippedSkill] = &[
         name: "commission",
         source: include_str!("../../../shipped/skills/commission/SKILL.md"),
         files: COMMISSION_FILES,
+        on_by_default: false,
+    },
+    ShippedSkill {
+        name: "email",
+        source: include_str!("../../../shipped/skills/email/SKILL.md"),
+        files: EMAIL_FILES,
         on_by_default: false,
     },
     ShippedSkill {

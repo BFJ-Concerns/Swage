@@ -1,9 +1,11 @@
 //! What a question to the person is, and what an answer to one is
 //! remembered as.
 //!
-//! A question has a subject: the one thing the person is asked to allow.
-//! The subject decides everything else here, so nothing else decides it
-//! again:
+//! A question names the work waiting for a yes. For a remembered yes the
+//! asker may also offer other subjects covering that same work. The person
+//! chooses one of them independently of the scope, or keeps the subject as
+//! asked ([`super::approval::ApprovalDecision::selected_subject`]). Only
+//! that choice expands into grants ([`QuestionSubject::allows`]).
 //!
 //! - which scopes an allowing answer may be given
 //!   ([`QuestionSubject::offered_scopes`]);
@@ -106,6 +108,17 @@ pub enum QuestionSubject {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         action: Option<String>,
+    },
+    /// One call against the version the person saw. Even a remembered
+    /// answer requires both the same arguments and the same inspection.
+    /// Neither digest grants use of the tool by name.
+    ToolVersion {
+        tool: String,
+        /// SHA-384 of the canonical call arguments.
+        arguments_hash: String,
+        /// SHA-384 of the tool's account of what the call would act on
+        /// and change, independent of how the question is worded.
+        digest: String,
     },
     /// Activation or a direct call to a bundled script. A remembered
     /// answer covers the skill in this directory, however its files change.
@@ -591,6 +604,7 @@ impl QuestionSubject {
             Self::Site { host } => Some(Resource::here(ResourceItem::Site { host: host.clone() })),
             Self::Resource { resource } => Some(resource.clone()),
             Self::ToolCall { .. }
+            | Self::ToolVersion { .. }
             | Self::Skill { .. }
             | Self::Secret { .. }
             | Self::ScheduleNeeds { .. }
@@ -610,9 +624,36 @@ impl QuestionSubject {
         }
     }
 
+    /// An explicit wider answer keeps each machine and login paired. A
+    /// schedule's other needs stay exactly as they were put to the person.
+    pub fn alternatives(&self) -> Vec<Self> {
+        let mut wider = self.clone();
+        let resources = match &mut wider {
+            Self::Resource { resource } => std::slice::from_mut(resource),
+            Self::ScheduleNeeds { needs, .. } => needs.as_mut_slice(),
+            _ => return Vec::new(),
+        };
+        for resource in resources {
+            if let ResourceItem::AdministratorCommand { call } = &mut resource.item {
+                call.command.clear();
+                call.script = None;
+                call.digest = None;
+            }
+        }
+        if &wider == self {
+            return Vec::new();
+        }
+        if let Self::ScheduleNeeds { needs, .. } = &mut wider {
+            let mut seen = std::collections::HashSet::new();
+            needs.retain(|need| seen.insert(need.clone()));
+        }
+        vec![wider]
+    }
+
     pub fn kind(&self) -> QuestionKind {
         match self {
             Self::ToolCall { .. }
+            | Self::ToolVersion { .. }
             | Self::Skill { .. }
             | Self::Secret { .. }
             | Self::ScheduleNeeds { .. }
@@ -648,6 +689,7 @@ impl QuestionSubject {
             // Each change to what holds an agent is asked about by itself.
             Self::Resource { resource } if resource.is_the_limits() => &[AnswerScope::Once],
             Self::ToolCall { .. }
+            | Self::ToolVersion { .. }
             | Self::Skill { .. }
             | Self::Location { .. }
             | Self::Secret { .. }
@@ -689,12 +731,14 @@ impl QuestionSubject {
     /// question names, however the work comes to use it.
     pub fn is_about_the_call(&self) -> bool {
         match self {
-            Self::ToolCall { .. } | Self::Secret { .. } => true,
+            Self::ToolCall { .. } | Self::ToolVersion { .. } | Self::Secret { .. } => true,
             Self::Resource { resource } => {
                 resource.is_the_limits()
                     || matches!(
                         resource.item,
-                        ResourceItem::Unconfined | ResourceItem::Login { .. }
+                        ResourceItem::Unconfined
+                            | ResourceItem::Login { .. }
+                            | ResourceItem::AdministratorCommand { .. }
                     )
             }
             Self::Skill { .. }
@@ -715,6 +759,7 @@ impl QuestionSubject {
     pub fn allowed_by_word(&self) -> bool {
         match self {
             Self::ToolCall { .. }
+            | Self::ToolVersion { .. }
             | Self::Skill { .. }
             | Self::Location { .. }
             | Self::Site { .. }
@@ -731,6 +776,7 @@ impl QuestionSubject {
     /// covers what was asked, with the access that was asked, and never a
     /// question of another kind. Two questions about a tool are the same
     /// question only where they name the same tool and the same action.
+    /// A versioned call also binds the arguments and the version exactly.
     pub fn covers(&self, asked: &QuestionSubject) -> bool {
         match (self, asked) {
             // The same tool and the same action, or the whole tool on both
@@ -784,10 +830,12 @@ impl QuestionSubject {
             (Self::SignIn { .. }, Self::SignIn { .. }) => false,
             (Self::Unsandboxed, Self::Unsandboxed) => true,
             (Self::Unrestricted, Self::Unrestricted) => true,
-            (Self::KeepChange { .. }, Self::KeepChange { .. })
+            (Self::ToolVersion { .. }, Self::ToolVersion { .. })
+            | (Self::KeepChange { .. }, Self::KeepChange { .. })
             | (Self::ScheduleNeeds { .. }, Self::ScheduleNeeds { .. }) => self == asked,
             (
                 Self::ToolCall { .. }
+                | Self::ToolVersion { .. }
                 | Self::Skill { .. }
                 | Self::Location { .. }
                 | Self::Site { .. }

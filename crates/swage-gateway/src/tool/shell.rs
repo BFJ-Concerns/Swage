@@ -206,15 +206,18 @@ impl Tool for ShellTool {
             .envs(ctx.program_environment().iter().cloned())
             .envs(ctx.call_environment().iter().cloned())
             .arg("-c")
-            .arg(command);
+            .arg(command)
+            .current_dir(ctx.working_directory())
+            .stdin(std::process::Stdio::null());
         let _search = with_search(&mut process);
-        Box::pin(run_shell(
-            self.name(),
+        run_process(
             process,
+            self.name(),
             timeout,
             self.max_output_bytes,
             ctx,
-        ))
+            None,
+        )
         .await
     }
 }
@@ -239,14 +242,15 @@ fn with_search(process: &mut Command) -> Option<ProgramLinks> {
     Some(links)
 }
 
-/// Run `process`, a shell given its command, in the call's working directory,
-/// and report what came of it.
-pub(super) async fn run_shell(
-    name: &str,
+/// All foreground commands have the same Stop, timeout and output contract.
+/// The caller sets up the command's environment, input and working directory.
+pub(super) async fn run_process(
     mut process: Command,
+    name: &str,
     timeout: Duration,
     cap: usize,
     ctx: &dyn ToolContext,
+    control: Option<io::PipeWriter>,
 ) -> Result<Value, ToolError> {
     // Attended from before the command starts, so a stop raised while it
     // starts is answered; one raised already starts nothing.
@@ -258,8 +262,6 @@ pub(super) async fn run_shell(
     }
 
     process
-        .current_dir(ctx.working_directory())
-        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -270,7 +272,7 @@ pub(super) async fn run_shell(
         ToolError::ExecutionFailed {
             name: name.to_owned(),
             message: format!(
-                "Could not start sh in {}: {e}",
+                "Could not start {name} in {}: {e}",
                 ctx.working_directory().display()
             ),
         }
@@ -300,8 +302,9 @@ pub(super) async fn run_shell(
     let end = {
         let stopped = super::program_stop(&mut attended);
         tokio::pin!(stopped);
-        let reads = async { tokio::try_join!(stdout.read(ctx, out), stderr.read(ctx, err),) };
-        tokio::pin!(reads);
+        // Keep both read buffers off the calling tool's future.
+        let mut reads =
+            Box::pin(async { tokio::try_join!(stdout.read(ctx, out), stderr.read(ctx, err),) });
         // Keep the group leader unreaped while the pipes are open. EOF
         // alone does not imply exit, so both waits share one deadline.
         // Where the command's exit and a Stop or the time limit are
@@ -329,6 +332,17 @@ pub(super) async fn run_shell(
         if matches!(end, CommandEnd::Exited(_)) {
             process_group.disarm();
         } else {
+            // A privileged target cannot be stopped by our process group
+            // alone. Closing its pipe also reaches it over SSH. Give the
+            // helper a moment to clean up before ending the local group.
+            if let Some(pipe) = control {
+                drop(pipe);
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(Duration::from_millis(50), child.wait()).await
+                {
+                    process_group.disarm();
+                }
+            }
             kill_child(&mut child, &mut process_group).await;
             if !drained {
                 // An escaped descendant can hold a pipe open. Leave

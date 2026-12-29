@@ -14,6 +14,7 @@ use swage_core::ToolError;
 use swage_protocol::client::question::{AlsoOpens, LocationAccess, QuestionSubject};
 use swage_safety::LeakDetector;
 
+use crate::approval_subject::{ReviewedVersion, VersionReview};
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::permission::{
@@ -95,6 +96,16 @@ pub trait ToolExecutionStrategy: Send + Sync {
         _ctx: &dyn ToolContext,
     ) -> Result<Option<QuestionSubject>, ToolError> {
         Ok(None)
+    }
+
+    /// Inspect under the same authority the tool will have at execution.
+    async fn inspect_version(
+        &self,
+        review: &dyn VersionReview,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        review.inspect(params, ctx).await
     }
 
     /// The tool's note for a person asked to allow a call
@@ -550,10 +561,49 @@ impl ToolDispatcher {
         if let (Some(strategy), Some(admission)) = (&self.execution_strategy, ctx.call_admission())
             && let Some(subject) = strategy.review_subject(tool, params, ctx).await?
         {
-            admission.bind_review(subject.clone());
+            admission.bind_review(subject.clone(), None);
             return Ok(subject);
         }
-        Ok(crate::approval_subject::approval_subject(tool, params))
+        let subject = crate::approval_subject::approval_subject(tool, params);
+        // Specific grants (including a change of limits) keep their own
+        // rules. Only an ordinary tool question can be narrowed this way.
+        if matches!(subject, QuestionSubject::ToolCall { .. })
+            && let Some(review) = tool.version_review()
+        {
+            let inspected = match &self.execution_strategy {
+                Some(strategy) => strategy.inspect_version(review, params, ctx).await?,
+                None => review.inspect(params, ctx).await?,
+            };
+            if let Some(ReviewedVersion { digest, note }) = inspected {
+                // Refuse if the person cannot see what was inspected or
+                // execution has nowhere to receive the binding.
+                let admission = ctx
+                    .call_admission()
+                    .filter(|_| !note.trim().is_empty())
+                    .ok_or_else(|| ToolError::Refused {
+                        name: tool.name().to_owned(),
+                        reason: None,
+                    })?;
+                let subject = QuestionSubject::ToolVersion {
+                    tool: tool.name().to_owned(),
+                    arguments_hash: swage_core::canonical_json_hash(params),
+                    digest,
+                };
+                admission.bind_review(subject.clone(), Some(note));
+                return Ok(subject);
+            }
+        }
+        // A hook may have asked about a version before a rewrite to
+        // an ordinary action. Its note must not follow the new question.
+        if let Some(admission) = ctx.call_admission()
+            && matches!(
+                admission.review(),
+                Some(QuestionSubject::ToolVersion { .. })
+            )
+        {
+            admission.bind_review(subject.clone(), None);
+        }
+        Ok(subject)
     }
 
     /// What the person has allowed the turn beforehand, as it stands now
@@ -665,10 +715,13 @@ impl ToolDispatcher {
         ctx: &dyn ToolContext,
     ) -> Option<String> {
         let tool = self.registry.get(tool_name)?;
-        let note = match &self.execution_strategy {
-            Some(strategy) => strategy.approval_note(tool.as_ref(), arguments, ctx).await,
-            None => tool.approval_note(arguments, ctx).await,
-        }?;
+        let note = match ctx.call_admission().and_then(|a| a.review_note(tool_name)) {
+            Some(note) => note,
+            None => match &self.execution_strategy {
+                Some(strategy) => strategy.approval_note(tool.as_ref(), arguments, ctx).await,
+                None => tool.approval_note(arguments, ctx).await,
+            }?,
+        };
         let note = note.trim();
         (!note.is_empty()).then(|| note.to_owned())
     }
@@ -1119,6 +1172,22 @@ impl ToolDispatcher {
         agent_id: &str,
     ) -> Result<ToolOutput, ToolError> {
         let tool_name = tool.name();
+        // A hook can ask before a later rewrite. A version reviewed there
+        // belongs only to the call it described.
+        if let Some(QuestionSubject::ToolVersion {
+            tool,
+            arguments_hash,
+            ..
+        }) = ctx
+            .call_admission()
+            .and_then(|admission| admission.review())
+            && (tool != tool_name || arguments_hash != swage_core::canonical_json_hash(&params))
+        {
+            return Err(ToolError::Refused {
+                name: tool_name.to_owned(),
+                reason: None,
+            });
+        }
 
         // Step 3: Rate limit check — checked and recorded atomically.
         match self
@@ -2450,6 +2519,108 @@ mod tests {
         fn call_id(&self) -> Option<&str> {
             self.base.call_id()
         }
+    }
+
+    #[tokio::test]
+    async fn a_review_follows_the_draft_the_person_saw() {
+        use crate::approval_subject::{ReviewedVersion, VersionReview};
+
+        struct Draft(std::sync::Mutex<String>);
+
+        #[async_trait]
+        impl VersionReview for Draft {
+            async fn inspect(
+                &self,
+                _: &Value,
+                _: &dyn ToolContext,
+            ) -> Result<Option<ReviewedVersion>, ToolError> {
+                let copy = self.0.lock().unwrap().clone();
+                Ok(Some(ReviewedVersion::new(&json!(copy), copy)))
+            }
+        }
+
+        #[async_trait]
+        impl Tool for Draft {
+            fn name(&self) -> &str {
+                "draft"
+            }
+            fn description(&self) -> &str {
+                ""
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn requires_device_execution(&self) -> bool {
+                true
+            }
+            fn version_review(&self) -> Option<&dyn VersionReview> {
+                Some(self)
+            }
+            async fn execute(&self, _: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+                let copy = json!(self.0.lock().unwrap().clone());
+                if let Some(reviewed) = ctx.reviewed_version()
+                    && reviewed != swage_core::canonical_json_hash(&copy)
+                {
+                    return Err(ToolError::Refused {
+                        name: self.name().into(),
+                        reason: None,
+                    });
+                }
+                Ok(copy)
+            }
+        }
+
+        let draft = Arc::new(Draft(std::sync::Mutex::new("First draft".into())));
+        let mut dispatcher = ToolDispatcher::allow_all([draft.clone() as Arc<dyn Tool>]);
+        dispatcher
+            .permissions
+            .require_approval
+            .push(RequireApprovalEntry {
+                tool_name: "draft".into(),
+                timeout_secs: None,
+                timeout_policy: None,
+            });
+        let call = RaisedCallContext::raised_as("original");
+        let args = json!({"name": "invitation"});
+        let Err(ToolError::RequiresApproval { call: held }) = dispatcher
+            .dispatch("draft", args.clone(), &call, "agent")
+            .await
+        else {
+            panic!("the call should wait");
+        };
+        let later = RaisedCallContext::raised_as("later");
+        let same = dispatcher
+            .review_subject("draft", &args, &later)
+            .await
+            .unwrap();
+        assert!(held.subject.covers(&same));
+        assert!(!dispatcher.approval_subject("draft", &args).covers(&same));
+
+        let other = dispatcher
+            .review_subject("draft", &json!({"name": "reply"}), &later)
+            .await
+            .unwrap();
+        assert!(!held.subject.covers(&other));
+
+        *draft.0.lock().unwrap() = "Second draft".into();
+        assert_eq!(
+            dispatcher
+                .approval_note("draft", &args, &call)
+                .await
+                .as_deref(),
+            Some("First draft")
+        );
+        let changed = dispatcher
+            .review_subject("draft", &args, &later)
+            .await
+            .unwrap();
+        assert!(!held.subject.covers(&changed));
+        assert!(matches!(
+            dispatcher
+                .dispatch_approved("draft", held.arguments, &call, "agent")
+                .await,
+            Err(ToolError::Refused { .. })
+        ));
     }
 
     /// Each case is one raised call with its own context, settled the way a

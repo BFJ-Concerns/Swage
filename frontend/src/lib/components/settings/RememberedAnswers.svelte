@@ -123,6 +123,11 @@
     font-size: var(--font-body-sm);
   }
 
+  li > span {
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
   .none {
     color: var(--ink-mute);
   }

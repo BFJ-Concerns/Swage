@@ -10,12 +10,12 @@
 //! park attempt that storage refused — would be dispatched into a parked run
 //! and replayed on the wake. A run taken up again that has not yet come back
 //! to where it stopped would sleep on work it still owes, and one whose
-//! script has ended would sleep on nothing. These truths are loop-owned: the
-//! journal lags a dispatch (an intent row is written inside the spawned
-//! task), so it must never be the guard. Every arm that can park — a long
-//! timer, a decision hold, an event wait — asks this model instead of reading
-//! the truths for itself, and only this model closes admission, records the
-//! wake and halts the engine.
+//! script has ended would sleep on nothing.
+//!
+//! The journal lags a dispatch. For every kind of wait, [`RunParking::park`]
+//! first checks for replies the script still has to take and waits for the
+//! engine to go idle. Only then may the loop close admission and ask the
+//! store to park if all the decisions and events still wait together.
 //!
 //! Admission is shared with the host the script talks through
 //! (`ChannelWorkflowHost::send`). While a park attempt is outstanding
@@ -39,15 +39,22 @@ use uuid::Uuid;
 use super::host::{HostCommand, HostCommandAdmission, HostCommandAdmissionState};
 use super::replay_order::ReplayOrder;
 
+mod waits;
+pub(super) use waits::{Question, Waiting, Wake};
+
 pub(super) struct RunParking {
+    /// Waits that stayed in process. A later park must cover them all.
+    waits: Vec<Waiting>,
+    /// Attended commands that have not become waits or handed back a reply.
+    unheard: Vec<CancellationToken>,
     /// In-process timers by script-assigned id: the token cancels the armed
     /// sleep when the script abandons the wait.
     armed_timers: HashMap<u64, CancellationToken>,
     /// Spawned host work dispatched by the loop and not yet settled. Shared
     /// with the spawned tasks through their `WorkTicket`s.
     in_flight: Arc<AtomicU32>,
-    /// Commands a refused park handed back, dispatched before the channel is
-    /// read again.
+    /// Commands received while waiting for the script to go idle or for
+    /// storage to decide a park. Served before reading the channel again.
     deferred: VecDeque<HostCommand>,
     /// The admission gate the host's `send` consults.
     admission: Arc<StdMutex<HostCommandAdmission>>,
@@ -143,6 +150,8 @@ impl RunParking {
         replay_order: Arc<ReplayOrder>,
     ) -> Self {
         Self {
+            waits: Vec::new(),
+            unheard: Vec::new(),
             armed_timers: HashMap::new(),
             in_flight: Arc::new(AtomicU32::new(0)),
             deferred: VecDeque::new(),

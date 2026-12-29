@@ -962,19 +962,18 @@ copy_message = "AGFzbQEAAAA="
         .request("POST", "/api/plugins/package/controls", body.clone())
         .await;
     assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["name"], "greeter");
     assert_eq!(
-        preview,
-        json!({
-            "name": "greeter",
-            "web_actions": [{
-                "name": "copy_message",
-                "label": "Copy message",
-                "installation_choice": "Swage’s built-in control",
-                "topic_choice": null
-            }],
-            "reply_controls": []
-        })
+        preview["web_actions"],
+        json!([{
+            "name": "copy_message",
+            "label": "Copy message",
+            "installation_choice": "Swage’s built-in control",
+            "topic_choice": null
+        }])
     );
+    assert_eq!(preview["reply_controls"], json!([]));
+    assert!(!preview.to_string().contains("AGFzbQEAAAA="));
     assert!(fixture.plugin_events().await.is_empty());
     assert!(
         fixture
@@ -1320,6 +1319,7 @@ async fn a_button_two_packages_share_is_accounted_for_as_a_conversation_gets_it(
             "name": "clip",
             "label": "Clip",
             "text_label": null,
+            "shared": true,
             "installation_choice": "plugin alpha",
             "topic_choice": "plugin alpha",
         }])
@@ -1515,5 +1515,126 @@ async fn the_record_of_a_turn_names_what_served_a_step_whose_plugin_is_off() {
         told[0].summary.contains("Swage’s own"),
         "{}",
         told[0].summary
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn install_rechecks_the_name_when_the_copy_is_taken() {
+    change_before_copy(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn install_rechecks_the_settings_when_the_copy_is_taken() {
+    change_before_copy(false).await;
+}
+
+async fn change_before_copy(rename: bool) {
+    let f = fixture().await;
+    let dir = f.package();
+    offer_controls(&dir, OFFERS_COPY, &["copy_message"]);
+    let mut body = json!({"source_path": dir});
+    if !rename {
+        body["shown_topic_id"] = json!(f.topic);
+        body["shown"] = f.preview(&dir, Some(f.topic)).await;
+    }
+    let (reading, resume) = crate::settings::config_write_pause::before_write(dir.clone());
+    let change = async {
+        reading.await.unwrap();
+        if rename {
+            let path = dir.join("plugin.toml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, text.replace("greeter", "replacement")).unwrap();
+        } else {
+            f.topic_settings("[experimentation.locations.\"web_actions.copy_message\"]\nforced_variant = \"greeter\"\n").await;
+        }
+        resume.send(()).unwrap();
+    };
+    let ((status, answer), ()) = tokio::join!(f.request("POST", "/api/plugins", body), change);
+    assert!(status.is_client_error(), "rename {rename}: {answer}");
+    assert!(f.installed_names().await.is_empty());
+    assert!(f.plugin_events().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_agrees_to_the_program_even_where_no_control_changes() {
+    let f = fixture().await;
+    let dir = f.package();
+    let shown = f.preview(&dir, None).await;
+    std::fs::write(dir.join("helper.js"), "function helper() {}").unwrap();
+    let (status, reply) = f.install_shown(&dir, None, &shown).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(f.plugin_events().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_preview_distinguishes_a_shared_button() {
+    let f = fixture().await;
+    let dir = clip_package(f.root.path(), "greeter", false);
+    let private = f.preview(&dir, None).await;
+    clip_package(f.root.path(), "greeter", true);
+    let shared = f.preview(&dir, None).await;
+    assert_ne!(private["reply_controls"], shared["reply_controls"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_preview_accounts_for_dropped_controls() {
+    let f = fixture().await;
+    let dir = clip_package(f.root.path(), "greeter", true);
+    let shared = f.preview(&dir, None).await;
+    assert_eq!(f.install_shown(&dir, None, &shared).await.0, StatusCode::OK);
+    let dir = f.package();
+    offer_controls(&dir, OFFERS_COPY, &["copy_message"]);
+    let replacing = f.preview(&dir, None).await;
+    assert_eq!(replacing["removed_reply_controls"][0]["label"], "Clip");
+    assert_eq!(
+        f.install_shown(&dir, None, &replacing).await.0,
+        StatusCode::OK
+    );
+    let shown = f.preview(&f.package(), None).await;
+    assert_eq!(shown["removed_web_actions"][0]["label"], "Copy message");
+    assert_eq!(
+        shown["removed_web_actions"][0]["installation_choice"],
+        "Swage’s built-in control"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_rebuild_needs_a_new_preview_and_the_record_identifies_its_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture().await;
+    let dir = f.package();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        r#"
+name = "greeter"
+version = "1"
+description = "Greets the person."
+[process]
+command = "greet"
+[[provides.tools]]
+name = "greet"
+description = "Greet someone."
+parameters = { type = "object" }
+"#,
+    )
+    .unwrap();
+    let command = dir.join("greet");
+    std::fs::write(&command, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shown = f.preview(&dir, None).await;
+    std::fs::write(&command, "#!/bin/sh\nexit 1\n").unwrap();
+    let (status, response) = f.install_shown(&dir, None, &shown).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    let fresh = f.preview(&dir, None).await;
+    assert_ne!(fresh["package_digest"], shown["package_digest"]);
+    let (status, response) = f.install_shown(&dir, None, &fresh).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let events = f.plugin_events().await;
+    let installed = &events["plugin_installed"].1;
+    assert_eq!(installed["package_digest"], fresh["package_digest"]);
+    let root = std::path::Path::new(installed["install_dir"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read(root.join("greet")).unwrap(),
+        std::fs::read(command).unwrap()
     );
 }

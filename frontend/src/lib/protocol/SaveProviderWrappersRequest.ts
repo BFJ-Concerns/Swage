@@ -8,9 +8,14 @@ import type { ProviderWrapperChoice } from "./ProviderWrapperChoice";
  *
  * The save is refused where the saved list has changed or can no longer be
  * read, or where a file that could not be read has been edited or repaired.
- * Read the list again, and make only the wanted change to what it holds now.
- * Where that would undo somebody else's edit, the person chooses which to
- * keep.
+ * A conflict can also mean Swage could not check whether the write took
+ * effect. In that case Swage records the outcome as uncertain. Tell the
+ * person the save is unconfirmed.
+ *
+ * Read the list again. If the change is already there, report what the file
+ * holds without saving again. Otherwise make only the wanted change to what it
+ * holds now. Where that would undo somebody else's edit, the person chooses
+ * which to keep.
  *
  * An entry whose reading carries a `problem` can be kept, moved to an offered
  * revision or left out. Leaving it out lets calls go without what it was there

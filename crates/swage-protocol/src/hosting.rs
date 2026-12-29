@@ -72,6 +72,10 @@ pub struct ApprovalSummary {
     pub agent_id: String,
     /// What the person is asked to allow.
     pub subject: question::QuestionSubject,
+    /// Other subjects the person may choose to remember, in index order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub alternatives: Vec<question::QuestionSubject>,
     /// The scopes an allowing answer may be given.
     pub offered: Vec<question::AnswerScope>,
     pub tool_name: Option<String>,
@@ -112,11 +116,9 @@ pub struct ApprovalListQuery {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ApprovalDecisionRequest {
-    pub decision: approval::ApprovalDecisionValue,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub scope: question::AnswerScope,
-    pub reason: Option<String>,
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub answer: approval::ApprovalDecision,
     /// Whether the person explicitly chose to allow a question that was
     /// already refused or expired.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

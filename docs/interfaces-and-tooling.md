@@ -879,17 +879,41 @@ Open the call to read the instructions it returned.
 each is for, those only one agent has included. Choose the topic on the page.
 The switch beside a skill turns it on or off for every topic. A skill switched
 off is offered to no agent, has no slash command, and its workflows do not
-start. Swage ships six switched off: `assembly`, `commission`, `maestro` and
-`shakedown`, which run the phases of one way of commissioning and building
-software, `project-docs`, which writes and checks a repository's
-documentation, and `workflow-authoring`, for writing workflows of your own.
-Switch one on there, or ask an agent granted `skill` to. An install that had
-them before keeps them on, and `workflow-authoring` stays on where you had
-saved or run a workflow.
+start. Swage ships seven switched off: `email`, described below; `assembly`,
+`commission`, `maestro` and `shakedown`, which run the phases of one way of
+commissioning and building software; `project-docs`, which writes and checks a
+repository's documentation; and `workflow-authoring`, for writing workflows of
+your own. Switch one on there, or ask an agent granted `skill` to. An install
+that already had the others keeps them on, `workflow-authoring` only where you
+had saved or run a workflow; `email` is new and starts off.
 
 A skill can bring tools with it. Agents are told of the tools for writing
 workflows, answering their questions and reading their accounts while a skill
 that uses them is on. See [Workflow tools](#gateway-tools).
+
+### Email
+
+Switch on `email` in **Settings → Skills** and you can ask an agent to find,
+read, answer and send your email in a sentence, as in "what did the plumber
+say about Tuesday?" or "tell Bob that 12:30 is fine". Asked to send, it sends.
+
+The skill has the agent use [Himalaya](https://github.com/pimalaya/himalaya),
+a mail program for the command line. If you already use version 3 of it and
+your account there can do what you asked, the agent uses that. Otherwise it
+installs a copy of its own in `~/.local/share/swage-email`, sets up your address
+there, and leaves any Himalaya and settings of yours as they are. It asks you to
+enter the password in Swage, which [keeps it as a login](#logins-in-programs)
+that Himalaya fetches each time; the settings hold only the login's name. If
+your own Himalaya settings already fetch a password for that address, the agent
+has its copy fetch it the same way. To be asked before an agent uses a login
+kept in Swage, tick **Ask me before an agent uses it** on it in **Settings →
+Logins**.
+
+Gmail, iCloud, Fastmail and others want a password made for one program, an
+"app password", and not the one you sign in with; you make it in your account
+there. Outlook.com takes no password from a mail program, so for it, and for
+any other provider that refuses one, the agent uses the provider's website in
+its browser, where you sign in once.
 
 ## Image attachments
 

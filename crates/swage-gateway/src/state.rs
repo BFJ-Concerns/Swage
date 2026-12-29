@@ -1569,6 +1569,7 @@ mod tests {
             .expect("sender should be present");
         sender
             .send(ApprovalDecision {
+                alternative: None,
                 decision: ApprovalDecisionValue::Approved,
                 scope: swage_agent::approval::AnswerScope::Once,
                 reason: None,

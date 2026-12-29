@@ -19,6 +19,7 @@ fn an_approval_that_is_asked_is_shown_on_its_conversation() {
             turn_id,
             agent_id: "agent-1".to_string(),
             subject: tool_question("shell"),
+            alternatives: Vec::new(),
             offered: vec![AnswerScope::Once, AnswerScope::Session],
             tool_name: Some("shell".to_string()),
             tool_arguments: Some(serde_json::json!({"cmd": "ls"})),

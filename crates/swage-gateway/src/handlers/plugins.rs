@@ -70,25 +70,15 @@ pub async fn preview_plugin_controls(
             "Choose a package directory.".to_owned(),
         ));
     }
-    let path = std::path::PathBuf::from(path);
-    let package = tokio::task::spawn_blocking(move || swage_plugin::read_package(&path))
+    let (manifest, digest) = installation::inspect(std::path::Path::new(path))
         .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .map_err(|error| match error {
-            // TOML parse errors can quote whole lines from the package.
-            swage_plugin::PackageError::Manifest(swage_plugin::ManifestError::Parse(_)) => {
-                ApiError::validation(
-                    "Could not read plugin.toml. Check its syntax and required fields.".into(),
-                )
-            }
-            other => ApiError::validation(other.to_string()),
-        })?;
-    // What is shown is how each control stands once this package is
-    // installed and enabled as asked, which is what the person agrees to.
+        .map_err(plugin_service_error)?;
+    let _installing = state.plugins.hold_installs().await;
     Ok(Json(
         installation::preview(
             &state,
-            &package.manifest,
+            &manifest,
+            &digest,
             &request.enable,
             request.shown_topic_id,
         )

@@ -20,8 +20,7 @@
   session's permissions) is shown and answered by the same card.
 -->
 <script lang="ts">
-  import { approvePendingAction, rejectPendingAction } from "../api/operator";
-  import type { AnswerScope } from "../protocol/AnswerScope";
+  import { approvePendingAction, rejectPendingAction, type ApprovalChoice } from "../api/operator";
   import type { PendingApproval } from "../stores/streaming";
   import { takeSessionPage } from "../browser-page";
   import QuestionAnswers from "./QuestionAnswers.svelte";
@@ -41,18 +40,16 @@
   let busy = $state<"allow" | "deny" | null>(null);
   let error = $state<string | null>(null);
 
-  async function allow(scope: AnswerScope): Promise<void> {
+  async function allow(...choice: ApprovalChoice): Promise<void> {
     const { subject } = approval;
     if (subject.kind === "sign_in") {
       await decide("allow", async () => onNavigate?.(await takeSessionPage(subject.session_id, subject.site)));
       return;
     }
-    await decide(
-      "allow",
-      () => refused
-        ? approvePendingAction(approval.approval_id!, "approval card", scope, true)
-        : approvePendingAction(approval.approval_id!, "approval card", scope),
-    );
+    const [scope, ...selection] = choice;
+    await decide("allow", () => refused
+      ? approvePendingAction(approval.approval_id!, "approval card", scope, true, ...selection)
+      : approvePendingAction(approval.approval_id!, "approval card", ...choice));
   }
 
   async function deny(): Promise<void> {
@@ -114,6 +111,7 @@
     <div class="actions">
       <QuestionAnswers
         subject={approval.subject}
+        alternatives={approval.alternatives}
         offered={approval.offered}
         forAction={approval.for_action === true || "reply_action" in approval}
         {busy}
@@ -167,7 +165,7 @@
     font-weight: 500;
     line-height: 1.35;
     overflow-wrap: anywhere;
-    white-space: pre-line;
+    white-space: pre-wrap;
   }
 
   .skill-directory {

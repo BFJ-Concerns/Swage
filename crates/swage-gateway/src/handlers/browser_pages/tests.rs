@@ -168,6 +168,7 @@ async fn answered_by_closing(ending: super::Ending) {
     let session_id = Uuid::new_v4();
     let page_id = Uuid::new_v4();
     let sign_in = || NewApprovalRequest {
+        alternatives: Vec::new(),
         owner: QuestionOwner::ReplyAction(ReplyActionRef {
             message_id: Uuid::new_v4(),
             invocation_id: Uuid::new_v4(),

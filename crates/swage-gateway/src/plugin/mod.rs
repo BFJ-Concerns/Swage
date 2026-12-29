@@ -243,13 +243,7 @@ impl InstalledPlugin {
             provides: manifest
                 .map(|manifest| PluginProvides {
                     web_actions: web_action::offers(manifest),
-                    reply_controls: manifest
-                        .provides
-                        .reply_controls
-                        .iter()
-                        .cloned()
-                        .map(Into::into)
-                        .collect(),
+                    reply_controls: control_account::buttons(manifest),
                     settings_sections: manifest.provides.settings_sections.clone(),
                     tools: manifest
                         .provides
@@ -387,6 +381,18 @@ fn provenance_of(recorded: &str) -> PluginProvenance {
         PluginProvenance::Shipped
     } else {
         PluginProvenance::Installed
+    }
+}
+
+fn package_error(error: PackageError) -> PluginServiceError {
+    // A TOML parser diagnostic may quote private lines from a package.
+    match error {
+        PackageError::Manifest(swage_plugin::ManifestError::Parse(_)) => {
+            PluginServiceError::Refused(
+                "Could not read plugin.toml. Check its syntax and required fields.".into(),
+            )
+        }
+        other => PluginServiceError::Refused(other.to_string()),
     }
 }
 
@@ -796,7 +802,7 @@ impl PluginService {
             session_id,
             provenance,
             enable,
-            &|_| Ok(()),
+            None,
         )
         .await
     }
@@ -812,15 +818,9 @@ impl PluginService {
         session_id: Option<Uuid>,
         provenance: PluginProvenance,
         enable: PluginInstallEnablement,
-        agreed: &(dyn Fn(&swage_plugin::PluginManifest) -> Result<(), PluginServiceError> + Sync),
+        agreed: Option<installation::Agreement<'_>>,
     ) -> Result<PluginSummary, PluginServiceError> {
-        let package =
-            read_package(source).map_err(|error| PluginServiceError::Refused(error.to_string()))?;
-        let enable = if package.manifest.provides.provider_wrappers.is_empty() {
-            enable
-        } else {
-            PluginInstallEnablement::Unchanged
-        };
+        let package = read_package(source).map_err(package_error)?;
         let name = package.manifest.name.clone();
         // Added steps name their handler independently of the kernel slot
         // that reaches them. The graph checks that pairing at activation.
@@ -850,6 +850,8 @@ impl PluginService {
                 ))
             })?;
 
+        #[cfg(test)]
+        crate::settings::config_write_pause::wait(source).await;
         let target = install_dir(&self.plugins_root, &name, next_revision);
         let installed_package = match install_package(&package, &target) {
             Err(PackageError::AlreadyInstalled { .. }) => {
@@ -860,9 +862,23 @@ impl PluginService {
             }
             result => result,
         }
-        .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
+        .map_err(package_error)?;
         let mut pending = PendingPackage(Some(installed_package.root.clone()));
-        agreed(&installed_package.manifest)?;
+        // Preflight rejects collisions before creating an install directory.
+        // Only that validated manifest may proceed, even without a review.
+        let manifest = &installed_package.manifest;
+        let enable = installation::effective_enablement(manifest, enable);
+        let package_digest = installed_package
+            .digest()
+            .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
+        if let Some(agreement) = agreed {
+            agreement.check(manifest, &package_digest, &enable).await?;
+        }
+        if manifest != &package.manifest {
+            return Err(PluginServiceError::Stale(
+                "The package changed during installation. Nothing was installed.".into(),
+            ));
+        }
         let manifest_json = serde_json::to_value(&installed_package.manifest)
             .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         let execution = self
@@ -875,6 +891,7 @@ impl PluginService {
             .storage
             .record_plugin_revision(
                 NewPluginRevision {
+                    package_digest,
                     plugin_name: name.clone(),
                     revision: next_revision,
                     version: installed_package.manifest.version.clone(),
@@ -1155,8 +1172,7 @@ impl PluginService {
         })
     }
 
-    #[cfg(test)]
-    pub fn summary(&self, name: &str) -> Option<PluginSummary> {
+    pub(crate) fn summary(&self, name: &str) -> Option<PluginSummary> {
         self.read().get(name).map(InstalledPlugin::summary)
     }
 

@@ -14,11 +14,18 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      `placements` says where it attaches in the turn, each with an `outcome`: `placed`, \
      `taken_by_revision` where the turn graph places it instead, declined or refused with \
      the reason, or `inactive`. `secrets` are those it asks for, each with the \
-     `granted_secret_id` or null. Every change returns the plugin as `list` shows it.\n\n\
-     `install` checks the package, installs it and enables it in one call. Under a name \
-     already installed, it becomes that plugin's new revision. A topic's own `enable` or \
-     `disable` overrides the install's there. A wrapper around provider calls does nothing \
-     until it is placed with `settings`. `remove` takes a plugin out everywhere, with its \
+     `granted_secret_id` or null. Each change returns a summary in \
+     `changed`. All but `remove` also return the updated `plugin` as `list` shows it.\n\n\
+     `install` checks and installs the package at `source_path`. Under a name already \
+     installed, it becomes that plugin's new revision. Approval covers only the package and \
+     changes the person saw. If Swage refuses an install because either has changed, tell \
+     the person nothing was installed. Use a new `install` call to get fresh approval for \
+     the current package and what it would change.\n\n\
+     Installing a provider wrapper package leaves enablement unchanged whatever the scope. \
+     A wrapper takes effect only after you place its revision in the provider call list \
+     with `settings` and the gateway restarts. Installation enables other plugins in the \
+     chosen scope unless `scope` is `none`. A topic's own `enable` or `disable` overrides \
+     the install's there. `remove` takes a plugin out everywhere, with its \
      enablement, its grants and its saved settings. One shipped with Swage can only be \
      disabled.\n\n\
      A plugin's code reads a credential only once a stored secret is granted to the name \
@@ -122,7 +129,8 @@ pub(super) fn parameters() -> Value {
                     plugin off; or, for `install` only, `none`, which leaves a new plugin enabled \
                     nowhere and has a new revision serve where the plugin is enabled already. Left \
                     out: the topic `topic_id` names, else this conversation's topic, else the \
-                    whole install."
+                    whole install. Installing a provider wrapper package leaves enablement \
+                    unchanged for every scope."
             },
             "topic_id": {
                 "type": "string",

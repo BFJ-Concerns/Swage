@@ -210,6 +210,7 @@ pub(super) async fn still_current(
     let schedule_id = match &question.subject {
         QuestionSubject::ScheduleNeeds { schedule_id, .. } => Some(*schedule_id),
         QuestionSubject::ToolCall { .. }
+        | QuestionSubject::ToolVersion { .. }
         | QuestionSubject::Skill { .. }
         | QuestionSubject::Location { .. }
         | QuestionSubject::Site { .. }
@@ -314,6 +315,7 @@ async fn put_together(
             needs,
         };
         let asked = NewApprovalRequest {
+            alternatives: subject.alternatives(),
             owner: QuestionOwner::Session(asker.conversation),
             agent_id: asker.agent_id,
             offered: subject.offered_scopes(&asker.place),

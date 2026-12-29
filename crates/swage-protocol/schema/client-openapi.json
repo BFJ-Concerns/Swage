@@ -209,15 +209,26 @@
         "type": "object"
       },
       "ApprovalDecisionRequest": {
+        "description": "The person's answer to a question: the verdict, and how far an allowing\nanswer reaches.",
         "properties": {
           "allow_after_all": {
             "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
             "type": "boolean"
           },
+          "alternative": {
+            "description": "Zero-based index into the question's alternatives. Omit to allow\nthe subject as asked. Only a remembered yes can choose another.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "decision": {
             "$ref": "#/components/schemas/ApprovalDecisionValue"
           },
           "reason": {
+            "description": "Optional human-readable rationale from the reviewer.",
             "type": [
               "string",
               "null"
@@ -315,6 +326,13 @@
         "properties": {
           "agent_id": {
             "type": "string"
+          },
+          "alternatives": {
+            "description": "Other subjects the person may choose to remember, in index order.",
+            "items": {
+              "$ref": "#/components/schemas/QuestionSubject"
+            },
+            "type": "array"
           },
           "asked_in_turn": {
             "description": "The turn whose call met the question, which it keeps when the question\nis left to its conversation.",
@@ -2267,6 +2285,15 @@
               "allow_after_all": {
                 "description": "Whether the person explicitly chose to allow a question that was\nalready refused or expired.",
                 "type": "boolean"
+              },
+              "alternative": {
+                "description": "Zero-based index into the question's alternatives for a\nremembered yes. Omit to allow the subject as asked.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "approval_id": {
                 "description": "Identifies the approval request being resolved.",
@@ -5268,6 +5295,11 @@
           {
             "const": "conflict",
             "description": "The operation collides with existing state (a duplicate name, an\nimmutable record).",
+            "type": "string"
+          },
+          {
+            "const": "save_unconfirmed",
+            "description": "A write may have taken effect. The caller must reconcile with the file.",
             "type": "string"
           },
           {
@@ -8683,14 +8715,74 @@
       "PluginControlPreview": {
         "description": "The controls of the page a package on disk offers, before installation:\neach with who serves it once the package is installed and enabled as\nasked.",
         "properties": {
+          "disabled_topics": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enable": {
+            "$ref": "#/components/schemas/PluginInstallEnablement",
+            "description": "The effective change and the resulting scopes, including existing overrides."
+          },
+          "enabled_for_install": {
+            "type": "boolean"
+          },
+          "enabled_topics": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "grants": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "name": {
             "type": "string"
+          },
+          "package_digest": {
+            "description": "SHA-384 of the package tree, including process commands and helpers.",
+            "type": "string"
+          },
+          "provider_wrappers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "removed_reply_controls": {
+            "items": {
+              "$ref": "#/components/schemas/ProvidedReplyControl"
+            },
+            "type": "array"
+          },
+          "removed_web_actions": {
+            "items": {
+              "$ref": "#/components/schemas/ProvidedWebAction"
+            },
+            "type": "array"
+          },
+          "replaced_revision": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "reply_controls": {
             "items": {
               "$ref": "#/components/schemas/ProvidedReplyControl"
             },
             "type": "array"
+          },
+          "version": {
+            "type": "string"
           },
           "web_actions": {
             "items": {
@@ -8701,6 +8793,16 @@
         },
         "required": [
           "name",
+          "version",
+          "package_digest",
+          "grants",
+          "provider_wrappers",
+          "enable",
+          "enabled_for_install",
+          "enabled_topics",
+          "disabled_topics",
+          "removed_web_actions",
+          "removed_reply_controls",
           "web_actions",
           "reply_controls"
         ],
@@ -9463,6 +9565,9 @@
           "name": {
             "type": "string"
           },
+          "shared": {
+            "type": "boolean"
+          },
           "text_label": {
             "description": "When present, the button comes with a text field of this label.",
             "type": [
@@ -9479,6 +9584,7 @@
           }
         },
         "required": [
+          "shared",
           "name",
           "label"
         ],
@@ -10437,6 +10543,33 @@
             "required": [
               "kind",
               "tool"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "One call against the version the person saw. Even a remembered\nanswer requires both the same arguments and the same inspection.\nNeither digest grants use of the tool by name.",
+            "properties": {
+              "arguments_hash": {
+                "description": "SHA-384 of the canonical call arguments.",
+                "type": "string"
+              },
+              "digest": {
+                "description": "SHA-384 of the tool's account of what the call would act on\nand change, independent of how the question is worded.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "tool_version",
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "tool",
+              "arguments_hash",
+              "digest"
             ],
             "type": "object"
           },
@@ -11646,6 +11779,66 @@
             "type": "object"
           },
           {
+            "description": "One invocation, or all invocations for this destination and login\nwhen both command and script are absent. Only the gateway resolves\nthese, never a name supplied in a tool's generic needs.",
+            "properties": {
+              "command": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "destination": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "digest": {
+                "description": "SHA-384 of the script bytes covered by this answer.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "administrator_command",
+                "type": "string"
+              },
+              "login": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "login_id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "script": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "times_marked": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "command"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Running something where Swage's limits do not hold it.",
             "properties": {
               "kind": {
@@ -12182,7 +12375,7 @@
       },
       "SaveProviderWrappersRequest": {
         "additionalProperties": false,
-        "description": "Replaces the list of wrappers around the install's provider calls, from the\ngateway's next start. A conversation that runs in a maker's installed\nprogram, such as Codex, passes through none.\n\nThe save is refused where the saved list has changed or can no longer be\nread, or where a file that could not be read has been edited or repaired.\nRead the list again, and make only the wanted change to what it holds now.\nWhere that would undo somebody else's edit, the person chooses which to\nkeep.\n\nAn entry whose reading carries a `problem` can be kept, moved to an offered\nrevision or left out. Leaving it out lets calls go without what it was there\nto do, so that is the person's to choose, and so is overwriting a file that\ncould not be read, which may still hold wrappers.",
+        "description": "Replaces the list of wrappers around the install's provider calls, from the\ngateway's next start. A conversation that runs in a maker's installed\nprogram, such as Codex, passes through none.\n\nThe save is refused where the saved list has changed or can no longer be\nread, or where a file that could not be read has been edited or repaired.\nA conflict can also mean Swage could not check whether the write took\neffect. In that case Swage records the outcome as uncertain. Tell the\nperson the save is unconfirmed.\n\nRead the list again. If the change is already there, report what the file\nholds without saving again. Otherwise make only the wanted change to what it\nholds now. Where that would undo somebody else's edit, the person chooses\nwhich to keep.\n\nAn entry whose reading carries a `problem` can be kept, moved to an offered\nrevision or left out. Leaving it out lets calls go without what it was there\nto do, so that is the person's to choose, and so is overwriting a file that\ncould not be read, which may still hold wrappers.",
         "properties": {
           "replace_unreadable": {
             "description": "Only when the person chooses to overwrite the unreadable file, copy\nunreadable_revision from that reading and send replaces: [] alongside the\ncomplete wrappers list. A changed or repaired file invalidates the request.",
@@ -15229,6 +15422,13 @@
               "agent_id": {
                 "description": "Agent that raised the gate.",
                 "type": "string"
+              },
+              "alternatives": {
+                "description": "Other subjects the person may choose to remember, in index order.",
+                "items": {
+                  "$ref": "#/components/schemas/QuestionSubject"
+                },
+                "type": "array"
               },
               "approval_id": {
                 "description": "Unique identifier for this approval request.",

@@ -2602,6 +2602,7 @@ pub struct PluginRevisionRecord {
 /// number (the next after the plugin's last); the store refuses a repeat.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewPluginRevision {
+    pub package_digest: String,
     pub plugin_name: String,
     pub revision: u32,
     pub version: String,
@@ -2920,6 +2921,7 @@ pub enum SessionQuestionDecision {
     Allow {
         /// How far the yes reaches, kept with the question.
         scope: AnswerScope,
+        alternative: Option<u32>,
         remember: Vec<swage_protocol::client::question::RememberedAnswer>,
         reason: Option<String>,
     },
@@ -2990,6 +2992,10 @@ pub struct ApprovalRequest {
     /// The scopes an allowing answer may be given, as the question was
     /// raised with them. A decision with any other scope is refused.
     pub offered: Vec<AnswerScope>,
+    /// Other subjects offered for the same work, each valid for every
+    /// offered scope beyond Once. The order fixes their decision indices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<QuestionSubject>,
     /// The tool whose call raised the question, where a call did.
     pub tool_name: Option<String>,
     /// That call's arguments, for display with the question.
@@ -3016,6 +3022,9 @@ pub struct ApprovalRequest {
     pub used_at: Option<DateTime<Utc>>,
     /// How far the yes to a question that belongs to its session reaches.
     pub allowed_for: Option<AnswerScope>,
+    /// Which alternative was chosen, absent for the original subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternative: Option<u32>,
     /// Where it was asked, kept where the session alone does not say it.
     pub place: Option<QuestionPlace>,
 }
@@ -3154,6 +3163,9 @@ pub struct NewApprovalRequest {
     pub agent_id: String,
     pub subject: QuestionSubject,
     pub offered: Vec<AnswerScope>,
+    /// Other subjects offered for the same work, each valid for every
+    /// offered scope beyond Once. The order fixes their decision indices.
+    pub alternatives: Vec<QuestionSubject>,
     pub tool_name: Option<String>,
     pub tool_arguments: Option<serde_json::Value>,
     pub hook_name: Option<String>,

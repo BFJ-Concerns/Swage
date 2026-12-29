@@ -90,7 +90,9 @@ pub(crate) async fn in_words_for_place(
         {
             allowed_words(subject)
         }
-        QuestionSubject::ToolCall { .. } | QuestionSubject::Resource { .. } => match call {
+        QuestionSubject::ToolCall { .. }
+        | QuestionSubject::ToolVersion { .. }
+        | QuestionSubject::Resource { .. } => match call {
             Some((tool, arguments)) => call_words(state, session_id, tool, arguments).await,
             None => return asked,
         },
@@ -573,6 +575,9 @@ fn allowed_words(subject: &QuestionSubject) -> String {
             tool,
             action: Some(action),
         } => format!("use {} to {}", spaced(tool), spaced(action)),
+        QuestionSubject::ToolVersion { tool, .. } => {
+            format!("repeat the same {} call on the same version", spaced(tool))
+        }
         subject => subject.resource().map_or_else(
             || spaced(subject.kind().as_str()),
             |resource| resource_words(&resource),
@@ -593,6 +598,37 @@ pub(crate) fn resource_words(resource: &Resource) -> String {
                 "use the service at {} on this computer",
                 home_as_tilde(path)
             )
+        }
+        ResourceItem::AdministratorCommand { call } => {
+            let swage_protocol::client::resource::AdministratorCommand {
+                destination,
+                login,
+                command,
+                script,
+                digest,
+                ..
+            } = call.as_ref();
+            let target = destination.as_ref().map_or_else(
+                || "this computer".to_owned(),
+                |host| format!("{} over SSH", quoted(host)),
+            );
+            let with = login.as_ref().map_or_else(
+                || "without a password".to_owned(),
+                |name| format!("with the password from {}", quoted(name)),
+            );
+            let mut action = match script {
+                Some(path) => format!("the shell script {path:?}"),
+                None if command.is_empty() => "any command".to_owned(),
+                None => command
+                    .iter()
+                    .map(|arg| format!("{arg:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            };
+            if let Some(version) = digest {
+                action = format!("{action} (script version {version})");
+            }
+            format!("run {action} as administrator on {target} {with}")
         }
         ResourceItem::Administrator => "use administrator rights".to_owned(),
         ResourceItem::Unconfined => "run things outside Swage’s limits".to_owned(),

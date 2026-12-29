@@ -100,12 +100,19 @@ struct ReviewedChange {
     allowed: bool,
 }
 
+struct BoundReview {
+    subject: QuestionSubject,
+    /// Kept with the subject so wording a question never has to inspect
+    /// the version a second time.
+    note: Option<String>,
+}
+
 /// The invocation one raised call was handed to execution as, shared between
 /// the context the dispatcher reports to and the code that settles the call.
 #[derive(Clone, Default)]
 pub struct Admission {
     admitted: Arc<Mutex<Option<ToolInvocation>>>,
-    review: Arc<Mutex<Option<QuestionSubject>>>,
+    review: Arc<Mutex<Option<BoundReview>>>,
     /// For a login review answered in person, its mark count at that yes.
     login_marks: Arc<Mutex<Option<u32>>>,
     /// What the questions about the call say.
@@ -138,12 +145,21 @@ impl Admission {
     /// wait. A call reviewed more than once, by a hook and then by its
     /// tool's own requirement, is bound to the latest: each review reads the
     /// resource again.
-    pub(crate) fn bind_review(&self, subject: QuestionSubject) {
+    pub(crate) fn bind_review(&self, subject: QuestionSubject, note: Option<String>) {
         let mut review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
-        if review.as_ref() != Some(&subject) {
+        if review.as_ref().map(|r| &r.subject) != Some(&subject) {
             self.set_login_marks(None);
         }
-        *review = Some(subject);
+        *review = Some(BoundReview { subject, note });
+    }
+
+    pub(crate) fn review_note(&self, tool_name: &str) -> Option<String> {
+        let review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
+        let review = review.as_ref()?;
+        match &review.subject {
+            QuestionSubject::ToolVersion { tool, .. } if tool == tool_name => review.note.clone(),
+            _ => None,
+        }
     }
 
     /// Take note that the person was asked about this call and said yes. A
@@ -247,7 +263,8 @@ impl Admission {
         self.review
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|review| review.subject.clone())
     }
 
     /// The admission of a call raised as `raised_tool` with

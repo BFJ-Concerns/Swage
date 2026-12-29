@@ -17,8 +17,8 @@ const CALLING: &str = "Each call runs one `operation` from the list below. A rea
      would, and is recorded against this session; where it waits for the person's yes, \
      Swage asks them itself. Before the first call of an operation that takes a body, call \
      it with `explain` true, which runs nothing and returns the body's schema with what \
-     each field does. Before you change something, read how it stands. A refusal says why, \
-     and nothing has changed.";
+     each field does. Before you change something, read how it stands. If an \
+     error leaves the outcome uncertain, read the item again before repeating the change.";
 
 /// A resource tool's description: its own account, how it is called, and
 /// its operations.

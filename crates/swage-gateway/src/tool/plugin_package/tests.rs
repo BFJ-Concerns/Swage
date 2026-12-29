@@ -143,7 +143,8 @@ impl Fixture {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let base = self.context(session);
         let ctx = GatewayToolContext::new(&base, tx, self.storage.clone())
-            .with_app_state(Some(self.state.clone()));
+            .with_app_state(Some(self.state.clone()))
+            .with_call_admission(Default::default());
         let dispatcher = self.reviewed();
         let params = PluginPackageTool.normalise_call(params);
         match dispatcher
@@ -190,7 +191,8 @@ async fn a_change_waits_for_approval_and_nothing_happens_without_it() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let base = fixture.context(fixture.in_topic);
     let ctx = GatewayToolContext::new(&base, tx, fixture.storage.clone())
-        .with_app_state(Some(fixture.state.clone()));
+        .with_app_state(Some(fixture.state.clone()))
+        .with_call_admission(Default::default());
     let dispatcher = fixture.reviewed();
 
     let install = json!({"action": "install", "source_path": source.display().to_string()});
@@ -231,7 +233,8 @@ async fn a_change_waits_for_approval_and_nothing_happens_without_it() {
         );
     }
 
-    // Listing changes nothing and is not held.
+    // Each call has its own admission. Listing changes nothing and is not held.
+    let ctx = ctx.with_call_admission(Default::default());
     let listed = dispatcher
         .dispatch(NAME, json!({"action": "list"}), &ctx, "gateway")
         .await
@@ -239,6 +242,7 @@ async fn a_change_waits_for_approval_and_nothing_happens_without_it() {
     assert_eq!(listed.result, json!({"plugins": []}));
 
     // Enabling an installed plugin is held as well.
+    let ctx = ctx.with_call_admission(Default::default());
     fixture.call(fixture.in_topic, install).await.unwrap();
     let held = dispatcher
         .dispatch(
@@ -1388,5 +1392,125 @@ async fn buttons_under_a_reply_are_disclosed_in_the_listing_and_before_a_change(
     assert!(
         question.contains("• Clip — topic setting: plugin rival"),
         "{question}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_answer_does_not_cover_a_rebuilt_package() {
+    let f = fixture().await;
+    let source = f.package();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let base = f.context(f.in_topic);
+    let ctx = GatewayToolContext::new(&base, tx, f.storage.clone())
+        .with_app_state(Some(f.state.clone()))
+        .with_call_admission(Default::default());
+    let dispatcher = f.reviewed();
+    let args = json!({"action":"install","source_path":source});
+    let Err(ToolError::RequiresApproval { call }) = dispatcher
+        .dispatch(NAME, args.clone(), &ctx, "gateway")
+        .await
+    else {
+        panic!("expected a question")
+    };
+    let prompt = dispatcher.approval_prompt(NAME, None, &args, &ctx).await;
+    assert!(prompt.contains("greeter"));
+    std::fs::write(source.join("plugin.js"), SCRIPT.replace("Hello", "Welcome")).unwrap();
+    let result = dispatcher
+        .dispatch_approved(NAME, call.arguments, &ctx, "gateway")
+        .await;
+    assert!(result.is_err(), "installed a rebuilt package: {result:?}");
+    assert!(f.plugin_events(f.in_topic).await.is_empty());
+    assert!(f.state.plugins.list().await.unwrap().plugins.is_empty());
+    let later = ctx.with_call_admission(Default::default());
+    let next = dispatcher
+        .review_subject(NAME, &args, &later)
+        .await
+        .unwrap();
+    assert!(!call.subject.covers(&next));
+    f.call(f.in_topic, args)
+        .await
+        .expect("a new approval covers the new build");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn installing_a_provider_wrapper_reports_no_enablement() {
+    let f = fixture().await;
+    let source = f.package();
+    std::fs::write(
+        source.join("plugin.toml"),
+        r#"
+name = "guarded"
+version = "1"
+description = "Stands around each request."
+script = "plugin.js"
+[[provides.provider_wrappers]]
+name = "guarded"
+"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("plugin.js"), r#"swage.provide.providerWrapper("guarded", { request() { return { action: "continue" }; } });"#).unwrap();
+    let args = json!({"action":"install","source_path":source});
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let base = f.context(f.in_topic);
+    let ctx = GatewayToolContext::new(&base, tx, f.storage.clone())
+        .with_app_state(Some(f.state.clone()))
+        .with_call_admission(Default::default());
+    let dispatcher = f.reviewed();
+    dispatcher.review_subject(NAME, &args, &ctx).await.unwrap();
+    let prompt = dispatcher.approval_prompt(NAME, None, &args, &ctx).await;
+    let result = f.call(f.in_topic, args).await.unwrap();
+    assert_eq!(result["plugin"]["enabled_topics"], json!([]));
+    assert!(
+        prompt.contains("wrapper") && !prompt.contains("Enables it for: the topic"),
+        "{prompt}, {result}"
+    );
+    assert!(!result["changed"].as_str().unwrap().contains("enabled it"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_question_accounts_for_buttons_lost_and_checks_their_successor() {
+    let f = fixture().await;
+    let old = clip_package(f.root.path(), "greeter");
+    f.call(f.in_topic, json!({"action":"install","source_path":old}))
+        .await
+        .unwrap();
+    let source = f.package();
+    let args = json!({"action":"install","source_path":source});
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let base = f.context(f.in_topic);
+    let ctx = GatewayToolContext::new(&base, tx, f.storage.clone())
+        .with_app_state(Some(f.state.clone()))
+        .with_call_admission(Default::default());
+    let dispatcher = f.reviewed();
+    let Err(ToolError::RequiresApproval { call }) = dispatcher
+        .dispatch(NAME, args.clone(), &ctx, "gateway")
+        .await
+    else {
+        panic!("expected a question")
+    };
+    let prompt = dispatcher.approval_prompt(NAME, None, &args, &ctx).await;
+    assert!(
+        prompt.contains("Clip") && prompt.contains("no button"),
+        "{prompt}"
+    );
+    // A different plugin now serves the button the upgrade would remove.
+    let rival = clip_package(f.root.path(), "keeper");
+    f.call(f.in_topic, json!({"action":"install","source_path":rival}))
+        .await
+        .unwrap();
+    dispatcher
+        .dispatch_approved(NAME, call.arguments, &ctx, "gateway")
+        .await
+        .unwrap_err();
+    assert_eq!(f.state.plugins.summary("greeter").unwrap().revision, 1);
+    let fresh = ctx.with_call_admission(Default::default());
+    dispatcher
+        .review_subject(NAME, &args, &fresh)
+        .await
+        .unwrap();
+    let prompt = dispatcher.approval_prompt(NAME, None, &args, &fresh).await;
+    assert!(
+        prompt.contains("Clip") && prompt.contains("plugin keeper"),
+        "{prompt}"
     );
 }

@@ -4,4 +4,8 @@ import type { LocationAccess } from "./LocationAccess";
 /**
  * The kinds of thing an agent could use.
  */
-export type ResourceItem = { "kind": "folder", path: string, access: LocationAccess, } | { "kind": "tool", name: string, } | { "kind": "login", name: string, id?: string | null, } | { "kind": "setting", name: string, } | { "kind": "site", host: string, } | { "kind": "local_service", path: string, } | { "kind": "administrator" } | { "kind": "unconfined" };
+export type ResourceItem = { "kind": "folder", path: string, access: LocationAccess, } | { "kind": "tool", name: string, } | { "kind": "login", name: string, id?: string | null, } | { "kind": "setting", name: string, } | { "kind": "site", host: string, } | { "kind": "local_service", path: string, } | { "kind": "administrator" } | { "kind": "administrator_command", destination?: string | null, login?: string | null, login_id?: string | null, times_marked?: number | null, command: Array<string>, script?: string | null,
+/**
+ * SHA-384 of the script bytes covered by this answer.
+ */
+digest?: string | null, } | { "kind": "unconfined" };

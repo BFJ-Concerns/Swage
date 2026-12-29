@@ -363,6 +363,10 @@ pub(crate) mod test_support {
     }
 
     /// Serialises tests that mutate `SWAGE_HOME`, which is process-wide state.
+    ///
+    /// Tests that also take [`ProcessEnvGuard::lock`] (including
+    /// `secret::tests::with_secret_env`) must acquire `SwageHomeGuard` first so
+    /// concurrent tests cannot deadlock on opposite lock orders.
     pub(crate) struct SwageHomeGuard {
         _env: crate::fixtures::ProcessEnvGuard,
         temp_dir: Option<tempfile::TempDir>,

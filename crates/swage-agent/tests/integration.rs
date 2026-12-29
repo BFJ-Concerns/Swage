@@ -339,7 +339,7 @@ impl Tool for TruncatedMetadataTool {
             "truncated": true,
             "total_bytes": 4096,
             "follow_up": {
-                "tool": "file_read",
+                "tool": "truncated_metadata",
                 "arguments": {
                     "path": "large.txt",
                     "offset_bytes": 128
@@ -965,6 +965,7 @@ async fn approved_metadata_result() -> (swage_storage::model::ToolCallRecord, se
         .approval_registrar(Arc::new(|_, sender| {
             sender
                 .send(ApprovalDecision {
+                    alternative: None,
                     decision: ApprovalDecisionValue::Approved,
                     scope: AnswerScope::Once,
                     reason: None,
@@ -1016,7 +1017,7 @@ async fn approved_metadata_result() -> (swage_storage::model::ToolCallRecord, se
 fn expected_metadata_result() -> serde_json::Value {
     json!({
         "output": "preview", "truncated": true, "total_bytes": 4096,
-        "follow_up": { "tool": "file_read", "arguments": { "path": "large.txt", "offset_bytes": 128 } }
+        "follow_up": { "tool": "truncated_metadata", "arguments": { "path": "large.txt", "offset_bytes": 128 } }
     })
 }
 
@@ -1111,7 +1112,10 @@ async fn streaming_turn_persists_tool_result_truncation_metadata() {
         .expect("second provider request should include tool-result replay");
     let tool_result: serde_json::Value =
         serde_json::from_str(tool_result_content).expect("tool result should be JSON");
-    assert_eq!(tool_result["follow_up"]["tool"], json!("file_read"));
+    assert_eq!(
+        tool_result["follow_up"]["tool"],
+        json!("truncated_metadata")
+    );
     assert_eq!(
         tool_result["follow_up"]["arguments"]["offset_bytes"],
         json!(128)
@@ -4606,6 +4610,7 @@ async fn turn_whose_wait_ends_with_its_question_allowed(left_to_the_session: boo
                             .expect("store write")
                             .expect("the question is still open");
                         let allow = SessionQuestionDecision::Allow {
+                            alternative: None,
                             scope: swage_protocol::client::question::AnswerScope::Once,
                             remember: Vec::new(),
                             reason: None,
@@ -4752,6 +4757,7 @@ async fn no_limits_allows_a_running_tools_change_without_a_question() {
                 asked.fetch_add(1, Ordering::SeqCst);
                 sender
                     .send(swage_agent::approval::ApprovalDecision {
+                        alternative: None,
                         decision: swage_agent::approval::ApprovalDecisionValue::Approved,
                         reason: None,
                         scope: swage_agent::approval::AnswerScope::Once,

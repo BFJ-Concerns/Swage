@@ -16,7 +16,16 @@ tool: string,
  * Absent for a tool asked about as a whole, where an answer allows
  * every call of it.
  */
-action?: string | null, } | { "kind": "skill", name: string, directory: string,
+action?: string | null, } | { "kind": "tool_version", tool: string,
+/**
+ * SHA-384 of the canonical call arguments.
+ */
+arguments_hash: string,
+/**
+ * SHA-384 of the tool's account of what the call would act on
+ * and change, independent of how the question is worded.
+ */
+digest: string, } | { "kind": "skill", name: string, directory: string,
 /**
  * The lowercase hex SHA-384 of the whole bundle, every file's path,
  * mode and bytes: the version that was asked about. The copy that is

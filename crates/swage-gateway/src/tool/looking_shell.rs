@@ -20,7 +20,7 @@ use tokio::process::Command;
 
 use super::Tool;
 use super::lone_command::LoneCommand;
-use super::shell::{run_shell, shell_command};
+use super::shell::{run_process, shell_command};
 use crate::programs::{self, ProgramLinks};
 
 /// Where a machine keeps the programs everyone on it has. The person's own
@@ -230,7 +230,7 @@ impl Tool for LookingShellTool {
         };
         let look = crate::tool::workspace::places_to_look(ctx, self.sees).map_err(failed)?;
         // The links last as long as the command that finds them.
-        let (process, _links) = if self.held_by_kernel {
+        let (mut process, _links) = if self.held_by_kernel {
             self.shell(look, command).map_err(failed)?
         } else {
             let alone =
@@ -243,13 +243,17 @@ impl Tool for LookingShellTool {
                 .map_err(|error| failed(error.to_string()))?;
             (process, None)
         };
-        Box::pin(run_shell(
-            self.name(),
+        process
+            .current_dir(ctx.working_directory())
+            .stdin(std::process::Stdio::null());
+        run_process(
             process,
+            self.name(),
             timeout,
             self.max_output_bytes,
             ctx,
-        ))
+            None,
+        )
         .await
     }
 }

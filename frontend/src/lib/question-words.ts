@@ -66,6 +66,19 @@ function toolCallWords(subject: Extract<QuestionSubject, { kind: "tool_call" }>)
   return subject.action === "" ? `${subject.tool} with no action named` : `${subject.tool} ${subject.action}`;
 }
 
+/** Keep literal arguments distinct, including empty ones and paths with spaces. */
+function argumentWords(value: string): string {
+  return /^[a-zA-Z0-9_./:@%+=,-]+$/.test(value) ? value : JSON.stringify(value);
+}
+
+/** The original choice, alongside any wider permissions on offer. */
+export function exactWords(subject: QuestionSubject): string {
+  if (subject.kind === "resource" && subject.resource.item.kind === "administrator_command") {
+    return subject.resource.item.script == null ? "Only this exact command" : "Only this version of the script";
+  }
+  return subject.kind === "schedule_needs" ? "Only the exact actions listed above" : "Only what was requested";
+}
+
 /** What a question about a named thing calls it. */
 export function resourceWords({ machine, item }: Resource): string {
   const where = machine == null ? "" : ` on ${machine}`;
@@ -84,6 +97,18 @@ export function resourceWords({ machine, item }: Resource): string {
       return `connect to ${item.path}${where}`;
     case "administrator":
       return `run commands as an administrator${where}`;
+    case "administrator_command": {
+      const target = item.destination == null ? "this computer" : `${argumentWords(item.destination)} over SSH`;
+      const login = item.login == null ? "without a stored login" : `with the login “${item.login}”`;
+      const on = `on ${target} ${login}`;
+      if (item.script == null && !item.command.length) return `run any administrator command ${on}`;
+      const action = item.script == null
+        ? item.command.map(argumentWords).join(" ")
+        : `the script ${argumentWords(item.script)}`;
+      const version = item.digest ? ` (script version ${item.digest.slice(0, 12)})` : "";
+      const limit = item.script != null || item.digest ? " (only while the script is unchanged)" : "";
+      return `run ${action}${version} as an administrator ${on}${limit}`;
+    }
     case "unconfined":
       return `run something outside Swage's limits${where}`;
   }
@@ -98,6 +123,8 @@ export function allowedWords(subject: QuestionSubject): string {
   switch (subject.kind) {
     case "tool_call":
       return `Run ${toolCallWords(subject)}`;
+    case "tool_version":
+      return `Repeat the same ${subject.tool} call on the same version`;
     case "skill":
       return `Trust ${subject.name} and its scripts (${subject.directory})`;
     case "location":

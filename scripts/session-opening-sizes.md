@@ -9,7 +9,7 @@ measurement, with no search service set up:
 
 - **Fresh install**: the shipped settings.
 - **Everything on**: every shipped skill switched on
-  (`--switch-on assembly --switch-on commission --switch-on maestro
+  (`--switch-on assembly --switch-on commission --switch-on email --switch-on maestro
   --switch-on shakedown --switch-on project-docs --switch-on workflow-authoring`)
   and `[tools]` with `allow = ["*"]` and `deny = []` (`--settings`). The wildcard
   itself lists no more tools than the shipped settings do, because the tools it
@@ -23,53 +23,54 @@ which each count the start of a request.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,196 | 2,155 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,192 | 2,220 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 54 tools, or 61, each below | 38,260 | 41,585 |
-| **everything** | | 40,135 | 44,419 |
+| tool definitions | 55 tools, or 62, each below | 39,523 | 42,862 |
+| **everything** | | 41,394 | 45,761 |
 
 ## The tools
 
 | Tool | Fresh install | Everything on |
 |---|---:|---:|
-| `schedule` | 3,035 | 3,035 |
+| `schedule` | 3,504 | 3,504 |
 | `security_settings` | 2,406 | 2,406 |
 | `model_provider` | 2,257 | 2,257 |
-| `conversation` | 1,745 | 1,745 |
-| `topic` | 1,446 | 1,446 |
+| `conversation` | 1,752 | 1,752 |
+| `topic` | 1,453 | 1,453 |
 | `agent_definition` | 1,375 | 1,375 |
-| `surface` | 1,243 | 1,243 |
-| `pending_question` | 1,147 | 1,147 |
-| `secret` | 1,067 | 1,067 |
+| `surface` | 1,250 | 1,250 |
+| `plugin_package` | 1,155 | 1,155 |
+| `pending_question` | 1,154 | 1,154 |
+| `secret` | 1,074 | 1,074 |
 | `shell` | 1,046 | 1,046 |
-| `plugin_package` | 1,038 | 1,038 |
 | `login` | 1,022 | 1,022 |
-| `settings` | 989 | 989 |
-| `workflow_question` | — | 967 |
+| `settings` | 996 | 996 |
+| `workflow_question` | — | 974 |
 | `task_definition` | 891 | 891 |
-| `turn_graph` | 872 | 872 |
+| `turn_graph` | 879 | 879 |
+| `conversation_turn` | 851 | 851 |
 | `delegate` | 849 | 849 |
-| `conversation_turn` | 844 | 844 |
 | `file_edit` | 833 | 833 |
-| `workflow` | — | 783 |
+| `workflow` | — | 790 |
 | `workflow_save` | — | 744 |
 | `workflow_run_status` | 743 | 743 |
 | `browser_act` | 739 | 739 |
 | `plugin_settings` | 735 | 735 |
 | `surface_write` | 734 | 734 |
 | `workflow_run` | 627 | 627 |
-| `python_execute` | 619 | 619 |
-| `remembered_answer` | 619 | 619 |
-| `channel` | 572 | 572 |
-| `recovery_export` | 572 | 572 |
-| `skill` | 571 | 571 |
+| `remembered_answer` | 625 | 625 |
+| `administrator_command` | 617 | 617 |
+| `python_execute` | 611 | 611 |
+| `channel` | 579 | 579 |
+| `recovery_export` | 579 | 579 |
+| `skill` | 578 | 578 |
 | `browser_hand_over` | 545 | 545 |
 | `session_effort` | 520 | 520 |
-| `url_fetch` | 491 | 491 |
+| `url_fetch` | 476 | 476 |
 | `model_list` | 435 | 435 |
 | `memory_save` | 405 | 405 |
 | `file_write` | 401 | 401 |

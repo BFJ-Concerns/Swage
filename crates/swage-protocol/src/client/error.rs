@@ -36,6 +36,8 @@ pub enum ErrorCode {
     /// The operation collides with existing state (a duplicate name, an
     /// immutable record).
     Conflict,
+    /// A write may have taken effect. The caller must reconcile with the file.
+    SaveUnconfirmed,
     /// The conversation already has a turn in flight; retry once it settles.
     TurnInProgress,
     /// The conversation already has a live connection.
@@ -71,7 +73,10 @@ impl ErrorCode {
             Self::Unauthorised => 401,
             Self::Forbidden => 403,
             Self::NotFound => 404,
-            Self::Conflict | Self::TurnInProgress | Self::AlreadyConnected => 409,
+            Self::Conflict
+            | Self::SaveUnconfirmed
+            | Self::TurnInProgress
+            | Self::AlreadyConnected => 409,
             Self::UnsupportedMediaType => 415,
             Self::ValidationError | Self::ProviderKeyUnavailable | Self::SignInUnsupported => 422,
             Self::InternalError | Self::RuntimeError => 500,
@@ -121,6 +126,7 @@ mod tests {
             ErrorCode::Forbidden,
             ErrorCode::NotFound,
             ErrorCode::Conflict,
+            ErrorCode::SaveUnconfirmed,
             ErrorCode::TurnInProgress,
             ErrorCode::AlreadyConnected,
             ErrorCode::ProviderError,

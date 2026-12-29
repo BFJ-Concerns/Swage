@@ -29,7 +29,10 @@ use swage_protocol::client::plugin::{
 use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::turn_graph::GraphPlacement;
 use swage_tool::{
-    context::ToolContext, normalisation::without_ignored_arguments, session_policy::CallEffect,
+    approval_subject::{ReviewedVersion, VersionReview},
+    context::ToolContext,
+    normalisation::without_ignored_arguments,
+    session_policy::CallEffect,
     tool::AboutOtherTools,
 };
 use uuid::Uuid;
@@ -107,6 +110,23 @@ fn topic_of(target: &PluginInstallEnablement) -> Option<Uuid> {
 }
 
 #[async_trait]
+impl VersionReview for PluginPackageTool {
+    async fn inspect(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        let Request::Install { source_path, scope } =
+            serde_json::from_value(params.clone()).map_err(|e| invalid(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let (identity, note) = inspect_install(ctx, &source_path, scope).await?;
+        Ok(Some(ReviewedVersion::new(&identity, note)))
+    }
+}
+
+#[async_trait]
 impl super::Tool for PluginPackageTool {
     fn name(&self) -> &str {
         NAME
@@ -143,16 +163,19 @@ impl super::Tool for PluginPackageTool {
         }
     }
 
+    fn version_review(&self) -> Option<&dyn VersionReview> {
+        Some(self)
+    }
+
     async fn approval_note(&self, params: &Value, context: &dyn ToolContext) -> Option<String> {
         let request: Request = serde_json::from_value(params.clone()).ok()?;
         let state = gateway_state(context).ok()?;
         match request {
             Request::List => None,
             Request::Install { source_path, scope } => {
-                let target = resolve(state, context, scope, true).await.ok()?;
-                Some(match readable_source(context, &source_path).await {
-                    Ok(source) => install_note(state, &source, &target, context.session_id()).await,
-                    Err(reason) => format!("The install will be refused: {reason}"),
+                Some(match inspect_install(context, &source_path, scope).await {
+                    Ok((_, note)) => note,
+                    Err(error) => format!("The install will be refused: {error}"),
                 })
             }
             Request::Enable { plugin, scope } => {
@@ -225,10 +248,20 @@ impl super::Tool for PluginPackageTool {
                     .await
                     .map_err(invalid)?;
                 let target = resolve(state, context, scope, true).await?;
-                let summary = installation::install(state, &source, target.clone(), session_id)
-                    .await
-                    .map_err(service_error)?;
+                let summary = installation::install_for_session(
+                    state,
+                    &source,
+                    target.clone(),
+                    session_id,
+                    context.reviewed_version(),
+                )
+                .await
+                .map_err(service_error)?;
                 let changed = match target {
+                    _ if !summary.provides.provider_wrappers.is_empty() => format!(
+                        "Installed plugin {} revision {}. Enablement is unchanged. Its wrapper takes effect only after placement and a gateway restart.",
+                        summary.name, summary.revision
+                    ),
                     PluginInstallEnablement::Unchanged => format!(
                         "Installed plugin {} revision {}; its enablement is unchanged.",
                         summary.name, summary.revision
@@ -596,7 +629,7 @@ async fn describe_controls(
     settings.describe(name, actions, buttons);
     let agent_settings = match &session {
         Some(session) if Some(session.topic_id) == topic_id => Some((
-            &session.agent_id,
+            session.agent_id.clone(),
             ControlSettings::read_with(state, topic_id, Some(&session.agent_id), Some(after)).await,
         )),
         _ => None,
@@ -605,14 +638,36 @@ async fn describe_controls(
         after,
         Prospect::Remove { .. } | Prospect::Switch { enabled: false, .. }
     );
+    describe_account(
+        lines,
+        (name, actions, buttons),
+        changed_topic.is_some(),
+        topic_id,
+        agent_settings.as_ref(),
+        leaving,
+    );
+}
+
+fn describe_account(
+    lines: &mut Vec<String>,
+    (name, actions, buttons): (&str, &[ProvidedWebAction], &[ProvidedReplyControl]),
+    topic_only: bool,
+    topic_id: Option<Uuid>,
+    agent_settings: Option<&(String, ControlSettings)>,
+    leaving: bool,
+) {
+    if actions.is_empty() && buttons.is_empty() {
+        return;
+    }
     let unread = "could not read settings";
     let account = |label: &str,
                    kind: FunctionKind,
                    control: &str,
+                   shared: bool,
                    installation: &Option<String>,
                    topic: &Option<String>| {
         let mut said = Vec::new();
-        if changed_topic.is_some() {
+        if topic_only {
             said.push(format!(
                 "• {label} — topic setting: {}",
                 topic.as_deref().unwrap_or(unread)
@@ -629,8 +684,8 @@ async fn describe_controls(
                 ));
             }
         }
-        if let Some((agent, effective)) = &agent_settings {
-            let agent_choice = effective.topic_choice(name, kind, control);
+        if let Some((agent, effective)) = agent_settings {
+            let agent_choice = effective.topic_choice(name, kind, control, shared);
             if agent_choice != *topic {
                 said.push(format!(
                     "  For agent {agent}: {}",
@@ -649,11 +704,12 @@ async fn describe_controls(
             }
             .into(),
         );
-        for action in actions.iter() {
+        for action in actions {
             lines.extend(account(
                 &action.label,
                 FunctionKind::WebAction,
                 &action.name,
+                true,
                 &action.installation_choice,
                 &action.topic_choice,
             ));
@@ -662,18 +718,26 @@ async fn describe_controls(
     if !buttons.is_empty() {
         lines
             .push("Buttons this plugin puts under a reply, and who serves each afterwards:".into());
-        for button in buttons.iter() {
+        for button in buttons {
             lines.extend(account(
                 &button.label,
                 FunctionKind::ReplyControl,
                 &button.name,
+                button.shared,
                 &button.installation_choice,
                 &button.topic_choice,
             ));
+            let access = if button.shared { "Shared" } else { "Private" };
+            let field = button
+                .text_label
+                .as_ref()
+                .map(|label| format!(" with text field “{label}”"))
+                .unwrap_or_default();
+            lines.push(format!("  {access} button{field}."));
         }
     }
     lines.push(
-        if changed_topic.is_some() {
+        if topic_only {
             "Agents can have their own settings. Conversations keep their previous choices."
         } else {
             "Topic and agent settings can differ. Conversations keep their previous choices."
@@ -682,24 +746,29 @@ async fn describe_controls(
     );
 }
 
-/// What installing the package at `path` would bring in, read from the
-/// package as it is now.
-async fn install_note(
-    state: &AppState,
-    path: &std::path::Path,
-    target: &PluginInstallEnablement,
-    session_id: &str,
-) -> String {
-    let package = match swage_plugin::read_package(path) {
-        Ok(package) => package,
-        Err(error) => {
-            return format!(
-                "The package at {} cannot be read ({error}); the install will be refused.",
-                path.display()
-            );
-        }
+/// Take the identity and the question from the same package and settings.
+async fn inspect_install(
+    context: &dyn ToolContext,
+    source: &str,
+    scope: ScopeArguments,
+) -> Result<(Value, String), ToolError> {
+    let state = gateway_state(context)?;
+    let target = resolve(state, context, scope, true).await?;
+    let path = readable_source(context, source).await.map_err(invalid)?;
+    let (manifest, digest) = installation::inspect(&path).await.map_err(service_error)?;
+    let review = {
+        let _installing = state.plugins.hold_installs().await;
+        installation::Review::read(
+            state,
+            &manifest,
+            &digest,
+            &target,
+            context.session_id().parse().ok(),
+        )
+        .await
+        .map_err(service_error)?
     };
-    let manifest = &package.manifest;
+    let preview = &review.preview;
     let mut lines = vec![format!(
         "Install plugin {} {} from {}: {}",
         manifest.name,
@@ -707,27 +776,14 @@ async fn install_note(
         path.display(),
         manifest.description
     )];
-    lines.push(match installed_plugin(state, &manifest.name).await {
-        Ok(Some(plugin)) => format!(
-            "It replaces the serving revision {} (version {}) of the installed plugin, and serves wherever that plugin is enabled already.",
-            plugin.revision, plugin.version
-        ),
-        Ok(None) => "It is a new plugin.".to_owned(),
-        Err(error) => format!(
-            "Whether it replaces an installed plugin could not be checked ({error})."
-        ),
+    lines.push(match preview.replaced_revision {
+        Some(revision) => {
+            format!("It replaces revision {revision} and serves wherever that plugin is enabled.")
+        }
+        None => "It is a new plugin.".to_owned(),
     });
     lines.push(format!("Runs as: {}", manifest.profile().as_str()));
-    lines.push(format!(
-        "Grants: {}",
-        list_or_none(
-            manifest
-                .grants
-                .iter()
-                .map(|grant| grant.as_str().to_owned())
-                .collect()
-        )
-    ));
+    lines.push(format!("Grants: {}", list_or_none(preview.grants.clone())));
     lines.push(format!(
         "Tools: {}",
         list_or_none(
@@ -761,26 +817,34 @@ async fn install_note(
                 .collect()
         )
     ));
-    let mut actions = crate::plugin::web_action::offers(manifest);
-    let mut buttons: Vec<ProvidedReplyControl> = manifest
-        .provides
-        .reply_controls
-        .iter()
-        .cloned()
-        .map(Into::into)
-        .collect();
-    describe_controls(
-        state,
-        target,
-        session_id,
+    let topic_only = topic_of(&preview.enable).is_some();
+    if !preview.removed_web_actions.is_empty() || !preview.removed_reply_controls.is_empty() {
+        lines.push("This revision stops offering the following controls:".into());
+        describe_account(
+            &mut lines,
+            (
+                &manifest.name,
+                &preview.removed_web_actions,
+                &preview.removed_reply_controls,
+            ),
+            topic_only,
+            review.topic_id,
+            review.agent.as_ref(),
+            true,
+        );
+    }
+    describe_account(
         &mut lines,
-        (&manifest.name, &mut actions, &mut buttons),
-        Prospect::Install {
-            manifest,
-            enable: target,
-        },
-    )
-    .await;
+        (
+            &manifest.name,
+            &preview.web_actions,
+            &preview.reply_controls,
+        ),
+        topic_only,
+        review.topic_id,
+        review.agent.as_ref(),
+        false,
+    );
     if !manifest.secrets.is_empty() {
         lines.push(format!(
             "Secrets it asks for: {}",
@@ -793,11 +857,21 @@ async fn install_note(
             )
         ));
     }
-    lines.push(format!(
-        "Enables it for: {}",
-        scope_line(state, target).await
-    ));
-    lines.join("\n")
+    if preview.provider_wrappers.is_empty() {
+        lines.push(format!(
+            "Enables it for: {}",
+            scope_line(state, &preview.enable).await
+        ));
+    } else {
+        lines.push(format!("Provider call wrappers: {}. Enablement stays unchanged. A wrapper takes effect only after placement and a gateway restart.", preview.provider_wrappers.join(", ")));
+    }
+    if preview.replaced_revision.is_some() {
+        lines.push(format!("Installation default after the upgrade: {}. Topics switched on separately: {}. Topics switched off separately: {}.",
+            if preview.enabled_for_install { "on" } else { "off" },
+            list_or_none(preview.enabled_topics.iter().map(ToString::to_string).collect()),
+            list_or_none(preview.disabled_topics.iter().map(ToString::to_string).collect())));
+    }
+    Ok((review.identity(), lines.join("\n")))
 }
 
 /// The installed plugin named `name`, as the plugin service holds it. This

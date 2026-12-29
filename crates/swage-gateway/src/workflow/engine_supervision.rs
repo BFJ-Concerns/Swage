@@ -569,7 +569,12 @@ async fn start_generation(
     let agent_calls = Arc::new(AtomicU32::new(initial_agent_calls));
     let token_budget = Arc::new(Mutex::new(initial_accounting));
     let failed_agent_calls = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    // The engine is the only script on this current-thread runtime. Its
+    // idle boundary includes promise continuations and any immediate
+    // re-poll, even when the host queue was briefly empty between calls.
+    let (idle, script_idle) = tokio::sync::watch::channel(false);
     let host_admission = Arc::new(StdMutex::new(HostCommandAdmission {
+        script_idle: Some(script_idle),
         legacy_worker_options_through: record.legacy_worker_options_through,
         ..Default::default()
     }));
@@ -663,7 +668,14 @@ async fn start_generation(
             let result = if engine_halt.is_cancelled() {
                 Err(swage_workflow::WorkflowEngineError::Cancelled)
             } else {
+                let busy = idle.clone();
                 let runtime = tokio::runtime::Builder::new_current_thread()
+                    .on_thread_park(move || {
+                        idle.send_replace(true);
+                    })
+                    .on_thread_unpark(move || {
+                        busy.send_replace(false);
+                    })
                     .enable_all()
                     .build()
                     .expect("workflow runtime");

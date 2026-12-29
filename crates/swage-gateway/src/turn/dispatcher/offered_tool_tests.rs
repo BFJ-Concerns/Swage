@@ -386,9 +386,9 @@ async fn nothing_in_an_opening_names_a_tool_left_out_of_it() {
             std::env::current_exe().unwrap().display().to_string()
         });
         let skills: &[_] = if left_out.contains(&3) {
-            &[]
+            &["email"]
         } else {
-            &["workflow-authoring"]
+            &["email", "workflow-authoring"]
         };
         Box::pin(opening(config, skills)).await
     };

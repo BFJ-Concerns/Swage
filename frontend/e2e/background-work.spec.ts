@@ -105,6 +105,7 @@ for (const switched of ["starter", "helper"] as const) {
   test(`a helper says a change to the ${switched}'s permissions stopped it`, async ({ page, request, context }) => {
     const gate = randomUUID();
     await page.goto("/");
+    await page.getByLabel("Permissions").selectOption("takes_what_it_needs");
     await page.getByRole("textbox", { name: "Message" }).fill(`hand on: stream reasoning ${gate}`);
     await page.getByRole("button", { name: "Send", exact: true }).click();
     await expect(page).toHaveURL(/\/conversations\//);
@@ -118,7 +119,11 @@ for (const switched of ["starter", "helper"] as const) {
       await expect(helper.locator(".assistant.streaming .assistant-content")).toHaveText("One result");
     }
     const source = switched === "starter" ? page : helper;
-    await source.getByLabel("Permission preset").selectOption("read_only");
+    if (switched === "helper") {
+      await source.getByLabel("Permissions").selectOption("takes_what_it_needs");
+      await expect(source.getByLabel("Permissions")).toHaveValue("takes_what_it_needs");
+    }
+    await source.getByLabel("Permissions").selectOption("workspace");
     const explanation = helper.getByText(switched === "starter"
       ? "Stopped because permissions changed in a conversation that started this work."
       : "Stopped because this conversation's permissions were changed.", { exact: true });
