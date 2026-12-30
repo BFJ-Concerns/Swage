@@ -24,7 +24,8 @@
 //! best match first, where `kind` is `tool` or `skill` and a skill's
 //! `description` is its trigger. With no match it adds `"note"`
 //! ([`no_matches`]), and with more matches than it shows, `"more"`
-//! ([`more_matches`]).
+//! ([`more_matches`]). A match may be a tool the request carries whole,
+//! which the description tells a model to call by name as it would anyway.
 //!
 //! [`HELP_TOOL`] answers one of three objects:
 //!
@@ -62,6 +63,23 @@ pub const SEARCH_TOOL: &str = "tool_search";
 pub const HELP_TOOL: &str = "tool_help";
 /// The name a call of a tool not sent whole is made under.
 pub const CALL_TOOL: &str = "tool_call";
+
+/// What a search can be held to, and what each match says it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Tool,
+    Skill,
+}
+
+impl Kind {
+    /// The word for it in the arguments of a search and in its matches.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Tool => "tool",
+            Kind::Skill => "skill",
+        }
+    }
+}
 
 // ── The list in the orientation ───────────────────────────────────────────────
 
@@ -118,7 +136,9 @@ impl Listed<'_> {
 ///
 /// The orientation has already said how a listed tool is read up and called,
 /// so the tools take one line of framing. The skills take the guidance a full
-/// list of skills gives, since loading a skill works the same way here.
+/// list of skills gives, since loading a skill works the same way here. That
+/// guidance sends a model to `skill_activate`, so `skills` is empty for a
+/// session that cannot call it, as the catalogue leaves it.
 pub fn listing(tools: &Listed<'_>, skills: &Listed<'_>) -> Option<String> {
     let mut groups = Vec::new();
     if !tools.is_empty() {
@@ -139,19 +159,26 @@ pub fn listing(tools: &Listed<'_>, skills: &Listed<'_>) -> Option<String> {
 
 // ── Searching ─────────────────────────────────────────────────────────────────
 
-/// What [`SEARCH_TOOL`] is for and what comes back. The last sentence is
-/// [`SEARCH_LOADS_SKILLS`], which goes where the session cannot load a skill.
+/// What [`SEARCH_TOOL`] is for and what comes back. A match is something
+/// found and not something to do, so the description says how each kind is
+/// used and leaves the choosing to the task: a tool the request carries whole
+/// is called as the orientation says, and a skill is loaded on the terms the
+/// list of skills gives. The last sentence is [`SEARCH_LOADS_SKILLS`], which
+/// goes where the session cannot load a skill.
 pub const SEARCH_DESCRIPTION: &str = "\
 Find tools and skills by what they do. It searches every tool and skill this \
 session may use now, including any that the \"More tools and skills\" list \
 leaves out or that came after it. Returns `matches`, best first, each with \
 its `kind` (`tool` or `skill`), its `name` and a short `description`. A \
-search runs nothing. Read up on a tool it finds with `tool_help` and call it \
-with `tool_call`. Load a skill it finds with `skill_activate`.";
+search runs nothing. To use a tool it finds: one listed with this request is \
+called by name, and any other is read up with `tool_help` and called with \
+`tool_call`. Where a skill it finds fits the task and you do not already \
+have its instructions, `skill_activate` with its name loads them.";
 
 /// The stretch of [`SEARCH_DESCRIPTION`] about `skill_activate`, with the
 /// space before it.
-pub const SEARCH_LOADS_SKILLS: &str = " Load a skill it finds with `skill_activate`.";
+pub const SEARCH_LOADS_SKILLS: &str = " Where a skill it finds fits the task and you do not \
+already have its instructions, `skill_activate` with its name loads them.";
 
 /// The arguments of [`SEARCH_TOOL`]. A query is plain words, so the search
 /// has to match them against names and descriptions in any order.
@@ -165,7 +192,7 @@ pub fn search_parameters() -> Value {
             },
             "kind": {
                 "type": "string",
-                "enum": ["tool", "skill"],
+                "enum": [Kind::Tool.name(), Kind::Skill.name()],
                 "description": "Search tools alone or skills alone. Leave out to search both."
             }
         },
@@ -174,13 +201,31 @@ pub fn search_parameters() -> Value {
     })
 }
 
-/// The `note` of a search that matched nothing. It ends the looking after
-/// one more try, so that a model neither gives up on the first wording nor
-/// goes on searching for what the session does not have.
-pub fn no_matches(query: &str) -> String {
+/// The `note` of a search that matched nothing, where `kind` is the one
+/// kind the search was held to, if it was. It ends the looking after one
+/// more try, so that a model neither gives up on the first wording nor goes
+/// on searching. It speaks of what the search found and not of what the
+/// session has: words that match nothing do not show that nothing does the
+/// job, and a search of one kind shows nothing of the other, so a model is
+/// left to say that it found none and not that the work cannot be done.
+pub fn no_matches(query: &str, kind: Option<Kind>) -> String {
+    let (nothing, widen, none) = match kind {
+        None => ("Nothing", "", "no tool or skill"),
+        Some(Kind::Tool) => (
+            "No tool",
+            ", or leave out `kind` to search skills as well",
+            "no tool",
+        ),
+        Some(Kind::Skill) => (
+            "No skill",
+            ", or leave out `kind` to search tools as well",
+            "no skill",
+        ),
+    };
     format!(
-        "Nothing matched \"{query}\". Try other words for the job, or fewer of them. If \
-         those match nothing either, this session has no tool or skill for it."
+        "{nothing} matched \"{query}\". Try once more with other words for the job, or fewer \
+         of them{widen}. If that finds nothing either, stop searching: go on with the tools \
+         you have, or say that you found {none} for it."
     )
 }
 
@@ -200,14 +245,16 @@ an overview first, naming its `operations`: ask again with `operation` set \
 to one of them for the arguments of that one. Then call the tool with \
 `tool_call`.";
 
-/// The arguments of [`HELP_TOOL`].
+/// The arguments of [`HELP_TOOL`]. A name is asked for as the list and the
+/// search give it, and the list is named, so that a session whose program
+/// shows its own tools under longer names is pointed at the form these take.
 pub fn help_parameters() -> Value {
     json!({
         "type": "object",
         "properties": {
             "tool": {
                 "type": "string",
-                "description": "The tool's name, as the tool list or `tool_search` gives it."
+                "description": format!("The tool's name, as \"{LISTING_LABEL}\" or `tool_search` gives it.")
             },
             "operation": {
                 "type": "string",
@@ -246,7 +293,7 @@ pub fn call_parameters() -> Value {
         "properties": {
             "tool": {
                 "type": "string",
-                "description": "The name of the one tool to call, as the tool list, `tool_search` or `tool_help` gives it."
+                "description": format!("The name of the one tool to call, as \"{LISTING_LABEL}\", `tool_search` or `tool_help` gives it.")
             },
             "arguments": {
                 "type": "object",
@@ -294,7 +341,7 @@ pub fn no_such_tool(name: &str, close: &[&str]) -> String {
     };
     format!(
         "No tool named `{name}` is among the tools you can use.{close} Check the name against \
-         the tool list, or find the tool with `tool_search`."
+         \"{LISTING_LABEL}\", or find the tool with `tool_search`."
     )
 }
 
@@ -356,6 +403,18 @@ mod tests {
 
         let skills_alone = listing(&Listed::default(), &skills).unwrap();
         assert!(!skills_alone.contains(CALL_TOOL), "{skills_alone}");
+    }
+
+    /// A search held to one kind that matched nothing names the argument to
+    /// leave out to search the other kind too. A search of both has nothing
+    /// to widen and does not name it.
+    #[test]
+    fn a_search_of_one_kind_that_matched_nothing_says_how_to_widen_it() {
+        let tools_alone = no_matches("send a fax", Some(Kind::Tool));
+        assert!(tools_alone.contains("`kind`"), "{tools_alone}");
+
+        let both = no_matches("send a fax", None);
+        assert!(!both.contains("`kind`"), "{both}");
     }
 
     /// The description of the search loses its sentence on loading a skill

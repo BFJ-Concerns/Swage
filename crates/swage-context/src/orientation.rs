@@ -169,20 +169,25 @@ you have that tool only if it is itself one of yours.";
 /// both. It says which tool is called how, since a model can call by name
 /// only a tool whose definition its request carries, and it gives the reason
 /// for the short list, so that a model reads up on a tool when the work
-/// reaches it and not on all of them at the start. The three tools it names
-/// are [`crate::tool_discovery`]'s, which holds their names to this text.
+/// reaches it and not on all of them at the start. A tool the list leaves
+/// out is read up and called by its name like one the list holds, so the
+/// search is for a job whose tool the model cannot name, and is no step
+/// every call has to take. The three tools it names are
+/// [`crate::tool_discovery`]'s, which holds their names to this text.
 const TOOLS_FOUND_WHEN_NEEDED: &str = "\
 Your tools come in two groups, less any that a platform note has since \
 withdrawn. The tools listed with this request carry their full descriptions: \
-call them by name. The tools under \"More tools and skills\" below have a \
-line each, so that a conversation starts small. For one of those, \
-`tool_help` returns its description and its arguments and runs nothing, and \
-`tool_call` calls it; where you already know its arguments, go straight to \
-`tool_call`. `tool_search` looks through every tool and skill you may use \
-now, including any that the list leaves out or that came after it. A \
-description may name another tool as the one a neighbouring job belongs to; \
-you have that tool only if it is in one of the two groups or `tool_search` \
-finds it.";
+call them by name. Your other tools are kept out of the request so that a \
+conversation starts small, and \"More tools and skills\" below names as many \
+of them as it has room for. For any of those other tools, on that list or \
+not, `tool_help` with its name returns its description and its arguments and \
+runs nothing, and `tool_call` calls it; where you already know its \
+arguments, go straight to `tool_call`. Where you do not know which tool does \
+a job, `tool_search` looks through every tool and skill you may use now, \
+including any that the list leaves out or that came after it. A description \
+may name another tool as the one a neighbouring job belongs to; you have \
+that tool only if it is listed with this request, is on the list below, or \
+`tool_help` returns it for that name.";
 
 /// How a call is decided and where its paths resolve, which holds however the
 /// session's tools reached it.
