@@ -5,11 +5,19 @@ import type { LeftOutMiddle } from "./LeftOutMiddle";
  * One text cut from a longer one. Places are byte offsets in the `output`
  * field beside it.
  */
-export type TextCut = { "kind": "leading", } | { "kind": "page", before: string, after: string,
+export type TextCut = { "kind": "leading",
+/**
+ * Source bytes per U+FFFD in the output, omitted for valid UTF-8.
+ */
+replacement_widths?: Array<number>, } | { "kind": "page", before: string, after: string,
 /**
  * Whether the text goes on behind `after`.
  */
-goes_on: boolean, } | { "kind": "stream", shown: { start: number, end: number, },
+goes_on: boolean,
+/**
+ * Source bytes per U+FFFD in the page followed by `after`, omitted for valid UTF-8.
+ */
+replacement_widths?: Array<number>, } | { "kind": "stream", shown: { start: number, end: number, },
 /**
  * Whether the stream was broken off where it ends here.
  */

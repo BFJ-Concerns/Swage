@@ -437,7 +437,8 @@ pub(super) async fn launch_turn_runtime(
                 assembled_messages,
                 event_tx,
                 cancel_token,
-            ),
+            )
+            .with_withdrawal(provider_withdrawal),
             reach,
             program,
             command: crate::installed_program::account::command(program, provider),

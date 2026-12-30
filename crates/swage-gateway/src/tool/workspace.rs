@@ -1166,7 +1166,12 @@ pub fn truncated_output_value(content: &str, max_bytes: usize) -> Value {
             "truncated": true,
             "total_bytes": total_bytes,
         });
-        super::cut_edges::note_cut(&mut result, super::cut_edges::TextCut::Leading {});
+        super::cut_edges::note_cut(
+            &mut result,
+            super::cut_edges::TextCut::Leading {
+                replacement_widths: Vec::new(),
+            },
+        );
         result
     } else {
         json!({ "output": output })
@@ -2012,6 +2017,7 @@ mod tests {
     fn calls_sharing_an_id_keep_their_output_apart() {
         let dir = tmp_workspace();
         let call = || swage_tool::context::SerializableToolContext {
+            file_reader: None,
             agent_id: "test-agent".into(),
             session_id: "test-session".into(),
             working_directory: dir.path().to_path_buf(),

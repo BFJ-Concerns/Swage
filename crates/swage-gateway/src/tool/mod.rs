@@ -29,6 +29,8 @@ pub mod plugin_package;
 pub mod plugin_settings;
 pub(crate) mod program_output;
 pub mod python_execute;
+pub mod reading_definitions;
+pub mod reference_read;
 pub mod resource;
 pub(crate) mod result_images;
 pub mod run_event;

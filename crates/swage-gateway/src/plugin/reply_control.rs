@@ -1042,6 +1042,7 @@ impl ReplyControlHost {
             return Err(error.to_string());
         }
         let context = SerializableToolContext {
+            file_reader: None,
             agent_id: agent_config.agent_id.clone(),
             session_id: self.session.id.to_string(),
             working_directory: agent_config.working_directory.clone(),

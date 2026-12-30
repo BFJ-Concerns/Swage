@@ -921,22 +921,25 @@ async fn regression_read_only_workspace_shell_returns_output_and_readable_runtim
     assert_eq!(result.output["exit_code"], 0);
     let artifact = std::path::Path::new(result.output["stdout_artifact_path"].as_str().unwrap());
     assert!(artifact.starts_with(runtime.path()), "{result:?}");
-    assert!(
-        std::fs::read_to_string(artifact)
-            .unwrap()
-            .ends_with("30000\n")
-    );
+    let saved = std::fs::read_to_string(artifact).unwrap();
+    assert!(saved.ends_with("30000\n"));
     let read = read.unwrap().unwrap();
     assert!(
         read.error.is_none(),
         "runtime artefact was not readable: {read:?}"
     );
+    let offset = result.output["stdout_follow_up"]["arguments"]["offset_bytes"]
+        .as_u64()
+        .unwrap() as usize;
     assert!(
-        read.output["output"]
-            .as_str()
-            .unwrap()
-            .contains("reference")
+        saved[..offset].contains("reference"),
+        "the continuation must advance past the listing"
     );
+    let preview = result.output["output"].as_str().unwrap();
+    assert!(preview.starts_with(&saved[..offset]));
+    let page = read.output["output"].as_str().unwrap();
+    assert!(!page.is_empty());
+    assert!(saved[offset..].starts_with(page));
     let entries: Vec<_> = std::fs::read_dir(workspace.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())

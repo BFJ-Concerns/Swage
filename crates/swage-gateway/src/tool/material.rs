@@ -1,12 +1,6 @@
-//! Material tool — the agent's hands on the reference material its operator
-//! attached.
-//!
-//! One tool, `material_read`: the text of an active material the session can
-//! see — its own, or its topic's — by the id the context lists, a part at a
-//! time when it is longer than the installation's output limit. Host-only
-//! (`requires_device_execution`): it reaches the gateway's material store.
-
-use async_trait::async_trait;
+//! Read active material attached to this session or its topic.
+use super::reading_definitions::{REFERENCE_READ, no_such_material};
+use super::reference_read::ReferenceReadTool;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_storage::{AttachmentScopeKind, MaterialStatus};
@@ -17,82 +11,33 @@ use super::output_window::text_page;
 use crate::state::AppState;
 use crate::tool::Tool;
 
-pub(crate) const MATERIAL_READ_TOOL: &str = "material_read";
-
 fn invalid(message: impl Into<String>) -> ToolError {
     ToolError::InvalidParameters {
-        name: MATERIAL_READ_TOOL.to_owned(),
+        name: REFERENCE_READ.to_owned(),
         message: message.into(),
     }
 }
 
 fn failed(message: impl std::fmt::Display) -> ToolError {
     ToolError::ExecutionFailed {
-        name: MATERIAL_READ_TOOL.to_owned(),
+        name: REFERENCE_READ.to_owned(),
         message: message.to_string(),
     }
 }
 
-pub struct MaterialReadTool {
-    pub max_output_bytes: usize,
-}
-
-#[async_trait]
-impl Tool for MaterialReadTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
-        swage_tool::session_policy::CallEffect::Observe
-    }
-
-    fn name(&self) -> &str {
-        MATERIAL_READ_TOOL
-    }
-
-    fn description(&self) -> &str {
-        "Read a reference material your operator attached to this session or its topic, by the \
-         id listed under Reference material in your context, and return its text as `output`. \
-         A material longer than the installation's output limit comes back cut at that limit \
-         and marked `truncated`, with its size in `total_bytes` and the place to carry on from \
-         in `next_offset_bytes`; pass that as `offset_bytes` to read the next part. Only active \
-         material of this session or its topic can be read. Reading changes nothing."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "max_output_bytes": super::call_limits::page_schema(),
-                "id": {
-                    "type": "string",
-                    "description": "The material's id, as listed under Reference material."
-                },
-                "offset_bytes": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Where in the material to start, counted in bytes: the `next_offset_bytes` of the result being continued. Omit to read from the beginning."
-                }
-            },
-            "required": ["id"]
-        })
-    }
-
-    fn display_hints(&self) -> swage_tool::tool::ToolDisplayHints {
-        swage_tool::tool::ToolDisplayHints {
-            summary_param: Some("id"),
-        }
-    }
-
-    fn requires_device_execution(&self) -> bool {
-        true
-    }
-
-    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+impl ReferenceReadTool {
+    pub(super) async fn material(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Value, ToolError> {
         let state: &AppState = super::require_gateway_state(
             ctx,
-            MATERIAL_READ_TOOL,
+            REFERENCE_READ,
             "the material tool runs only inside a gateway host turn",
         )?;
         let id = params
-            .get("id")
+            .get("reference")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
@@ -119,17 +64,13 @@ impl Tool for MaterialReadTool {
                 AttachmentScopeKind::Session => material.session_id == Some(session_id),
                 AttachmentScopeKind::Topic => material.topic_id == Some(session.topic_id),
             })
-            .ok_or_else(|| {
-                invalid(format!(
-                    "no active material {id} is attached to this session or its topic"
-                ))
-            })?;
+            .ok_or_else(|| invalid(no_such_material(&id.to_string())))?;
         let mut result = text_page(
             &material.content_text,
             self.max_output_bytes,
             self.name(),
-            &params,
-            json!({"id":material.id}),
+            params,
+            json!({"reference":params["reference"]}),
         )?;
         result["id"] = json!(material.id);
         result["title"] = json!(material.title);
@@ -235,10 +176,10 @@ mod tests {
             .unwrap();
 
         for (material, title) in [(own, "Plan"), (shared, "Guide")] {
-            let result = MaterialReadTool {
+            let result = ReferenceReadTool {
                 max_output_bytes: 1024,
             }
-            .execute(json!({ "id": material.id.to_string() }), &ctx)
+            .execute(json!({ "reference": material.id.to_string() }), &ctx)
             .await
             .unwrap();
             assert_eq!(result["title"], title);
@@ -293,23 +234,22 @@ mod tests {
             .unwrap();
 
         for material in [archived, foreign, other_topic] {
-            let error = MaterialReadTool {
+            let error = ReferenceReadTool {
                 max_output_bytes: 1024,
             }
-            .execute(json!({ "id": material.id.to_string() }), &ctx)
+            .execute(json!({ "reference": material.id.to_string() }), &ctx)
             .await
             .unwrap_err();
             let ToolError::InvalidParameters { message, .. } = error else {
                 panic!("expected a refusal naming the id, got {error:?}");
             };
             assert!(message.contains(&material.id.to_string()), "{message}");
-            assert!(message.contains("no active material"));
         }
 
-        let error = MaterialReadTool {
+        let error = ReferenceReadTool {
             max_output_bytes: 1024,
         }
-        .execute(json!({ "id": "not-an-id" }), &ctx)
+        .execute(json!({ "reference": "not-an-id" }), &ctx)
         .await
         .unwrap_err();
         assert!(matches!(error, ToolError::InvalidParameters { .. }));
@@ -331,11 +271,11 @@ mod tests {
             })
             .await
             .unwrap();
-        let tool = MaterialReadTool {
+        let tool = ReferenceReadTool {
             max_output_bytes: 25,
         };
         let mut joined = String::new();
-        let mut params = json!({ "id": material.id });
+        let mut params = json!({ "reference": material.id });
         loop {
             let result = tool.execute(params, &ctx).await.unwrap();
             joined.push_str(result["output"].as_str().unwrap());
@@ -343,8 +283,8 @@ mod tests {
             let Some(follow_up) = result.get("follow_up") else {
                 break;
             };
-            assert_eq!(follow_up["tool"], MATERIAL_READ_TOOL);
-            assert_eq!(follow_up["arguments"]["id"], material.id.to_string());
+            assert_eq!(follow_up["tool"], REFERENCE_READ);
+            assert_eq!(follow_up["arguments"]["reference"], material.id.to_string());
             assert_eq!(
                 follow_up["arguments"]["offset_bytes"],
                 result["next_offset_bytes"]

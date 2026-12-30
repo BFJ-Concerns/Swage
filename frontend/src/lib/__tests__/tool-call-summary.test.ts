@@ -515,3 +515,21 @@ describe("childLeftIncomplete", () => {
     expect(childLeftIncomplete(makeCall({ result }))).toBe(false);
   });
 });
+
+describe("concurrent running calls", () => {
+  it("names all running tools in the summary and spoken label", () => {
+    const calls = [
+      makeCall({ call_id: "c1", tool: "knowledge_search", status: null, result: null, duration_ms: null }),
+      makeCall({ call_id: "c2", tool: "url_fetch", status: null, result: null, duration_ms: null }),
+    ];
+    const summary = summariseToolRun(calls, true);
+    expect(summary.runningCalls).toHaveLength(2);
+    expect(toolRunWords(summary)).toBe("Running knowledge_search, url_fetch");
+
+    const repeated = [
+      ...calls,
+      makeCall({ call_id: "c3", tool: "knowledge_search", status: null, result: null, duration_ms: null }),
+    ];
+    expect(toolRunWords(summariseToolRun(repeated, true))).toBe("Running 2 knowledge_search, url_fetch");
+  });
+});

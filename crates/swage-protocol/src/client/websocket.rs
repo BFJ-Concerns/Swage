@@ -412,8 +412,13 @@ pub enum ServerEvent {
         content: String,
         replace: bool,
     },
-    /// Discard all proposals when the attempt ends, even on retry.
-    ToolPreparationEnded,
+    /// Drop the indexed proposal once it starts or ends without starting.
+    /// No index discards the whole attempt, including on retry.
+    ToolPreparationEnded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        index: Option<u32>,
+    },
     /// The skills loaded into the turn's opening context (tools channel).
     SkillsLoaded { turn_id: Uuid, names: Vec<String> },
     /// A tool call of the running turn has begun execution. The next

@@ -1,22 +1,21 @@
 //! Knowledge-base tools — the agent's hands on the session's scope's gathered
 //! external evidence.
 //!
-//! Six tools, separately grantable so read access never implies any kind
+//! Five tools, separately grantable so read access never implies any kind
 //! of write:
 //!
 //! - **`knowledge_search`** — full-text search over the scope's knowledge
 //!   base; each hit carries the source it came from and the pinned
-//!   derivation version and offsets a citation needs.
+//!   derivation version and offsets a citation needs. The separate
+//!   knowledge_orient grant gives the overview and searches cards.
 //! - **`knowledge_record`** — capture content into the knowledge base as a
 //!   permanent, citable observation.
 //! - **`knowledge_curate`** — append an observation-level judgement without
 //!   changing the gathered evidence.
 //! - **`knowledge_cite`** — record an exact quote pinned to its derivation.
-//! - **`knowledge_orient`** — discover evidence-backed orientation cards
-//!   without placing their content in instructions.
 //! - **`knowledge_curate_orientation`** — author and maintain those cards.
 //!
-//! All six are host-only (`requires_device_execution`): they reach live gateway
+//! All five are host-only (`requires_device_execution`): they reach live gateway
 //! state and the scope's body files. Knowledge content returns as tool
 //! results only — it is gathered external data, never instructions.
 
@@ -35,6 +34,7 @@ use swage_storage::{
 };
 use swage_tool::context::ToolContext;
 
+use super::reading_definitions::{self as wording, Grant};
 use crate::knowledge;
 use crate::state::AppState;
 use crate::tool::Tool;
@@ -42,11 +42,11 @@ use crate::tool::tool_result_read::stored_tool_call_in_current_thread;
 use crate::tool::url_fetch::{decode_retained_body, html_to_text, text_content_type};
 use crate::tool::workspace::validate_path;
 
-const SEARCH_TOOL: &str = "knowledge_search";
+const SEARCH_TOOL: &str = wording::KNOWLEDGE_SEARCH;
 const RECORD_TOOL: &str = "knowledge_record";
 const CURATE_TOOL: &str = "knowledge_curate";
 const CITE_TOOL: &str = "knowledge_cite";
-const ORIENT_TOOL: &str = "knowledge_orient";
+
 const CURATE_ORIENTATION_TOOL: &str = "knowledge_curate_orientation";
 
 // ---------------------------------------------------------------------------
@@ -164,7 +164,7 @@ pub struct KnowledgeSearchTool;
 
 #[async_trait]
 impl Tool for KnowledgeSearchTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 
@@ -173,34 +173,25 @@ impl Tool for KnowledgeSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Find evidence for a question in this session's knowledge base — its topic's gathered external material, or the general knowledge base when no topic is selected — by \
-         full text. Use knowledge_orient first when you do not yet know what the corpus \
-         contains or which vocabulary it uses. Each result here is a passage with the source it came from and a \
-         pinned observation and version; record a citation with the knowledge_cite \
-         tool, passing those values and the exact quote. The \
-         knowledge base holds captured external material; it is not your memory \
-         (what your operator has stated about themselves and this topic is memory, \
-         indexed in your context and read with memory_read; the knowledge base \
-         holds gathered evidence — \
-         private records or memory for the shared notes of this session's topic or general scope)."
+        &wording::full(self.name()).0
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Words or phrases to find. Matched as text \
-                                    against the evidence, best matches first."
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Most results to return. Default 10."
-                }
-            },
-            "required": ["query"]
-        })
+        wording::full(self.name()).1.clone()
+    }
+
+    fn describe_operations(
+        &self,
+        ops: &[&swage_tool::operation::Operation],
+    ) -> Option<(String, Value)> {
+        wording::project(self.name(), ops)
+    }
+
+    fn about_other_tools(&self) -> &[swage_tool::tool::AboutOtherTools] {
+        &[swage_tool::tool::AboutOtherTools {
+            tools: &["knowledge_cite"],
+            text: wording::SEARCH_ABOUT_CITE,
+        }]
     }
 
     fn requires_device_execution(&self) -> bool {
@@ -208,17 +199,55 @@ impl Tool for KnowledgeSearchTool {
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        // Parameter problems are the model's to fix, so they are reported
-        // before any host-wiring failure.
-        let query = required_str(SEARCH_TOOL, &params, "query")?;
+        let cards =
+            swage_tool::operation::permission_name(self.name(), &params)? == Grant::Cards.name();
+        let query = params
+            .get("query")
+            .and_then(Value::as_str)
+            .filter(|q| !q.trim().is_empty());
+        if !cards && query.is_none() {
+            return Err(invalid(self.name(), wording::EVIDENCE_NEEDS_A_QUERY));
+        }
         let state = gateway_state(SEARCH_TOOL, ctx)?;
+        let (topic_id, _, _) = session_topic(SEARCH_TOOL, state, ctx).await?;
         let limit = params
             .get("limit")
             .and_then(Value::as_u64)
-            .map_or(10, |n| n.clamp(1, 50) as usize);
+            .map_or(if cards { 20 } else { 10 }, |value| {
+                value.clamp(1, 50) as usize
+            });
+        let dispatcher = ctx
+            .as_any()
+            .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+            .and_then(|gateway| gateway.session_dispatcher());
+        let offered = |name| dispatcher.is_some_and(|d| d.offers_key(name));
+        let held: Vec<_> = [Grant::Cards, Grant::Evidence]
+            .into_iter()
+            .filter(|g| offered(g.name()))
+            .collect();
 
-        let (topic_id, _slug, _scope) = session_topic(SEARCH_TOOL, state, ctx).await?;
+        if cards {
+            let cards: Vec<_> = state
+                .storage
+                .find_orientation_cards(topic_id, query, limit)
+                .await
+                .map_err(|error| failed(SEARCH_TOOL, error))?
+                .into_iter()
+                .map(|card| OrientationCardResult {
+                    card_id: card.id,
+                    title: card.title,
+                    content: card.content,
+                    authored_by: card.authored_by,
+                    observation_ids: card.observation_ids,
+                    created_at: card.created_at.to_rfc3339(),
+                })
+                .collect();
 
+            let guidance = wording::cards_guidance(&held, query.is_some(), !cards.is_empty());
+            return serde_json::to_value(OrientationFindResponse { cards, guidance })
+                .map_err(|error| failed(SEARCH_TOOL, error));
+        }
+        let query = query.expect("evidence query checked above");
         let hits = state
             .storage
             .search_extractions(topic_id, query, limit)
@@ -233,19 +262,17 @@ impl Tool for KnowledgeSearchTool {
                 source: hit.origin.url.or(hit.origin.local_path),
                 retrieved_at: hit.retrieved_at.to_rfc3339(),
                 passage: hit.snippet,
+                citable: hit.citable,
                 offset: hit.snippet_offset,
             })
             .collect();
         let response = KnowledgeSearchResponse {
-            guidance: if results.is_empty() {
-                "No evidence matched. The knowledge base only holds what has \
-                 been captured into it — an empty result means not gathered, \
-                 not nonexistent."
-            } else {
-                "Cite a passage by its observation_id, version, and exact quote. An offset is \
-                 included only when the search passage was located exactly."
-            }
-            .into(),
+            guidance: wording::evidence_guidance(
+                &held,
+                !results.is_empty(),
+                results.iter().all(|r| r.citable),
+                offered(CITE_TOOL),
+            ),
             results,
         };
         serde_json::to_value(response).map_err(|error| failed(SEARCH_TOOL, error))
@@ -851,71 +878,6 @@ impl Tool for KnowledgeCiteTool {
 }
 
 // ---------------------------------------------------------------------------
-// knowledge_orient
-// ---------------------------------------------------------------------------
-
-pub struct KnowledgeOrientTool;
-
-#[async_trait]
-impl Tool for KnowledgeOrientTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
-        swage_tool::session_policy::CallEffect::Observe
-    }
-
-    fn name(&self) -> &str {
-        ORIENT_TOOL
-    }
-
-    fn description(&self) -> &str {
-        "Discover the evidence-backed orientation cards of this session's knowledge base (its topic's, or the general one) before choosing corpus vocabulary. Call without a query on first contact; once useful terms are known, an optional query searches cards. Cards are derived signposts, not evidence: use knowledge_search independently to inspect and cite the underlying observations."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": { "type": "string", "description": "Optional FTS query. Omit on first contact." },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
-            },
-            "required": []
-        })
-    }
-
-    fn requires_device_execution(&self) -> bool {
-        true
-    }
-
-    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let state = gateway_state(ORIENT_TOOL, ctx)?;
-        let (topic_id, _, _) = session_topic(ORIENT_TOOL, state, ctx).await?;
-        let limit = params
-            .get("limit")
-            .and_then(Value::as_u64)
-            .map_or(20, |value| value.clamp(1, 50) as usize);
-        let query = params
-            .get("query")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty());
-        let cards = state
-            .storage
-            .find_orientation_cards(topic_id, query, limit)
-            .await
-            .map_err(|error| failed(ORIENT_TOOL, error))?
-            .into_iter()
-            .map(|card| OrientationCardResult {
-                card_id: card.id,
-                title: card.title,
-                content: card.content,
-                authored_by: card.authored_by,
-                observation_ids: card.observation_ids,
-                created_at: card.created_at.to_rfc3339(),
-            })
-            .collect();
-        serde_json::to_value(OrientationFindResponse { cards, guidance: "Cards are orientation only. Search the evidence independently with knowledge_search; a card is never required to reach an observation.".into() }).map_err(|error| failed(ORIENT_TOOL, error))
-    }
-}
-
-// ---------------------------------------------------------------------------
 // knowledge_curate_orientation
 // ---------------------------------------------------------------------------
 
@@ -1487,6 +1449,19 @@ mod tests {
             .unwrap();
         assert_eq!(retold["searchable"], true);
         assert_eq!(retold["citable"], false);
+        let found = KnowledgeSearchTool
+            .execute(json!({"query":"borrow"}), &ctx)
+            .await
+            .unwrap();
+        assert!(found.get("cards").is_none());
+        let results = found["results"].as_array().unwrap();
+        for (record, citable) in [(&captured, true), (&retold, false)] {
+            let hit = results
+                .iter()
+                .find(|r| r["observation_id"] == record["observation_id"])
+                .unwrap();
+            assert_eq!(hit["citable"], citable);
+        }
         let browsed = tool
             .execute(
                 json!({
@@ -1612,9 +1587,9 @@ mod tests {
             session_policy::SessionPolicy,
         };
 
-        let tool = KnowledgeOrientTool;
+        let tool = KnowledgeSearchTool;
         let grants = PermissionConfig {
-            allow: vec![tool.name().into()],
+            allow: vec!["knowledge_orient".into()],
             ..Default::default()
         };
         let policy = SessionPolicy {
@@ -1634,30 +1609,8 @@ mod tests {
     }
 
     #[test]
-    fn orientation_declaration_supports_queryless_first_contact() {
-        let tool = KnowledgeOrientTool;
+    fn orientation_curation_actions() {
         let curate = KnowledgeCurateOrientationTool;
-        let search = KnowledgeSearchTool;
-        assert!(
-            tool.description()
-                .contains("before choosing corpus vocabulary")
-        );
-        assert!(tool.description().contains("without a query"));
-        assert!(
-            search
-                .description()
-                .contains("Find evidence for a question")
-        );
-        assert!(search.description().contains("Use knowledge_orient first"));
-        assert!(
-            !tool.parameters()["required"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|value| value == "query")
-        );
-        assert!(tool.requires_device_execution());
-        assert!(tool.parameters()["properties"].get("operation").is_none());
         assert_eq!(
             curate.parameters()["properties"]["operation"]["enum"],
             json!(["author", "supersede", "retire"])
@@ -1785,7 +1738,7 @@ mod tests {
                 json!({
                     "operation": "author",
                     "title": "Preferred vocabulary",
-                    "content": "The current signpost",
+                    "content": "The current long-term signpost",
                     "observation_ids": [observation.id],
                 }),
                 &ctx,
@@ -1798,14 +1751,30 @@ mod tests {
             .parse::<Uuid>()
             .unwrap();
 
-        let found = KnowledgeOrientTool.execute(json!({}), &ctx).await.unwrap();
+        let found = KnowledgeSearchTool.execute(json!({}), &ctx).await.unwrap();
         assert_eq!(found["cards"].as_array().unwrap().len(), 2);
-        assert!(
-            found["guidance"]
-                .as_str()
-                .unwrap()
-                .contains("orientation only")
-        );
+        assert!(found.get("results").is_none());
+        for query in [
+            "Preferred",
+            "long-term",
+            "signpost: \"Preferred",
+            "long\0term",
+        ] {
+            let searched = KnowledgeSearchTool
+                .execute(json!({"query":query, "search_in":"cards"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(searched["cards"].as_array().unwrap().len(), 1, "{query}");
+            assert_eq!(searched["cards"][0]["card_id"], json!(replacement_id));
+            assert!(searched.get("results").is_none());
+        }
+        for query in ["Original OR Preferred", "---", "Foreign"] {
+            let miss = KnowledgeSearchTool
+                .execute(json!({"query":query, "search_in":"cards"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(miss["cards"], json!([]), "{query}");
+        }
         let preferred = found["cards"]
             .as_array()
             .unwrap()
@@ -1813,7 +1782,7 @@ mod tests {
             .find(|card| card["card_id"] == json!(replacement_id))
             .unwrap();
         assert_eq!(preferred["title"], "Preferred vocabulary");
-        assert_eq!(preferred["content"], "The current signpost");
+        assert_eq!(preferred["content"], "The current long-term signpost");
         assert_eq!(preferred["authored_by"], "curator");
         assert_eq!(preferred["observation_ids"], json!([observation.id]));
         assert!(preferred["created_at"].as_str().is_some());
@@ -1865,7 +1834,7 @@ mod tests {
         assert_eq!(superseded["card_id"], json!(first_id));
         assert_eq!(superseded["replacement_card_id"], json!(replacement_id));
         assert_eq!(superseded["superseded"], true);
-        let active = KnowledgeOrientTool.execute(json!({}), &ctx).await.unwrap();
+        let active = KnowledgeSearchTool.execute(json!({}), &ctx).await.unwrap();
         assert_eq!(active["cards"].as_array().unwrap().len(), 1);
         assert_eq!(active["cards"][0]["card_id"], json!(replacement_id));
 
@@ -1879,7 +1848,7 @@ mod tests {
         assert_eq!(retired["card_id"], json!(replacement_id));
         assert_eq!(retired["retired"], true);
         assert!(
-            KnowledgeOrientTool.execute(json!({}), &ctx).await.unwrap()["cards"]
+            KnowledgeSearchTool.execute(json!({}), &ctx).await.unwrap()["cards"]
                 .as_array()
                 .unwrap()
                 .is_empty()

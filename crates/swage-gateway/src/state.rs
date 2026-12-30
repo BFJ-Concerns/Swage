@@ -189,7 +189,24 @@ impl RunningTurn {
                 }
                 return;
             }
-            ServerEvent::ToolPreparationEnded => self.argument_previews.clear(),
+            ServerEvent::ToolPreparationEnded { index } => {
+                match index {
+                    Some(index) => {
+                        self.argument_previews.remove(index);
+                    }
+                    None => self.argument_previews.clear(),
+                }
+                // A joining view needs only proposals still being written.
+                for i in (0..self.frames.len()).rev() {
+                    if matches!(&self.frames[i], ServerEvent::ToolPreparing { index: at, .. }
+                        if index.is_none_or(|index| index == *at))
+                    {
+                        self.frames.remove(i);
+                        self.kept_at.remove(i);
+                    }
+                }
+                return;
+            }
             // A call's latest word stands in place of what it said before,
             // and its end in place of them all.
             ServerEvent::ToolProgress { call_id, .. } => self.forget_progress(call_id),
@@ -1626,7 +1643,10 @@ mod tests {
         assert_eq!(turn.frames.len(), 2);
         assert_eq!(turn.previews().count(), 2);
         assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
-        turn.keep(&ServerEvent::ToolPreparationEnded);
+        turn.keep(&ServerEvent::ToolPreparationEnded { index: Some(1) });
+        assert_eq!(turn.previews().count(), 1);
+        assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
+        turn.keep(&ServerEvent::ToolPreparationEnded { index: None });
         assert_eq!(turn.previews().count(), 0);
     }
 
