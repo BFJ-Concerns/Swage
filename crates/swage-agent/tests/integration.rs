@@ -4910,7 +4910,8 @@ mod concurrent_calls {
         else {
             unreachable!()
         };
-        StreamChunk::ToolUseAhead {
+        StreamChunk::ToolUseAt {
+            index: earlier.len() as u64,
             earlier: earlier
                 .iter()
                 .enumerate()
@@ -5432,7 +5433,7 @@ mod concurrent_calls {
                 false,
             );
             let restricted = |n| StreamChunk::ToolUse {
-                call_id: format!("private-{n}"),
+                call_id: "private".into(),
                 name: "indirect".into(),
                 arguments: json!({"page":n}),
             };
@@ -5481,14 +5482,12 @@ mod concurrent_calls {
             } else {
                 None
             };
+            let mut results = Vec::new();
             for _ in 0..if scope.is_once() { 1 } else { 2 } {
                 let allowed = next_page(&mut pages).await;
                 assert!(matches!(allowed.number, 1 | 2));
                 allowed.release.send(()).unwrap();
-                assert_eq!(
-                    ended(&mut events).await,
-                    format!("private-{}", allowed.number)
-                );
+                results.push((allowed.number, ended(&mut events).await));
             }
             assert!(questions.try_recv().is_err());
             stop.cancel();
@@ -5503,6 +5502,29 @@ mod concurrent_calls {
                     .count(),
                 2
             );
+            let id_for = |args: &serde_json::Value| {
+                calls
+                    .iter()
+                    .find(|call| {
+                        serde_json::from_str::<serde_json::Value>(&call.arguments).unwrap() == *args
+                    })
+                    .unwrap()
+                    .call_id
+                    .as_str()
+            };
+            assert_ne!(id_for(&json!({"page":1})), id_for(&json!({"page":2})));
+            for (page, id) in results {
+                assert_eq!(id, id_for(&json!({"page":page})));
+            }
+            use swage_storage::ApprovalStore;
+            let asked = storage.list_approvals().await.unwrap();
+            assert_eq!(asked.len(), if scope.is_once() { 2 } else { 1 });
+            for question in asked {
+                assert_eq!(
+                    question.tool_call_id(),
+                    Some(id_for(question.tool_arguments.as_ref().unwrap()))
+                );
+            }
         }
     }
 }

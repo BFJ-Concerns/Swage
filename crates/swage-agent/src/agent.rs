@@ -2623,7 +2623,7 @@ impl Agent {
             let mut round_result_images = Vec::new();
             let mut tool_results = Vec::with_capacity(round_tool_calls.len());
             for (call, settled) in round_tool_calls.iter().zip(round_outcome.results) {
-                // By the result's place: calls of a round can share an id.
+                // Images belong to the result at the same position in the replay.
                 if !settled.images.is_empty() {
                     round_result_images.push((tool_results.len(), settled.images));
                 }
@@ -3487,10 +3487,10 @@ impl Agent {
                             }
                         }
                         Some(StreamChunk::ToolUse { call_id, name, arguments }) => {
-                            calls.receive(Vec::new(), ToolCall { call_id, name, arguments }, steps_after.is_some());
+                            calls.receive(None, Vec::new(), ToolCall { call_id, name, arguments }, steps_after.is_some());
                         }
-                        Some(StreamChunk::ToolUseAhead { earlier, call }) => {
-                            calls.receive(earlier, call, steps_after.is_some());
+                        Some(StreamChunk::ToolUseAt { index, earlier, call }) => {
+                            calls.receive(Some(index), earlier, call, steps_after.is_some());
                         }
                     }
                 }

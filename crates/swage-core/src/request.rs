@@ -356,20 +356,18 @@ pub enum StreamChunk {
         name: Option<String>,
         arguments: String,
     },
-    /// A complete call that overtook unfinished calls. Earlier calls are
-    /// in the model's order, each with its provider index (for a later
-    /// ToolPreparing) and its name, empty where still unknown. Provider
-    /// indexes may include non-tool blocks, so they can differ from the
-    /// call's position.
-    /// Its position is earlier.len(). An ordinary ToolUse fills the first
-    /// remaining gap. Call ids alone cannot give the order or be assumed
-    /// unique. Like ToolUse, this commits the provider attempt.
-    ToolUseAhead {
+    /// A complete call with the index of its ToolPreparing fragments.
+    /// Block indexes can include text and reasoning. When the call overtook
+    /// unfinished calls, earlier lists all preceding tools in source order
+    /// with their provider indexes and names (empty if still unknown).
+    /// Otherwise it is empty and this call fills the next gap like ToolUse.
+    ToolUseAt {
+        index: u64,
         earlier: Vec<(u64, String)>,
         call: ToolCall,
     },
-    /// The model is invoking a tool. The turn processor uses this to trigger
-    /// execution.
+    /// A complete call in order. Any preview uses its zero-based tool
+    /// position, as in Chat Completions.
     ToolUse {
         /// Provider-assigned call ID; correlates with the ToolResult returned
         /// to the model.
@@ -425,7 +423,7 @@ impl ReportedHeldText {
             | StreamChunk::ProviderRedirected { .. }
             | StreamChunk::ProviderAnomaly { .. }
             | StreamChunk::ToolPreparing { .. }
-            | StreamChunk::ToolUseAhead { .. }
+            | StreamChunk::ToolUseAt { .. }
             | StreamChunk::ToolUse { .. } => {}
         }
     }

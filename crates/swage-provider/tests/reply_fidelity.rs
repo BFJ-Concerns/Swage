@@ -460,11 +460,10 @@ async fn anthropic_rejects_malformed_tool_arguments() {
             .any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
         "{chunks:?}"
     );
-    assert!(
-        !chunks
-            .iter()
-            .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. }))
-    );
+    assert!(!chunks.iter().any(|chunk| matches!(
+        chunk,
+        StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
+    )));
 }
 
 #[tokio::test]
@@ -487,11 +486,10 @@ async fn anthropic_rejects_an_unfinished_tool_block_at_eof() {
         matches!(chunks.last(), Some(StreamChunk::Error { .. })),
         "{chunks:?}"
     );
-    assert!(
-        !chunks
-            .iter()
-            .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. }))
-    );
+    assert!(!chunks.iter().any(|chunk| matches!(
+        chunk,
+        StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
+    )));
 }
 
 #[tokio::test]
@@ -698,9 +696,7 @@ fn assert_cut_short_at_the_output_limit(chunks: &[StreamChunk]) {
     assert!(
         !chunks.iter().any(|chunk| matches!(
             chunk,
-            StreamChunk::ToolUse { .. }
-                | StreamChunk::ToolUseAhead { .. }
-                | StreamChunk::Error { .. }
+            StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. } | StreamChunk::Error { .. }
         )),
         "{chunks:?}"
     );
@@ -744,7 +740,7 @@ async fn a_cut_off_call_needs_explicit_arguments_even_for_a_tool_with_no_require
             chunks
                 .iter()
                 .filter_map(|chunk| match chunk {
-                    StreamChunk::ToolUseAhead { call, .. } => Some(call.call_id.as_str()),
+                    StreamChunk::ToolUseAt { call, .. } => Some(call.call_id.as_str()),
                     StreamChunk::ToolUse { call_id, .. } => Some(call_id.as_str()),
                     _ => None,
                 })
@@ -1315,11 +1311,14 @@ async fn a_complete_call_reaches_the_turn_while_the_provider_holds_the_next_back
         let mut stream = provider(config).stream(request());
         let first = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(chunk) = stream.next().await {
-                if let StreamChunk::ToolUse {
-                    name, arguments, ..
-                } = chunk
-                {
-                    return Some((name, arguments));
+                match chunk {
+                    StreamChunk::ToolUse {
+                        name, arguments, ..
+                    } => return Some((name, arguments)),
+                    StreamChunk::ToolUseAt { call, .. } => {
+                        return Some((call.name, call.arguments));
+                    }
+                    _ => {}
                 }
             }
             None
@@ -1377,7 +1376,7 @@ fn delivered_calls(chunks: &[StreamChunk]) -> Vec<(&str, Value)> {
     chunks
         .iter()
         .filter_map(|chunk| match chunk {
-            StreamChunk::ToolUseAhead { call, .. } => {
+            StreamChunk::ToolUseAt { call, .. } => {
                 Some((call.call_id.as_str(), call.arguments.clone()))
             }
             StreamChunk::ToolUse {
@@ -1416,7 +1415,7 @@ async fn a_search_finishing_first_is_delivered_while_the_earlier_search_stays_op
         let first = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(chunk) = stream.next().await {
                 match chunk {
-                    StreamChunk::ToolUseAhead { earlier, call } => return Some((earlier, call)),
+                    StreamChunk::ToolUseAt { earlier, call, .. } => return Some((earlier, call)),
                     StreamChunk::ToolUse { .. } | StreamChunk::Error { .. } => return None,
                     _ => {}
                 }

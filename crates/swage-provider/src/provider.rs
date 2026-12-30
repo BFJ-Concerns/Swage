@@ -60,9 +60,8 @@ impl ToolBlocks {
 
     pub fn finished(&mut self, index: u64, call: ToolCall) -> StreamChunk {
         self.0.insert(index, None);
-        if self.0.range(..index).any(|(_, pending)| pending.is_some()) {
-            let earlier = self
-                .0
+        let earlier = if self.0.range(..index).any(|(_, pending)| pending.is_some()) {
+            self.0
                 .range(..index)
                 .map(|(&index, pending)| {
                     (
@@ -70,14 +69,14 @@ impl ToolBlocks {
                         pending.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
                     )
                 })
-                .collect();
-            StreamChunk::ToolUseAhead { earlier, call }
+                .collect()
         } else {
-            StreamChunk::ToolUse {
-                call_id: call.call_id,
-                name: call.name,
-                arguments: call.arguments,
-            }
+            Vec::new()
+        };
+        StreamChunk::ToolUseAt {
+            index,
+            earlier,
+            call,
         }
     }
 }
@@ -92,7 +91,7 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     match chunk {
         StreamChunk::Delta { content } => !content.trim().is_empty(),
         StreamChunk::Reasoning { .. }
-        | StreamChunk::ToolUseAhead { .. }
+        | StreamChunk::ToolUseAt { .. }
         | StreamChunk::ToolUse { .. } => true,
         // Held back and never shown: an attempt that fails holding it is
         // tried again, and the wrapper lets the text go.
@@ -183,7 +182,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         StreamChunk::Delta { content } => !content.trim().is_empty(),
         StreamChunk::Reasoning { .. }
         | StreamChunk::ToolPreparing { .. }
-        | StreamChunk::ToolUseAhead { .. }
+        | StreamChunk::ToolUseAt { .. }
         | StreamChunk::ToolUse { .. }
         | StreamChunk::ProviderRetryStarted { .. }
         | StreamChunk::ProviderRetrySettled { .. }

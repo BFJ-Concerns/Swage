@@ -3275,7 +3275,7 @@ mod tests {
         assert!(saw.tool_call);
         assert!(matches!(
             chunks.as_slice(),
-            [StreamChunk::ToolUse { call_id, name, arguments }]
+            [StreamChunk::ToolUseAt {call: ToolCall { call_id, name, arguments }, ..}]
                 if call_id == "call_1" && name == "search" && arguments["query"] == "rust"
         ));
     }

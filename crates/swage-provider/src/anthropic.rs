@@ -816,7 +816,7 @@ async fn forward_anthropic_stream(
             for part in std::iter::once(chunk).chain(ready) {
                 if matches!(
                     part,
-                    StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAhead { .. }
+                    StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
                 ) {
                     witness.record_tool_output();
                 }
@@ -2581,7 +2581,7 @@ mod tests {
 
         assert!(chunks.iter().any(|chunk| matches!(
             chunk,
-            StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAhead { .. }
+            StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
         )));
         assert!(
             chunks
@@ -2716,7 +2716,7 @@ mod tests {
         assert!(
             chunks.iter().all(|chunk| !matches!(
                 chunk,
-                StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAhead { .. }
+                StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
             )),
             "a malformed provider block must not enter the tool replay path"
         );
@@ -3913,10 +3913,15 @@ mod tests {
             .process_event(&stop)
             .expect("should emit ToolUse on stop");
         match chunk {
-            StreamChunk::ToolUse {
-                call_id,
-                name,
-                arguments,
+            StreamChunk::ToolUseAt {
+                index: 1,
+                call:
+                    ToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                    },
+                ..
             } => {
                 assert_eq!(call_id, "toolu_01abc");
                 assert_eq!(name, "bash");
@@ -3987,7 +3992,10 @@ mod tests {
         );
         let chunk = acc.process_event(&stop).unwrap();
         match chunk {
-            StreamChunk::ToolUse { arguments, .. } => {
+            StreamChunk::ToolUseAt {
+                call: ToolCall { arguments, .. },
+                ..
+            } => {
                 assert_eq!(arguments, serde_json::json!({}));
             }
             other => panic!("expected ToolUse, got {other:?}"),
@@ -4304,7 +4312,10 @@ mod tests {
             ))
             .unwrap();
         match second {
-            StreamChunk::ToolUse { call_id, name, .. } => {
+            StreamChunk::ToolUseAt {
+                call: ToolCall { call_id, name, .. },
+                ..
+            } => {
                 assert_eq!(call_id, "toolu_02");
                 assert_eq!(name, "read_file");
             }

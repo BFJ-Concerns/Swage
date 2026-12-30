@@ -543,14 +543,23 @@ impl CompletionAccount {
             StreamChunk::ProviderAnomaly { message } => {
                 self.error = Some(format!("provider response anomaly: {message}"));
             }
-            StreamChunk::ToolUseAhead { earlier, call } => {
+            StreamChunk::ToolUseAt { earlier, call, .. } if !earlier.is_empty() => {
                 let index = earlier.len();
                 if index >= self.tool_calls.len() {
                     self.tool_calls.resize(index + 1, Value::Null);
                 }
                 self.tool_calls[index] = json!(call);
             }
-            StreamChunk::ToolUse {
+            StreamChunk::ToolUseAt {
+                call:
+                    swage_core::ToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                    },
+                ..
+            }
+            | StreamChunk::ToolUse {
                 call_id,
                 name,
                 arguments,
@@ -998,7 +1007,7 @@ fn shows_a_reply(chunk: &StreamChunk) -> bool {
             | StreamChunk::Reasoning { .. }
             | StreamChunk::NativeReasoning(_)
             | StreamChunk::ToolPreparing { .. }
-            | StreamChunk::ToolUseAhead { .. }
+            | StreamChunk::ToolUseAt { .. }
             | StreamChunk::ToolUse { .. }
             | StreamChunk::Usage(_)
             | StreamChunk::Upstream(_)
@@ -1035,7 +1044,7 @@ impl RecordingStream {
             }
             StreamChunk::Delta { .. }
             | StreamChunk::Reasoning { .. }
-            | StreamChunk::ToolUseAhead { .. }
+            | StreamChunk::ToolUseAt { .. }
             | StreamChunk::ToolUse { .. }
             | StreamChunk::Done { .. }
                 if !self.answered

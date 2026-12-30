@@ -767,6 +767,7 @@ pub(super) async fn project_agent_events<T>(
             }
             // Shown above, and nothing of them is recorded here.
             AgentEvent::ToolPreparing { .. }
+            | AgentEvent::ToolPrepared { .. }
             | AgentEvent::Reasoning { .. }
             | AgentEvent::Token { .. }
             | AgentEvent::ToolStart { .. }

@@ -73,7 +73,13 @@ impl<'a> RoundCalls<'a> {
 
     /// The source order belongs to the reply, even if another call
     /// finishes writing first. A reply step sees that order too.
-    pub fn receive(&mut self, earlier: Vec<(u64, String)>, call: ToolCall, held: bool) {
+    pub fn receive(
+        &mut self,
+        provider_index: Option<u64>,
+        earlier: Vec<(u64, String)>,
+        call: ToolCall,
+        held: bool,
+    ) {
         if self.turn.is_none() {
             return;
         }
@@ -87,6 +93,14 @@ impl<'a> RoundCalls<'a> {
         } else {
             earlier.len()
         };
+        // A preview belongs to its slot even if another call has the
+        // same name and provider id. Connect it to the id execution uses.
+        if !held && let Ok(index) = u32::try_from(provider_index.unwrap_or(index as u64)) {
+            let _ = self.events.send(AgentEvent::ToolPrepared {
+                index,
+                call_id: call.call_id.clone(),
+            });
+        }
         for (position, (provider_index, name)) in earlier.into_iter().enumerate() {
             self.place(
                 position,

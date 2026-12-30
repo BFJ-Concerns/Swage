@@ -2094,7 +2094,8 @@ impl ToolCallAccumulator {
             entry.sent = true;
             entry.arguments.clear();
             chunks.push(if gap {
-                StreamChunk::ToolUseAhead {
+                StreamChunk::ToolUseAt {
+                    index: index as u64,
                     earlier: self.calls[..index]
                         .iter()
                         .enumerate()

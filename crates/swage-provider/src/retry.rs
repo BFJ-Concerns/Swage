@@ -2381,7 +2381,8 @@ mod tests {
                 content: "working".into(),
                 details: None,
             },
-            StreamChunk::ToolUseAhead {
+            StreamChunk::ToolUseAt {
+                index: 1,
                 earlier: vec![(0, "lookup".into())],
                 call: swage_core::ToolCall {
                     call_id: "second".into(),
