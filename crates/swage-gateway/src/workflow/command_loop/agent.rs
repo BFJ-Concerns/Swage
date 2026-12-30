@@ -682,6 +682,7 @@ pub(super) async fn admit(
     let semaphore = Arc::clone(&run.semaphore);
     let failed_agent_calls = Arc::clone(&run.failed_agent_calls);
     let recovered_spend = Arc::clone(&run.recovered_spend);
+    let held_worker_id = request.worker;
 
     Outcome::Pending(current_seq, async move {
         let permit = match semaphore.acquire().await {
@@ -786,6 +787,21 @@ pub(super) async fn admit(
         };
         if let (Some(worker), Ok(completed)) = (&held_worker_turn, &result) {
             keep_held_worker_turn(worker, completed, chrono::Utc::now());
+        }
+        if let Some(worker_id) = held_worker_id {
+            match state
+                .storage
+                .reconsider_board_wakes(Some(run_id), Some(worker_id))
+                .await
+            {
+                Ok(woken) if !woken.is_empty() => {
+                    crate::workflow::resumption::resume_owed_workflow_runs(&state).await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%run_id, %worker_id, %error, "failed to reconsider board wakes after worker turn");
+                }
+            }
         }
         let mut accounting = token_budget.lock().await;
         reservations.release(&mut accounting);

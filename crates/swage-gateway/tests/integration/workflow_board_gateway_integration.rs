@@ -362,8 +362,8 @@ async fn two_runs() {
         json!({"reply_to": brief}),
         json!({"answers": layout}),
         json!({"destination": {"kind": "direct"}}),
-        json!({"addressed":[{"kind":"mention", "member_id":member(&first,"writer")}]}),
-        json!({"addressed":[{"kind":"question", "member_id":member(&first,"writer")}]}),
+        json!({"addressed":[{"kind":"mention", "member_id":member(&first,"script")}]}),
+        json!({"addressed":[{"kind":"question", "member_id":member(&first,"operator")}]}),
         json!({"addressed":[{"kind":"specialist", "member_id":member(&first,"writer"), "task":"Check"}]}),
     ] {
         let mut rejected = reply(layout, "Not for delivery");
@@ -489,6 +489,7 @@ async fn two_runs() {
     let BoardDeliveryState::Sent {
         turn_id,
         notice_only: false,
+        ..
     } = received.delivery
     else {
         panic!("the review should have carried the correction in full: {received:?}");
@@ -667,6 +668,173 @@ async fn a_worker_without_tool_support_gets_the_post_without_offers_it_cannot_us
         assert!(!input.contains(&brief));
         assert!(!input.contains("workflow_inspect"));
         assert!(!input.contains("workflow_control"));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_idle_question_wakes_worker_once_and_unanswered_request_survives_restart() {
+    use swage_protocol::client::workflow::board::{
+        AddressedTurns, BoardDeliveryReason, BoardDestination,
+    };
+
+    journey(async {
+        let root = scratch_tempdir();
+        let db = root.path().join("board-questions.db");
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let gateway = Gateway::start(
+            root.path(),
+            storage,
+            vec![text_round("Seen question"), text_round("Done")],
+        )
+        .await;
+        let source = r#"
+            const dev = await session({
+                agent: "editor", label: "workflow", tools: ["workflow_board_read", "workflow_board_post"]
+            });
+            await openBoard({
+                addressed_turns: "when_idle",
+                workers: [
+                    {worker_id: dev.workerId, address: "workflow", responsibility: "Implementation"}
+                ]
+            });
+            await openDiscussion({title: "Schema", body: "Opening notes."});
+            const due = await awaitEvent({kinds: ["board.worker_due"]});
+            if (due.payload.worker_id !== dev.workerId) {
+                throw new Error("wrong worker woke");
+            }
+            await send(dev, "Handle addressed board mail", {maxAttempts: 1});
+            await awaitEvent({kinds: ["stage.finish"]});
+            await close(dev);
+            return "finished";
+        "#;
+        let started = gateway
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({"source": source, "args": {}, "budget": null})),
+            )
+            .await;
+        let run_id: Uuid = started["id"].as_str().unwrap().parse().unwrap();
+        gateway.wait(run_id, "board.worker_due").await;
+        let initial = gateway.board(run_id).await;
+        assert_eq!(initial.directory.addressed_turns, AddressedTurns::WhenIdle);
+        let dev_id = member(&initial, "workflow");
+        let discussion_id = initial.posts[0].id;
+        // Dev did not follow the opening discussion.
+        assert!(!follows(&initial, "workflow", discussion_id));
+
+        // External callers cannot forge board.worker_due.
+        let (spoof_status, _) = live_http_json(
+            gateway.address,
+            Method::POST,
+            &format!("/api/workflow-runs/{run_id}/events"),
+            Some(json!({"kind": "board.worker_due", "payload": {"worker_id": dev_id}})),
+        )
+        .await;
+        assert!(spoof_status.is_client_error());
+
+        // Asking a public question of non-follower dev wakes the parked run automatically.
+        let question = gateway
+            .post(
+                run_id,
+                json!({
+                    "request_id": Uuid::new_v4(),
+                    "destination": {"kind": "discussion", "discussion_id": discussion_id},
+                    "body": "What happens when the last field is missing?",
+                    "addressed": [{"kind": "question", "member_id": dev_id}],
+                    "reply_to": discussion_id,
+                    "answers": null
+                }),
+            )
+            .await;
+        assert_eq!(question.goes_to, vec!["workflow"]);
+        assert_eq!(question.addressed_turns, AddressedTurns::WhenIdle);
+        assert_eq!(question.deliveries.len(), 1);
+        assert_eq!(question.deliveries[0].reason, BoardDeliveryReason::Question);
+
+        // Wait until the script finishes dev's woken turn and parks on stage.finish.
+        gateway.wait(run_id, "stage.finish").await;
+        {
+            let requests = gateway.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let sent_text = requests[0]
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.is_from_person())
+                .unwrap()
+                .text_content();
+            assert!(sent_text.contains("What happens when the last field is missing?"));
+        }
+
+        // Send a direct message linking the public post while the run is parked.
+        let dm = gateway
+            .post(
+                run_id,
+                json!({
+                    "request_id": Uuid::new_v4(),
+                    "destination": {"kind": "direct"},
+                    "body": "Private follow-up on that question.",
+                    "addressed": [{"kind": "question", "member_id": dev_id}],
+                    "reply_to": question.post.id,
+                    "answers": null
+                }),
+            )
+            .await;
+        assert!(matches!(dm.post.post.destination, BoardDestination::Direct));
+        assert_eq!(dm.post.post.reply_to, Some(question.post.id));
+
+        // Simulate gateway restart by stopping server and reopening SQLite from disk.
+        gateway.server.abort();
+        let reopened = Arc::new(SqliteStorage::open(&db).unwrap());
+        let gateway2 =
+            Gateway::start(root.path(), reopened, vec![text_round("After restart")]).await;
+        let after_restart = gateway2.board(run_id).await;
+        // Dev is still NOT a follower.
+        assert!(!follows(&after_restart, "workflow", discussion_id));
+        // First question was delivered in a turn but remains unanswered!
+        let first_delivery = after_restart
+            .deliveries
+            .iter()
+            .find(|d| d.post_id == question.post.id && d.member_id == dev_id)
+            .unwrap();
+        assert!(matches!(
+            first_delivery.delivery,
+            BoardDeliveryState::Sent {
+                notice_only: false,
+                turn_failed: false,
+                ..
+            }
+        ));
+        assert_eq!(first_delivery.answer_post_id, None);
+        // Second direct question is still waiting and unanswered!
+        let dm_delivery = after_restart
+            .deliveries
+            .iter()
+            .find(|d| d.post_id == dm.post.id && d.member_id == dev_id)
+            .unwrap();
+        assert!(matches!(dm_delivery.delivery, BoardDeliveryState::Waiting));
+        assert_eq!(dm_delivery.answer_post_id, None);
+
+        // Finish the run; unanswered waiting DM becomes Missed ("run ended") and closed worker is unavailable.
+        let ended = gateway2.stage(run_id, "stage.finish", "completed").await;
+        assert!(ended.ended);
+        let dev_after = ended
+            .directory
+            .members
+            .iter()
+            .find(|m| m.id == dev_id)
+            .unwrap();
+        assert!(!dev_after.available);
+        let dm_after = ended
+            .deliveries
+            .iter()
+            .find(|d| d.post_id == dm.post.id && d.member_id == dev_id)
+            .unwrap();
+        assert!(matches!(dm_after.delivery, BoardDeliveryState::Missed { .. }));
+        gateway2.server.abort();
     })
     .await;
 }

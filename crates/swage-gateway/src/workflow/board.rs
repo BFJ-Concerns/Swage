@@ -42,12 +42,14 @@ pub(super) fn opening_directory(
             address: "operator".into(),
             responsibility: "Person using Swage".into(),
             role: BoardRole::Operator,
+            available: true,
         },
         BoardMember {
             id: Uuid::new_v4(),
             address: "script".into(),
             responsibility: "Workflow script".into(),
             role: BoardRole::Workflow,
+            available: true,
         },
     ];
     let mut addresses: HashSet<_> = members.iter().map(|m| m.address.clone()).collect();
@@ -72,6 +74,7 @@ pub(super) fn opening_directory(
             address: address.into(),
             responsibility: worker.responsibility,
             role: BoardRole::Worker { worker_id },
+            available: true,
         });
     }
     Ok(BoardDirectory {
@@ -191,7 +194,7 @@ impl BoardAccess {
     pub async fn snapshot(&self, state: &AppState) -> Result<WorkflowBoard, ApiError> {
         let mut board = state
             .storage
-            .board_snapshot(self.directory.run_id)
+            .board_snapshot_for(self.directory.run_id, Some(self.member_id))
             .await
             .map_err(internal)?;
         mask_board(&mut board, state);
@@ -232,7 +235,10 @@ impl BoardAccess {
             .iter()
             .map(|a| member_address(a).to_owned())
             .collect();
-        let mut receipt = state
+        let swage_storage::BoardSendResult {
+            mut receipt,
+            wake_provisioned,
+        } = state
             .storage
             .send_board_post(post, followers)
             .await
@@ -242,6 +248,9 @@ impl BoardAccess {
             let _ = state
                 .broadcast
                 .send(ServerEvent::WorkflowRunUpdated { run_id });
+        }
+        if wake_provisioned {
+            super::resumption::resume_owed_workflow_runs(state).await;
         }
         let secrets = state.storage.registered_secret_values().current();
         mask_post(&mut receipt.post, &secrets);
@@ -285,6 +294,13 @@ fn refusal(run_id: Uuid, error: BoardRefusal) -> ApiError {
         BoardRefusal::Missing => ApiError::not_found("discussion or post on workflow run", run_id),
         BoardRefusal::UnknownFollower(index) => {
             ApiError::validation(format!("Follower {index} is not an available member."))
+        }
+        BoardRefusal::UnavailableRecipient(recipient) => ApiError::validation(format!(
+            "{recipient} is no longer available on this board. Nothing was posted."
+        )),
+        BoardRefusal::InvalidTarget(reason) => ApiError::validation(reason.into()),
+        BoardRefusal::AlreadyAnswered => {
+            ApiError::conflict("Your part of this question has already been answered.".into())
         }
         BoardRefusal::Unsupported(kind) => {
             ApiError::validation(format!("{kind} are unavailable. Nothing was posted."))
@@ -386,14 +402,20 @@ pub(crate) async fn board_posts(
     let Some((run_id, worker_id)) = state.storage.board_worker(session_id).await? else {
         return Ok(delivery::WorkerPosts::default());
     };
-    let mut board = state.storage.board_snapshot(run_id).await?;
+    let Some(directory) = state.storage.workflow_board(run_id).await? else {
+        return Ok(delivery::WorkerPosts::default());
+    };
+    let Some(me_id) = directory.members.iter().find_map(|m| {
+        matches!(m.role, BoardRole::Worker { worker_id: id } if id == worker_id).then_some(m.id)
+    }) else {
+        return Ok(delivery::WorkerPosts::default());
+    };
+    let mut board = state
+        .storage
+        .board_snapshot_for(run_id, Some(me_id))
+        .await?;
     mask_board(&mut board, state);
-    let Some(me) = board
-        .directory
-        .members
-        .iter()
-        .find(|m| matches!(m.role, BoardRole::Worker{worker_id:id} if id==worker_id))
-    else {
+    let Some(me) = board.directory.members.iter().find(|m| m.id == me_id) else {
         return Ok(delivery::WorkerPosts::default());
     };
     let earlier = state.storage.board_prefixes(run_id, me.id).await?;

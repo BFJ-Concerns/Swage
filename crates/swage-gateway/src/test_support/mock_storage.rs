@@ -10,7 +10,7 @@ use swage_core::{Role, StorageError};
 use swage_protocol::client::question::RememberedAnswer;
 use swage_protocol::client::workflow::{
     WorkflowRunEventSource,
-    board::{BoardDirectory, BoardFollowRequest, BoardReceipt, WorkflowBoard},
+    board::{BoardDirectory, BoardFollowRequest, WorkflowBoard},
 };
 use swage_protocol::hosting::SecretProblem;
 use swage_storage::model::{
@@ -282,7 +282,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         &self,
         _: NewBoardPost,
         _: Vec<String>,
-    ) -> Result<BoardResult<BoardReceipt>, StorageError> {
+    ) -> Result<BoardResult<swage_storage::BoardSendResult>, StorageError> {
         unimplemented!()
     }
 

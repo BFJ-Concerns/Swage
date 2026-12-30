@@ -867,6 +867,10 @@
             "notice_only": {
               "type": "boolean"
             },
+            "turn_failed": {
+              "description": "True when the turn that carried this post failed or was interrupted.",
+              "type": "boolean"
+            },
             "turn_id": {
               "format": "uuid",
               "type": "string"
@@ -1012,6 +1016,10 @@
         "address": {
           "type": "string"
         },
+        "available": {
+          "description": "False once a worker has been closed; kept so earlier posts still name it.",
+          "type": "boolean"
+        },
         "id": {
           "format": "uuid",
           "type": "string"
@@ -1027,7 +1035,8 @@
         "id",
         "address",
         "responsibility",
-        "role"
+        "role",
+        "available"
       ],
       "type": "object"
     },
@@ -1120,8 +1129,17 @@
     },
     "BoardReceipt": {
       "properties": {
+        "addressed_turns": {
+          "$ref": "#/$defs/AddressedTurns"
+        },
         "already_sent": {
           "type": "boolean"
+        },
+        "deliveries": {
+          "items": {
+            "$ref": "#/$defs/BoardDelivery"
+          },
+          "type": "array"
         },
         "following": {
           "type": "boolean"
@@ -1140,7 +1158,9 @@
         "post",
         "already_sent",
         "goes_to",
-        "following"
+        "following",
+        "addressed_turns",
+        "deliveries"
       ],
       "type": "object"
     },

@@ -4893,28 +4893,31 @@ async fn reasoning_only_primary_failure_leaves_board_post_for_fallback() {
     .unwrap();
     wait_for_terminal(&state, run.id).await;
     let board = storage.board_snapshot(run.id).await.unwrap();
-    let requests = inner.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    let latest_input = |i: usize| {
-        requests[i]
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.is_from_person())
-            .unwrap()
-            .text_content()
-    };
-    assert!(latest_input(0).contains("Print on cotton rag."));
-    assert!(
-        latest_input(1).contains("Print on cotton rag.")
-            && latest_input(1).contains("workflow_inspect"),
-        "fallback must receive the board post as waiting with its own board tool offers: {}",
-        latest_input(1)
-    );
-    assert!(!latest_input(2).contains("Print on cotton rag."));
+    {
+        let requests = inner.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let latest_input = |i: usize| {
+            requests[i]
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.is_from_person())
+                .unwrap()
+                .text_content()
+        };
+        assert!(latest_input(0).contains("Print on cotton rag."));
+        assert!(
+            latest_input(1).contains("Print on cotton rag.")
+                && latest_input(1).contains("workflow_inspect"),
+            "fallback must receive the board post as waiting with its own board tool offers: {}",
+            latest_input(1)
+        );
+        assert!(!latest_input(2).contains("Print on cotton rag."));
+    }
     let BoardDeliveryState::Sent {
         turn_id,
         notice_only: false,
+        ..
     } = board.deliveries[0].delivery
     else {
         panic!("expected full delivery, got {:?}", board.deliveries[0]);

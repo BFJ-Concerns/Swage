@@ -3002,6 +3002,7 @@ async fn installed_program_board_read_counts_as_delivered() {
                         address: "operator".into(),
                         responsibility: "Person".into(),
                         role: BoardRole::Operator,
+                        available: true,
                     },
                     BoardMember {
                         id: writer_member_id,
@@ -3010,6 +3011,7 @@ async fn installed_program_board_read_counts_as_delivered() {
                         role: BoardRole::Worker {
                             worker_id: worker_entry.id,
                         },
+                        available: true,
                     },
                 ],
             },
@@ -3043,7 +3045,8 @@ async fn installed_program_board_read_counts_as_delivered() {
         )
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .receipt;
     let worker_session = sqlite
         .create_session(NewSession {
             topic_id: topic.id,

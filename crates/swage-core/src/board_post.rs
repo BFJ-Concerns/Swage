@@ -53,7 +53,7 @@ pub fn scan_delivery(text: &str) -> (String, Vec<(&str, &str)>) {
 }
 
 /// Only replay a beginning that was actually between the post's own top-level marks.
-pub fn shown_body<'a>(id: impl Display, text: &'a str) -> Option<&'a str> {
+pub fn shown_body(id: impl Display, text: &str) -> Option<&str> {
     let wanted = id.to_string();
     let (_, bodies) = scan_delivery(text);
     bodies

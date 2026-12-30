@@ -50,6 +50,7 @@ async fn team(state: &AppState, topic: Uuid) -> (Uuid, Uuid) {
         role,
         address: address.into(),
         responsibility: address.into(),
+        available: true,
     };
     let directory = BoardDirectory {
         run_id,
@@ -857,7 +858,7 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
                 .unwrap();
         }
         assert!(matches!(record(outcome,contributed,request).await,
-            BoardDeliveryState::Sent{turn_id,notice_only:false} if turn_id==turn.id));
+            BoardDeliveryState::Sent{turn_id,notice_only:false,..} if turn_id==turn.id));
         assert!(prompt().await.is_empty());
         store
             .update_turn_state(turn.id, TurnState::Completed)
@@ -976,7 +977,7 @@ async fn board_read_during_a_busy_turn_counts_only_the_posts_sent_to_the_model()
     assert_eq!(board.deliveries.len(), 2);
     for item in board.deliveries {
         assert!(
-            matches!(item.delivery,BoardDeliveryState::Sent{turn_id,notice_only:false} if turn_id==turn.id)
+            matches!(item.delivery,BoardDeliveryState::Sent{turn_id,notice_only:false,..} if turn_id==turn.id)
         );
     }
 }

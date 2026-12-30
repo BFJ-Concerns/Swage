@@ -4335,10 +4335,21 @@ pub enum BoardRefusal {
     Missing,
     SendIdUsed,
     UnknownFollower(usize),
+    UnavailableRecipient(String),
+    InvalidTarget(&'static str),
+    AlreadyAnswered,
     Unsupported(&'static str),
 }
 
 pub type BoardResult<T> = Result<T, BoardRefusal>;
+
+/// Outcome of persisting one board post, including whether an idle-worker wake
+/// was provisioned for a parked run in the same transaction.
+#[derive(Debug)]
+pub struct BoardSendResult {
+    pub receipt: swage_protocol::client::workflow::board::BoardReceipt,
+    pub wake_provisioned: bool,
+}
 
 /// The part of one board post that came with a worker's task.
 pub struct BoardPrefix {

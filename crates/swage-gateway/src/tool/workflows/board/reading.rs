@@ -156,7 +156,12 @@ pub(super) fn read(
                     BoardRole::Worker { .. } => "worker",
                     BoardRole::Specialist => return None,
                 };
-                Some(json!({"address":m.address, "responsibility":m.responsibility, "kind":kind}))
+                Some(json!({
+                    "address": m.address,
+                    "responsibility": m.responsibility,
+                    "kind": kind,
+                    "available": m.available,
+                }))
             })
             .collect(),
     );

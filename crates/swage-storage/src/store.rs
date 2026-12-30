@@ -2,12 +2,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::{BoardResult, NewBoardPost};
+use crate::{BoardResult, BoardSendResult, NewBoardPost};
 use swage_core::StorageError;
 use swage_protocol::client::question::{AlsoOpens, QuestionPlace, RememberedAnswer};
 use swage_protocol::client::workflow::{
     WorkflowRunEventSource,
-    board::{BoardDirectory, BoardFollowRequest, BoardReceipt, WorkflowBoard},
+    board::{BoardDirectory, BoardFollowRequest, WorkflowBoard},
 };
 use swage_protocol::hosting::SecretProblem;
 
@@ -2824,6 +2824,16 @@ pub trait WorkflowStore: Send + Sync {
 
     async fn board_worker(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError>;
     async fn board_snapshot(&self, run_id: Uuid) -> Result<WorkflowBoard, StorageError>;
+    /// Snapshot visible to `viewer` (`None` returns the full local record;
+    /// `Some(member_id)` includes direct messages only for their correspondents).
+    async fn board_snapshot_for(
+        &self,
+        run_id: Uuid,
+        viewer: Option<Uuid>,
+    ) -> Result<WorkflowBoard, StorageError> {
+        let _ = viewer;
+        self.board_snapshot(run_id).await
+    }
 
     /// Earlier task deliveries by post id, excluding reads already in tool history.
     async fn board_prefixes(
@@ -2836,7 +2846,18 @@ pub trait WorkflowStore: Send + Sync {
         &self,
         post: NewBoardPost,
         followers: Vec<String>,
-    ) -> Result<BoardResult<BoardReceipt>, StorageError>;
+    ) -> Result<BoardResult<BoardSendResult>, StorageError>;
+
+    /// Emit `board.worker_due` wakes for idle workers with waiting addressed
+    /// mail on `when_idle` boards. Returns runs whose parked wake was set.
+    async fn reconsider_board_wakes(
+        &self,
+        run_id: Option<Uuid>,
+        worker_id: Option<Uuid>,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let _ = (run_id, worker_id);
+        Ok(Vec::new())
+    }
 
     async fn set_board_following(
         &self,
@@ -5558,7 +5579,7 @@ mod tests {
             &self,
             _: NewBoardPost,
             _: Vec<String>,
-        ) -> Result<BoardResult<BoardReceipt>, StorageError> {
+        ) -> Result<BoardResult<BoardSendResult>, StorageError> {
             unimplemented!()
         }
 

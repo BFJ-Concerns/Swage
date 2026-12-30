@@ -49,6 +49,8 @@ pub struct BoardMember {
     pub address: String,
     pub responsibility: String,
     pub role: BoardRole,
+    /// False once a worker has been closed; kept so earlier posts still name it.
+    pub available: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -148,6 +150,10 @@ pub enum BoardDeliveryState {
     Sent {
         turn_id: Uuid,
         notice_only: bool,
+        /// True when the turn that carried this post failed or was interrupted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(optional, as = "Option<_>")]
+        turn_failed: bool,
     },
     Missed {
         reason: String,
@@ -183,4 +189,6 @@ pub struct BoardReceipt {
     pub already_sent: bool,
     pub goes_to: Vec<String>,
     pub following: bool,
+    pub addressed_turns: AddressedTurns,
+    pub deliveries: Vec<BoardDelivery>,
 }

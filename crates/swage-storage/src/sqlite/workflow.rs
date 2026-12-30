@@ -1,13 +1,13 @@
 mod board;
 pub(super) use board::record_deliveries;
 
-use crate::{BoardResult, NewBoardPost};
+use crate::{BoardResult, BoardSendResult, NewBoardPost};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use swage_protocol::client::workflow::{
     WorkflowRunEventSource,
-    board::{BoardDirectory, BoardFollowRequest, BoardReceipt, WorkflowBoard},
+    board::{BoardDirectory, BoardFollowRequest, WorkflowBoard},
 };
 use uuid::Uuid;
 
@@ -541,7 +541,16 @@ impl WorkflowStore for SqliteStorage {
             .await
     }
     async fn board_snapshot(&self, run_id: Uuid) -> Result<WorkflowBoard, StorageError> {
-        self.with_conn(move |conn| board::snapshot(conn, run_id))
+        self.with_conn(move |conn| board::snapshot(conn, run_id, None))
+            .await
+    }
+
+    async fn board_snapshot_for(
+        &self,
+        run_id: Uuid,
+        viewer: Option<Uuid>,
+    ) -> Result<WorkflowBoard, StorageError> {
+        self.with_conn(move |conn| board::snapshot(conn, run_id, viewer))
             .await
     }
 
@@ -575,8 +584,17 @@ impl WorkflowStore for SqliteStorage {
         &self,
         post: NewBoardPost,
         followers: Vec<String>,
-    ) -> Result<BoardResult<BoardReceipt>, StorageError> {
+    ) -> Result<BoardResult<BoardSendResult>, StorageError> {
         self.with_conn(move |conn| board::send(conn, post, followers))
+            .await
+    }
+
+    async fn reconsider_board_wakes(
+        &self,
+        run_id: Option<Uuid>,
+        worker_id: Option<Uuid>,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        self.with_conn(move |conn| board::reconsider_wakes(conn, run_id, worker_id))
             .await
     }
 

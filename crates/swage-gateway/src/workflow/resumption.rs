@@ -389,6 +389,9 @@ async fn end_if_owed(state: &AppState, run: &WorkflowRunRecord) -> bool {
 /// everything else `resumable_workflow_runs` owes. Returns how many runs
 /// were relaunched.
 pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
+    if let Err(error) = state.storage.reconsider_board_wakes(None, None).await {
+        tracing::warn!(%error, "could not reconsider owed workflow board wakes");
+    }
     let mut resumed = 0;
     let due = resumable_workflow_runs(state).await;
     for run in parked_workflow_runs(state).await {
