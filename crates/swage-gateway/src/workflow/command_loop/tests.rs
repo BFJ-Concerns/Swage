@@ -2708,3 +2708,197 @@ async fn board_archive_distinguishes_a_closed_worker_from_one_held_until_run_end
         assert_eq!(why == *reason, item.member_id == writer, "{why}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_while_a_board_opening_is_queued_leaves_the_inbox_empty() {
+    let (state, store) = workflow_test_state();
+    let topic = store.general_scope().await.unwrap().id;
+    let run = store
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic))
+        .await
+        .unwrap();
+    let (tx, commands) = queued_event_loop(state, run.id, topic, vec![]);
+    let host = ChannelWorkflowHost {
+        tx,
+        admission: Default::default(),
+        live_budget: Default::default(),
+    };
+    let stop = CancellationToken::new();
+    let task = {
+        let open = host.open_board(
+            serde_json::from_value(serde_json::json!({"workers":[]})).unwrap(),
+            CancellationToken::new(),
+        );
+        let post = host.open_discussion(
+            swage_workflow::DiscussionOpen {
+                title: "Copy".into(),
+                body: "Send to press".into(),
+                followers: vec!["operator".into()],
+            },
+            stop.clone(),
+        );
+        tokio::pin!(open, post);
+        assert!(futures::poll!(open.as_mut()).is_pending());
+        assert!(futures::poll!(post.as_mut()).is_pending());
+        stop.cancel();
+        let task = tokio::spawn(commands);
+        open.await.unwrap();
+        let result = post.await;
+        let board = store.board_snapshot(run.id).await.unwrap();
+        assert!(
+            board.posts.is_empty() && board.deliveries.is_empty(),
+            "{board:?}"
+        );
+        assert!(result.is_err());
+        task
+    };
+    drop(host);
+    task.await.unwrap();
+}
+
+// Lose the host immediately after the storage write, before it can take
+// the receipt. Recovery may replay the script or owe the run an ending.
+async fn interrupted_board_write(stopped: bool) {
+    use crate::workflow::board::{BoardAccess, BoardCaller, opening_directory};
+    use crate::workflow::host::BoardAction;
+    use serde_json::json;
+    use swage_protocol::client::workflow::board::{BoardDestination, BoardPostRequest};
+    let (state, store) = workflow_test_state();
+    let topic = store.general_scope().await.unwrap().id;
+    let source = r#"await openBoard({workers:[]});
+         return await openDiscussion({title:"Copy",body:"First proof",followers:["operator"]});"#;
+    let run = store
+        .create_workflow_run(NewWorkflowRun {
+            source: Some(source.into()),
+            source_hash: source_hash(source),
+            budget: json!(WorkflowBudget::default()),
+            ..swage_storage::fixtures::new_workflow_run(topic)
+        })
+        .await
+        .unwrap()
+        .id;
+    let begin = async |seq, action: BoardAction| {
+        let request = json!(action);
+        store
+            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                run_id: run,
+                seq,
+                kind: "board".into(),
+                args_hash: journal_args_hash(&request),
+                request: crate::workflow::journal::board_request(&request),
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .unwrap()
+            .id
+    };
+    let setup: swage_protocol::client::workflow::board::BoardSetup =
+        serde_json::from_value(json!({"workers":[]})).unwrap();
+    let opening = begin(
+        0,
+        BoardAction::Open {
+            setup: setup.clone(),
+        },
+    )
+    .await;
+    let directory = opening_directory(run, setup, |_| false).unwrap();
+    assert!(
+        store
+            .open_workflow_board(opening, directory)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let discussion = swage_workflow::DiscussionOpen {
+        title: "Copy".into(),
+        body: "First proof".into(),
+        followers: vec!["operator".into()],
+    };
+    let entry_id = begin(1, BoardAction::OpenDiscussion(discussion.clone())).await;
+    let script = BoardAccess::resolve(
+        store.as_ref(),
+        run,
+        BoardCaller::Script {
+            run_id: run,
+            entry_id,
+        },
+    )
+    .await
+    .unwrap();
+    let receipt = script
+        .send(
+            &state,
+            BoardPostRequest {
+                request_id: entry_id,
+                destination: BoardDestination::Open {
+                    title: discussion.title,
+                },
+                body: discussion.body,
+                addressed: vec![],
+                reply_to: None,
+                answers: None,
+            },
+            discussion.followers,
+        )
+        .await
+        .unwrap();
+    let post = receipt.post.id;
+    let operator = BoardAccess::resolve(store.as_ref(), run, BoardCaller::Operator)
+        .await
+        .unwrap();
+    operator.follow(&state, post, false).await.unwrap();
+    if stopped {
+        crate::workflow::cancellation::record_cancellation_request(
+            store.as_ref(),
+            run,
+            None,
+            &swage_protocol::client::workflow::WorkflowRunCancellation {
+                source: "API request".into(),
+                session_id: None,
+                actor: None,
+                requested_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    store
+        .record_gateway_interruption(chrono::Utc::now())
+        .await
+        .unwrap();
+    crate::workflow::resumption::resume_owed_workflow_runs(&state).await;
+    let finished =
+        wait_for_run_state(&store, run, if stopped { "cancelled" } else { "completed" }).await;
+    let board = store.board_snapshot(run).await.unwrap();
+    assert_eq!(board.posts.len(), 1);
+    assert_eq!(board.posts[0].id, post);
+    assert_eq!(board.deliveries.len(), 1);
+    assert!(
+        !board
+            .followers
+            .iter()
+            .any(|f| f.member_id == operator.member_id())
+    );
+    let link = json!({"run_id":run,"discussion_id":post,"post_id":post});
+    let journal = store.list_workflow_journal(run).await.unwrap();
+    for (id, result) in [(entry_id, link.clone()), (opening, json!({"run_id":run}))] {
+        let entry = journal.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(entry.status, "completed", "{entry:?}");
+        assert_eq!(entry.result.as_ref(), Some(&result));
+    }
+    if !stopped {
+        assert_eq!(finished.final_output, Some(link));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_board_write_keeps_its_result_when_the_run_owes_an_ending() {
+    interrupted_board_write(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_board_write_replays_the_original_post_without_enrolling_again() {
+    interrupted_board_write(false).await;
+}

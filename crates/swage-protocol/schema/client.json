@@ -6654,7 +6654,10 @@
     "KnowledgeSearchResponse": {
       "properties": {
         "guidance": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "results": {
           "items": {
@@ -6664,13 +6667,16 @@
         }
       },
       "required": [
-        "results",
-        "guidance"
+        "results"
       ],
       "type": "object"
     },
     "KnowledgeSearchResult": {
       "properties": {
+        "citable": {
+          "description": "Whether the passage was derived from retained source material.",
+          "type": "boolean"
+        },
         "observation_id": {
           "format": "uuid",
           "type": "string"
@@ -6706,7 +6712,8 @@
         "observation_id",
         "version",
         "retrieved_at",
-        "passage"
+        "passage",
+        "citable"
       ],
       "type": "object"
     },
@@ -14669,8 +14676,16 @@
           "type": "object"
         },
         {
-          "description": "Discard all proposals when the attempt ends, even on retry.",
+          "description": "Drop the indexed proposal once it starts or ends without starting.\nNo index discards the whole attempt, including on retry.",
           "properties": {
+            "index": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "type": {
               "const": "tool_preparation_ended",
               "type": "string"

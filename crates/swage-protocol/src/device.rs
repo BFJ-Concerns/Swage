@@ -35,6 +35,9 @@ pub struct ToolOutputLocation {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct SerializableToolContext {
+    /// Tool to suggest after an edit cannot be placed. Confers no access.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_reader: Option<String>,
     pub agent_id: String,
     pub session_id: String,
     pub working_directory: PathBuf,
@@ -176,6 +179,7 @@ mod tests {
             tool_name: "shell".into(),
             params: serde_json::json!({ "command": "ls" }),
             context: Box::new(SerializableToolContext {
+                file_reader: None,
                 agent_id: "gateway".into(),
                 session_id: "s".into(),
                 working_directory: PathBuf::from("/work"),

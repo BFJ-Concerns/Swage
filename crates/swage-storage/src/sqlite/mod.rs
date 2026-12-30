@@ -58,6 +58,15 @@ use schema::ensure_schema;
 pub use schema::schema_fingerprint;
 use standing::Standing;
 
+/// Search words independently, keeping punctuation and operators out of
+/// FTS5's query grammar. A NUL would end the query before its closing quote.
+fn quoted_search_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|term| format!("\"{}\"", term.replace('\0', " ").replace('"', "\"\"")))
+        .collect()
+}
+
 /// SQLite-backed storage with WAL mode and async-safe connection access.
 pub struct SqliteStorage {
     conn: Mutex<Connection>,

@@ -1238,37 +1238,18 @@ async fn tool_context_working_directory_is_passed_during_tool_execution() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
+async fn discovery_turn<const N: usize>(
+    config: swage_config::ResolvedConfig,
+    calls: [(&str, serde_json::Value); N],
+    prompts: &[&str],
+) -> (
+    Vec<swage_core::CompletionRequest>,
+    Vec<(bool, serde_json::Value)>,
+) {
     use crate::test_support::CapturingMultiRoundProvider;
     use serde_json::{Value, json};
     use swage_core::ToolReplayPart;
 
-    let mut config = allowing(&["*"]);
-    config.runtime.tools.permissions.deny = vec!["file_edit".to_owned()];
-    let calls = [
-        (
-            "tool_search",
-            json!({"query":"standing schedules","kind":"tool"}),
-        ),
-        ("tool_help", json!({"tool":"schedule"})),
-        ("tool_help", json!({"tool":"schedule","operation":"list"})),
-        ("tool_call", json!({"arguments":{}})),
-        ("tool_call", json!({"tool":"schedule","arguments":"broken"})),
-        (
-            "tool_call",
-            json!({"tool":"mcp__session__schedule","arguments":"{\"action\":\"list\"}"}),
-        ),
-        ("tool_search", json!({"query":"workflow_scripts"})),
-        ("tool_search", json!({"query":"research","kind":"skill"})),
-        ("tool_search", json!({"query":"file_edit","kind":"tool"})),
-        ("tool_help", json!({"tool":"file_edit"})),
-        (
-            "tool_help",
-            json!({"tool":"topic","operation":"create_topic"}),
-        ),
-        ("tool_help", json!({"tool":"schedule","whole":true})),
-    ];
     let call_count = calls.len();
     let mut rounds = calls
         .into_iter()
@@ -1286,7 +1267,7 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
             ]
         })
         .collect::<Vec<_>>();
-    for _ in 0..2 {
+    for _ in prompts {
         rounds.push(vec![
             StreamChunk::Delta {
                 content: "done".into(),
@@ -1312,7 +1293,7 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
     )
     .await
     .unwrap();
-    for prompt in ["List my schedules.", "Thanks."] {
+    for &prompt in prompts {
         process_turn(
             &state,
             session.id,
@@ -1325,23 +1306,7 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
         .await
         .unwrap();
     }
-    let requests = requests.lock().unwrap();
-    let first = &requests[0];
-    assert!(
-        first
-            .tool_definitions
-            .iter()
-            .all(|tool| tool["name"] != "schedule")
-    );
-    assert!(
-        first
-            .tool_definitions
-            .iter()
-            .any(|tool| tool["name"] == "skill_activate")
-    );
-    for request in requests.iter().skip(1) {
-        assert_eq!(request.tool_definitions, first.tool_definitions);
-    }
+    let requests = std::mem::take(&mut *requests.lock().unwrap());
     let results = requests[call_count]
         .messages
         .iter()
@@ -1358,6 +1323,55 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
         })
         .collect::<Vec<_>>();
     assert_eq!(results.len(), call_count, "{results:?}");
+    (requests, results)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
+    use serde_json::json;
+    let mut config = allowing(&["*"]);
+    config.runtime.tools.permissions.deny = vec!["file_edit".to_owned()];
+    let calls = [
+        (
+            "tool_search",
+            json!({"query":"standing schedules","kind":"tool"}),
+        ),
+        ("tool_help", json!({"tool":"schedule"})),
+        ("tool_help", json!({"tool":"schedule","operation":"list"})),
+        ("tool_call", json!({"arguments":{}})),
+        ("tool_call", json!({"tool":"schedule","arguments":"broken"})),
+        (
+            "tool_call",
+            json!({"tool":"mcp__session__schedule","arguments":"{\"action\":\"list\"}"}),
+        ),
+        ("tool_search", json!({"query":"workflow_scripts"})),
+        ("tool_search", json!({"query":"research","kind":"skill"})),
+        ("tool_search", json!({"query":"file_edit","kind":"tool"})),
+        ("tool_help", json!({"tool":"file_edit"})),
+        (
+            "tool_help",
+            json!({"tool":"topic","operation":"create_topic"}),
+        ),
+        ("tool_help", json!({"tool":"schedule","whole":true})),
+    ];
+    let (requests, results) =
+        discovery_turn(config, calls, &["List my schedules.", "Thanks."]).await;
+    let first = &requests[0];
+    assert!(
+        first
+            .tool_definitions
+            .iter()
+            .all(|tool| tool["name"] != "schedule")
+    );
+    assert!(
+        first
+            .tool_definitions
+            .iter()
+            .any(|tool| tool["name"] == "skill_activate")
+    );
+    for request in requests.iter().skip(1) {
+        assert_eq!(request.tool_definitions, first.tool_definitions);
+    }
     assert_eq!(
         results[0].1["matches"][0]["name"], "schedule",
         "{:?}",
@@ -1910,6 +1924,65 @@ async fn a_separately_reviewed_read_keeps_the_questions_view_in_the_opening() {
                 .as_array()
                 .unwrap()
                 .contains(&serde_json::json!("questions"))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_opening_search_and_help_keep_each_reading_grant_separate() {
+    use serde_json::json;
+
+    let readings = [
+        ("knowledge_search", "knowledge_search", json!(["query"])),
+        ("knowledge_orient", "knowledge_search", json!(["search_in"])),
+        ("docs_read", "reference_read", json!([])),
+        ("material_read", "reference_read", json!(["reference"])),
+        ("tool_result_read", "reference_read", json!(["reference"])),
+    ];
+    for (grant, name, required) in readings.iter().cloned() {
+        // Search includes work the agent can ask for. Rule out the other
+        // readings while keeping enough tools for the short opening.
+        let mut config = allowing(&["*"]);
+        config.runtime.tools.permissions.deny = readings
+            .iter()
+            .filter(|(other, ..)| *other != grant)
+            .map(|(other, ..)| (*other).to_owned())
+            .collect();
+        let (requests, results) = discovery_turn(
+            config,
+            [
+                ("tool_search", json!({"query":name,"kind":"tool"})),
+                ("tool_help", json!({"tool":name})),
+            ],
+            &["Find out how to read this."],
+        )
+        .await;
+        let request = &requests[0];
+        let sent = |tool: &str| request.tool_definitions.iter().find(|d| d["name"] == tool);
+        assert!(sent("tool_search").is_some(), "{grant}");
+        if let Some(definition) = sent(name) {
+            assert_eq!(definition["parameters"]["required"], required, "{grant}");
+        } else {
+            assert!(
+                crate::test_support::system_text(request).contains(name),
+                "{grant}"
+            );
+        }
+
+        assert_eq!(results[0].1["matches"][0]["name"], name, "{grant}");
+        let schema = &results[1].1["arguments_schema"];
+        assert_eq!(schema["required"], required, "{grant}");
+        assert_eq!(
+            schema["properties"]["search_in"]["enum"],
+            if grant == "knowledge_orient" {
+                json!(["cards"])
+            } else {
+                json!(null)
+            }
+        );
+        assert_eq!(
+            schema.to_string().contains("full_result_ref"),
+            grant == "tool_result_read"
         );
     }
 }

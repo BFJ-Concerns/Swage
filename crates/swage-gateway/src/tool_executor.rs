@@ -1514,6 +1514,11 @@ impl GatewayExecutionStrategy {
             // Gateway runtime storage is not a path on the paired machine.
             let mut device_ctx = serialise_tool_context(ctx);
             device_ctx.tool_output_directory = None;
+            if tool_name == "file_edit" {
+                device_ctx.file_reader =
+                    crate::tool::file_edit::reader(gateway_ctx, &resolved_params)
+                        .map(str::to_owned);
+            }
             device_ctx.allowed_paths.extend(
                 crate::turn::paths_within_device_workspaces(
                     &gateway_ctx.folders.roots,
