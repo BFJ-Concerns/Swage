@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use swage_core::{ApprovalTimeoutPolicy, PermissionDeniedReason, ToolError};
 
+use crate::operation;
+
 // ---------------------------------------------------------------------------
 // RequireApprovalEntry
 // ---------------------------------------------------------------------------
@@ -49,6 +51,19 @@ pub enum PermissionCheckResult {
         /// Per-entry timeout policy override; `None` defers to agent-level config.
         timeout_policy: Option<ApprovalTimeoutPolicy>,
     },
+}
+
+impl PermissionCheckResult {
+    /// Demand a review without losing a configured timer.
+    pub(crate) fn requiring_review(self) -> Self {
+        match self {
+            Self::Allowed => Self::RequiresApproval {
+                timeout_secs: None,
+                timeout_policy: None,
+            },
+            review => review,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -137,19 +152,23 @@ pub fn expands_name(
     bundle_members: Option<&[String]>,
     is_tool: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    let Some(members) = bundle_members else {
-        return vec![current_name(name).to_owned()];
-    };
-    let mut reached = Vec::with_capacity(members.len() + 1);
-    for member in members {
-        let current = current_name(member);
-        if !reached.iter().any(|existing| existing == current) {
-            reached.push(current.to_owned());
-        }
-    }
+    let mut reached = Vec::new();
     let own = current_name(name);
-    if is_tool(own) && !reached.iter().any(|existing| existing == own) {
-        reached.push(own.to_owned());
+    let include_own = bundle_members.is_none()
+        || is_tool(own)
+        || operation::grants().any(|grant| grant.names().any(|alias| alias == own));
+    for member in bundle_members
+        .unwrap_or_default()
+        .iter()
+        .map(String::as_str)
+        .chain(include_own.then_some(own))
+    {
+        let member = current_name(member);
+        for key in operation::keys(member) {
+            if !reached.iter().any(|existing| existing == key) {
+                reached.push(key.to_owned());
+            }
+        }
     }
     reached
 }
@@ -165,7 +184,11 @@ fn old_names_of(tool: &str) -> impl Iterator<Item = &str> {
 /// The names that stand for `tool` in a rule: its own, and those of the tools
 /// it replaced.
 fn names_of(tool: &str) -> impl Iterator<Item = &str> {
-    std::iter::once(tool).chain(old_names_of(tool))
+    std::iter::once(tool).chain(old_names_of(tool)).chain(
+        operation::grant(tool)
+            .into_iter()
+            .flat_map(|grant| grant.aliases.iter().copied()),
+    )
 }
 
 /// The tools whose work `tool` does besides, under another rule's name.
@@ -194,6 +217,11 @@ fn allows_name(
     tool_name: &str,
     bundle_contains: impl Fn(&str, &str) -> bool,
 ) -> bool {
+    if operation::named_only(tool_name) {
+        return allow
+            .iter()
+            .any(|entry| entry == tool_name || bundle_contains(entry, tool_name));
+    }
     allow.iter().any(|entry| {
         entry == "*"
             || names_of(tool_name).any(|name| entry == name || bundle_contains(entry, name))

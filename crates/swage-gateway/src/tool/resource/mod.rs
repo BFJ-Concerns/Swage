@@ -167,11 +167,20 @@ struct Call {
     body: Option<Value>,
 }
 
-/// The tool of every resource in the catalogue.
+/// The original surface routes remain callable by saved programs.
+/// Only the three tools that now own their operations are registered.
+pub(super) fn legacy_surface() -> Arc<ResourceTool> {
+    static TOOL: std::sync::LazyLock<Arc<ResourceTool>> =
+        std::sync::LazyLock::new(|| Arc::new(ResourceTool::new(&surface::SURFACE, &routes())));
+    Arc::clone(&TOOL)
+}
+
+/// The resources still registered under their own names.
 pub fn resource_tools() -> Vec<Arc<dyn Tool>> {
     let manifest = routes();
     catalogue::RESOURCES
         .iter()
+        .filter(|resource| resource.resource != surface::SURFACE.resource)
         .map(|resource| Arc::new(ResourceTool::new(resource, &manifest)) as Arc<dyn Tool>)
         .collect()
 }

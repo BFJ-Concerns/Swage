@@ -339,12 +339,17 @@ run is kept even when the conversation it came from is deleted.
 them, so an agent can tell you what is waiting. It can refuse one where you
 tell it to. No agent can allow one: only you can.
 
-`surface` lists and reads any conversation's surfaces and the surface library,
-and makes the changes the surface panel and the library make: create and
-rename a surface, write, move and remove its modules, leave, edit, resolve and
-delete notes, put a removed module or note back, save a surface to the
-library, change a library entry's name, description or tags, and delete a
-library entry. A note it leaves or edits is recorded as that agent's.
+`surface_read` lists this conversation's surfaces and opens one by title or
+id. `surface_write` creates and changes them, adds and resolves notes and
+saves a fresh copy to the Library. `surface_library` lists saved surfaces
+and adds a copy to this conversation. The `surfaces-read` bundle includes
+that last ability as well as `surface_read`.
+
+The separate `surface` permission extends all three tools to other
+conversations. It also lets the agent read resolved notes, edit or remove
+notes, restore a removed module or note, read the content of a saved entry
+and change or delete the entry. Changes are recorded as the agent's.
+Questions about this wider permission still cover one operation at a time.
 
 `workflow` lists a topic's saved workflows and reads one with its script, so
 that an agent asked to change a workflow can start from what is saved; it

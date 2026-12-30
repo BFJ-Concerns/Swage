@@ -1148,8 +1148,12 @@ pub(crate) fn effective_tool_permissions_record(
     sources: &ToolRuleSources,
     tools: &swage_tool::registry::ToolRegistry,
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
-    let tools: std::collections::BTreeSet<String> =
-        tools.list().into_iter().map(str::to_owned).collect();
+    let tools: std::collections::BTreeSet<String> = tools
+        .list()
+        .into_iter()
+        .flat_map(swage_tool::operation::of_tool)
+        .map(str::to_owned)
+        .collect();
     let allow = if permissions.allow.iter().any(|tool| tool == "*") {
         // A dispatcher with no tools leaves only the wildcard itself to hold
         // against the denials.
@@ -1157,12 +1161,16 @@ pub(crate) fn effective_tool_permissions_record(
         if stands_for.is_empty() {
             stands_for.push("*");
         }
-        let reaches_something = stands_for
+        // A star alone cannot explain an explicit-only grant.
+        let (named, ordinary): (Vec<_>, Vec<_>) = stands_for
             .into_iter()
-            .any(|tool| swage_tool::permission::check_permission(permissions, tool).is_ok());
-        reaches_something
-            .then(|| "*".to_string())
+            .filter(|tool| swage_tool::permission::check_permission(permissions, tool).is_ok())
+            .partition(|tool| swage_tool::operation::named_only(tool));
+        (!ordinary.is_empty())
+            .then_some("*")
             .into_iter()
+            .chain(named)
+            .map(str::to_owned)
             .collect()
     } else {
         let bundles = permissions.bundles.clone().into_iter().collect();
@@ -1334,7 +1342,21 @@ fn narrow_permissions(
     config.original_denials.extend(denials);
     let worker = &mut config.runtime.tools.permissions;
     let bound_allow = expanded_allow(bound, tools);
-    if bound_allow.is_none() && bound.deny.is_empty() && bound.require_approval.is_empty() {
+    // A star stands for every ordinary grant. It cannot supply an
+    // explicit name missing on either side, even when both have a star.
+    let named_only = |rules: &swage_config::ToolPermissionConfig| {
+        expanded_grants(rules.allow.clone(), &rules.bundles, tools)
+            .into_iter()
+            .filter(|name| swage_tool::operation::named_only(name))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let own_named = named_only(worker);
+    let bound_named = named_only(bound);
+    if bound_allow.is_none()
+        && bound.deny.is_empty()
+        && bound.require_approval.is_empty()
+        && own_named.is_subset(&bound_named)
+    {
         return config;
     }
 
@@ -1356,6 +1378,8 @@ fn narrow_permissions(
         (Some(names), None) | (None, Some(names)) => names.into_iter().collect(),
         (None, None) => vec!["*".into()],
     };
+    allow.retain(|name| !own_named.contains(name) && !bound_named.contains(name));
+    allow.extend(own_named.intersection(&bound_named).cloned());
     // Decide each looking shell once from what both sides actually permit:
     // keep what both sides still allow after combined denials, and withhold
     // what either side withholds (for instance `*` denying `file_read`).

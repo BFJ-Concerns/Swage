@@ -99,6 +99,16 @@ pub trait Tool: Send + Sync {
     /// Human-readable description shown to the model.
     fn description(&self) -> &str;
 
+    /// For a joined tool ([`crate::operation`]), build both description
+    /// and parameter schema for just these operations. Without a projection
+    /// a joined tool is left out. Other tools use their ordinary definition.
+    fn describe_operations(
+        &self,
+        _operations: &[&crate::operation::Operation],
+    ) -> Option<(String, Value)> {
+        None
+    }
+
     /// The stretches of [`description`](Self::description) that serve a model
     /// nothing where it has none of the tools they are about. A request that
     /// lists none of those tools leaves the stretch out.

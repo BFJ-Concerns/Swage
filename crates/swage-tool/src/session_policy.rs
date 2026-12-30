@@ -37,12 +37,9 @@ pub enum CallEffect {
     /// what it admits, so a session that asks reviews each such call
     /// whether or not this turn is sandboxed.
     Admit,
-}
-
-/// Whether a call waits for the person's yes whoever attends: one that opens
-/// something to later turns, or that changes what holds an agent.
-fn needs_yes(tool: &dyn Tool, args: &Value) -> bool {
-    tool.effect(args) == CallEffect::Admit || tool.changes_limits(args)
+    /// Acts with the person's authority. Each call needs its own yes,
+    /// including when a session would otherwise skip questions.
+    StandIn,
 }
 
 /// Inputs resolved for a session. The person's confirmation of a switch to
@@ -79,6 +76,40 @@ pub enum Reach<T> {
     Refuse(String),
 }
 
+/// Dispatch and the account of configured reviews use the same decision.
+/// A joined tool declares each effect, so the account needs no invented call.
+pub(crate) fn review_grant(
+    grants: &PermissionConfig,
+    name: &str,
+    effect: CallEffect,
+    policy: Option<(&SessionPolicy, bool)>,
+    changes_limits: impl FnOnce() -> bool,
+) -> Result<PermissionCheckResult, ToolError> {
+    let review = check_permission(grants, name)?;
+    if effect == CallEffect::StandIn {
+        return Ok(review.requiring_review());
+    }
+    let Some((session, sandboxed)) = policy else {
+        return Ok(review);
+    };
+    if session.reviews_each(effect) {
+        return Ok(review.requiring_review());
+    }
+    if !session.reviews_calls() {
+        return Ok(PermissionCheckResult::Allowed);
+    }
+    // The sandbox cannot confine code admitted to later turns or changes
+    // to an agent's limits. A requested sandbox that did not start also
+    // leaves actions unconfined.
+    if effect == CallEffect::Admit
+        || changes_limits()
+        || (effect != CallEffect::Observe && session.sandbox_enabled && !sandboxed)
+    {
+        return Ok(review.requiring_review());
+    }
+    Ok(review)
+}
+
 impl SessionPolicy {
     /// How the person chose for the session to run.
     pub fn permission_choice(&self) -> PermissionChoice {
@@ -105,7 +136,12 @@ impl SessionPolicy {
     /// Whether a call of `tool` with `args` waits for a yes to that call
     /// alone.
     pub fn asks_each_time(&self, tool: &dyn Tool, args: &Value) -> bool {
-        self.ask_before_changes && tool.effect(args) != CallEffect::Observe
+        crate::operation::authority(tool, args)
+            .map_or(true, |(_, effect)| self.reviews_each(effect))
+    }
+
+    fn reviews_each(self, effect: CallEffect) -> bool {
+        effect == CallEffect::StandIn || (self.ask_before_changes && effect != CallEffect::Observe)
     }
 
     /// Use the same grant check for dispatch and for the settings account of
@@ -124,32 +160,15 @@ impl SessionPolicy {
         sandboxed: bool,
         answered: impl FnOnce(&QuestionSubject) -> bool,
     ) -> Result<PermissionCheckResult, ToolError> {
-        use PermissionCheckResult::{Allowed, RequiresApproval};
-        let review = check_permission(grants, tool.name())?;
-        let asked = |review| match review {
-            Allowed => RequiresApproval {
-                timeout_secs: None,
-                timeout_policy: None,
-            },
-            review => review,
-        };
-        if self.asks_each_time(tool, args) {
-            return Ok(asked(review));
-        }
-        if !self.reviews_calls() {
-            return Ok(Allowed);
-        }
-        let effect = tool.effect(args);
-        // A call the session meant to sandbox that runs outside the sandbox
-        // is reviewed when it can change something. A sandbox the
-        // configuration switched off is a relaxation of that check alone,
-        // so it adds no review. A call admitting code the sandbox cannot
-        // confine is reviewed whatever the sandbox.
-        let unconfined = needs_yes(tool, args)
-            || (effect != CallEffect::Observe && self.sandbox_enabled && !sandboxed);
-        let review = if unconfined { asked(review) } else { review };
-        if review != Allowed && answered(&crate::approval_subject::approval_subject(tool, args)) {
-            return Ok(Allowed);
+        let (name, effect) = crate::operation::authority(tool, args)?;
+        let review = review_grant(grants, name, effect, Some((self, sandboxed)), || {
+            tool.changes_limits(args)
+        })?;
+        if review != PermissionCheckResult::Allowed
+            && !self.reviews_each(effect)
+            && answered(&crate::approval_subject::approval_subject(tool, args))
+        {
+            return Ok(PermissionCheckResult::Allowed);
         }
         Ok(review)
     }
