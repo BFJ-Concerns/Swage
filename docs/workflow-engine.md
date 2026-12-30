@@ -164,20 +164,12 @@ Catalogue keys take precedence over unique aliases. A role left without a
 model runs where a call naming no model does: on the model its conversation
 is on, or, in a run no conversation started, on the topic's Default.
 
-The shipped workflows name no `defaultModel`, so each starts whatever your
-models are called. To put a role on a model of your choice, name it in the
-arguments the workflow's opening comment lists, usually `models`. A workflow
-that checks one reader's work with another says in its result which model
-and family answered each side's calls, and how many of those calls answered:
-name models of two families to have the check cross families. Its
-`cross_family` is `true` only where both sides' work came back for each piece
-they were both given, from models of known families that differ. What counts is
-the model that answered. Where another model stood in for a reader, the piece
-still has its second family if the stand-in's family is known and differs from
-the other reader's. A piece only one reader answered for does not make it true.
-The commitment audit reads a transcript again where a miner found nothing in
-it, and goes by that second reading for both `cross_family` and the gaps it
-reports.
+For a script you keep, check `overrideFrom` before passing a model name.
+For example, the `writer` role in a copy of 0.4.0’s `docs-update` reads
+`/models/writer`, so put the model’s name in `args.models.writer`.
+Swage’s only built-in workflow, [research-sweep](#running-a-research-sweep),
+uses the conversation’s model, or the topic’s Default when started outside
+a conversation. It takes no model choices in its arguments.
 
 The gateway captures every applicable role before starting the script. Use
 `workerModel(role)` to read its catalogue key, or `null` for a role left
@@ -241,8 +233,9 @@ model that answered is of no known family. Read it once the work is done.
 `familiesDiffer(a, b)` is `true` only where both sides answered, every answer
 on both came from a model of a known family, and no family answered on both.
 Each side is a role name, the `answeredBy` of a single call, or an array of
-either. Use a role name to compare everything two roles did, and `answeredBy`
-values to compare the particular calls a claim rests on:
+either. Use a role name to compare all the answers for a role. To check each
+piece of work separately, compare the two calls’ `answeredBy` values for
+that piece. This script returns the comparison as `cross_family`.
 
 ```js
 const finder = agentStart(findPrompt, { role: "first", schema: findingSchema });
@@ -750,11 +743,11 @@ Swage saves the event and the wake time together, so a restart between
 receipt and resumption won’t lose the wake time. Only a matching event
 answers an [event wait](#waiting-for-an-event).
 
-A script that asks for a decision this way, as some shipped workflows do,
-posts `decision.needed` with `{ stage, nonce, content, options }` and waits
-for a `decision.answer` event carrying `{ nonce, verdict, note? }`. The run's
-page shows such a question under **Decisions**, beside its holds, with a
-button for each option and a place for a note, and posts the answer for you.
+A script can ask for a decision by posting `decision.needed` with
+`{ stage, nonce, content, options }` and waiting for a `decision.answer` event
+carrying `{ nonce, verdict, note? }`. The run’s page shows the question
+under **Decisions**, beside its holds, with a button for each option and a
+place for a note, and posts the answer for you.
 The page shows the whole question, including a structured restatement or
 review. The script checks the answer itself. A supplied note must be text.
 The page shows the answer as sent until the script has read it.
@@ -769,12 +762,15 @@ of the following.
 - **Contract question** says it can't be settled without a decision about what
   was asked for.
 
-The page then holds back an option that doesn’t fit your choices. **fix**
-needs at least one finding marked **Fix**. **land** needs a note on every
-finding whose `severity` is `severe`, and nothing marked **Fix**. Only
-**park** goes with a contract question. What the run does with your answer is
-up to its script. If the question comes back, check the run’s log for the
-reason.
+For every **Accept with a note**, give a reason beside that finding.
+Until you do, you can’t send any answer, even **park**.
+
+A **Contract question** rules out **land** and **fix**. Otherwise you can
+choose **land** once you’ve accepted every severe finding with a note and
+marked none **Fix**. To choose **fix**, mark at least one finding **Fix**.
+That choice is unavailable once the run has used all its repair rounds.
+The script decides what to do with the answer. If the question comes back,
+check the run’s log for the reason.
 
 For events in any other form, post the event yourself or ask an agent.
 
@@ -1211,14 +1207,19 @@ whose header is invalid is left out, and the audit trail says why. Where two
 skills carry a workflow of the same name, the skill that comes first in
 precedence order supplies it.
 
-Of the shipped skills, research carries a workflow, `research-sweep`. A skill
-switched off in Settings → Skills carries no workflows until it is switched on
-again. A session's
-workflows are those saved in its topic and those carried by every skill
-available to the session's topic and agent, whether or not the skill has been
-activated; `workflow_list` lists them, and any of them starts by name through
-`workflow_run`. Starting a carried workflow that way activates its skill in
-the conversation that started it.
+Research carries `research-sweep`. If you kept a skill from 0.4.0, use the
+file names to find its workflows.
+For example, Shakedown’s `driver-wave.js` runs as `driver-wave`, even though
+its header says `shakedown-driver-wave`. The copy has its own workflow ID.
+If you start it by ID, look up the new one in the workflow listing.
+
+A skill switched off in Settings → Skills carries no workflows until you
+switch it on again. A session’s workflows are those saved in its topic
+and those carried by the skills available to the session’s topic and agent.
+The skills needn’t be active. An agent with `workflow_list` can list the
+workflows. With `workflow_run` it can start one by name even without
+`workflow_list`. Swage then tries to activate the carrying skill in that
+conversation.
 
 ### Running a research sweep
 
