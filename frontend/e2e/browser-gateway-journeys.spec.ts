@@ -1437,6 +1437,98 @@ test("branches from a running request without inheriting its activity", async ({
   await expect(branchPage.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 });
 
+test("interrupt sends first once even when the connection drops before acknowledgement", async ({ page }) => {
+  const first = `Inspect the directory ${randomUUID()}`;
+  const earlier = `Separate assignment ${randomUUID()}`;
+  const urgent = `Change direction ${randomUUID()}`;
+  const reconnect = await holdReconnect(page, (socket, gateway) => {
+    gateway.onMessage((message) => {
+      const event = JSON.parse(String(message));
+      if (event.type === "message_queued" && event.queued.content === urgent) {
+        void socket.close({ code: 4000 });
+      } else {
+        socket.send(message);
+      }
+    });
+  });
+  await send(page, first);
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await expect.poll(async () => (await providerRequests()).some(r => r.prompt === first)).toBe(true);
+  await composer.fill(earlier);
+  await page.getByRole("button", { name: "Queue", exact: true }).click();
+  await expect(page.getByLabel("Queued message")).toContainText(earlier);
+  await composer.fill(urgent);
+  await expect(page.getByRole("button", { name: "Interrupt and send" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
+  await composer.press("Alt+Shift+Enter");
+  await reconnect();
+  await expect(page.getByText("Separate assignment complete.", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Waiting message")).toHaveCount(0);
+  await page.reload();
+  const inputs = page.getByLabel("Your message");
+  await expect(inputs).toHaveCount(3);
+  await expect(inputs.nth(1)).toContainText(urgent);
+  await expect(inputs.nth(2)).toContainText(earlier);
+  const requests = (await providerRequests()).filter(r => [first, urgent, earlier].includes(String(r.prompt)));
+  expect(requests.map(r => r.prompt)).toEqual([first, urgent, earlier]);
+  expect(JSON.stringify(requests[1].messages)).not.toContain(earlier);
+});
+
+test("interrupt sends allow as a new request and cancels the pending call", async ({ page }) => {
+  await send(page, "partial then approval");
+  const approval = page.getByRole("dialog", { name: "Your answer is needed" });
+  await expect(approval).toBeVisible();
+  await page.getByRole("textbox", { name: "Message", exact: true }).fill("allow");
+  await page.getByRole("button", { name: "Interrupt and send" }).click();
+  await expect(approval).toBeHidden();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  const reply = page.getByLabel("Assistant message").filter({ hasText: "Partial response before approval." });
+  await expandToolCalls(reply);
+  await expect(reply.locator(".tool-call.stopped")).toContainText("Stopped");
+  expect((await providerRequests()).at(-1)?.prompt).toEqual("allow");
+  await expect(page.getByLabel("Your message").last()).toContainText("allow");
+});
+
+test("interrupt arriving after normal completion gives back the draft and leaves the next turn running", async ({ page }) => {
+  const first = randomUUID();
+  const next = randomUUID();
+  const later = `Inspect the directory ${next}`;
+  const urgent = `Check this picture ${randomUUID()}`;
+  let deliver: (() => void) | undefined;
+  await page.routeWebSocket(isConversationSocket, (socket) => {
+    const gateway = socket.connectToServer();
+    socket.onMessage((message) => {
+      const event = JSON.parse(String(message));
+      if (event.type === "send_message" && event.content === urgent && !deliver) {
+        deliver = () => gateway.send(message);
+      } else gateway.send(message);
+    });
+  });
+  await send(page, `Inspect the directory ${first}`);
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await composer.fill(later);
+  await page.getByRole("button", { name: "Queue", exact: true }).click();
+  await expect(page.getByLabel("Queued message")).toContainText(later);
+  await composer.fill(urgent);
+  await attachPicture(page);
+  await page.getByRole("button", { name: "Interrupt and send" }).click();
+  await expect.poll(() => Boolean(deliver)).toBe(true);
+  await writeFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, `inspect-${first}`), "");
+  await expect.poll(async () => (await providerRequests()).some(r => r.prompt === later)).toBe(true);
+  deliver!();
+  await expect(composer).toHaveValue(urgent);
+  await expect(page.getByRole("list", { name: "Attachments" }).getByRole("listitem")).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
+  await writeFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, `inspect-${next}`), "");
+  await expect(page.getByText("Inspection complete.", { exact: true })).toHaveCount(2);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page.getByLabel("Your message").filter({ hasText: urgent })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  const sent = (await providerRequests()).filter(r => JSON.stringify(r.prompt).includes(urgent));
+  expect(sent).toHaveLength(1);
+  expect(JSON.stringify(sent[0].prompt)).toContain(PICTURE.toString("base64"));
+});
+
 test("steers the running turn and queues another assignment with either saved default", async ({ page }) => {
   for (const choice of ["Queue", "Steer"]) {
     await page.goto("/settings/messages");

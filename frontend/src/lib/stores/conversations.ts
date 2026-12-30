@@ -556,8 +556,9 @@ export function createConversationStore(
 
   function sortQueued(items: WireQueuedMessageView[]): WireQueuedMessageView[] {
     return [...items].sort((a, b) => {
+      if (!!a.interrupt_turn_id !== !!b.interrupt_turn_id) return a.interrupt_turn_id ? -1 : 1;
       const diff = Date.parse(a.queued_at) - Date.parse(b.queued_at);
-      return Number.isNaN(diff) ? 0 : diff;
+      return Number.isNaN(diff) ? 0 : a.interrupt_turn_id ? -diff : diff;
     });
   }
 

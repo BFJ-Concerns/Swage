@@ -1146,7 +1146,8 @@
       <article class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
         <header class="margin">
           <span class="role-label">{authorLabel({ role: "user", origin: held.origin })}</span>
-          <span class="margin-note" role="status">{held.steer_turn_id && !queueStands &&
+          <span class="margin-note" role="status">{held.interrupt_turn_id && !queueStands
+            ? "first after this turn stops" : held.steer_turn_id && !queueStands &&
             (!stream?.turnId || held.steer_turn_id === stream.turnId)
             ? "waiting to steer this turn" : "held for the next turn"}</span>
         </header>

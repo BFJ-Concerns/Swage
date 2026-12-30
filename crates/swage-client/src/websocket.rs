@@ -837,6 +837,7 @@ mod tests {
     #[test]
     fn send_message_serialises() {
         let event = ClientEvent::SendMessage {
+            interrupt_turn_id: None,
             steer_turn_id: None,
             queue_only: false,
             client_id: None,

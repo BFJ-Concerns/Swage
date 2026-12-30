@@ -407,6 +407,14 @@
           "format": "uuid",
           "type": "string"
         },
+        "interrupt_turn_id": {
+          "description": "This message goes first after stopping the named turn.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "origin": {
           "$ref": "#/$defs/MessageOrigin"
         },

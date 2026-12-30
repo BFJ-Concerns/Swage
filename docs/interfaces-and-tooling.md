@@ -750,11 +750,18 @@ Choose **Queue** for a separate job. It waits until this turn ends.
 Neither action answers an open question or gives permission. Use the
 question's controls to answer it. **Stop** remains available on its own.
 
-Choose which action **Enter** takes in **Settings → Messages**. Swage
-starts with **Steer**. Click the other button or press **Alt+Enter** to
-switch for one message. **Shift+Enter** starts a new line.
+Choose **Steer** or **Queue** for **Enter** in **Settings → Messages**.
+Swage starts with **Steer**. Press **Alt+Enter** for the other action.
+**Shift+Enter** starts a new line.
 
-The message box shows **Queue** alone when the current turn cannot take
+If the agent needs to stop now, choose **Interrupt and send** or press
+**Alt+Shift+Enter**. Swage stops the turn on this thread and sends your
+message first. Earlier queued work waits until the new turn ends. An
+open question on the stopped turn closes without giving permission.
+If that turn has already ended, Swage keeps your message and pictures
+for you to send again and leaves any new turn running.
+
+The message box offers **Queue** without **Steer** when the current turn cannot take
 another message. This includes Claude Code, Antigravity, versions of
 Codex that cannot confirm receipt, and turns where a plugin admits
 messages at the start. Changing models, loading a skill with a slash

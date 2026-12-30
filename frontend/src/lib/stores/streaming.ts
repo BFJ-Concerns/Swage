@@ -103,6 +103,8 @@ export interface ConversationStreamState {
   readonly turnId?: string | null;
   /** The running turn only while it can receive a message on the thread in view. */
   readonly steerTurnId?: string | null;
+  /** Stop can also reach a turn that cannot be steered. */
+  readonly interruptTurnId?: string | null;
   /** The turn requested for a queued or recorded message, by message id. */
   readonly steeringTargets?: ReadonlyMap<string, string>;
   /** Destination of the live reply; null denotes the root thread. */
@@ -650,7 +652,10 @@ export function createStreamingStore(
     const previous = conversationId && typeof source === "object"
       ? ledger.get(conversationId, source.replaces)
       : undefined;
-    const timing = sendTiming(previous ?? (typeof prompt === "string" ? undefined : prompt));
+    const interrupt = typeof prompt === "string" ? undefined : prompt.interrupt_turn_id;
+    // The socket keeps the addressed frame while reconnecting. A separate
+    // Send again can only send the message, never repeat a Stop.
+    const timing = interrupt ? { queue_only: true } : sendTiming(previous ?? (typeof prompt === "string" ? undefined : prompt));
     const timestamp = new Date().toISOString();
     const inView = conversationId === currentConversationId();
     const target = inView ? options?.conversationStore?.activeConversation : undefined;
@@ -671,7 +676,7 @@ export function createStreamingStore(
       );
       // A steer goes through the queue even if its turn ended during
       // the save. The gateway will name the turn that actually took it.
-      if (!timing.steer_turn_id && !stream.isStreamingState.current && !hasProcessingRequest(conversationId) &&
+      if (!interrupt && !timing.steer_turn_id && !stream.isStreamingState.current && !hasProcessingRequest(conversationId) &&
         !hasQueuedOnThread(conversationId, threadId) && !waiting) {
         // Clear state from any previous turn.
         stream.partsStore.set([]);
@@ -766,6 +771,11 @@ export function createStreamingStore(
     if (!stream) return emptyStream;
     return {
       get turnId() { return stream.runningTurnId; },
+      get interruptTurnId() {
+        const thread = options?.conversationStore?.activeThreadId ?? options?.conversationStore?.activeConversation?.root_thread_id;
+        return conversationId === currentConversationId() && thread && thread === stream.threadId &&
+          !stream.stopRequestedState.current ? stream.runningTurnId : null;
+      },
       get steerTurnId() {
         const offer = stream.steering.current;
         if (!offer || offer.turn_id !== stream.runningTurnId || offer.thread_id !== stream.threadId ||
@@ -1542,6 +1552,9 @@ export function createStreamingStore(
           }
 
           case "message_queued":
+            if (event.queued.interrupt_turn_id && event.queued.interrupt_turn_id === stream.runningTurnId) {
+              stream.stopRequestedStore.set(true);
+            }
             // The page keeps its copy until admission, even for a steer.
             rememberSteering(event.session_id, event.queued);
             if (event.queued.client_id) {

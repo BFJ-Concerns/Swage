@@ -217,8 +217,14 @@ fn enqueue_inputs(
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        // A Stop during admission puts its inputs back in their original
+        // positions. Reserve ahead of those too, even if the queue is empty.
+        let first = input
+            .turn_options
+            .as_ref()
+            .is_some_and(|o| o.interrupt_turn_id.is_some());
         let seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq) + 1, 0) FROM (
+            "SELECT COALESCE(CASE WHEN ?2 THEN MIN(seq) - 1 ELSE MAX(seq) + 1 END, 0) FROM (
                 SELECT seq FROM turn_queue WHERE session_id = ?1
                 UNION ALL
                 SELECT a.seq FROM turn_input_accounts a
@@ -226,7 +232,7 @@ fn enqueue_inputs(
                 JOIN threads th ON th.id = t.thread_id
                 WHERE th.session_id = ?1 AND a.outcome = 'awaiting'
             )",
-            params![input.session_id.to_string()],
+            params![input.session_id.to_string(), first],
             |row| row.get(0),
         )?;
         tx.execute(
@@ -1622,6 +1628,55 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupt_precedes_work_restored_by_the_stop_even_after_reopening() {
+        use crate::model::QueuedTurnOptions;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("queue.sqlite");
+        let (storage, session, thread) =
+            session_and_thread_in(SqliteStorage::open(&path).unwrap()).await;
+        let earlier = storage
+            .enqueue_turn_input(queued(session, thread, "Earlier"))
+            .await
+            .unwrap();
+        let taking = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        let next = storage
+            .enqueue_turn_input(queued(session, thread, "Later"))
+            .await
+            .unwrap();
+        let urgent = storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                turn_options: Some(QueuedTurnOptions {
+                    interrupt_turn_id: Some(taking.turn.id),
+                    ..Default::default()
+                }),
+                ..queued(session, thread, "Urgent")
+            })
+            .await
+            .unwrap();
+        storage
+            .restore_unadmitted_queue(taking.turn.id)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(storage);
+        let storage = SqliteStorage::open(&path).unwrap();
+        let first = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.inputs, [urgent]);
+        assert_eq!(
+            storage.list_queued_turn_inputs(session).await.unwrap(),
+            [earlier, next]
         );
     }
 

@@ -396,7 +396,6 @@ impl TurnAccounts {
         }
         let mut boundaries = HashMap::<Uuid, Vec<_>>::new();
         let mut previous_input = HashMap::new();
-        let mut accounts = Self::default();
         let requests: Vec<_> = messages
             .iter()
             .filter(|row| {
@@ -404,7 +403,10 @@ impl TurnAccounts {
             })
             .map(|row| row.id)
             .collect();
-        accounts.steering_targets = storage.queued_steering_targets(&requests).await?;
+        let mut accounts = Self {
+            steering_targets: storage.queued_steering_targets(&requests).await?,
+            ..Self::default()
+        };
         let mut submitted_inputs = HashMap::new();
         let mut replies = HashMap::<Uuid, Vec<_>>::new();
         for message in messages.iter() {

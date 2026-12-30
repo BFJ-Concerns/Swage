@@ -357,7 +357,7 @@ pub struct ConversationDetail {
     /// or run on a branch.
     pub most_recent_thread_id: Uuid,
     pub messages: Vec<MessageView>,
-    /// Messages accepted while a turn was running, waiting in arrival order
+    /// Messages accepted while a turn was running, waiting in delivery order
     /// to be the next turn's input. Empty when nothing waits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
@@ -380,6 +380,9 @@ pub struct ConversationDetail {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct QueuedMessageView {
+    /// This message goes first after stopping the named turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt_turn_id: Option<Uuid>,
     /// The turn this input should reach if it makes another request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_turn_id: Option<Uuid>,
