@@ -10,13 +10,30 @@ use swage_protocol::client::workflow::board::{
 };
 use uuid::Uuid;
 
-use super::uuid;
+use super::{JOURNAL_COLUMNS, complete_entry, journal_row, uuid};
+use crate::{BoardPublication, WorkflowJournalRecord};
+
+fn settle(
+    tx: &rusqlite::Transaction<'_>,
+    run: &str,
+    entry: Uuid,
+    result: serde_json::Value,
+) -> rusqlite::Result<WorkflowJournalRecord> {
+    // Do not publish if this intent was already settled by a run ending.
+    tx.query_row(
+        "SELECT 1 FROM workflow_journal
+         WHERE id=?1 AND run_id=?2 AND kind='board' AND status='started'",
+        params![entry.to_string(), run],
+        |_| Ok(()),
+    )?;
+    complete_entry(tx, entry, result)
+}
 
 pub(super) fn open(
     conn: &Connection,
     opening_id: Uuid,
     board: BoardDirectory,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<WorkflowJournalRecord>> {
     let tx = conn.unchecked_transaction()?;
     let run = board.run_id.to_string();
     let opening = opening_id.to_string();
@@ -31,13 +48,17 @@ pub(super) fn open(
         params![run, opening, policy],
     )?;
     if inserted == 0 {
-        // The previous attempt may have committed before its journal
-        // completion. Never replace the directory or reset membership.
-        return tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workflow_boards WHERE run_id = ?1 AND opening_id = ?2)",
-            params![run, opening],
-            |row| row.get(0),
-        );
+        return tx
+            .query_row(
+                &format!(
+                    "SELECT {JOURNAL_COLUMNS} FROM workflow_journal
+                WHERE run_id=?1 AND id=?2 AND status='completed' AND EXISTS
+                (SELECT 1 FROM workflow_boards WHERE run_id=?1 AND opening_id=?2)"
+                ),
+                params![run, opening],
+                journal_row,
+            )
+            .optional();
     }
     for member in board.members {
         let (role, worker) = match member.role {
@@ -60,8 +81,9 @@ pub(super) fn open(
             ],
         )?;
     }
+    let entry = settle(&tx, &run, opening_id, serde_json::json!({"run_id":run}))?;
     tx.commit()?;
-    Ok(true)
+    Ok(Some(entry))
 }
 
 pub(super) fn directory(
@@ -393,7 +415,7 @@ pub(super) fn send(
     conn: &Connection,
     post: NewBoardPost,
     enrol: Vec<String>,
-) -> rusqlite::Result<BoardResult<BoardReceipt>> {
+) -> rusqlite::Result<BoardResult<BoardPublication>> {
     let request = &post.request;
     if let Some(kind) = unsupported(request) {
         return Ok(Err(BoardRefusal::Unsupported(kind)));
@@ -422,7 +444,22 @@ pub(super) fn send(
         if previous != fingerprint[..] {
             return Ok(Err(BoardRefusal::SendIdUsed));
         }
-        return receipt(&tx, original, true).map(Ok);
+        let journal = if let Some(entry) = post.journal_entry_id {
+            Some(tx.query_row(
+                &format!(
+                    "SELECT {JOURNAL_COLUMNS} FROM workflow_journal
+                           WHERE run_id=?1 AND id=?2 AND kind='board' AND status='completed'"
+                ),
+                params![run, entry.to_string()],
+                journal_row,
+            )?)
+        } else {
+            None
+        };
+        return Ok(Ok(BoardPublication {
+            receipt: receipt(&tx, original, true)?,
+            journal,
+        }));
     }
     if ended(&tx, &run)? {
         return Ok(Err(BoardRefusal::Closed));
@@ -486,9 +523,21 @@ pub(super) fn send(
             FROM workflow_board_members WHERE run_id=?1 AND id=?3 AND role IN ('operator','worker')",
             params![run,id,follower.member_id.to_string(),now])?;
     }
-    let result = receipt(&tx, lookup()?.0, false)?;
+    let receipt = receipt(&tx, lookup()?.0, false)?;
+    let journal = if let Some(entry) = post.journal_entry_id {
+        Some(settle(
+            &tx,
+            &run,
+            entry,
+            serde_json::json!({
+                "run_id":run, "discussion_id":discussion, "post_id":id
+            }),
+        )?)
+    } else {
+        None
+    };
     tx.commit()?;
-    Ok(Ok(result))
+    Ok(Ok(BoardPublication { receipt, journal }))
 }
 
 // Turn admission refreshes agent_call_scope on every continuation. Only
