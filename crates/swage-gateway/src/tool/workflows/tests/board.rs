@@ -129,10 +129,25 @@ async fn a_worker_grant_only_reaches_the_board_that_admitted_the_session() {
     assert_eq!(retry["already_sent"], true);
     assert_eq!(&retry["post_id"], id);
 
+    let original = call(WORKFLOW_INSPECT, json!({"view":"discussions","post_id":id})).await;
+    assert_eq!(
+        original,
+        call(
+            WORKFLOW_INSPECT,
+            json!({
+                "view":"discussions","post_id":id,"discussion_id":id,"run_id":run
+            })
+        )
+        .await
+    );
     let other_ctx = context(&state, colleague, &d);
     for (name, args) in [
         (WORKFLOW_INSPECT, json!({"view":"discussions","run_id":run})),
         (WORKFLOW_INSPECT, json!({"view":"discussions","post_id":id})),
+        (
+            WORKFLOW_INSPECT,
+            json!({"view":"discussions","post_id":id,"discussion_id":id}),
+        ),
         (
             WORKFLOW_CONTROL,
             json!({"action":"discussion_follow","discussion_id":id}),
@@ -160,7 +175,7 @@ async fn a_worker_grant_only_reaches_the_board_that_admitted_the_session() {
         ),
         (
             WORKFLOW_INSPECT,
-            json!({"view":"discussions","post_id":id,"discussion_id":id}),
+            json!({"view":"discussions","post_id":id,"after_post_seq":0}),
         ),
         (
             WORKFLOW_CONTROL,
@@ -380,6 +395,22 @@ async fn acting_for_the_person_needs_the_named_grant_and_a_fresh_yes_even_on_ret
         .result;
     assert_eq!(another["already_sent"], false);
     assert_ne!(&another["discussion_id"], id);
+    let linked_post = |discussion: &Value| {
+        target(json!({
+            "view":"discussions","discussion_id":discussion,"post_id":reply["post_id"]
+        }))
+    };
+    assert_eq!(inspect(linked_post(id)).await, post);
+    assert!(
+        d.dispatch(
+            WORKFLOW_INSPECT,
+            linked_post(&another["discussion_id"]),
+            &ctx,
+            "gateway"
+        )
+        .await
+        .is_err()
+    );
     let saved = state.storage.board_snapshot(run).await.unwrap();
     assert_eq!(saved.posts[1].source.session_id, Some(session));
     state

@@ -42,9 +42,12 @@ fn post_value(board: &WorkflowBoard, post: &BoardPost) -> Value {
     value
 }
 
-pub(super) fn post(board: &WorkflowBoard, id: Uuid) -> Option<Value> {
+pub(super) fn post(board: &WorkflowBoard, id: Uuid, within: Option<Uuid>) -> Option<Value> {
     let post = board.posts.iter().find(|p| p.id == id)?;
     let discussion_id = discussion(post)?;
+    if within.is_some_and(|given| given != discussion_id) {
+        return None;
+    }
     let opening = board.posts.iter().find(|p| p.id == discussion_id)?;
     let BoardDestination::Open { title } = &opening.post.destination else {
         return None;

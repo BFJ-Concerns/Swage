@@ -57,7 +57,10 @@ enum Request<'a> {
         discussion: Option<Uuid>,
         after: Option<u64>,
     },
-    Post(Uuid),
+    Post {
+        id: Uuid,
+        discussion: Option<Uuid>,
+    },
     Send {
         send_id: &'a str,
         destination: BoardDestination,
@@ -103,8 +106,11 @@ impl<'a> Call<'a> {
         let string = |field: &str| p[field].as_str().filter(|s| !s.trim().is_empty());
         let request = if name == WORKFLOW_INSPECT {
             if let Some(post) = optional_id("post_id")? {
-                only(&["view", "post_id"])?;
-                Request::Post(post)
+                only(&["view", "post_id", "discussion_id"])?;
+                Request::Post {
+                    id: post,
+                    discussion: optional_id("discussion_id")?,
+                }
             } else {
                 only(&["view", "discussion_id", "after_post_seq"])?;
                 Request::Read {
@@ -271,9 +277,9 @@ impl<'a> Call<'a> {
                 let board = access.snapshot(state).await.map_err(error)?;
                 reading::read(&board, access.member_id(), discussion, after).ok_or_else(missing)
             }
-            Request::Post(post) => {
+            Request::Post { id, discussion } => {
                 let board = access.snapshot(state).await.map_err(error)?;
-                reading::post(&board, post).ok_or_else(missing)
+                reading::post(&board, id, discussion).ok_or_else(missing)
             }
         }
     }
