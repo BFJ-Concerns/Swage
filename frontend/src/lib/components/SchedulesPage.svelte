@@ -336,6 +336,8 @@
   let formOpen = $state(false);
   // The schedule being changed; null while the form makes a new one.
   let editing = $state<Schedule | null>(null);
+  const currentSchedule = $derived(schedules.find(({ id }) => id === editing?.id));
+  const pauseLost = $derived(editing?.status === "paused" && currentSchedule && currentSchedule.status !== "paused");
   let saving = $state(false);
   let formError = $state<string | null>(null);
   let formElement: HTMLFormElement | undefined = $state();
@@ -671,6 +673,7 @@
     event.preventDefault();
     formError = null;
     notice = null;
+    if (pauseLost) return;
     const instruction = message.trim();
     if (!instruction) {
       formError = wakesAgent ? "Enter instructions for the agent." : "Enter a description for the schedule.";
@@ -693,7 +696,7 @@
           const script = scriptFromForm();
           patch.script = script ? { action: "set", ...script } : { action: "clear" };
         }
-        const latest = schedules.find(({ id }) => id === editing?.id);
+        const latest = currentSchedule;
         if (!latest) throw new Error("This schedule is no longer listed. Reload schedules before saving.");
         if (destinationFields() !== initialDestinations) {
           patch.routing = routingFromForm(latest);
@@ -806,7 +809,7 @@
       <div class="setting">
         <span class="setting-text" id="schedule-when">
           When
-          <small>{editing?.status === "paused" ? "This schedule stays paused until you resume it." : "Choose how often the schedule runs."}</small>
+          <small>{currentSchedule?.status === "paused" ? "This schedule stays paused until you resume it." : "Choose how often the schedule runs."}</small>
         </span>
         <div class="setting-control stack">
           <div class="segmented" role="group" aria-labelledby="schedule-when">
@@ -1007,11 +1010,13 @@
         </div>
       </div>
 
-      {#if formError}
+      {#if pauseLost}
+        <p class="notice error" role="alert"><span>This schedule is no longer paused. Copy any changes you want to keep, then reopen it to review when it runs.</span></p>
+      {:else if formError}
         <p class="notice error" role="alert"><span>{formError}</span></p>
       {/if}
       <div class="form-actions">
-        <button type="submit" class="btn primary reactive" disabled={saving}>
+        <button type="submit" class="btn primary reactive" disabled={saving || pauseLost}>
           {saving ? "Saving…" : editing ? "Save changes" : "Create schedule"}
         </button>
         <button type="button" class="btn quiet" onclick={closeForm} disabled={saving}>Cancel</button>

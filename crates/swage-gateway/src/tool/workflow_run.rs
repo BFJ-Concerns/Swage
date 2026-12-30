@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::workflow::WorkflowBudget;
+use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
 use uuid::Uuid;
 
@@ -17,8 +18,202 @@ use crate::tool_executor::GatewayToolContext;
 
 pub struct WorkflowRunTool;
 
+fn append_workflow_inputs(note: &mut String, args: &Value, budget: Option<&WorkflowBudget>) {
+    if !args.is_null() {
+        let formatted = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+        note.push_str(&format!("\n\nArguments:\n\n{formatted}"));
+    }
+    if let Some(budget) = budget
+        && let Ok(formatted) = serde_json::to_string_pretty(budget)
+    {
+        note.push_str(&format!("\n\nBudget:\n\n{formatted}"));
+    }
+}
+
+async fn append_workflow_grants(
+    state: &crate::state::AppState,
+    note: &mut String,
+    script: &crate::workflow::resolution::EffectiveWorkflow,
+) {
+    let mut destinations = Vec::new();
+    if let Some(targets) = script.delivery_grant.as_ref().and_then(Value::as_array) {
+        for target in targets {
+            let label = match target.get("kind").and_then(Value::as_str) {
+                Some("webhook") => {
+                    let url = target
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let name = target.get("name").and_then(Value::as_str);
+                    crate::tool::schedule::describe_webhook_target(name, url)
+                }
+                Some("surface") => {
+                    let surface_label = match target
+                        .get("surface_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                    {
+                        Some(id) => match state.storage.get_page(id).await.ok().flatten() {
+                            Some(surface) => format!("Surface “{}” ({id})", surface.title),
+                            None => format!("Surface {id}"),
+                        },
+                        None => "Surface".to_owned(),
+                    };
+                    match target.get("name").and_then(Value::as_str) {
+                        Some(name) => format!("{surface_label} as “{name}”"),
+                        None => surface_label,
+                    }
+                }
+                Some(other) => match target.get("name").and_then(Value::as_str) {
+                    Some(name) => format!("{other} “{name}”"),
+                    None => other.to_owned(),
+                },
+                None => target.to_string(),
+            };
+            destinations.push(format!("- {label}"));
+        }
+    }
+    if destinations.is_empty() {
+        note.push_str("\n\nMay send results to: Swage only (no external delivery grants).");
+    } else {
+        note.push_str(&format!(
+            "\n\nMay send results to:\n\n{}",
+            destinations.join("\n")
+        ));
+    }
+    if script.captured_sources_grant {
+        note.push_str("\n\nMay read captured sources from this topic.");
+    }
+    if let Some(skill) = &script.carrying_skill {
+        note.push_str(&format!("\n\nCarried by skill: “{skill}”."));
+    }
+    if let Some(task) = &script.task {
+        note.push_str(&format!("\n\nRuns under task: “{task}”."));
+    }
+}
+
+#[async_trait]
+impl VersionReview for WorkflowRunTool {
+    async fn inspect(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty());
+        let source = params
+            .get("source")
+            .and_then(Value::as_str)
+            .filter(|source| !source.trim().is_empty());
+        if name.is_some() && source.is_some() {
+            return Err(ToolError::InvalidParameters {
+                name: self.name().into(),
+                message: "provide either `name` or `source`, not both".into(),
+            });
+        }
+        let args = params.get("args").cloned().unwrap_or(Value::Null);
+        let budget = params
+            .get("budget")
+            .cloned()
+            .map(serde_json::from_value::<WorkflowBudget>)
+            .transpose()
+            .map_err(|error| ToolError::InvalidParameters {
+                name: self.name().into(),
+                message: error.to_string(),
+            })?;
+        if let Some(source) = source {
+            let identity = crate::workflow::resolution::EffectiveWorkflow::inline_run_identity(
+                source,
+                &args,
+                budget.as_ref(),
+            );
+            let mut note = format!("Inline workflow script:\n\n{source}");
+            append_workflow_inputs(&mut note, &args, budget.as_ref());
+            return Ok(Some(ReviewedVersion::new(&identity, note)));
+        }
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        let session_id =
+            Uuid::parse_str(ctx.session_id()).map_err(|error| ToolError::InvalidParameters {
+                name: self.name().into(),
+                message: error.to_string(),
+            })?;
+        let gateway = super::require_gateway_context(
+            ctx,
+            self.name(),
+            "workflow_run requires gateway execution",
+        )?;
+        let state = gateway
+            .app_state()
+            .ok_or_else(|| ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: "workflow gateway state is unavailable".into(),
+            })?;
+        let session = state
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(|error| ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: error.to_string(),
+            })?
+            .ok_or_else(|| ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: format!("session {session_id} was not found"),
+            })?;
+        let skills = crate::skill::discover_available_for_session(state, session_id)
+            .await
+            .map_err(|error| ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: error.to_string(),
+            })?;
+        let script = crate::workflow::resolution::resolve_workflow_by_name(
+            state,
+            session.topic_id,
+            name,
+            &skills,
+        )
+        .await
+        .map_err(|error| ToolError::ExecutionFailed {
+            name: self.name().into(),
+            message: error.to_string(),
+        })?;
+        let Some(script) = script else {
+            let catalogue =
+                workflows_for_session(state, session_id)
+                    .await
+                    .map_err(|listing_error| ToolError::ExecutionFailed {
+                        name: self.name().into(),
+                        message: format!(
+                            "workflow script {name:?} was not found; additionally failed to list available workflows: {listing_error}"
+                        ),
+                    })?;
+            return Err(ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: workflow_catalogue_error_summary(
+                    name,
+                    &catalogue,
+                    swage_agent::agent::MAX_MODEL_TOOL_ERROR_DETAIL_CHARS,
+                ),
+            });
+        };
+        let identity = script.reviewed_run_identity(&args, budget.as_ref());
+        let mut note = format!("Workflow “{name}”:\n\n{}", script.source);
+        append_workflow_grants(state, &mut note, &script).await;
+        append_workflow_inputs(&mut note, &args, budget.as_ref());
+        Ok(Some(ReviewedVersion::new(&identity, note)))
+    }
+}
+
 #[async_trait]
 impl Tool for WorkflowRunTool {
+    fn version_review(&self) -> Option<&dyn VersionReview> {
+        Some(self)
+    }
+
     fn name(&self) -> &str {
         "workflow_run"
     }
@@ -171,13 +366,38 @@ impl Tool for WorkflowRunTool {
         let launcher = GatewayWorkflowLauncher::new(state.clone())
             .called_by(ctx)
             .within(limits);
+        let reviewed = ctx.reviewed_version();
         let result = match (name, source) {
             (Some(name), None) => {
                 launcher
-                    .start_by_name(session_id, name, args, budget, wait)
+                    .start_by_name_expecting(
+                        session_id,
+                        name,
+                        args,
+                        budget,
+                        wait,
+                        reviewed.as_deref(),
+                    )
                     .await
             }
             (None, Some(source)) => {
+                if let Some(expected) = reviewed.as_deref() {
+                    let identity =
+                        crate::workflow::resolution::EffectiveWorkflow::inline_run_identity(
+                            source,
+                            &args,
+                            budget.as_ref(),
+                        );
+                    if swage_core::canonical_json_hash(&identity) != expected {
+                        return Err(ToolError::ExecutionFailed {
+                            name: self.name().into(),
+                            message: "the inline workflow script changed while waiting for your \
+                                      answer, so nothing was started. Review it again before \
+                                      retrying."
+                                .into(),
+                        });
+                    }
+                }
                 launcher
                     .start_inline(session_id, source, args, budget, wait)
                     .await
@@ -494,6 +714,68 @@ mod tests {
         assert!(
             !model_visible.contains("..."),
             "the production error must reach the model without silent truncation: {model_visible}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn version_review_fails_when_named_workflow_is_absent() {
+        let root = tempfile::tempdir().expect("test root");
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let topic = storage.general_scope().await.expect("topic");
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .expect("session");
+        let config = swage_config::ResolvedConfig::default();
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_path_buf(),
+        );
+        let base = MockToolContext::new("current-agent", session.id.to_string());
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let context =
+            GatewayToolContext::new(&base, ws_tx, Arc::clone(&storage) as Arc<dyn Storage>)
+                .with_app_state(Some(state));
+
+        let err = match WorkflowRunTool
+            .inspect(&json!({"name": "created-later"}), &context)
+            .await
+        {
+            Ok(_) => panic!(
+                "absent named workflow must fail version inspection rather than return Ok(None)"
+            ),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ToolError::ExecutionFailed { .. }), "{err}");
+
+        // Once saved under that name, inspection succeeds and binds the script.
+        let source = r#"export const meta = { name: "created-later" }; return 42;"#;
+        storage
+            .create_workflow_script(swage_storage::NewWorkflowScript {
+                topic_id: topic.id,
+                name: "created-later".into(),
+                description: "Created later".into(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: Default::default(),
+                authoring_session_id: Some(session.id),
+                limits_handed_on: None,
+                held_by: None,
+            })
+            .await
+            .expect("save workflow");
+        let reviewed = WorkflowRunTool
+            .inspect(&json!({"name": "created-later"}), &context)
+            .await
+            .expect("inspect should succeed once saved");
+        assert!(
+            reviewed.is_some(),
+            "named workflow must produce a ReviewedVersion"
         );
     }
 }

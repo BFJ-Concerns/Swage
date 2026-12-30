@@ -85,10 +85,10 @@ pub async fn create_tool_output_artifact(
 }
 
 /// Creates an artefact that is removed if its write is abandoned.
-pub(super) async fn create_pending_tool_output_artifact(
+pub(super) fn create_pending_tool_output_artifact(
     ctx: &dyn ToolContext,
     path: &Path,
-) -> io::Result<(tokio::fs::File, PendingToolOutput)> {
+) -> impl Future<Output = io::Result<(tokio::fs::File, PendingToolOutput)>> + use<> {
     let base = ctx
         .tool_output_directory()
         .unwrap_or_else(|| ctx.working_directory())
@@ -96,12 +96,15 @@ pub(super) async fn create_pending_tool_output_artifact(
     let root = tool_output_root(ctx);
     let relative = path
         .strip_prefix(&root)
-        .map_err(io::Error::other)?
-        .to_owned();
-    tokio::task::spawn_blocking(move || create_output_file(&base, &relative))
-        .await
-        .map_err(io::Error::other)?
-        .map(|(file, pending)| (tokio::fs::File::from_std(file), pending))
+        .map(Path::to_owned)
+        .map_err(io::Error::other);
+    async move {
+        let relative = relative?;
+        tokio::task::spawn_blocking(move || create_output_file(&base, &relative))
+            .await
+            .map_err(io::Error::other)?
+            .map(|(file, pending)| (tokio::fs::File::from_std(file), pending))
+    }
 }
 
 fn tool_output_root(ctx: &dyn ToolContext) -> PathBuf {
@@ -903,25 +906,26 @@ async fn native_file_write_access(
                 ),
             });
         }
-        let path = normalise_path(&named_path(ctx.working_directory(), requested).map_err(
-            |message| ToolError::ExecutionFailed {
+        let raw = named_path(ctx.working_directory(), requested).map_err(|message| {
+            ToolError::ExecutionFailed {
                 name: tool_name.to_owned(),
                 message,
-            },
-        )?);
-        if device_owned
-            && !attachments.iter().any(|access| {
-                path.starts_with(&access.grant.path)
-                    || path.starts_with(Path::new(&access.attachment.path))
-            })
-        {
-            // A worktree can be outside every attachment. Its placement
-            // still limits writes, even though only the paired machine
-            // can resolve the requested path.
-            require_placement_write_access(ctx, &attachments, &path, tool_name)?;
-            continue;
+            }
+        })?;
+        if device_owned {
+            let normalised = normalise_path(&raw);
+            if !attachments.iter().any(|access| {
+                normalised.starts_with(&access.grant.path)
+                    || normalised.starts_with(Path::new(&access.attachment.path))
+            }) {
+                // A worktree can be outside every attachment. Its placement
+                // still limits writes, even though only the paired machine
+                // can resolve the requested path.
+                require_placement_write_access(ctx, &attachments, &normalised, tool_name)?;
+                continue;
+            }
         }
-        let path = resolve_existing_prefix(&path, requested).map_err(|message| {
+        let path = resolve_existing_prefix(&raw, requested).map_err(|message| {
             ToolError::ExecutionFailed {
                 name: tool_name.to_owned(),
                 message,
@@ -967,31 +971,28 @@ pub(crate) fn writable_test_context(
 /// Returns the resolved absolute path on success, or an error message if
 /// the path escapes the workspace (via `..`, absolute paths, or symlinks).
 ///
-/// Works with both existing and not-yet-existing paths — the normalisation
-/// step resolves `..` components without requiring the path to be on disk.
-/// Symlink targets are checked even when their final path does not exist yet.
+/// Works with both existing and not-yet-existing paths, following symlinks
+/// before resolving `..` components so paths match the operating system's
+/// resolution. Symlink targets are checked even when their final path does
+/// not exist yet.
 pub fn validate_path(
     workspace_root: &Path,
     requested: impl AsRef<Path>,
 ) -> Result<PathBuf, String> {
     let requested = requested.as_ref();
     let display = requested.display();
-    // Absolute paths are only accepted if they fall inside the workspace root.
-    let raw = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        workspace_root.join(requested)
-    };
-
-    // Manually normalise `.` and `..` without requiring the path to exist.
-    let normalised = normalise_path(&raw);
-
     // The workspace root itself must be canonical so starts_with is reliable.
     let canonical_root = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
+    // Absolute paths are only accepted if they fall inside the workspace root.
+    let raw = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        canonical_root.join(requested)
+    };
 
-    let resolved = resolve_existing_prefix(&normalised, &display.to_string())?;
+    let resolved = resolve_existing_prefix(&raw, &display.to_string())?;
     if !resolved.starts_with(&canonical_root) {
         return Err(format!("Path is outside the workspace: {display}"));
     }
@@ -1176,8 +1177,8 @@ pub fn truncated_output_value(content: &str, max_bytes: usize) -> Value {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Normalises a path by resolving `.` and `..` components without touching
-/// the filesystem. This allows safe path checks on paths that don't exist yet.
+/// Normalises a path lexically without touching the host filesystem, used
+/// only for remote device-owned paths that lie outside gateway attachments.
 fn normalise_path(path: &Path) -> PathBuf {
     let mut stack: Vec<Component> = Vec::new();
 
@@ -1241,7 +1242,7 @@ fn beyond_programs_files(
 
 /// The path `path` comes to where the end of it does not exist yet.
 pub(crate) fn resolve_missing(path: &Path) -> Option<PathBuf> {
-    resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy()).ok()
+    resolve_existing_prefix(path, &path.to_string_lossy()).ok()
 }
 
 fn context_roots(ctx: &dyn ToolContext, access: LocationAccess) -> Result<Vec<PathBuf>, String> {
@@ -1294,7 +1295,7 @@ fn root_at(ctx: &dyn ToolContext, path: &Path) -> Result<Option<PathBuf>, String
         return Ok(None);
     }
     if !path.exists() {
-        return resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy()).map(Some);
+        return resolve_existing_prefix(path, &path.to_string_lossy()).map(Some);
     }
     if path.is_file() {
         // A single file allowed on its own, such as a masked one the person
@@ -1769,7 +1770,7 @@ fn resolve_request(ctx: &dyn ToolContext, requested: &str) -> Option<PathBuf> {
         requested,
     )
     .ok()?;
-    resolve_existing_prefix(&normalise_path(&raw), requested).ok()
+    resolve_existing_prefix(&raw, requested).ok()
 }
 
 /// The private place holding `target` that a grant of `root` would not
@@ -1796,9 +1797,9 @@ fn approval_root_for_request(
     }
 }
 
-/// Follows every symlink before appending missing path components, including
-/// links whose targets do not exist yet. Relative link targets start at the
-/// link's parent, and a traversal bound refuses cycles.
+/// Follows every symlink before applying `..` or appending missing path
+/// components, including links whose targets do not exist yet. Relative link
+/// targets start at the link's parent, and a traversal bound refuses cycles.
 fn resolve_existing_prefix(path: &Path, requested: &str) -> Result<PathBuf, String> {
     let mut pending: std::collections::VecDeque<_> = path
         .components()
@@ -1810,7 +1811,20 @@ fn resolve_existing_prefix(path: &Path, requested: &str) -> Result<PathBuf, Stri
         match Path::new(&component).components().next() {
             Some(Component::CurDir) => continue,
             Some(Component::ParentDir) => {
-                resolved.pop();
+                if let Ok(metadata) = std::fs::symlink_metadata(&resolved)
+                    && !metadata.is_dir()
+                {
+                    return Err(format!("Cannot resolve path {requested}: not a directory"));
+                }
+                match resolved.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        resolved.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    None | Some(Component::ParentDir | Component::CurDir) => {
+                        resolved.push(&component);
+                    }
+                }
                 continue;
             }
             _ => resolved.push(&component),
@@ -2436,6 +2450,116 @@ mod tests {
                 .unwrap(),
             dir.path().join("./~/notes.md")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn symlink_before_dotdot_resolves_like_the_os_across_validation_approval_and_write_checks()
+     {
+        use std::os::unix::fs::symlink;
+
+        let root_tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root_tmp.path()).unwrap();
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(ws.join("extra/real")).unwrap();
+        std::fs::create_dir_all(ws.join("~")).unwrap();
+        std::fs::create_dir_all(outside.join("real")).unwrap();
+        std::fs::write(ws.join("extra/b.txt"), "extra target\n").unwrap();
+        std::fs::write(ws.join("extra/regular.txt"), "not a dir\n").unwrap();
+        std::fs::write(ws.join("b.txt"), "workspace root decoy\n").unwrap();
+        std::fs::write(ws.join("~/b.txt"), "tilde decoy\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside secret\n").unwrap();
+
+        symlink("extra/real", ws.join("link")).unwrap();
+        symlink("../extra/real", ws.join("~/link")).unwrap();
+        symlink("extra/regular.txt", ws.join("file_link")).unwrap();
+        symlink(outside.join("real"), ws.join("away")).unwrap();
+        symlink(outside.join("real"), ws.join("~/away")).unwrap();
+
+        // Both inside and outside a literal `~` folder, `..` after a symlink
+        // resolves to `extra/b.txt`, never to the lexical decoy `b.txt`.
+        let expected_extra = ws.join("extra/b.txt");
+        for path in ["link/../b.txt", "./~/link/../b.txt"] {
+            assert_eq!(validate_path(&ws, path).unwrap(), expected_extra, "{path}");
+            assert_eq!(
+                validate_new_path(&ws, path).unwrap(),
+                expected_extra,
+                "{path}"
+            );
+        }
+
+        // Traversing `..` through a regular file fails rather than landing in its parent.
+        assert!(validate_path(&ws, "file_link/../b.txt").is_err());
+
+        // Missing directories with `..` still resolve cleanly inside the workspace.
+        assert_eq!(
+            validate_new_path(&ws, "missing/deep/../report.md").unwrap(),
+            ws.join("missing/report.md")
+        );
+        assert_eq!(
+            validate_new_path(&ws, "link/../missing/deep/../report.md").unwrap(),
+            ws.join("extra/missing/report.md")
+        );
+
+        // Escaping the workspace via `symlink/..` is refused and asks approval
+        // for the outside target directory rather than the workspace.
+        let ctx = writable_test_context(&ws, vec![]);
+        for escape in ["away/../secret.txt", "./~/away/../secret.txt"] {
+            assert!(validate_path(&ws, escape).is_err(), "{escape}");
+            assert!(validate_new_path(&ws, escape).is_err(), "{escape}");
+            assert!(resolve_context_path(&ctx, escape).is_err(), "{escape}");
+            assert!(resolve_new_context_path(&ctx, escape).is_err(), "{escape}");
+            match location_approval_error("file_read", &ctx, escape, LocationAccess::Read, false) {
+                ToolError::RequiresLocationApproval { request } => {
+                    assert_eq!(request.path, outside.to_string_lossy(), "{escape}");
+                }
+                other => panic!("expected location approval for {escape}, got {other:?}"),
+            }
+        }
+
+        // Write preflight checks the resolved attachment (`extra` is read-only),
+        // refusing writes through `link/../b.txt` and `./~/link/../b.txt`.
+        let session = ctx
+            .storage()
+            .get_session(uuid::Uuid::parse_str(ctx.session_id()).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        ctx.storage()
+            .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+                topic_id: session.topic_id,
+                label: "Workspace".into(),
+                path: ws.display().to_string(),
+                permissions: vec!["read".into(), "write".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        ctx.storage()
+            .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+                topic_id: session.topic_id,
+                label: "ExtraRO".into(),
+                path: ws.join("extra").display().to_string(),
+                permissions: vec!["read".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        for path in ["link/../b.txt", "./~/link/../b.txt"] {
+            let err = require_native_file_write_access(
+                "file_write",
+                &json!({ "path": path, "content": "x" }),
+                &ctx,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("ExtraRO"),
+                "{path} should hit ExtraRO read-only attachment: {err}"
+            );
+        }
     }
 
     #[test]

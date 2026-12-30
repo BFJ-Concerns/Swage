@@ -167,20 +167,29 @@
         break;
       }
     }
-    let diagnostic = "";
+    const details: string[] = [];
     if (
       value !== null && typeof value === "object" &&
       "output" in value && typeof value.output === "string"
     ) {
       if ("diagnostic" in value && typeof value.diagnostic === "string") {
-        diagnostic = value.diagnostic;
+        details.push(value.diagnostic);
+      }
+      if ("output_incomplete" in value && typeof value.output_incomplete === "string") {
+        details.push(value.output_incomplete);
+      }
+      for (const [stream, label] of [["stdout", "Standard output"], ["stderr", "Standard error"]]) {
+        const path = Reflect.get(value, `${stream}_artifact_path`);
+        const error = Reflect.get(value, `${stream}_artifact_error`);
+        if (typeof path === "string") details.push(`${label} saved in ${path}`);
+        else if (typeof error === "string") details.push(`${label} could not be saved. ${error}`);
       }
       value = value.output;
     }
     if (typeof value === "string") {
       const structure = embeddedStructure(value);
       const output = structure === undefined ? readableText(value) : JSON.stringify(readableStructure(structure), null, 2);
-      return [diagnostic, output].filter(Boolean).join("\n");
+      return [...details, output].filter(Boolean).join("\n");
     }
     return value == null ? "" : JSON.stringify(value, null, 2);
   }

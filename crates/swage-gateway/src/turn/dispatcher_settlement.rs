@@ -163,10 +163,11 @@ pub(super) async fn settle_turn_dispatcher(
                 }
                 outcome @ (SandboxDegradationApproval::Rejected
                 | SandboxDegradationApproval::Expired) => {
-                    let why = if outcome == SandboxDegradationApproval::Expired {
-                        "the question whether to run without it expired unanswered"
-                    } else {
-                        "running without the sandbox was declined"
+                    let why = match outcome {
+                        SandboxDegradationApproval::Expired => {
+                            "the question whether to run without it expired unanswered"
+                        }
+                        _ => "running without the sandbox was declined",
                     };
                     record_failed_state(
                         state,
@@ -180,6 +181,50 @@ pub(super) async fn settle_turn_dispatcher(
                     return Err(GatewayError::WebSocketError(format!(
                         "sandbox setup failed and {why}: {error}"
                     )));
+                }
+                SandboxDegradationApproval::Superseded => {
+                    // The person sent another message before deciding whether
+                    // to run without the sandbox. End this waiting turn cleanly
+                    // without running unsandboxed and without failing or
+                    // interrupting, so the queued message proceeds immediately.
+                    record_terminal_state(
+                        state,
+                        session_id,
+                        prepared_turn_id,
+                        TurnState::Completed,
+                        None,
+                    )
+                    .await?;
+                    if let Some(turn) = state.storage.get_turn(prepared_turn_id).await? {
+                        let event = match turn.state {
+                            TurnState::Completed => Some(ServerEvent::TurnComplete {
+                                turn_id: prepared_turn_id,
+                                incomplete_reason: None,
+                                input_tokens: None,
+                                output_tokens: None,
+                                cost_microcents: None,
+                                structured_output: None,
+                            }),
+                            TurnState::Cancelled => Some(ServerEvent::Cancelled {
+                                turn_id: prepared_turn_id,
+                            }),
+                            TurnState::Interrupted => {
+                                let message = turn.failure_message.unwrap_or_else(|| {
+                                    crate::shutdown::TURN_SHUTDOWN_REASON.into()
+                                });
+                                Some(ServerEvent::TurnInterrupted {
+                                    turn_id: prepared_turn_id,
+                                    code: "gateway_shutdown".into(),
+                                    message,
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Some(event) = event {
+                            let _ = ws_tx.send(event);
+                        }
+                    }
+                    return Ok(SettledDispatcher::Ended);
                 }
                 outcome @ (SandboxDegradationApproval::Interrupted
                 | SandboxDegradationApproval::Shutdown

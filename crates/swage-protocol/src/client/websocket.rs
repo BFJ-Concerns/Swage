@@ -264,6 +264,12 @@ pub enum ClientEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional, as = "Option<_>")]
         answering_approval_id: Option<Uuid>,
+        /// True when the view confirmed no question card was showing at send
+        /// time, so a delayed, reloaded or retried message is never captured
+        /// by a question that appeared afterwards.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(optional, as = "Option<bool>")]
+        no_question_shown: bool,
     },
     /// Human responds to a pending approval request.
     ///

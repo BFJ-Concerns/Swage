@@ -44,7 +44,7 @@ mod logins;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -103,7 +103,7 @@ pub(crate) struct TurnAccess {
 /// What has come of a turn's calls since it began.
 pub(super) struct SinceItBegan {
     began: Instant,
-    judge: Option<JudgeSlot>,
+    judge: Option<Arc<JudgeSlot>>,
     /// What the turn took or was allowed.
     resources: Mutex<Vec<Taken>>,
     /// What the record already says the turn has only by how it runs.
@@ -118,7 +118,7 @@ pub(super) struct SinceItBegan {
 
 impl SinceItBegan {
     /// A turn that begins with `unreviewed` let through by an answer.
-    pub(super) fn new(judge: Option<JudgeSlot>, unreviewed: Vec<String>) -> Self {
+    pub(super) fn new(judge: Option<Arc<JudgeSlot>>, unreviewed: Vec<String>) -> Self {
         Self {
             judge,
             unreviewed,
@@ -237,7 +237,7 @@ impl TurnAccess {
     /// What work of `agent_id` may use that has not begun, in a topic and the
     /// session it goes on in, where it goes on in one. It has no folder of its
     /// own yet.
-    pub(super) fn before_it_begins(
+    pub(crate) fn before_it_begins(
         state: &AppState,
         config: swage_config::ResolvedConfig,
         agent_id: String,
@@ -285,7 +285,12 @@ impl TurnAccess {
             handed_on: None,
             delegated_session: Default::default(),
             taken: SinceItBegan::new(
-                JudgeSlot::selected(state, None, &state.turn_graph.active()),
+                JudgeSlot::selected(
+                    state,
+                    None,
+                    &state.turn_graph.active(),
+                    &crate::plugin::invocation::TurnStop::current(&Default::default()),
+                ),
                 vec![],
             ),
             logins: Default::default(),
@@ -1286,6 +1291,8 @@ impl TurnAccess {
         let access = self.now().await;
         let standing = access.standing(resource);
         let recorded = call.recorded();
+        let mut stop = call.ctx.call_stop().map(|stop| stop.attend());
+        let mut cancelled = false;
         let decision = match standing {
             Standing::CannotHave => Decision::Refused(None),
             Standing::MustAsk => {
@@ -1298,15 +1305,28 @@ impl TurnAccess {
                      your answer, it covers this exact command unless you choose any command \
                      for this computer and login."
                 );
-                self.ask(QuestionSubject::for_resource(resource), prompt, call)
-                    .await
-                    .0
+                let answer = self.ask(QuestionSubject::for_resource(resource), prompt, call);
+                if let Some(stop) = &mut stop {
+                    tokio::select! {
+                        biased;
+                        _ = stop.raised() => {
+                            cancelled = true;
+                            answered(&Err(QuestionError::Gone))
+                        }
+                        result = answer => result.0,
+                    }
+                } else {
+                    answer.await.0
+                }
             }
             Standing::CanTake => Decision::Taken,
             Standing::Has => Decision::Had,
         };
         self.record(resource, standing, &decision, &recorded)
             .await?;
+        if cancelled && let Some(stop) = stop {
+            return Err(stop.cut_off(swage_tool::call_stop::CutOff::NotStarted, call.tool.name()));
+        }
         if let Decision::Refused(because) = decision {
             return Err(self
                 .refused(call, vec![lacked(resource, standing, because)], &access)

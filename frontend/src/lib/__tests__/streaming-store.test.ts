@@ -31,7 +31,9 @@ import {
   type ConversationCreation,
   type KeptSend,
 } from "../stores/streaming";
-import type { MessageView, ServerEvent } from "../types";
+import { createConnectionStore } from "../stores/connection";
+import type { WebSocketClient } from "../api/websocket";
+import type { ConnectionStatus, MessageView, ServerEvent } from "../types";
 import { drawingOf, type MessagePart } from "../message-parts";
 
 // ---------------------------------------------------------------------------
@@ -426,20 +428,47 @@ describe("startTurn", () => {
   });
 
   it("sends the message via the connection store", () => {
-    const conn = createMockConnectionStore();
+    const sentFrames: Array<{ sessionId: string; frame: Record<string, unknown> }> = [];
+    const conn = createConnectionStore({
+      wsClientFactory: () => {
+        let connectedId = "";
+        const ws: WebSocketClient = {
+          connect: vi.fn((id: string) => { connectedId = id; }),
+          disconnect: vi.fn(),
+          send: vi.fn((event) => {
+            const frame = JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
+            if (frame.type === "send_message") {
+              sentFrames.push({ sessionId: connectedId, frame });
+            }
+            return true;
+          }),
+          onEvent: vi.fn(),
+          onStatusChange: vi.fn(),
+          hasWaitingFrames: vi.fn(() => false),
+          onWaitingOver: vi.fn(),
+          onMissing: vi.fn(),
+          takeBackMessages: vi.fn(),
+        };
+        return ws;
+      },
+    });
     const conv = createMockConversationStore();
     const store = createStreamingStore({ connectionStore: conn, conversationStore: conv });
 
     store.startTurn("Tell me about Svelte");
 
-    expect(conn.sendMessage).toHaveBeenCalledWith(
-      "test-conversation",
-      "Tell me about Svelte",
-      undefined,
-      undefined,
-      null,
-      expect.any(String),
-    );
+    expect(sentFrames).toEqual([
+      {
+        sessionId: "test-conversation",
+        frame: expect.objectContaining({
+          type: "send_message",
+          content: "Tell me about Svelte",
+          client_id: expect.any(String),
+          no_question_shown: true,
+        }),
+      },
+    ]);
+    expect(sentFrames[0].frame.answering_approval_id).toBeUndefined();
   });
 
   it.each(["earlier-send", undefined])("routes a direct turn with client ID %s to its branch", (clientId) => {
@@ -497,8 +526,31 @@ describe("startTurn", () => {
   });
 
   it("sends the turn on the active branch when the conversation store names one", () => {
+    const sentFrames: Array<{ sessionId: string; frame: Record<string, unknown> }> = [];
+    const conn = createConnectionStore({
+      wsClientFactory: () => {
+        let connectedId = "";
+        const ws: WebSocketClient = {
+          connect: vi.fn((id: string) => { connectedId = id; }),
+          disconnect: vi.fn(),
+          send: vi.fn((event) => {
+            const frame = JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
+            if (frame.type === "send_message") {
+              sentFrames.push({ sessionId: connectedId, frame });
+            }
+            return true;
+          }),
+          onEvent: vi.fn(),
+          onStatusChange: vi.fn(),
+          hasWaitingFrames: vi.fn(() => false),
+          onWaitingOver: vi.fn(),
+          onMissing: vi.fn(),
+          takeBackMessages: vi.fn(),
+        };
+        return ws;
+      },
+    });
     const conv = createMockConversationStore();
-    const conn = createMockConnectionStore();
     const store = createStreamingStore({
       conversationStore: { ...conv, activeThreadId: "branch-1" },
       connectionStore: conn,
@@ -506,14 +558,19 @@ describe("startTurn", () => {
 
     store.startTurn("Try it this way");
 
-    expect(conn.sendMessage).toHaveBeenCalledWith(
-      "test-conversation",
-      "Try it this way",
-      undefined,
-      undefined,
-      "branch-1",
-      expect.any(String),
-    );
+    expect(sentFrames).toEqual([
+      {
+        sessionId: "test-conversation",
+        frame: expect.objectContaining({
+          type: "send_message",
+          content: "Try it this way",
+          thread_id: "branch-1",
+          client_id: expect.any(String),
+          no_question_shown: true,
+        }),
+      },
+    ]);
+    expect(sentFrames[0].frame.answering_approval_id).toBeUndefined();
   });
 
   it("does not throw when no dependencies are injected", () => {
@@ -596,7 +653,30 @@ describe("turn_complete", () => {
   it("keeps concurrent turns in their owning conversation projections", () => {
     let activeConversation = { id: "conv-a", messages: [] };
     const appendAssistantMessage = vi.fn();
-    const connection = createMockConnectionStore();
+    const sentFrames: Array<{ sessionId: string; frame: Record<string, unknown> }> = [];
+    const connection = createConnectionStore({
+      wsClientFactory: () => {
+        let connectedId = "";
+        const ws: WebSocketClient = {
+          connect: vi.fn((id: string) => { connectedId = id; }),
+          disconnect: vi.fn(),
+          send: vi.fn((event) => {
+            const frame = JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
+            if (frame.type === "send_message") {
+              sentFrames.push({ sessionId: connectedId, frame });
+            }
+            return true;
+          }),
+          onEvent: vi.fn(),
+          onStatusChange: vi.fn(),
+          hasWaitingFrames: vi.fn(() => false),
+          onWaitingOver: vi.fn(),
+          onMissing: vi.fn(),
+          takeBackMessages: vi.fn(),
+        };
+        return ws;
+      },
+    });
     const store = createStreamingStore({
       conversationStore: {
         get activeConversation() {
@@ -609,12 +689,12 @@ describe("turn_complete", () => {
     });
 
     store.startTurn("Question for A");
-    store.handleServerEvent({ type: "turn_started", turn_id: "turn-a", thread_id: "main-a", client_id: connection.sendMessage.mock.lastCall![5] });
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-a", thread_id: "main-a", client_id: sentFrames.at(-1)!.frame.client_id as string });
     store.handleServerEvent({ type: "token", content: "A first" }, "conv-a");
 
     activeConversation = { id: "conv-b", messages: [] };
     store.startTurn("Question for B");
-    store.handleServerEvent({ type: "turn_started", turn_id: "turn-b", thread_id: "main-b", client_id: connection.sendMessage.mock.lastCall![5] });
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-b", thread_id: "main-b", client_id: sentFrames.at(-1)!.frame.client_id as string });
     store.handleServerEvent({ type: "token", content: "B reply" }, "conv-b");
 
     expect(store.streamFor?.("conv-a").isStreaming).toBe(true);
@@ -636,14 +716,16 @@ describe("turn_complete", () => {
       expect.objectContaining({ content: "A first and last", turn_id: "turn-a" }),
       "conv-a",
     );
-    expect(connection.sendMessage).toHaveBeenLastCalledWith(
-      "conv-b",
-      "Question for B",
-      undefined,
-      undefined,
-      null,
-      expect.any(String),
-    );
+    expect(sentFrames.at(-1)).toEqual({
+      sessionId: "conv-b",
+      frame: expect.objectContaining({
+        type: "send_message",
+        content: "Question for B",
+        client_id: expect.any(String),
+        no_question_shown: true,
+      }),
+    });
+    expect(sentFrames.at(-1)?.frame.answering_approval_id).toBeUndefined();
   });
 
   it("resets streamedContent to empty", () => {
@@ -1660,46 +1742,138 @@ describe("withConversationAutoCreate", () => {
   }
 
   it("delegates directly when a conversation is active", () => {
-    const { store, connection, createConversation } = createWrappedStore(
-      "test-conversation",
-    );
+    const sentFrames: Array<{ sessionId: string; frame: Record<string, unknown> }> = [];
+    const wireConnection = createConnectionStore({
+      wsClientFactory: () => {
+        let connectedId = "";
+        const ws: WebSocketClient = {
+          connect: vi.fn((id: string) => { connectedId = id; }),
+          disconnect: vi.fn(),
+          send: vi.fn((event) => {
+            const frame = JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
+            if (frame.type === "send_message") {
+              sentFrames.push({ sessionId: connectedId, frame });
+            }
+            return true;
+          }),
+          onEvent: vi.fn(),
+          onStatusChange: vi.fn(),
+          hasWaitingFrames: vi.fn(() => false),
+          onWaitingOver: vi.fn(),
+          onMissing: vi.fn(),
+          takeBackMessages: vi.fn(),
+        };
+        return ws;
+      },
+    });
+    const conversation = createMockConversationStore();
+    const base = createStreamingStore({
+      conversationStore: {
+        ...conversation,
+        get activeConversation() {
+          return { ...conversation.activeConversation, id: "test-conversation" };
+        },
+      },
+      connectionStore: wireConnection,
+    });
+    const createConversation = vi.fn();
+    const store = withConversationAutoCreate(base, {
+      activeConversationId: () => "test-conversation",
+      createConversation,
+    });
 
     store.startTurn("hello", "model-a");
 
     expect(createConversation).not.toHaveBeenCalled();
-    expect(connection.sendMessage).toHaveBeenCalledWith(
-      "test-conversation",
-      "hello",
-      "model-a",
-      undefined,
-      null,
-      expect.any(String),
-    );
+    expect(sentFrames).toEqual([
+      {
+        sessionId: "test-conversation",
+        frame: expect.objectContaining({
+          type: "send_message",
+          content: "hello",
+          selected_model_id: "model-a",
+          client_id: expect.any(String),
+          no_question_shown: true,
+        }),
+      },
+    ]);
+    expect(sentFrames[0].frame.answering_approval_id).toBeUndefined();
   });
 
   it("creates a conversation first when none is active, then starts the turn", async () => {
-    const { store, base, connection, createConversation, settleCreate } =
-      createWrappedStore();
+    let activeId: string | null = null;
+    const sentFrames: Array<{ sessionId: string; frame: Record<string, unknown> }> = [];
+    const wireConnection = createConnectionStore({
+      wsClientFactory: () => {
+        let connectedId = "";
+        const ws: WebSocketClient = {
+          connect: vi.fn((id: string) => { connectedId = id; }),
+          disconnect: vi.fn(),
+          send: vi.fn((event) => {
+            const frame = JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
+            if (frame.type === "send_message") {
+              sentFrames.push({ sessionId: connectedId, frame });
+            }
+            return true;
+          }),
+          onEvent: vi.fn(),
+          onStatusChange: vi.fn(),
+          hasWaitingFrames: vi.fn(() => false),
+          onWaitingOver: vi.fn(),
+          onMissing: vi.fn(),
+          takeBackMessages: vi.fn(),
+        };
+        return ws;
+      },
+    });
+    const setStreamActiveSpy = vi.spyOn(wireConnection, "setStreamActive");
+    const conversation = createMockConversationStore();
+    const base = createStreamingStore({
+      conversationStore: {
+        ...conversation,
+        get activeConversation() {
+          return activeId === null ? null : { ...conversation.activeConversation, id: activeId };
+        },
+      },
+      connectionStore: wireConnection,
+    });
+    let settleCreate!: (result: ConversationCreation) => void;
+    const createConversation = vi.fn(
+      () =>
+        new Promise<ConversationCreation>((resolve) => {
+          settleCreate = resolve;
+        }),
+    );
+    const store = withConversationAutoCreate(base, {
+      activeConversationId: () => activeId,
+      createConversation,
+    });
 
     store.startTurn("first message", "model-a", "researcher", "high");
 
     // Dispatch must wait for the conversation to exist.
     expect(createConversation).toHaveBeenCalledWith("model-a", "researcher", "high");
-    expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(sentFrames).toHaveLength(0);
 
+    activeId = "conv-9";
     settleCreate({ status: "created", id: "conv-9" });
     await vi.waitFor(() =>
-      expect(connection.sendMessage).toHaveBeenCalledWith(
-        "conv-9",
-        "first message",
-        "model-a",
-        undefined,
-        null,
-        expect.any(String),
-      ),
+      expect(sentFrames).toEqual([
+        {
+          sessionId: "conv-9",
+          frame: expect.objectContaining({
+            type: "send_message",
+            content: "first message",
+            selected_model_id: "model-a",
+            client_id: expect.any(String),
+            no_question_shown: true,
+          }),
+        },
+      ]),
     );
+    expect(sentFrames[0].frame.answering_approval_id).toBeUndefined();
     expect(base.streamFor?.("conv-9").isStreaming).toBe(true);
-    expect(connection.setStreamActive).toHaveBeenCalledWith("conv-9", true);
+    expect(setStreamActiveSpy).toHaveBeenCalledWith("conv-9", true);
   });
 
   it("reports streaming during the creation window and ignores a second send", async () => {
@@ -2258,6 +2432,102 @@ describe("approval card", () => {
     expect(store.streamFor!("conv").pendingApproval).toBeNull();
     store.handleServerEvent(actionQuestion("still-waiting", "reply"), "conv");
     expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("still-waiting");
+  });
+
+  it("keeps the card shown at Send across reload and Send again even when a different question appears", () => {
+    function makeMockWs(): {
+      ws: WebSocketClient;
+      triggerStatus: (s: ConnectionStatus) => void;
+      sentFrames: () => Record<string, unknown>[];
+    } {
+      let statusHandler: ((s: ConnectionStatus) => void) | null = null;
+      const frames: Record<string, unknown>[] = [];
+      const ws: WebSocketClient = {
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        send: vi.fn((event) => {
+          frames.push(JSON.parse(JSON.stringify(event)) as Record<string, unknown>);
+          return true;
+        }),
+        onEvent: vi.fn(),
+        onStatusChange: vi.fn((handler) => {
+          statusHandler = handler;
+        }),
+        hasWaitingFrames: vi.fn(() => false),
+        onWaitingOver: vi.fn(),
+        onMissing: vi.fn(),
+        takeBackMessages: vi.fn(),
+      };
+      return {
+        ws,
+        triggerStatus: (s) => statusHandler?.(s),
+        sentFrames: () => [...frames],
+      };
+    }
+
+    for (const initialCard of [null, "card-a"] as const) {
+      const shelf = new Map<string, KeptSend>();
+      const storage = {
+        put: (send: KeptSend) => { shelf.set(send.client_id, send); },
+        remove: (clientId: string) => { shelf.delete(clientId); },
+      };
+
+      const firstWire = makeMockWs();
+      const conn1 = createConnectionStore({ wsClientFactory: () => firstWire.ws });
+      conn1.connectTo("test-conversation");
+      firstWire.triggerStatus("connected");
+      const conv1 = createMockConversationStore();
+      const store1 = createStreamingStore({
+        connectionStore: conn1,
+        conversationStore: conv1,
+        keptSends: storage,
+      });
+      if (initialCard) {
+        store1.handleServerEvent(actionQuestion(initialCard, "reply"), "test-conversation");
+      }
+      store1.startTurn("allow");
+
+      const firstFrames = firstWire.sentFrames().filter((f) => f.type === "send_message");
+      expect(firstFrames).toHaveLength(1);
+      const originalId = firstFrames[0].client_id as string;
+      expect(typeof originalId).toBe("string");
+      if (initialCard) {
+        expect(firstFrames[0].answering_approval_id).toBe(initialCard);
+        expect(firstFrames[0].no_question_shown).toBeUndefined();
+      } else {
+        expect(firstFrames[0].answering_approval_id).toBeUndefined();
+        expect(firstFrames[0].no_question_shown).toBe(true);
+      }
+
+      // Simulate page reload: restore from the browser shelf, find the message
+      // absent from the conversation record so it becomes unconfirmed, then a
+      // brand-new question card arrives before the person clicks Send again.
+      const secondWire = makeMockWs();
+      const conn2 = createConnectionStore({ wsClientFactory: () => secondWire.ws });
+      conn2.connectTo("test-conversation");
+      secondWire.triggerStatus("connected");
+      const conv2 = createMockConversationStore();
+      const store2 = createStreamingStore({
+        connectionStore: conn2,
+        conversationStore: conv2,
+        keptSends: storage,
+      });
+      store2.takeUpKeptSends!([...shelf.values()]);
+      store2.reconcileWaitingSends("test-conversation", null, [], [], new Set([originalId]));
+      store2.handleServerEvent(actionQuestion("card-b", "reply"), "test-conversation");
+
+      store2.startTurn("allow", null, null, null, undefined, { replaces: originalId });
+
+      const retryFrames = secondWire.sentFrames().filter((f) => f.type === "send_message");
+      expect(retryFrames).toHaveLength(1);
+      if (initialCard) {
+        expect(retryFrames[0].answering_approval_id).toBe(initialCard);
+        expect(retryFrames[0].no_question_shown).toBeUndefined();
+      } else {
+        expect(retryFrames[0].answering_approval_id).toBeUndefined();
+        expect(retryFrames[0].no_question_shown).toBe(true);
+      }
+    }
   });
 });
 

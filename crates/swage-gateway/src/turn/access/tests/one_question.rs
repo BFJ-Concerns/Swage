@@ -848,6 +848,233 @@ async fn a_yes_is_for_the_tools_its_question_named() {
     working.end().await;
 }
 
+/// Same fresh-yes behaviour for an agent `update` and a task `upsert`:
+/// when another edit lands while the first question waits, the person is asked
+/// again against the new stored record and approving that second question
+/// completes the write; a further change after the second yes is still refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_yes_completes_agent_update_and_task_upsert_unless_changed_again() {
+    use swage_storage::{NewAgentDefinition, NewTaskDefinition};
+
+    let Some(turn) = turn_with(ASKS_BEFORE_CHANGES, ATTENDED, None, |_| {}).await else {
+        return;
+    };
+    let state = turn.state.clone();
+
+    let finch = |instructions: &str, tools: &str| NewAgentDefinition {
+        id: "finch".into(),
+        topic_id: None,
+        display_name: "Finch".into(),
+        description: "Reads notes.".into(),
+        instructions: instructions.into(),
+        model_id: None,
+        tool_permissions: Some(json!({ "allow": [tools], "deny": [], "bundles": {} })),
+        skills: Vec::new(),
+        output_schema: None,
+        output_max_retries: None,
+        light_work: false,
+    };
+    state
+        .storage
+        .upsert_agent_definition(finch("Original instructions.", "file_read"))
+        .await
+        .unwrap();
+
+    // 1. Agent update: stored definition changes while Question 1 waits;
+    //    approving Question 2 completes the update.
+    let changed = state.clone();
+    let answers = [Some(("Changed mid-wait.", "mail")), None]
+        .into_iter()
+        .map(move |edit| {
+            if let Some((instr, tools)) = edit {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(changed.storage.upsert_agent_definition(finch(instr, tools)))
+                })
+                .unwrap();
+            }
+            (Approved, AnswerScope::Once)
+        });
+    let working = turn.at_work(answers).await;
+    let update = json!({
+        "action": "update",
+        "id": "finch",
+        "scope": "global",
+        "tool_permissions": { "allow": ["shell"], "deny": [], "bundles": {} },
+    });
+    let result = working.call("agent_definition", update.clone()).await;
+    assert!(!result.is_error, "{}", result.content);
+    let asked = working.asked();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let stored = state
+        .storage
+        .list_agent_definitions(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == "finch")
+        .unwrap();
+    assert_eq!(stored.instructions, "Changed mid-wait.");
+    assert_eq!(
+        stored.tool_permissions,
+        Some(json!({ "allow": ["shell"], "deny": [], "bundles": {} }))
+    );
+    working.end().await;
+
+    // 2. Agent update: a further change after Question 2 is still refused.
+    let Some(turn2) = turn_with(ASKS_BEFORE_CHANGES, ATTENDED, None, |_| {}).await else {
+        return;
+    };
+    let state2 = turn2.state.clone();
+    state2
+        .storage
+        .upsert_agent_definition(finch("Before Q1.", "file_read"))
+        .await
+        .unwrap();
+    let changed2 = state2.clone();
+    let answers2 = [
+        Some(("After Q1.", "mail")),
+        Some(("After Q2.", "web_search")),
+    ]
+    .into_iter()
+    .map(move |edit| {
+        if let Some((instr, tools)) = edit {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(
+                    changed2
+                        .storage
+                        .upsert_agent_definition(finch(instr, tools)),
+                )
+            })
+            .unwrap();
+        }
+        (Approved, AnswerScope::Once)
+    });
+    let working2 = turn2.at_work(answers2).await;
+    let refused = working2.call("agent_definition", update).await;
+    assert!(
+        refused.is_error,
+        "change after Q2 must be refused: {}",
+        refused.content
+    );
+    assert!(
+        refused.content.contains("saved meanwhile"),
+        "{}",
+        refused.content
+    );
+    let stored2 = state2
+        .storage
+        .list_agent_definitions(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == "finch")
+        .unwrap();
+    assert_eq!(stored2.instructions, "After Q2.");
+    working2.end().await;
+
+    // 3. Task upsert: stored task changes while Question 1 waits;
+    //    approving Question 2 completes the upsert.
+    let Some(turn3) = turn_with(ASKS_BEFORE_CHANGES, ATTENDED, None, |_| {}).await else {
+        return;
+    };
+    let state3 = turn3.state.clone();
+    let audit = |model: Option<&str>, tools: &str| NewTaskDefinition {
+        id: "audit".into(),
+        instructions: "Audit notes.".into(),
+        model_id: model.map(str::to_owned),
+        tool_permissions: Some(json!({
+            "allow": [tools], "deny": [], "bundles": {}, "require_approval": []
+        })),
+        output_schema: None,
+        output_max_retries: None,
+    };
+    state3
+        .storage
+        .upsert_task_definition(audit(None, "file_read"))
+        .await
+        .unwrap();
+    let changed3 = state3.clone();
+    let answers3 = [Some((Some("local:first"), "mail")), None]
+        .into_iter()
+        .map(move |edit| {
+            if let Some((model, tools)) = edit {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(changed3.storage.upsert_task_definition(audit(model, tools)))
+                })
+                .unwrap();
+            }
+            (Approved, AnswerScope::Once)
+        });
+    let working3 = turn3.at_work(answers3).await;
+    let upsert = json!({
+        "action": "upsert",
+        "id": "audit",
+        "instructions": "New audit.",
+        "tool_permissions": {
+            "allow": ["shell"], "deny": [], "bundles": {}, "require_approval": []
+        },
+    });
+    let result3 = working3.call("task_definition", upsert.clone()).await;
+    assert!(!result3.is_error, "{}", result3.content);
+    let asked3 = working3.asked();
+    assert_eq!(asked3.len(), 2, "{asked3:?}");
+    assert!(
+        asked3[1].contains("Model: cleared"),
+        "second question should reflect the newly stored model being cleared: {}",
+        asked3[1]
+    );
+    let stored_task = state3
+        .storage
+        .get_task_definition("audit")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_task.instructions, "New audit.");
+    working3.end().await;
+
+    // 4. Task upsert: a further change after Question 2 is still refused.
+    let Some(turn4) = turn_with(ASKS_BEFORE_CHANGES, ATTENDED, None, |_| {}).await else {
+        return;
+    };
+    let state4 = turn4.state.clone();
+    state4
+        .storage
+        .upsert_task_definition(audit(None, "file_read"))
+        .await
+        .unwrap();
+    let changed4 = state4.clone();
+    let answers4 = [
+        Some((Some("local:first"), "mail")),
+        Some((Some("local:second"), "web_search")),
+    ]
+    .into_iter()
+    .map(move |edit| {
+        if let Some((model, tools)) = edit {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(changed4.storage.upsert_task_definition(audit(model, tools)))
+            })
+            .unwrap();
+        }
+        (Approved, AnswerScope::Once)
+    });
+    let working4 = turn4.at_work(answers4).await;
+    let refused4 = working4.call("task_definition", upsert).await;
+    assert!(
+        refused4.is_error,
+        "task change after Q2 must be refused: {}",
+        refused4.content
+    );
+    assert!(
+        refused4.content.contains("saved meanwhile"),
+        "{}",
+        refused4.content
+    );
+    working4.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn impossible_needs_alongside_a_reviewed_tool_are_refused_without_asking() {
     let Some(turn) = turn_with(PermissionPreset::Workspace, ATTENDED, None, |config| {

@@ -101,6 +101,14 @@ impl SessionEgressPolicy {
         self
     }
 
+    fn owner(&self) -> (Option<Uuid>, Option<Uuid>) {
+        self.access
+            .as_ref()
+            .map_or((self.session_id, self.turn_id), |access| {
+                access.command_owner(self.turn_id)
+            })
+    }
+
     fn listed(&self, host: &str) -> bool {
         self.allowed.iter().any(|pattern| pattern.matches(host))
     }
@@ -156,9 +164,7 @@ impl SessionEgressPolicy {
 
     /// The verdict on a host nothing opens yet.
     async fn judged(&self, request: &EgressRequest) -> EgressVerdict {
-        let (Some(judge), Some(session_id), Some(turn_id)) =
-            (&self.judge, self.session_id, self.turn_id)
-        else {
+        let (Some(judge), (Some(session_id), Some(turn_id))) = (&self.judge, self.owner()) else {
             return Self::unjudged();
         };
         if !judge.is_configured() {
@@ -361,6 +367,16 @@ impl EgressRecorder for AuditEgressRecorder {
     }
 }
 
+#[async_trait]
+impl EgressRecorder for SessionEgressPolicy {
+    async fn record(&self, connection: EgressConnection) -> Result<(), String> {
+        let (session_id, turn_id) = self.owner();
+        AuditEgressRecorder::new(self.storage.clone(), session_id, turn_id)
+            .record(connection)
+            .await
+    }
+}
+
 /// The policy and recorder for one turn's sandbox.
 pub(crate) fn turn_egress_setup(
     allowed_hosts: &[String],
@@ -374,15 +390,16 @@ pub(crate) fn turn_egress_setup(
     let policy = SessionEgressPolicy::new(
         allowed_hosts,
         Some(access.clone()),
-        storage.clone(),
+        storage,
         session_id,
         turn_id,
         agent_id,
     )
     .for_turn(access);
+    let policy = Arc::new(policy);
     EgressSetup {
-        policy: Arc::new(policy),
-        recorder: Arc::new(AuditEgressRecorder::new(storage, session_id, turn_id)),
+        policy: policy.clone(),
+        recorder: policy,
         gateway_port,
     }
 }

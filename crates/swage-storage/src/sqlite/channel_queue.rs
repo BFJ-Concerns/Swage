@@ -59,6 +59,8 @@ fn row_to_channel_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelIn
     let turn_id: Option<String> = row.get(9)?;
     let received_at: String = row.get(10)?;
     let presented_at: Option<String> = row.get(11)?;
+    let sent_at: Option<String> = row.get(12)?;
+    let external_message_id: Option<i64> = row.get(13)?;
 
     Ok(ChannelInboundMessage {
         id: parse_uuid(&id)?,
@@ -73,8 +75,13 @@ fn row_to_channel_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelIn
         turn_id: turn_id.as_deref().map(parse_uuid).transpose()?,
         received_at: parse_dt(&received_at)?,
         presented_at: presented_at.as_deref().map(parse_dt).transpose()?,
+        sent_at: sent_at.as_deref().map(parse_dt).transpose()?,
+        external_message_id,
     })
 }
+
+const CHANNEL_MESSAGE_COLUMNS: &str = "id, integration, account, conversation, external_id, sender, content, \
+     state, discard_reason, turn_id, received_at, presented_at, sent_at, external_message_id";
 
 #[async_trait]
 impl ChannelQueueStore for SqliteStorage {
@@ -96,8 +103,8 @@ impl ChannelQueueStore for SqliteStorage {
             for message in messages {
                 let affected = tx.execute(
                     "INSERT OR IGNORE INTO channel_inbound_messages
-                     (id, integration, account, conversation, external_id, sender, content, state, received_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                     (id, integration, account, conversation, external_id, sender, content, state, received_at, sent_at, external_message_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10)",
                     params![
                         Uuid::new_v4().to_string(),
                         message.integration,
@@ -107,6 +114,8 @@ impl ChannelQueueStore for SqliteStorage {
                         message.sender,
                         message.content,
                         &now,
+                        message.sent_at.map(|dt| dt.to_rfc3339()),
+                        message.external_message_id,
                     ],
                 )?;
                 inserted += affected;
@@ -150,14 +159,13 @@ impl ChannelQueueStore for SqliteStorage {
         &self,
     ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, integration, account, conversation, external_id, sender, content,
-                        state, discard_reason, turn_id, received_at, presented_at
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {CHANNEL_MESSAGE_COLUMNS}
                  FROM channel_inbound_messages
                  WHERE state = 'pending'
                    AND NOT EXISTS (SELECT 1 FROM turn_queue_channel_messages q WHERE q.message_id = channel_inbound_messages.id)
-                 ORDER BY received_at ASC, rowid ASC",
-            )?;
+                 ORDER BY received_at ASC, rowid ASC"
+            ))?;
             stmt.query_map([], row_to_channel_message)?.collect()
         }).await
     }
@@ -191,17 +199,16 @@ impl ChannelQueueStore for SqliteStorage {
         origin: PendingChannelOrigin,
     ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, integration, account, conversation, external_id, sender, content,
-                        state, discard_reason, turn_id, received_at, presented_at
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {CHANNEL_MESSAGE_COLUMNS}
                  FROM channel_inbound_messages
                  WHERE state = 'pending'
                    AND NOT EXISTS (SELECT 1 FROM turn_queue_channel_messages q WHERE q.message_id = channel_inbound_messages.id)
                    AND integration = ?1
                    AND account = ?2
                    AND conversation = ?3
-                 ORDER BY received_at ASC, rowid ASC",
-            )?;
+                 ORDER BY received_at ASC, rowid ASC"
+            ))?;
             let rows = stmt.query_map(
                 params![origin.integration, origin.account, origin.conversation],
                 row_to_channel_message,
@@ -242,13 +249,12 @@ impl ChannelQueueStore for SqliteStorage {
         turn_id: Uuid,
     ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, integration, account, conversation, external_id, sender, content,
-                        state, discard_reason, turn_id, received_at, presented_at
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {CHANNEL_MESSAGE_COLUMNS}
                  FROM channel_inbound_messages
                  WHERE turn_id = ?1
-                 ORDER BY received_at ASC, rowid ASC",
-            )?;
+                 ORDER BY received_at ASC, rowid ASC"
+            ))?;
             stmt.query_map(params![turn_id.to_string()], row_to_channel_message)?
                 .collect()
         })
@@ -265,8 +271,7 @@ impl ChannelQueueStore for SqliteStorage {
         let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT id, integration, account, conversation, external_id, sender, content,
-                        state, discard_reason, turn_id, received_at, presented_at
+                "SELECT {CHANNEL_MESSAGE_COLUMNS}
                  FROM channel_inbound_messages
                  WHERE id IN ({})
                  ORDER BY received_at ASC, rowid ASC",
@@ -339,6 +344,7 @@ mod tests {
             external_id: external_id.into(),
             sender: "sender-1".into(),
             content: content.into(),
+            ..Default::default()
         }
     }
 

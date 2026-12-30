@@ -371,6 +371,14 @@ impl GatewayDelegatedContextAssembler {
             .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
         }
         let active_graph = self.state.turn_graph.served(Some(session.topic_id)).await;
+        let plugin_stop = crate::plugin::invocation::TurnStop::current(cancel_token);
+        let child = super::sandbox_policy::DelegatedTurn::new(
+            &self.state,
+            session,
+            turn_id,
+            &active_graph,
+            &plugin_stop,
+        );
         let turn = self.state.storage.get_turn(turn_id).await?.ok_or_else(|| {
             AgentError::InvalidConfig(format!("delegated turn {turn_id} is missing"))
         })?;
@@ -441,7 +449,6 @@ impl GatewayDelegatedContextAssembler {
             }
         }
         let provider = crate::startup::selected_model_provider(&self.state, &self.config).await;
-        let plugin_stop = crate::plugin::invocation::TurnStop::current(cancel_token);
         let hook_turn = crate::plugin::slot::HookTurn {
             topic_id: Some(session.topic_id),
             config: &self.config,
@@ -533,14 +540,7 @@ impl GatewayDelegatedContextAssembler {
                     return Err(AgentError::Cancelled);
                 }
                 let bound = tools
-                    .bind(
-                        session,
-                        turn_id,
-                        cancel_token,
-                        conversation_position,
-                        call_hook,
-                        admission,
-                    )
+                    .bind(session, child, conversation_position, call_hook, admission)
                     .await;
                 if cancel_token.is_cancelled() {
                     return Err(AgentError::Cancelled);

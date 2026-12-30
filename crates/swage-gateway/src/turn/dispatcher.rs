@@ -3,7 +3,7 @@ use swage_protocol::plugin::ConversationPosition;
 use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
 
 use super::access::JudgeSlot;
-use super::sandbox_policy::{PolicySource, TurnSandbox};
+use super::sandbox_policy::{DelegatedTurn, PolicySource, TurnSandbox};
 use super::{
     AgentConfig, AppState, Arc, GatewayExecutionStrategy, LeakDetector, Mutex, Path, PathBuf,
     RateLimitConfig, RateLimiter, Sandbox, SandboxedExecutor, ServerEvent, Tool, ToolDispatcher,
@@ -148,7 +148,7 @@ pub(crate) async fn record_turn_isolation(
 
 #[derive(Clone)]
 pub(crate) struct SessionToolSurface {
-    judge: Option<JudgeSlot>,
+    judge: Option<Arc<JudgeSlot>>,
     pub(super) skill_files: crate::skill::TurnSkillFiles,
     pub(super) registry: Arc<swage_tool::registry::ToolRegistry>,
     pub(super) device: Option<crate::device::RegisteredDevice>,
@@ -166,7 +166,7 @@ pub(super) async fn session_tool_surface(
     conversation_position: Option<ConversationPosition>,
     remembered_answers: &crate::question::SessionAnswers,
     browser: Option<Arc<crate::browser::BrowserTurn>>,
-    judge: Option<JudgeSlot>,
+    judge: Option<Arc<JudgeSlot>>,
 ) -> SessionToolSurface {
     let device = crate::device::resolve_device(state, session_metadata).await;
     let active = state.active_config();
@@ -1796,6 +1796,22 @@ pub(crate) async fn build_gateway_dispatcher(
     } = match tool_surface {
         Some(surface) => surface,
         None => {
+            // A delegated turn takes its own graph and Stop when it starts.
+            let judge = if let (Some(session), Some(turn)) = (session_id, turn_id) {
+                let stop = state
+                    .turn_ownership
+                    .session(session)
+                    .stopped_with(turn)
+                    .await;
+                JudgeSlot::selected(
+                    state,
+                    topic_id,
+                    &state.turn_graph.active(),
+                    &crate::plugin::invocation::TurnStop::current(&stop),
+                )
+            } else {
+                None
+            };
             // A dispatcher built without the turn's own surface serves a
             // session no person is known to be talking in — a delegated
             // child, an agent's message, a plugin's reply — so the tools
@@ -1814,7 +1830,7 @@ pub(crate) async fn build_gateway_dispatcher(
                 conversation_position,
                 &remembered_answers,
                 browser,
-                JudgeSlot::selected(state, topic_id, &state.turn_graph.active()),
+                judge,
             )
             .await
         }
@@ -2061,15 +2077,15 @@ impl DelegatedTools {
     pub(super) async fn bind(
         &self,
         session: &swage_storage::Session,
-        turn_id: Uuid,
-        stop: &tokio_util::sync::CancellationToken,
+        turn: DelegatedTurn,
         conversation_position: Option<ConversationPosition>,
         call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
         admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
+        let turn_id = turn.turn_id;
         self.environment
             .turn_sandbox
-            .bind_placement(session.id, turn_id, stop)
+            .bind_placement(session.id, turn)
             .await?;
         // The build had no session to hold to its placement; this is it.
         let placement = Arc::new(self.environment.turn_sandbox.process_placement().await?);
@@ -2800,6 +2816,159 @@ mod tests {
             Some(&device(crate::device::DeviceKind::AttachedDevice))
         ));
         assert!(!calls_sandboxed(&ExecutionIsolation::SandboxDisabled, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_helpers_proxy_uses_its_turn_for_the_question_and_both_records() {
+        use swage_sandbox::{EgressConnection, EgressRequest};
+        let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
+            vec![],
+            Arc::new(swage_storage::SqliteStorage::in_memory().unwrap()),
+            None,
+        )
+        .await;
+        let state = state.with_test_sandbox();
+        let session = state
+            .storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let sender = Uuid::new_v4();
+        let mut config = state.active_config();
+        config.sandbox.network = swage_config::SandboxNetwork::Proxy;
+        let root = tempfile::tempdir().unwrap();
+        let agent = AgentConfig::new(&session.agent_id).with_tool_root(
+            root.path(),
+            vec![root.path().to_owned()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        let (ws_tx, _rx) = mpsc::unbounded_channel();
+        let build = Box::pin(build_gateway_dispatcher(
+            &state,
+            GatewayDispatcherRequest {
+                place: None,
+                admission: None,
+                tool_surface: None,
+                browser: None,
+                config: &config,
+                agent_config: &agent,
+                session_metadata: None,
+                topic_id: Some(session.topic_id),
+                active_workspace_attachment_id: None,
+                ws_tx,
+                session_id: None,
+                turn_id: Some(sender),
+                call_hook: None,
+                conversation_position: None,
+                handed_on: None,
+            },
+        ))
+        .await
+        .unwrap();
+        let tools = build.delegated_tools.unwrap();
+        let setup = tools.environment.python_egress.as_ref().unwrap();
+        let turn_id = crate::automated_turn::create_placeholder_turn(
+            &state,
+            session_id,
+            &session.agent_id,
+            "read the news",
+        )
+        .await
+        .unwrap();
+        crate::fixtures::install_judge(
+            &state,
+            &format!(
+                r#"{{
+            decision: request.session_id === "{session_id}" && request.turn_id === "{turn_id}"
+                && request.task === "read the news" ? "allow" : "refuse",
+            confident:true, reason:"check brief"
+        }}"#
+            ),
+        )
+        .await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let child = DelegatedTurn::new(
+            &state,
+            &session,
+            turn_id,
+            &state.turn_graph.active(),
+            &crate::plugin::invocation::TurnStop::current(&stop),
+        );
+        let _dispatcher = Box::pin(tools.bind(&session, child, None, None, None))
+            .await
+            .unwrap();
+        let site = EgressRequest {
+            host: "news.example.org".into(),
+            port: 443,
+        };
+        let verdict = setup.policy.decide(&site).await;
+        setup
+            .recorder
+            .record(EgressConnection {
+                host: site.host.clone(),
+                port: 443,
+                method: "CONNECT".into(),
+                verdict: verdict.clone(),
+            })
+            .await
+            .unwrap();
+        let events = state.storage.list_audit_events().await.unwrap();
+        let connection = events
+            .iter()
+            .find(|e| e.event_kind == "egress_connection")
+            .unwrap();
+        assert_eq!(
+            (
+                connection.session_id,
+                &connection.entity_id,
+                verdict.is_allowed()
+            ),
+            (Some(session_id), &turn_id.to_string(), true),
+            "sender {sender}, {verdict:?}"
+        );
+        assert!(events.iter().any(|e| e.event_kind == "request_judged"
+            && e.session_id == Some(session_id)
+            && e.entity_id == turn_id.to_string()));
+        // Listing a site after the child starts takes precedence over
+        // the same plugin that just allowed it.
+        crate::security_settings::save_security_settings(
+            &state,
+            swage_protocol::client::security_settings::SettingsScope::Install,
+            serde_json::from_value(serde_json::json!({"waits_for_yes": ["site:news.example.org"]}))
+                .unwrap(),
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+        let since = chrono::DateTime::UNIX_EPOCH;
+        let verdict = setup.policy.decide(&site).await;
+        assert!(!verdict.is_allowed());
+        setup
+            .recorder
+            .record(EgressConnection {
+                host: site.host.clone(),
+                port: site.port,
+                method: "CONNECT".into(),
+                verdict,
+            })
+            .await
+            .unwrap();
+        let refused = tools
+            .environment
+            .turn_sandbox
+            .hosts_refused_since(since)
+            .await;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].0, site.host);
+        let another = EgressRequest {
+            host: "another.example.org".into(),
+            port: 443,
+        };
+        assert!(setup.policy.decide(&another).await.is_allowed());
+        stop.cancel();
+        assert!(!setup.policy.decide(&another).await.is_allowed());
+        build.sandbox_guard.unwrap().shutdown().await.unwrap();
     }
 
     /// A build made for a delegated or other unattended turn follows the
