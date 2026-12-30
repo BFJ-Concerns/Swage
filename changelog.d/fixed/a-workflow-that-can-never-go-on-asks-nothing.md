@@ -1,1 +1,0 @@
-- A workflow that was interrupted and can never go on no longer asks for answers.
