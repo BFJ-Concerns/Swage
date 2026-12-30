@@ -1839,3 +1839,89 @@ async fn a_workflows_worker_is_not_sent_what_was_taken_away() {
     .unwrap();
     assert_taken_away(&conversation);
 }
+
+fn discovery_tools(conversation: &Conversation, denied: &[&str]) {
+    let mut config = sandboxed_turn_config();
+    config.runtime.tools.permissions.allow = vec!["*".into()];
+    config.runtime.tools.permissions.deny = denied.iter().map(|name| (*name).to_owned()).collect();
+    config.runtime.tools.browser.binary_path =
+        Some(std::env::current_exe().unwrap().display().to_string());
+    let dispatcher = crate::startup::build_tool_dispatcher_with_browser(
+        &config,
+        conversation.state.storage.clone(),
+        true,
+    );
+    conversation
+        .state
+        .replace_runtime(config, conversation.state.active_provider(), dispatcher);
+}
+
+#[tokio::test]
+async fn a_reference_restored_for_the_cache_cannot_reintroduce_a_secret() {
+    let conversation = Conversation::new(vec![says("One."), says("Two.")]).await;
+    discovery_tools(&conversation, &[]);
+    conversation.turn("First").await;
+
+    // The still available search tool would refer to the withdrawn skill
+    // loader only if the earlier list were kept.
+    let value = swage_context::tool_discovery::SEARCH_LOADS_SKILLS.trim();
+    conversation.store_secret(value).await;
+    discovery_tools(&conversation, &["skill_activate"]);
+    conversation.turn("Second").await;
+
+    let requests = conversation.requests();
+    let references_value = |request: &CompletionRequest| {
+        request.tool_definitions.iter().any(|tool| {
+            tool["description"]
+                .as_str()
+                .is_some_and(|text| text.contains(value))
+        })
+    };
+    assert!(references_value(&requests[0]));
+    assert!(!references_value(&requests[1]));
+    assert_eq!(conversation.accounts().await[1]["opened_for"], "secret");
+}
+
+#[tokio::test]
+async fn discovery_keeps_the_opening_but_loses_access_to_a_withdrawn_tool() {
+    let mut changed = Vec::new();
+    for name in [
+        "file_edit",
+        "file_write",
+        "file_read",
+        "skill_activate",
+        "shell",
+        "browser_navigate",
+    ] {
+        let conversation = Conversation::new(vec![
+            says("Ready."),
+            calls("help", "tool_help", serde_json::json!({"tool": name})),
+            says("Done."),
+        ])
+        .await;
+        discovery_tools(&conversation, &[]);
+        conversation.turn("Hello.").await;
+        discovery_tools(&conversation, &[name]);
+        conversation.turn("Is it still available?").await;
+        let requests = conversation.requests();
+        assert!(holds(&requests[0], name), "{name}");
+        assert!(
+            requests[0]
+                .tool_definitions
+                .iter()
+                .any(|t| t["name"] == "tool_search")
+        );
+        let refused = requests[2].messages.iter()
+            .filter_map(ChatMessage::tool_replay)
+            .flatten()
+            .any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, is_error: true, .. } if call_id == "help"));
+        assert!(refused, "help still available for {name}");
+        if !goes_on_from(&requests[1], &requests[0]) {
+            changed.push(name);
+        }
+    }
+    assert!(
+        changed.is_empty(),
+        "Lost the original opening on withdrawal of {changed:?}"
+    );
+}
