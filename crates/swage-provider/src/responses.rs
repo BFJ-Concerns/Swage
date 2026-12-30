@@ -448,38 +448,103 @@ pub(crate) fn summary_text(items: &[Value]) -> String {
 }
 
 /// Some servers omit output_index. Use item_id (item.id on an item
-/// event) to recognise a repeat, and the order of completed items when
-/// the server sends neither. The final output array uses the same order.
+/// event) to recognise a repeat, and only match without an index when
+/// unambiguous. An unknown item_id arriving while unnamed items are open
+/// waits until an event pairs it with its position.
 #[derive(Default)]
 struct OutputPositions {
     by_id: BTreeMap<String, u64>,
+    by_index: BTreeMap<u64, String>,
+    open_unnamed: std::collections::BTreeSet<u64>,
+    open: std::collections::BTreeSet<u64>,
     next: u64,
-    current: Option<u64>,
-    current_named: bool,
 }
 
 impl OutputPositions {
-    fn position(&mut self, payload: &Value, done: bool) -> u64 {
+    fn resolve(
+        &mut self,
+        payload: &Value,
+        opening: bool,
+        done: bool,
+    ) -> Result<Option<u64>, String> {
         let id = payload["item_id"]
             .as_str()
             .or_else(|| payload["item"]["id"].as_str())
             .filter(|id| !id.is_empty());
-        let known = id.and_then(|id| self.by_id.get(id).copied());
-        let index = known
-            .or_else(|| payload["output_index"].as_u64())
-            .or_else(|| self.current.filter(|_| id.is_none() || !self.current_named))
-            .unwrap_or(self.next);
-        if let Some(id) = id {
-            if known.is_none() {
-                self.by_id.insert(id.to_owned(), index);
+        let explicit = payload["output_index"].as_u64();
+        let index = match (explicit, id) {
+            (Some(idx), Some(id)) => {
+                if let Some(&prev) = self.by_id.get(id)
+                    && prev != idx
+                {
+                    return Err(format!(
+                        "Responses stream moved item '{id}' from output_index {prev} to {idx}"
+                    ));
+                }
+                if let Some(prev_id) = self.by_index.get(&idx)
+                    && prev_id != id
+                {
+                    return Err(format!(
+                        "Responses stream reused output_index {idx} for item '{id}' (was '{prev_id}')"
+                    ));
+                }
+                self.by_id.insert(id.to_owned(), idx);
+                self.by_index.insert(idx, id.to_owned());
+                self.open_unnamed.remove(&idx);
+                idx
             }
-            self.current_named = true;
-        } else if self.current != Some(index) {
-            self.current_named = false;
-        }
+            (Some(idx), None) => {
+                if !done && !self.by_index.contains_key(&idx) {
+                    self.open_unnamed.insert(idx);
+                }
+                idx
+            }
+            (None, Some(id)) => {
+                if let Some(&idx) = self.by_id.get(id) {
+                    idx
+                } else if !opening && !done && !self.open_unnamed.is_empty() {
+                    // Ambiguous: one or more unnamed blocks are open, so an
+                    // unknown item_id without output_index must wait until an
+                    // event binds it unambiguously.
+                    return Ok(None);
+                } else {
+                    let idx = self.next;
+                    self.by_id.insert(id.to_owned(), idx);
+                    self.by_index.insert(idx, id.to_owned());
+                    idx
+                }
+            }
+            (None, None) => {
+                if opening {
+                    let idx = self.next;
+                    self.open_unnamed.insert(idx);
+                    idx
+                } else if self.open.len() == 1 {
+                    *self.open.iter().next().expect("one open item")
+                } else if self.open.is_empty() {
+                    let idx = self.next;
+                    if !done {
+                        self.open_unnamed.insert(idx);
+                    }
+                    idx
+                } else if done {
+                    return Err(
+                        "Responses output_item.done omitted output_index and item_id while multiple items were open"
+                            .to_owned(),
+                    );
+                } else {
+                    return Ok(None);
+                }
+            }
+        };
         self.next = self.next.max(index.saturating_add(1));
-        self.current = (!done).then_some(index);
-        index
+        if done {
+            self.open.remove(&index);
+            self.open_unnamed.remove(&index);
+        } else {
+            self.open.insert(index);
+        }
+        Ok(Some(index))
     }
 
     fn final_index(&self, index: u64, item: &Value) -> u64 {
@@ -496,6 +561,9 @@ impl OutputPositions {
 #[derive(Default)]
 struct SeenOutput {
     tools: crate::provider::ToolBlocks,
+    /// Arguments arriving with an item_id whose output_index is not yet
+    /// unambiguous while unnamed items are open.
+    unplaced_args: BTreeMap<String, String>,
     tool_call: bool,
     error: Option<Value>,
     positions: OutputPositions,
@@ -506,9 +574,53 @@ struct SeenOutput {
 impl SeenOutput {
     /// A call's identity and its arguments need not arrive together.
     /// A done event carries the entire argument string, even if there
-    /// were no deltas. Once emitted, the same item can only confirm it.
+    /// were no deltas. Once emitted, the same item can only confirm it;
+    /// conflicting or malformed continuations are reported as errors.
     fn tool_progress(&mut self, kind: &str, payload: &Value) -> Vec<StreamChunk> {
-        let index = self.positions.position(payload, false);
+        let opening = kind == "response.output_item.added";
+        if opening && payload["item"]["type"] != "function_call" {
+            // Still track non-function items in positions so indices stay accurate.
+            let _ = self.positions.resolve(payload, true, false);
+            return Vec::new();
+        }
+        let item = if opening { &payload["item"] } else { payload };
+        if item["status"] == "incomplete" {
+            let _ = self.positions.resolve(payload, opening, false);
+            return Vec::new();
+        }
+        let index = match self.positions.resolve(payload, opening, false) {
+            Ok(Some(index)) => index,
+            Ok(None) => {
+                // Buffer arguments keyed by item_id until an unambiguous match arrives.
+                if let Some(id) = payload["item_id"].as_str().filter(|s| !s.is_empty()) {
+                    if kind == "response.function_call_arguments.delta"
+                        && let Some(delta) = payload["delta"].as_str()
+                    {
+                        self.unplaced_args
+                            .entry(id.to_owned())
+                            .or_default()
+                            .push_str(delta);
+                    } else if kind == "response.function_call_arguments.done"
+                        && let Some(args) = payload["arguments"].as_str()
+                    {
+                        self.unplaced_args.insert(id.to_owned(), args.to_owned());
+                    }
+                }
+                return Vec::new();
+            }
+            Err(message) => return vec![StreamChunk::Error { message }],
+        };
+        // Reconcile any arguments previously buffered under this item_id.
+        let bound_id = payload["item_id"]
+            .as_str()
+            .or_else(|| payload["item"]["id"].as_str())
+            .filter(|s| !s.is_empty());
+        let buffered = bound_id.and_then(|id| self.unplaced_args.remove(id));
+
+        if let Some(emitted) = self.tools.emitted(index) {
+            return Self::check_emitted_continuation(index, emitted, kind, payload, item);
+        }
+
         let mut chunks = Vec::new();
         let (name, fragment) = match kind {
             "response.function_call_arguments.delta" => {
@@ -518,24 +630,47 @@ impl SeenOutput {
                 let Some(call) = self.tools.pending(index) else {
                     return chunks;
                 };
+                if let Some(buffered) = buffered
+                    && call.arguments.is_empty()
+                {
+                    call.arguments = buffered;
+                }
                 call.arguments.push_str(delta);
                 (None, delta)
             }
             _ => {
-                let opening = kind == "response.output_item.added";
-                let item = if opening { &payload["item"] } else { payload };
-                if (opening && item["type"] != "function_call") || item["status"] == "incomplete" {
-                    return chunks;
-                }
                 let Some(call) = self.tools.pending(index) else {
                     return chunks;
                 };
+                if let Some(buffered) = buffered
+                    && call.arguments.is_empty()
+                {
+                    call.arguments = buffered;
+                }
                 if let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty()) {
+                    if !call.call_id.is_empty() && call.call_id != id {
+                        return vec![StreamChunk::Error {
+                            message: format!(
+                                "Responses stream changed call_id at index {index} from '{}' to '{id}'",
+                                call.call_id
+                            ),
+                        }];
+                    }
                     id.clone_into(&mut call.call_id);
                 }
-                let name = item["name"]
-                    .as_str()
-                    .filter(|s| !s.is_empty() && *s != call.name);
+                let incoming_name = item["name"].as_str().filter(|s| !s.is_empty());
+                if let Some(incoming) = incoming_name
+                    && !call.name.is_empty()
+                    && call.name != incoming
+                {
+                    return vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream changed tool name at index {index} from '{}' to '{incoming}'",
+                            call.name
+                        ),
+                    }];
+                }
+                let name = incoming_name.filter(|s| *s != call.name);
                 if let Some(name) = name {
                     name.clone_into(&mut call.name);
                 }
@@ -568,6 +703,115 @@ impl SeenOutput {
         chunks
     }
 
+    fn check_emitted_continuation(
+        index: u64,
+        emitted: &ToolCall,
+        kind: &str,
+        payload: &Value,
+        item: &Value,
+    ) -> Vec<StreamChunk> {
+        match kind {
+            "response.function_call_arguments.delta" => {
+                let delta = payload["delta"].as_str().unwrap_or_default();
+                if delta.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream sent extra tool arguments after call '{}' at index {index} completed",
+                            emitted.name
+                        ),
+                    }]
+                }
+            }
+            "response.function_call_arguments.done" => {
+                if let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty())
+                    && id != emitted.call_id
+                {
+                    return vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream confirmed conflicting call_id '{id}' for call at index {index}"
+                        ),
+                    }];
+                }
+                if let Some(name) = item["name"].as_str().filter(|s| !s.is_empty())
+                    && name != emitted.name
+                {
+                    return vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream confirmed conflicting tool name '{name}' for call at index {index}"
+                        ),
+                    }];
+                }
+                if let Some(raw) = item["arguments"].as_str() {
+                    match serde_json::from_str::<Value>(raw) {
+                        Ok(parsed) if parsed == emitted.arguments => Vec::new(),
+                        Ok(_) => vec![StreamChunk::Error {
+                            message: format!(
+                                "Responses stream confirmed conflicting arguments for '{}' at index {index}",
+                                emitted.name
+                            ),
+                        }],
+                        Err(error) => vec![StreamChunk::Error {
+                            message: format!(
+                                "Responses stream sent malformed arguments confirmation for '{}' at index {index}: {error}",
+                                emitted.name
+                            ),
+                        }],
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => {
+                if let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty())
+                    && id != emitted.call_id
+                {
+                    return vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream confirmed conflicting call_id '{id}' for call at index {index}"
+                        ),
+                    }];
+                }
+                if let Some(name) = item["name"].as_str().filter(|s| !s.is_empty())
+                    && name != emitted.name
+                {
+                    return vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream confirmed conflicting tool name '{name}' for call at index {index}"
+                        ),
+                    }];
+                }
+                if let Some(raw) = item["arguments"].as_str()
+                    && !raw.is_empty()
+                    && !serde_json::from_str::<serde_json::Map<String, Value>>(raw)
+                        .is_ok_and(|fields| fields.is_empty())
+                {
+                    match serde_json::from_str::<Value>(raw) {
+                        Ok(parsed) if parsed == emitted.arguments => {}
+                        Ok(_) => {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream confirmed conflicting arguments for '{}' at index {index}",
+                                    emitted.name
+                                ),
+                            }];
+                        }
+                        Err(error) => {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream sent malformed arguments confirmation for '{}' at index {index}: {error}",
+                                    emitted.name
+                                ),
+                            }];
+                        }
+                    }
+                }
+                Vec::new()
+            }
+        }
+    }
+
     fn summary(&mut self, item: u64, part: u64, text: &str, delta: bool) -> Option<StreamChunk> {
         if text.is_empty() {
             return None;
@@ -589,7 +833,7 @@ impl SeenOutput {
     }
 
     fn summary_event(&mut self, kind: &str, payload: &Value) -> Option<StreamChunk> {
-        let item = self.positions.position(payload, false);
+        let item = self.positions.resolve(payload, false, false).ok()??;
         if let Some(index) = payload["summary_index"].as_u64() {
             self.current_part.insert(item, index);
         }
@@ -1131,17 +1375,60 @@ impl ResponsesProvider {
                     let Some(item) = payload.get("item") else {
                         return Vec::new();
                     };
-                    let index = seen.positions.position(&payload, true);
+                    let index = match seen.positions.resolve(&payload, false, true) {
+                        Ok(Some(index)) => index,
+                        Ok(None) => return Vec::new(),
+                        Err(message) => return vec![StreamChunk::Error { message }],
+                    };
+                    if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                        seen.unplaced_args.remove(id);
+                    }
                     if item.get("type").and_then(Value::as_str) != Some("function_call") {
                         return seen.finished_summary(index, item);
                     }
                     // The output limit leaves a call `incomplete`, its arguments cut
                     // off; the `response.incomplete` that follows says why.
-                    if item["status"] == "incomplete" || seen.tools.pending(index).is_none() {
+                    if item["status"] == "incomplete" {
+                        if seen.tools.emitted(index).is_some() {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream marked already-completed call at index {index} as incomplete"
+                                ),
+                            }];
+                        }
                         return Vec::new();
+                    }
+                    if let Some(emitted) = seen.tools.emitted(index) {
+                        return match Self::parse_function_call_item(item) {
+                            Ok(parsed) if parsed == *emitted => Vec::new(),
+                            Ok(_) => vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream confirmed conflicting function_call at index {index}"
+                                ),
+                            }],
+                            Err(message) => vec![StreamChunk::Error { message }],
+                        };
                     }
                     match Self::parse_function_call_item(item) {
                         Ok(call) => {
+                            if let Some(pending) = seen.tools.pending(index) {
+                                if !pending.call_id.is_empty() && pending.call_id != call.call_id {
+                                    return vec![StreamChunk::Error {
+                                        message: format!(
+                                            "Responses stream changed call_id at index {index} from '{}' to '{}'",
+                                            pending.call_id, call.call_id
+                                        ),
+                                    }];
+                                }
+                                if !pending.name.is_empty() && pending.name != call.name {
+                                    return vec![StreamChunk::Error {
+                                        message: format!(
+                                            "Responses stream changed tool name at index {index} from '{}' to '{}'",
+                                            pending.name, call.name
+                                        ),
+                                    }];
+                                }
+                            }
                             seen.tool_call = true;
                             vec![seen.tools.finished(index, call)]
                         }
@@ -1679,19 +1966,23 @@ impl ResponsesStreamWitness {
         };
         match kind {
             "response.output_item.added" | "response.output_item.done" => {
-                if let Some(item) = payload.get("item") {
+                if let Some(item) = payload.get("item")
+                    && let Ok(Some(index)) = self.positions.resolve(
+                        &payload,
+                        kind == "response.output_item.added",
+                        kind == "response.output_item.done",
+                    )
+                {
                     let item_type = item_type(item);
-                    let index = self
-                        .positions
-                        .position(&payload, kind == "response.output_item.done");
                     let tally = self.item(index, &item_type);
                     tally.item_type = item_type;
                     tally.bytes = tally.bytes.max(content_bytes(item));
                 }
             }
             "response.function_call_arguments.done" => {
-                if let Some(args) = payload["arguments"].as_str() {
-                    let index = self.positions.position(&payload, false);
+                if let Some(args) = payload["arguments"].as_str()
+                    && let Ok(Some(index)) = self.positions.resolve(&payload, false, false)
+                {
                     let tally = self.item(index, "function_call");
                     tally.bytes = tally.bytes.max(args.len() as u64);
                 }
@@ -1719,8 +2010,9 @@ impl ResponsesStreamWitness {
                 }
             }
             delta if delta.rsplit('.').next() == Some("delta") => {
-                if let Some(text) = payload.get("delta").and_then(Value::as_str) {
-                    let index = self.positions.position(&payload, false);
+                if let Some(text) = payload.get("delta").and_then(Value::as_str)
+                    && let Ok(Some(index)) = self.positions.resolve(&payload, false, false)
+                {
                     self.item(index, delta_item_type(delta)).bytes += text.len() as u64;
                 }
             }

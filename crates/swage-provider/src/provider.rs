@@ -38,35 +38,65 @@ pub(crate) struct PendingCall {
     pub arguments: String,
 }
 
-/// Only tool blocks occupy reply positions. A closed slot remains in
-/// the order so later confirmations cannot repeat the call. Distinct
-/// slots may have the same call id.
+/// State of one tool call block in a streamed reply.
+pub(crate) enum BlockSlot {
+    Pending(PendingCall),
+    Emitted(ToolCall),
+}
+
+/// Only tool blocks occupy reply positions. A closed slot keeps the
+/// emitted call so later confirmations can be checked and duplicates
+/// cannot repeat it. Distinct slots may have the same call id.
 #[derive(Default)]
-pub(crate) struct ToolBlocks(std::collections::BTreeMap<u64, Option<PendingCall>>);
+pub(crate) struct ToolBlocks(std::collections::BTreeMap<u64, BlockSlot>);
 
 impl ToolBlocks {
+    pub fn get(&self, index: u64) -> Option<&BlockSlot> {
+        self.0.get(&index)
+    }
+
+    pub fn emitted(&self, index: u64) -> Option<&ToolCall> {
+        match self.0.get(&index) {
+            Some(BlockSlot::Emitted(call)) => Some(call),
+            _ => None,
+        }
+    }
+
     pub fn pending(&mut self, index: u64) -> Option<&mut PendingCall> {
-        self.0
+        match self
+            .0
             .entry(index)
-            .or_insert_with(|| Some(PendingCall::default()))
-            .as_mut()
+            .or_insert_with(|| BlockSlot::Pending(PendingCall::default()))
+        {
+            BlockSlot::Pending(call) => Some(call),
+            BlockSlot::Emitted(_) => None,
+        }
     }
 
     pub fn ready(&mut self, index: u64) -> Option<StreamChunk> {
-        let pending = self.0.get(&index)?.as_ref()?;
+        let BlockSlot::Pending(pending) = self.0.get(&index)? else {
+            return None;
+        };
         let call = complete_object(&pending.call_id, &pending.name, &pending.arguments)?;
         Some(self.finished(index, call))
     }
 
     pub fn finished(&mut self, index: u64, call: ToolCall) -> StreamChunk {
-        self.0.insert(index, None);
-        let earlier = if self.0.range(..index).any(|(_, pending)| pending.is_some()) {
+        self.0.insert(index, BlockSlot::Emitted(call.clone()));
+        let earlier = if self
+            .0
+            .range(..index)
+            .any(|(_, slot)| matches!(slot, BlockSlot::Pending(_)))
+        {
             self.0
                 .range(..index)
-                .map(|(&index, pending)| {
+                .map(|(&index, slot)| {
                     (
                         index,
-                        pending.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
+                        match slot {
+                            BlockSlot::Pending(p) => p.name.clone(),
+                            BlockSlot::Emitted(_) => String::new(),
+                        },
                     )
                 })
                 .collect()

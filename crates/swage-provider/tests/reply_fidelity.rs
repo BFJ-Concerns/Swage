@@ -1530,3 +1530,148 @@ async fn anthropic_block_stops_confirm_streamed_arguments_or_finish_an_empty_cal
         [("first", json!({"q":1})), ("second", json!({}))]
     );
 }
+
+#[tokio::test]
+async fn responses_does_not_attribute_unknown_item_id_arguments_to_another_unnamed_call() {
+    let body = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"first_tool"}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c2","name":"second_tool"}}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"a\":1}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"first_tool","arguments":"{\"a\":1}"}}),
+            json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_2","call_id":"c2","name":"second_tool","arguments":"{\"b\":2}"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    server.join().unwrap();
+    let calls: Vec<_> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::ToolUseAt { index, call, .. } => Some((
+                *index,
+                call.call_id.as_str(),
+                call.name.as_str(),
+                call.arguments.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (0, "c1", "first_tool", json!({"a":1})),
+            (1, "c2", "second_tool", json!({"b":2})),
+        ],
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn responses_reports_conflicting_or_malformed_continuations_after_early_delivery() {
+    for conflicting in [
+        // Extra non-whitespace delta after complete arguments
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":",\"extra\":2}"}),
+        ],
+        // Conflicting arguments on arguments.done
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"q\":2}"}),
+        ],
+        // Conflicting arguments on output_item.done
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"other","arguments":"{\"q\":1}"}}),
+        ],
+    ] {
+        let (config, server) = server("text/event-stream", events(&conflicting, true));
+        let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+        server.join().unwrap();
+        assert_eq!(delivered_calls(&chunks), [("c1", json!({"q":1}))]);
+        assert!(
+            chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::Error { .. })),
+            "expected error for conflicting continuation: {chunks:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn anthropic_reports_conflicting_continuations_and_keeps_interleaved_byte_counts() {
+    // 1. Conflicting non-whitespace delta after arguments closed must report an error.
+    let bad = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":1}"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":2}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", bad);
+    let chunks = reply_chunks(AnthropicProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(delivered_calls(&chunks), [("c1", json!({"q":1}))]);
+    assert!(
+        chunks
+            .iter()
+            .any(|c| matches!(c, StreamChunk::Error { .. })),
+        "expected error for conflicting Anthropic continuation: {chunks:?}"
+    );
+
+    // 2. Closing block 1 must not stop byte counting for still-open block 0.
+    let frag0a = "{\"q\":";
+    let frag1 = "{\"q\":2}";
+    let frag0b = "1}";
+    let interleaved = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c0","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":frag0a}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"c1","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":frag1}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":frag0b}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", interleaved);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    endpoint.join().unwrap();
+    let witness = chunks
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            StreamChunk::ProviderResponseWitness(w) => Some(w),
+            _ => None,
+        })
+        .expect("witness");
+    let tool_block = witness
+        .content_blocks
+        .iter()
+        .find(|b| b.block_type == "tool_use")
+        .expect("tool_use witness");
+    assert_eq!(tool_block.count, 2);
+    assert_eq!(
+        tool_block.bytes,
+        (frag0a.len() + frag1.len() + frag0b.len()) as u64,
+        "{witness:?}"
+    );
+}

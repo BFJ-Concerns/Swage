@@ -580,7 +580,8 @@ struct AnthropicStreamWitness {
     block_totals: BTreeMap<String, (u32, u64)>,
     visible_text_bytes: u64,
     tool_outputs: u32,
-    current_block_type: Option<String>,
+    open_blocks: BTreeMap<u32, String>,
+    next_block_index: u32,
     /// The latest reported value of each count, including the uncached
     /// input needed to reconstruct the complete prompt size.
     usage: ApiUsage,
@@ -597,7 +598,8 @@ impl AnthropicStreamWitness {
             block_totals: BTreeMap::new(),
             visible_text_bytes: 0,
             tool_outputs: 0,
-            current_block_type: None,
+            open_blocks: BTreeMap::new(),
+            next_block_index: 0,
             usage: ApiUsage::default(),
         }
     }
@@ -641,7 +643,10 @@ impl AnthropicStreamWitness {
             }
             Some("content_block_start") => {
                 if let Ok(payload) = serde_json::from_str::<ContentBlockStartPayload>(&event.data) {
-                    self.current_block_type = Some(payload.content_block.block_type.clone());
+                    let index = payload.index.unwrap_or(self.next_block_index);
+                    self.next_block_index = self.next_block_index.max(index.saturating_add(1));
+                    self.open_blocks
+                        .insert(index, payload.content_block.block_type.clone());
                     let totals = self
                         .block_totals
                         .entry(payload.content_block.block_type)
@@ -662,12 +667,36 @@ impl AnthropicStreamWitness {
                         }
                         _ => payload.delta.thinking.as_deref().unwrap_or("").len() as u64,
                     };
-                    if let Some(block_type) = &self.current_block_type {
+                    let block_type = payload
+                        .index
+                        .and_then(|index| self.open_blocks.get(&index))
+                        .or_else(|| {
+                            (self.open_blocks.len() == 1)
+                                .then(|| self.open_blocks.values().next())
+                                .flatten()
+                        });
+                    if let Some(block_type) = block_type {
                         self.block_totals.entry(block_type.clone()).or_default().1 += bytes;
                     }
                 }
             }
-            Some("content_block_stop") => self.current_block_type = None,
+            Some("content_block_stop") => {
+                #[derive(Deserialize)]
+                struct Stop {
+                    index: Option<u32>,
+                }
+                let index = serde_json::from_str::<Stop>(&event.data)
+                    .ok()
+                    .and_then(|stop| stop.index)
+                    .or_else(|| {
+                        (self.open_blocks.len() == 1)
+                            .then(|| self.open_blocks.keys().next().copied())
+                            .flatten()
+                    });
+                if let Some(index) = index {
+                    self.open_blocks.remove(&index);
+                }
+            }
             Some("message_delta") => {
                 let payload: MessageDeltaPayload = serde_json::from_str(&event.data)?;
                 if let Some(usage) = payload.usage {
@@ -1060,6 +1089,13 @@ impl ToolUseAccumulator {
                     };
                     let index = payload.index.unwrap_or(self.next_index);
                     self.next_index = self.next_index.max(index.saturating_add(1));
+                    if self.tools.get(index.into()).is_some() {
+                        return Some(StreamChunk::Error {
+                            message: format!(
+                                "Anthropic stream reused tool_use block index {index}"
+                            ),
+                        });
+                    }
                     let pending = self.tools.pending(index.into())?;
                     // A non-empty opening input supplies a whole call.
                     // An empty object can still be a placeholder.
@@ -1106,6 +1142,16 @@ impl ToolUseAccumulator {
                     {
                         let index = self.block_index(payload.index)?;
                         self.inputs.get(&index)?;
+                        if self.tools.emitted(index.into()).is_some() {
+                            if fragment.trim().is_empty() {
+                                return None;
+                            }
+                            return Some(StreamChunk::Error {
+                                message: format!(
+                                    "Anthropic stream sent extra tool arguments after block {index} completed"
+                                ),
+                            });
+                        }
                         self.tools
                             .pending(index.into())?
                             .arguments

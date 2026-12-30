@@ -252,7 +252,8 @@ struct CompletionAccount {
     /// keeps as the end of its content.
     held_text: swage_core::ReportedHeldText,
     reasoning: String,
-    tool_calls: Vec<Value>,
+    tool_calls: std::collections::BTreeMap<u64, Value>,
+    next_tool_call_index: u64,
     finish_reason: Option<FinishReason>,
     /// The provider's own words on why it stopped, when it gave any.
     provider_stop_reason: Option<String>,
@@ -305,7 +306,8 @@ impl CompletionAccount {
             content: String::new(),
             held_text: swage_core::ReportedHeldText::default(),
             reasoning: String::new(),
-            tool_calls: Vec::new(),
+            tool_calls: std::collections::BTreeMap::new(),
+            next_tool_call_index: 0,
             finish_reason: None,
             provider_stop_reason: None,
             usage: swage_provider::CallUsage::default(),
@@ -339,7 +341,8 @@ impl CompletionAccount {
             content: String::new(),
             held_text: swage_core::ReportedHeldText::default(),
             reasoning: String::new(),
-            tool_calls: Vec::new(),
+            tool_calls: std::collections::BTreeMap::new(),
+            next_tool_call_index: 0,
             finish_reason: None,
             provider_stop_reason: None,
             usage: swage_provider::CallUsage::default(),
@@ -543,33 +546,21 @@ impl CompletionAccount {
             StreamChunk::ProviderAnomaly { message } => {
                 self.error = Some(format!("provider response anomaly: {message}"));
             }
-            StreamChunk::ToolUseAt { earlier, call, .. } if !earlier.is_empty() => {
-                let index = earlier.len();
-                if index >= self.tool_calls.len() {
-                    self.tool_calls.resize(index + 1, Value::Null);
-                }
-                self.tool_calls[index] = json!(call);
+            StreamChunk::ToolUseAt { index, call, .. } => {
+                self.next_tool_call_index = self.next_tool_call_index.max(index.saturating_add(1));
+                self.tool_calls.entry(*index).or_insert_with(|| json!(call));
             }
-            StreamChunk::ToolUseAt {
-                call:
-                    swage_core::ToolCall {
-                        call_id,
-                        name,
-                        arguments,
-                    },
-                ..
-            }
-            | StreamChunk::ToolUse {
+            StreamChunk::ToolUse {
                 call_id,
                 name,
                 arguments,
             } => {
-                let call = json!({ "call_id": call_id, "name": name, "arguments": arguments });
-                if let Some(slot) = self.tool_calls.iter_mut().find(|slot| slot.is_null()) {
-                    *slot = call;
-                } else {
-                    self.tool_calls.push(call);
-                }
+                let index = self.next_tool_call_index;
+                self.next_tool_call_index = self.next_tool_call_index.saturating_add(1);
+                self.tool_calls.insert(
+                    index,
+                    json!({ "call_id": call_id, "name": name, "arguments": arguments }),
+                );
             }
             // Taken above.
             StreamChunk::Usage(_)
@@ -676,14 +667,19 @@ impl CompletionAccount {
         self.tool_calls = response
             .tool_calls
             .iter()
-            .map(|call| {
-                json!({
-                    "call_id": call.call_id,
-                    "name": call.name,
-                    "arguments": call.arguments,
-                })
+            .enumerate()
+            .map(|(index, call)| {
+                (
+                    index as u64,
+                    json!({
+                        "call_id": call.call_id,
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    }),
+                )
             })
             .collect();
+        self.next_tool_call_index = response.tool_calls.len() as u64;
     }
 
     /// The completion's event, recorded as `id`, and what a list of model
@@ -741,7 +737,7 @@ impl CompletionAccount {
             "provider_witness": self.provider_witness,
             "content": self.content,
             "reasoning": self.reasoning,
-            "tool_calls": self.tool_calls.iter().filter(|call| !call.is_null()).collect::<Vec<_>>(),
+            "tool_calls": self.tool_calls.values().collect::<Vec<_>>(),
             "error": self.error,
         });
         let content_omitted = match secret_values {
@@ -2795,5 +2791,28 @@ mod tests {
         });
         let (_, call) = non_streamed.event(Uuid::new_v4(), Some(&[]), 0, None);
         assert_eq!(call.model, "wrapper-model");
+    }
+
+    #[test]
+    fn out_of_order_calls_at_distinct_provider_indices_do_not_overwrite_each_other() {
+        let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
+        let chunk = |index: u64, earlier: Vec<(u64, String)>, id: &str| StreamChunk::ToolUseAt {
+            index,
+            earlier,
+            call: swage_core::ToolCall {
+                call_id: id.into(),
+                name: "search".into(),
+                arguments: json!({ "index": index }),
+            },
+        };
+        account.take_chunk(&chunk(2, vec![(0, "search".into())], "at-2"));
+        account.take_chunk(&chunk(1, vec![(0, "search".into())], "at-1"));
+        account.take_chunk(&chunk(0, vec![], "at-0"));
+        let ids: Vec<_> = account
+            .tool_calls
+            .values()
+            .map(|c| c["call_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["at-0", "at-1", "at-2"]);
     }
 }
