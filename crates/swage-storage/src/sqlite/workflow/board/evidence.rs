@@ -72,11 +72,14 @@ pub(in crate::sqlite) fn record_deliveries(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|a| {
-            matches!(
-                a["outcome"].as_str(),
-                Some("succeeded" | "outstanding" | "failed" | "interrupted")
-            )
+        // An installed program can still refuse an outstanding prompt
+        // at sign-in. A transport can likewise fail before dispatch.
+        // Count an unsuccessful attempt only if it actually contributed
+        // output, as the turn's serving-model record does.
+        .filter(|a| match a["outcome"].as_str() {
+            Some("succeeded") => true,
+            Some("failed" | "interrupted") => a["contributed_output"] == true,
+            _ => false,
         })
         .filter_map(|a| a.get("request"))
         .collect();
@@ -85,7 +88,7 @@ pub(in crate::sqlite) fn record_deliveries(
     if let Some(round) = answered
         && snapshot["provider_attempts"]
             .as_array()
-            .is_none_or(Vec::is_empty)
+            .is_none_or(|attempts| !attempts.iter().any(|a| a["round"] == round))
     {
         requests.extend(
             snapshot["provider_visible"]["requests"]

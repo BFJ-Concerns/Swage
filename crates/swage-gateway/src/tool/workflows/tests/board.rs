@@ -512,3 +512,128 @@ async fn a_run_inspector_cannot_read_a_teams_board_through_the_journal() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
+    use crate::workflow::{BoardAccess, BoardCaller, with_board_posts};
+    use swage_protocol::client::workflow::board::{
+        BoardDeliveryState, BoardDestination, BoardPostRequest,
+    };
+    use swage_storage::{NewThread, NewTurn, ThreadStore, TurnState};
+
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, writer) = team(&state, topic).await;
+    let session = store.get_session(writer).await.unwrap().unwrap();
+    let thread = ThreadStore::create(
+        store,
+        NewThread {
+            session_id: writer,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let d = Arc::new(ToolDispatcher::allow_all(vec![
+        Arc::new(CONTROL.for_board_member()) as Arc<dyn Tool>,
+    ]));
+    let opening = d
+        .dispatch(
+            WORKFLOW_CONTROL,
+            open(),
+            &context(&state, writer, &d),
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    let discussion_id = serde_json::from_value(opening["discussion_id"].clone()).unwrap();
+    let operator = BoardAccess::resolve(store, run, BoardCaller::Operator)
+        .await
+        .unwrap();
+    let config = swage_config::ResolvedConfig::default();
+    let prompt = async || {
+        with_board_posts(&state, &session, &config, "Continue".into())
+            .await
+            .unwrap()
+    };
+    for (outcome, contributed) in [
+        ("succeeded", false),
+        ("interrupted", true),
+        ("failed", true),
+    ] {
+        let correction = format!("Change the margin for {outcome}");
+        let post = operator
+            .send(
+                &state,
+                BoardPostRequest {
+                    request_id: Uuid::new_v4(),
+                    destination: BoardDestination::Discussion { discussion_id },
+                    body: correction.clone(),
+                    addressed: vec![],
+                    answers: None,
+                    reply_to: None,
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .post
+            .id;
+        let input = prompt().await;
+        assert!(input.contains(&correction));
+        let turn = store
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: session.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some(input.clone()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let record = async |status: &str, output: bool, request: Value| {
+            let report = json!({"provider_attempts":[{
+                "round":0,"outcome":status,"contributed_output":output,"request":request
+            }]});
+            store
+                .store_snapshot(turn.id, &report.to_string())
+                .await
+                .unwrap();
+            store
+                .board_snapshot(run)
+                .await
+                .unwrap()
+                .deliveries
+                .into_iter()
+                .find(|d| d.post_id == post)
+                .unwrap()
+                .delivery
+        };
+        let program = json!({"program":"codex","prompt":input});
+        let provider = json!({"provider":"generic","body":{"messages":[input]}});
+        for (status, request) in [
+            ("outstanding", program.clone()),
+            ("not_sent", program.clone()),
+            ("interrupted", program.clone()),
+            ("outstanding", provider.clone()),
+            ("failed", provider.clone()),
+            ("succeeded", json!({"body":{"messages":["Continue"]}})),
+        ] {
+            assert!(matches!(
+                record(status, false, request).await,
+                BoardDeliveryState::Waiting
+            ));
+            assert!(prompt().await.contains(&correction));
+        }
+        let request = if contributed { provider } else { program };
+        assert!(matches!(record(outcome,contributed,request).await,
+            BoardDeliveryState::Sent{turn_id,notice_only:false} if turn_id==turn.id));
+        assert_eq!(prompt().await, "Continue");
+        store
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+    }
+}
