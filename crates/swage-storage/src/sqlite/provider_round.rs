@@ -136,7 +136,7 @@ impl ProviderRoundStore for SqliteStorage {
                 params![turn_id.to_string(), round, now.to_rfc3339(), outcome],
             )?;
             if responded {
-                super::workflow::record_deliveries(&tx, &turn_id.to_string(), None, Some(round))?;
+                super::workflow::record_deliveries(&tx, turn_id, None, Some(round))?;
             }
             tx.commit()
         })

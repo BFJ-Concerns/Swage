@@ -10,6 +10,7 @@ pub use message_attachments::mask_message_attachments;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 pub mod model;
+pub mod request_input;
 mod resource_decision;
 pub use resource_decision::{DecidedFor, Decision, ResourceDecision};
 mod session_selection;

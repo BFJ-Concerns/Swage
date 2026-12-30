@@ -90,7 +90,7 @@ fn write_snapshot(
             )?;
         }
     }
-    super::workflow::record_deliveries(tx, &id, Some(report_json), None)
+    super::workflow::record_deliveries(tx, turn_id, Some(report_json), None)
 }
 
 pub(super) fn read_snapshot(
