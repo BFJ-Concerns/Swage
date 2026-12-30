@@ -96,11 +96,50 @@ describe("offered answers", () => {
   it("shows exactly the answers the question offers, and the refusal", () => {
     component = mount(ApprovalCard, {
       target: document.body,
-      props: { approval },
+      props: { approval: { ...approval, once_duration: "turn" } },
     });
     flushSync();
     expect(labels()).toEqual(["Allow", "Don’t allow"]);
     expect(reaches()).toEqual(["until the agent has finished this turn", "for this conversation", "for every agent, everywhere"]);
+  });
+
+  it("ties a folder left waiting to the turn the answer starts", () => {
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: { approval: { ...approval, turn_id: null, once_duration: "resumed_turn" } },
+    });
+    flushSync();
+    expect(reaches()[0]).toMatch(/turn.*(starts|resumes)/i);
+  });
+
+  it("shows how long the folder stays open even when once is the only choice", () => {
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: { approval: { ...approval, turn_id: null, once_duration: "resumed_turn", offered: ["once"] } },
+    });
+    flushSync();
+    expect(document.body.textContent).toMatch(/turn.*starts/i);
+  });
+
+  it.each([
+    ["a site", { kind: "site", host: "example.org" }, "resumed_turn", /turn.*starts/],
+    ["a service", { kind: "resource", resource: { item: { kind: "local_service", path: "/run/x" } } }, "resumed_turn", /turn.*starts/],
+    ["a folder without an asking turn", approval.subject, undefined, /just this once/],
+    ["a remote folder", { kind: "resource", resource: { machine: "desk", item: { kind: "folder", path: "/notes", access: "read" } } }, undefined, /just this once/],
+    ["a remote site", { kind: "resource", resource: { machine: "desk", item: { kind: "site", host: "example.org" } } }, undefined, /just this once/],
+    ["a remote service", { kind: "resource", resource: { machine: "desk", item: { kind: "local_service", path: "/run/x" } } }, undefined, /just this once/],
+  ] as const)("shows the streamed duration for %s", (_, subject, once_duration, expected) => {
+    const store = createStreamingStore();
+    store.handleServerEvent({
+      type: "approval_required", session_id: "conv", agent_id: "agent", approval_id: "place",
+      subject, once_duration, offered: ["once", "session"], prompt: "Allow access?", timeout_policy: "reject",
+    }, "conv");
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: { approval: store.streamFor!("conv").pendingApproval! },
+    });
+    flushSync();
+    expect(reaches()[0]).toMatch(expected);
   });
 
   it("says what a yes for longer than this once allows, beyond the call shown", () => {
@@ -134,6 +173,7 @@ describe("offered answers", () => {
       props: {
         approval: {
           ...approval,
+          once_duration: "turn",
           offered: ["schedule", "once", "session", "topic", "task", "agent", "everywhere"],
         },
       },

@@ -332,6 +332,17 @@
           },
           "type": "array"
         },
+        "once_duration": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OnceDuration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long a one-time answer lasts, where it covers more than one use."
+        },
         "prompt": {
           "type": "string"
         },
@@ -2287,6 +2298,16 @@
         "sent"
       ],
       "type": "object"
+    },
+    "OnceDuration": {
+      "description": "What a one-time permission lasts for when it extends beyond one use.",
+      "enum": [
+        "command",
+        "action",
+        "turn",
+        "resumed_turn"
+      ],
+      "type": "string"
     },
     "OperatorDeviceSummary": {
       "properties": {

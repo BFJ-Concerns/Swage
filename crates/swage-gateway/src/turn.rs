@@ -1791,6 +1791,7 @@ async fn coordinate_turn(
             }
         }
     }
+    let mut resumed = None;
     // A drained batch runs as the inputs admission let through: attended
     // when one of them is, whatever a neighbour refused at admission was.
     if reuse_persisted_input
@@ -1805,6 +1806,15 @@ async fn coordinate_turn(
             TurnAttendance::Unattended
         };
         validate_attendance_root(attendance)?;
+        let at = std::time::Instant::now();
+        resumed = crate::question::validity::for_resumed_turn(
+            state,
+            session_id,
+            prepared_turn_id,
+            &sources,
+        )
+        .await?
+        .map(|resource| access::Taken::resumed(resource, at));
     }
     if !reuse_persisted_input {
         let recorded = inbound_hooks::admission_write(
@@ -2036,7 +2046,7 @@ async fn coordinate_turn(
             subject.kind() != swage_protocol::client::question::QuestionKind::Location
         });
     }
-    let tool_surface = heap_future::build(|| {
+    let mut tool_surface = heap_future::build(|| {
         dispatcher::session_tool_surface(
             state,
             &config,
@@ -2055,6 +2065,7 @@ async fn coordinate_turn(
         )
     })
     .await;
+    tool_surface.resumed = resumed;
     tool_surface.skill_files.set_active(&active_skills);
     let skill_files = tool_surface.skill_files.clone();
     let offered_tools = dispatcher::turn_offered_tools(

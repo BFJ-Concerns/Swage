@@ -148,6 +148,9 @@ pub(crate) async fn record_turn_isolation(
 
 #[derive(Clone)]
 pub(crate) struct SessionToolSurface {
+    /// The place a one-time answer opens for this turn, including when
+    /// sandbox setup has to be retried.
+    pub(super) resumed: Option<super::access::Taken>,
     judge: Option<Arc<JudgeSlot>>,
     pub(super) skill_files: crate::skill::TurnSkillFiles,
     pub(super) registry: Arc<swage_tool::registry::ToolRegistry>,
@@ -222,6 +225,7 @@ pub(super) async fn session_tool_surface(
             .await;
     }
     SessionToolSurface {
+        resumed: None,
         judge,
         skill_files: Default::default(),
         registry: Arc::new(registry),
@@ -1775,6 +1779,7 @@ pub(crate) async fn build_gateway_dispatcher(
     let install_config = state.active_config();
 
     let SessionToolSurface {
+        resumed,
         judge,
         skill_files,
         registry,
@@ -1862,6 +1867,9 @@ pub(crate) async fn build_gateway_dispatcher(
         taken: super::access::SinceItBegan::new(judge, unreviewed),
         logins: Default::default(),
     });
+    if let Some(grant) = resumed {
+        access.take(grant).await;
+    }
     // Where the person has put sandboxed commands behind the recording
     // proxy, what they may reach and the record of it: the listed hosts,
     // then the judge, every attempt an audit event of this session and

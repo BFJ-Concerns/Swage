@@ -1842,9 +1842,15 @@ restarts. When you answer, the agent is told and takes the work up again, in
 the branch of the conversation it was doing it in. A question with a
 [timer](#timeout-behaviour) keeps it.
 
-A denial is not remembered. If you change your mind, open the call that was
-refused and choose **Allow after all**: the agent is told, as if you had
-allowed it then. It allows that call and not the same one refused another time.
+If you allow a folder **just this once** after the agent has stopped waiting,
+it opens for the turn your answer starts. The agent can use the folder
+throughout that turn, even if it starts with a different file. The permission
+ends with that turn, even if the agent never used it. A yes for one tool
+call, administrator command or login still covers only the call shown.
+
+A denial is not remembered. If you change your mind, open the refused call
+and choose **Allow after all**. Your answer applies to the question you
+chose. Other refusals stand.
 What a schedule was refused is also listed with the schedule on the
 **Schedules** page.
 
