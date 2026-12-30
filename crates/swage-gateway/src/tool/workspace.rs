@@ -85,10 +85,10 @@ pub async fn create_tool_output_artifact(
 }
 
 /// Creates an artefact that is removed if its write is abandoned.
-pub(super) async fn create_pending_tool_output_artifact(
+pub(super) fn create_pending_tool_output_artifact(
     ctx: &dyn ToolContext,
     path: &Path,
-) -> io::Result<(tokio::fs::File, PendingToolOutput)> {
+) -> impl Future<Output = io::Result<(tokio::fs::File, PendingToolOutput)>> + use<> {
     let base = ctx
         .tool_output_directory()
         .unwrap_or_else(|| ctx.working_directory())
@@ -96,12 +96,15 @@ pub(super) async fn create_pending_tool_output_artifact(
     let root = tool_output_root(ctx);
     let relative = path
         .strip_prefix(&root)
-        .map_err(io::Error::other)?
-        .to_owned();
-    tokio::task::spawn_blocking(move || create_output_file(&base, &relative))
-        .await
-        .map_err(io::Error::other)?
-        .map(|(file, pending)| (tokio::fs::File::from_std(file), pending))
+        .map(Path::to_owned)
+        .map_err(io::Error::other);
+    async move {
+        let relative = relative?;
+        tokio::task::spawn_blocking(move || create_output_file(&base, &relative))
+            .await
+            .map_err(io::Error::other)?
+            .map(|(file, pending)| (tokio::fs::File::from_std(file), pending))
+    }
 }
 
 fn tool_output_root(ctx: &dyn ToolContext) -> PathBuf {

@@ -1,7 +1,8 @@
 //! When a model is asked what it does.
 //!
 //! - **Which of OpenAI's APIs it answers** is asked before anything else is
-//!   sent to it ([`before_use`]), since no request can be made without it.
+//!   sent to it ([`before_use`]). If the greeting cannot leave, the actual
+//!   request still tries the configured route under its own rules.
 //!   What is found stands until the provider's address or key changes, or a
 //!   person asks for a check. Where asking failed, the next use asks again.
 //! - **Everything else** is asked the first time the model is used, or when
@@ -151,8 +152,15 @@ impl ApiAttempt {
         }
     }
 
-    fn still_holds(&self) -> bool {
-        matches!(self.answer, Ok(Some(_))) || self.asked.elapsed() < API_FAILURE_STANDS
+    fn still_holds(&self, state: &AppState, target: &Target) -> bool {
+        match self.answer {
+            Ok(Some(_)) => true,
+            _ if self.asked.elapsed() >= API_FAILURE_STANDS => false,
+            Ok(None) => true,
+            Err(_) => !state
+                .provider_standings
+                .recovered(&target.connection.account, self.asked),
+        }
     }
 }
 
@@ -553,16 +561,19 @@ pub(crate) async fn before_use(
                     .await
             })
         };
-        if let Some(api) = asked.await.ok().transpose()?.flatten() {
-            let served = target.clone().with_api(api, current);
-            let current = revised.get_or_insert_with(|| Box::new(config.clone()));
-            for model in current.models.entries.values_mut() {
-                if model.provider_id == target.model.provider_id
-                    && model.model_id == target.model.model_id
-                {
-                    model.served_api = served.model.served_api;
-                    model.checked = served.model.checked.clone();
-                }
+        let Some(api) = asked.await.ok().transpose()?.flatten() else {
+            // Leave discovery for the next use. Queuing the remaining
+            // questions now would immediately repeat an unsent greeting.
+            return Ok(revised);
+        };
+        let served = target.clone().with_api(api, current);
+        let current = revised.get_or_insert_with(|| Box::new(config.clone()));
+        for model in current.models.entries.values_mut() {
+            if model.provider_id == target.model.provider_id
+                && model.model_id == target.model.model_id
+            {
+                model.served_api = served.model.served_api;
+                model.checked = served.model.checked.clone();
             }
         }
     }
@@ -586,7 +597,7 @@ async fn api_for_use(
         return Ok(Some(api));
     }
     if let Some(attempt) = checks.held(target, |held| held.api.clone())
-        && attempt.still_holds()
+        && attempt.still_holds(state, target)
     {
         return attempt.answer;
     }
@@ -605,7 +616,13 @@ async fn api_for_use(
     if let Err(miss) = &answered
         && let Some(refusal) = miss.held_back()
     {
-        return Err(refusal);
+        // A key failure applies to both calls. A wrapper decision or
+        // connection failure belongs to the greeting alone.
+        return if refusal.is_key_failure() {
+            Err(refusal)
+        } else {
+            Ok(None)
+        };
     }
     let attempt = ApiAttempt::new(&answered);
     checks.held(target, |held| held.api = Some(attempt.clone()));
@@ -687,7 +704,9 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>, work: &LiveWork)
     let to_ask = if api_open {
         // Neither API having answered a moment ago, no question would be.
         !checks.held(&target, |held| {
-            held.api.as_ref().is_some_and(ApiAttempt::still_holds)
+            held.api
+                .as_ref()
+                .is_some_and(|attempt| attempt.still_holds(state, &target))
         })
     } else {
         target.questions(false).any()
@@ -1050,7 +1069,9 @@ async fn examine(
         let asking = checks.held(target, |held| Arc::clone(&held.asking_api));
         let _asking = asking.lock().await;
         let previous = checks.held(target, |held| held.api.clone());
-        let api = if !all && let Some(attempt) = previous.filter(ApiAttempt::still_holds) {
+        let api = if !all
+            && let Some(attempt) = previous.filter(|attempt| attempt.still_holds(state, target))
+        {
             let Some(api) = attempt.answer.map_err(Miss::Stopped)? else {
                 return Ok(());
             };

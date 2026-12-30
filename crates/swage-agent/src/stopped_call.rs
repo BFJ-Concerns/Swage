@@ -16,11 +16,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 
 use swage_core::ToolError;
 use swage_protocol::client::conversation::ToolExecution;
-use swage_tool::call_stop::CutOff;
 use swage_tool::output::ToolOutput;
 
 use crate::context::AgentToolContext;
@@ -66,16 +64,7 @@ pub(crate) async fn stop_call(
         (Some(Ok(output)), _) => StoppedCall::Answered(Ok(output)),
         // A failure nothing reported as a cut-off is the call's own.
         (Some(Err(error)), None) => StoppedCall::Answered(Err(error)),
-        (_, Some(how_far)) => StoppedCall::CutOff(how_far.execution()),
-        // Nothing answered: the call got as far as its context was told.
-        (None, None) => StoppedCall::CutOff(
-            if ctx.execution_started.load(Ordering::SeqCst) {
-                CutOff::Started
-            } else {
-                CutOff::NotStarted
-            }
-            .execution(),
-        ),
+        _ => StoppedCall::CutOff(ctx.stop.interrupted_execution()),
     }
 }
 
@@ -84,7 +73,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::json;
-    use swage_tool::call_stop::STOP_ANSWER_WAIT;
+    use swage_tool::call_stop::{CutOff, STOP_ANSWER_WAIT};
     use swage_tool::context::ToolContext;
 
     use super::*;
@@ -109,6 +98,52 @@ mod tests {
             duration: Duration::ZERO,
             raw: None,
         }
+    }
+
+    #[test]
+    fn only_files_still_named_by_the_retained_result_are_kept() {
+        use swage_tool::output::{PendingOutputs, keep_with_result};
+
+        let mut ctx = ctx();
+        let files = PendingOutputs::track(&mut ctx.stop);
+        let (kept, names) = std::sync::mpsc::channel();
+        for (pointer, path) in [
+            ("/stdout_artifact_path", "out"),
+            ("/stderr_artifact_path", "err"),
+        ] {
+            let kept = kept.clone();
+            keep_with_result(&ctx, pointer, path, move || kept.send(path).unwrap());
+        }
+        assert!(names.try_recv().is_err());
+        files.retain_named(r#"{"stdout_artifact_path":"out","stderr_artifact_path":"hidden"}"#);
+        assert_eq!(names.try_iter().collect::<Vec<_>>(), ["out"]);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_exit_survives_a_dropped_result_but_its_file_does_not() {
+        use swage_tool::output::{PendingOutputs, keep_with_result};
+
+        let mut ctx = ctx();
+        let files = PendingOutputs::track(&mut ctx.stop);
+        let tool = ctx.clone();
+        let (commit, mut committed) = tokio::sync::oneshot::channel();
+        let dispatch = async {
+            tool.mark_execution_started();
+            tool.stop.report_execution(ToolExecution::failed());
+            keep_with_result(&tool, "/stdout_artifact_path", "out", move || {
+                commit.send(()).unwrap();
+            });
+            std::future::pending().await
+        };
+        tokio::pin!(dispatch);
+        assert!(under_way(dispatch.as_mut()).await);
+        let stopped = stop_call(&ctx, dispatch).await;
+        assert!(matches!(stopped, StoppedCall::CutOff(e) if e == ToolExecution::failed()));
+        drop(files);
+        assert_eq!(
+            committed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
     }
 
     #[tokio::test]

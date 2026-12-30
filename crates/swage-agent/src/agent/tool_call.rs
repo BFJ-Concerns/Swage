@@ -352,15 +352,15 @@ impl Agent {
                     .into(),
                 Some(error),
             ),
-            Err(AgentError::ToolQuestionTimedOut { account }) => {
+            Err(AgentError::ToolQuestionTimedOut { account, execution }) => {
                 let error = AgentError::ToolQuestionTimedOut {
+                    execution,
                     account: account.clone(),
                 };
                 let settled =
                     swage_storage::store::cut_short_result(&error.to_string(), account.as_deref());
                 let mut result: ToolDispatchResult = (settled, true, "expired".to_owned()).into();
-                result.execution =
-                    swage_protocol::client::conversation::ToolExecution::cancelled(true);
+                result.execution = execution;
                 (result, Some(error))
             }
             result => (result?, None),
@@ -480,6 +480,8 @@ impl Agent {
             result_images.clear();
             end_result = Value::String(safe_result.clone());
             end_status = "error".to_string();
+        } else if let Some(outputs) = dispatch_result.outputs {
+            outputs.retain_named(&immediate_result);
         }
         let _ = event_tx.send(AgentEvent::ToolEnd {
             admitted_as,

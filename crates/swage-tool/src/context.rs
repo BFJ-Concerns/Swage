@@ -326,7 +326,11 @@ pub trait ToolContext: Send + Sync {
     /// The execution strategy's report that the admitted call's work is
     /// starting, from which a call cancelled mid-flight is settled as
     /// started or not.
-    fn mark_execution_started(&self) {}
+    fn mark_execution_started(&self) {
+        if let Some(stop) = self.call_stop() {
+            stop.report_execution(crate::call_stop::CutOff::Started.execution());
+        }
+    }
 
     /// Where the running call reports what it has done so far, for a
     /// caller that shows it as the call runs, and settles the call with it

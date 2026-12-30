@@ -597,7 +597,7 @@ async fn a_stopped_update_can_finish_cleaning_up_after_the_reply() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the SSH client container"]
-async fn a_lost_ssh_connection_does_not_confirm_exit() {
+async fn a_failed_ssh_connection_cannot_launch_the_command() {
     use swage_protocol::client::conversation::ToolCompletion;
 
     assert!(std::path::Path::new("/.dockerenv").exists());
@@ -610,14 +610,13 @@ async fn a_lost_ssh_connection_does_not_confirm_exit() {
     let result = call(&gateway, &executor(&gateway), &person, &args)
         .await
         .unwrap();
-    assert_eq!(result["termination"], "unconfirmed", "{result}");
-    assert_eq!(result["partial"], true);
+    assert_eq!(result["not_started"], true, "{result}");
     assert_eq!(result["success"], false);
     assert!(result["exit_code"].is_null());
     let tool = AdministratorTool::new(&gateway.state.config.runtime.tools);
     assert_eq!(
         tool.execution_outcome(&result).completion,
-        ToolCompletion::Unknown
+        ToolCompletion::NotRun
     );
 }
 
@@ -666,5 +665,437 @@ async fn a_service_holding_output_open_does_not_hide_the_command_exit() {
                 assert!(result["output"].as_str().unwrap().contains("started"));
             }
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_while_waiting_for_permission_records_no_execution() {
+    use swage_protocol::client::conversation::ToolCompletion;
+    use swage_tool::call_stop::CallStop;
+    struct Waiting(tokio::sync::Notify);
+    #[async_trait]
+    impl AskQuestion for Waiting {
+        async fn ask(&self, _: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let gateway = started().await;
+    let stop = CallStop::default();
+    let person = Arc::new(Waiting(tokio::sync::Notify::new()));
+    let ctx = gateway
+        .context()
+        .with_questions(Some(person.clone()))
+        .with_call_stop(stop.clone());
+    let run = executor(&gateway);
+    let tool = AdministratorTool::new(&gateway.state.config.runtime.tools);
+    let args = json!({"command":["/usr/bin/true"]});
+    let waiting = run.execute(&tool, NAME, &args, &ctx);
+    tokio::pin!(waiting);
+    tokio::select! {
+        result = &mut waiting => panic!("{result:?}"),
+        () = person.0.notified() => { stop.raise().expect("the open decision attends Stop"); }
+    }
+    assert!(waiting.await.is_err());
+    assert_eq!(
+        stop.interrupted_execution().completion,
+        ToolCompletion::NotRun
+    );
+    let events = gateway.state.storage.list_audit_events().await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_kind == "resource_decided"
+                && event.metadata["decision"] == "refused"),
+        "{events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_keeps_both_streams_written_while_acknowledging_it() {
+    use swage_tool::call_stop::CallStop;
+    use tokio::process::Command;
+    let gateway = started().await;
+    let stop = CallStop::default();
+    let ctx = gateway.context().with_call_stop(stop.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("started");
+    let mut process = Command::new("/bin/sh");
+    process
+        .args([
+            "-c",
+            r#"
+        printf '\036tag:ready\n' >&2
+        test "$(dd bs=1 count=1 2>/dev/null)" = G || exit 1
+        printf '\036tag:started\n' >&2
+        touch "$1"
+        cat >/dev/null
+        printf progress
+        printf 'diagnostic\n\036tag:ending\nmore\036tag:42\n' >&2
+        exit 42
+    "#,
+            "helper",
+        ])
+        .arg(&marker);
+    let control = target::private_input(&mut process, None).unwrap();
+    let args = Request::read(&json!({"command":["/usr/bin/true"]})).unwrap();
+    let run = execution::run(process, control, "tag", &args, 4096, &ctx);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("{result:?}"),
+        () = async { while !marker.exists() { tokio::time::sleep(Duration::from_millis(5)).await; } } => {stop.raise().unwrap();}
+    }
+    let reply = run.await.unwrap();
+    assert_eq!(
+        reply["output"], "progress\nstderr: diagnostic\nmore",
+        "{reply}"
+    );
+    assert_eq!(reply["exit_code"], 42);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timeout_during_preparation_cannot_authorise_launch() {
+    use swage_protocol::client::conversation::ToolCompletion;
+    let gateway = started().await;
+    let mut process = tokio::process::Command::new("/bin/sh");
+    process.args(["-c", "cat; echo 'setup stopped' >&2"]);
+    let control = target::private_input(&mut process, None).unwrap();
+    let request = Request::read(&json!({"command":["/usr/bin/true"],"timeout_secs":1})).unwrap();
+    let reply = execution::run(
+        process,
+        control,
+        "fixture",
+        &request,
+        4096,
+        &gateway.context(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["timed_out"], true);
+    assert_eq!(
+        execution::outcome(&reply).completion,
+        ToolCompletion::NotRun
+    );
+    assert!(reply["exit_code"].is_null());
+    assert_eq!(reply["output"], "stderr: setup stopped\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loss_of_contact_after_launch_is_not_an_exit() {
+    use swage_protocol::client::conversation::ToolCompletion;
+    let gateway = started().await;
+    let mut process = tokio::process::Command::new("/bin/sh");
+    process.args([
+        "-c",
+        r#"
+        printf '\036fixture:ready\n' >&2
+        dd bs=1 count=1 >/dev/null 2>&1
+        printf '\036fixture:started\nlost' >&2
+        exit 255
+    "#,
+    ]);
+    let control = target::private_input(&mut process, None).unwrap();
+    let request = Request::read(&json!({"command":["/usr/bin/true"], "machine":"test"})).unwrap();
+    let reply = execution::run(
+        process,
+        control,
+        "fixture",
+        &request,
+        4096,
+        &gateway.context(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["termination"], "unconfirmed");
+    assert_eq!(
+        execution::outcome(&reply).completion,
+        ToolCompletion::Unknown
+    );
+    assert_eq!(reply["partial"], true);
+    assert_eq!(reply["output"], "stderr: lost");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable password-protected sudo and SSH"]
+async fn editing_after_authentication_does_not_change_the_script_that_runs() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    assert!(std::path::Path::new("/.dockerenv").exists());
+    for (account, host) in [("local", None), ("remote", Some("remote"))] {
+        let password = std::fs::read_to_string(format!("/run/swage-test/{account}")).unwrap();
+        let path = format!("/run/swage-test/{}", uuid::Uuid::new_v4());
+        let write = async |interpreter: &str, body: &str| {
+            let header = if interpreter.is_empty() {
+                String::new()
+            } else {
+                format!("#!{interpreter}\\n")
+            };
+            let script = format!("printf '{header}{body}\\n' > {path} && chmod 700 {path}");
+            let mut command = if let Some(host) = host {
+                let mut ssh = tokio::process::Command::new("/usr/bin/ssh");
+                ssh.arg(host);
+                ssh
+            } else {
+                let mut shell = tokio::process::Command::new("/bin/sh");
+                shell.arg("-c");
+                shell
+            };
+            assert!(command.arg(script).status().await.unwrap().success());
+        };
+        let with_args = json!({"command":[path,"two words"]});
+        let check = json!({"command":["/bin/bash","-n",path]});
+        let noexec = json!({"command":["/bin/bash","-o","noexec",path]});
+        let run = ("echo approved", 0, "approved\n");
+        let line = format!("approved {path} 1 two words\n");
+        let arguments = (r#"echo approved "$0" "$#" "$1""#, 0, line.as_str());
+        let invalid = ("if then", 2, "");
+        let first_only = ("echo first\necho second", 0, "first\n");
+        let onecmd = json!({"command":["/bin/bash","-o","onecmd",path]});
+        for (args, interpreter, (body, code, expected)) in [
+            (json!({"script":path}), "/bin/sh", run),
+            (json!({"command":[path]}), "/bin/sh", run),
+            (json!({"command":["/bin/sh",path]}), "/bin/sh", run),
+            (with_args.clone(), "/usr/bin/env bash", arguments),
+            (with_args.clone(), "/usr/bin/env -S bash -e", arguments),
+            (with_args, "/bin/sh --", arguments),
+            (check.clone(), "/bin/sh", invalid),
+            (noexec, "/bin/sh", invalid),
+            (json!({"command":[path]}), "/bin/bash -en", invalid),
+            (check, "/bin/sh", ("echo approved", 0, "")),
+            (json!({"command":["/bin/bash","-t",path]}), "", first_only),
+            (onecmd, "", first_only),
+            (json!({"command":["/bin/bash","-r",path]}), "", run),
+        ] {
+            write(interpreter, body).await;
+            let mut request = Request::read(&args).unwrap();
+            request.machine = host.map(String::from);
+            request.login = Some(format!("login:{account}"));
+            let version = target::script_digest(&request, Purpose::Execute)
+                .await
+                .unwrap();
+            let mut process = target::command(&request, version.as_deref(), "fixture").unwrap();
+            let mut control = target::private_input(&mut process, Some(password.trim())).unwrap();
+            let mut child = process
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut responses = BufReader::new(child.stderr.take().unwrap()).lines();
+            loop {
+                let line = responses.next_line().await.unwrap().expect("authenticated");
+                if line.ends_with("fixture:ready") {
+                    break;
+                }
+            }
+            write(interpreter, "echo edited").await;
+            control.write_all(b"G").unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            assert_eq!(output.status.code(), Some(code), "{args} {interpreter}");
+            assert_eq!(output.stdout, expected.as_bytes(), "{args} {interpreter}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_administrator_question_is_closed_and_the_call_never_ran() {
+    use crate::subscription::SubscriptionState;
+    use crate::test_support::MultiRoundMockProvider;
+    use crate::websocket::ServerEvent;
+    use swage_core::StreamChunk;
+    use swage_protocol::client::conversation::ToolCompletion;
+    for expires in [false, true] {
+        let gateway = started().await;
+        let session = gateway.session_id;
+        let state = &gateway.state;
+        let mut config = state.active_config();
+        config.permission_preset = PermissionPreset::TakesWhatItNeeds;
+        config.runtime.hitl.timeout = Some(if expires { 1 } else { 30 });
+        config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+        let tool = AdministratorTool::new(&config.runtime.tools);
+        let round = vec![
+            StreamChunk::ToolUse {
+                call_id: "update".into(),
+                name: NAME.into(),
+                arguments: json!({"machine":"offline.invalid","command":["/usr/bin/true"]}),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ];
+        state.replace_runtime(
+            config,
+            Arc::new(MultiRoundMockProvider::new(vec![round])),
+            crate::tool::ToolDispatcher::allow_all(vec![Arc::new(tool) as Arc<dyn Tool>]),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = state.clone();
+        let turn = tokio::spawn(async move {
+            crate::turn::process_turn(
+                &worker,
+                session,
+                None,
+                "Check the computer",
+                tx,
+                Arc::new(tokio::sync::Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+        });
+        let id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let ServerEvent::ApprovalRequired { approval_id, .. } =
+                    rx.recv().await.expect("pending question")
+                {
+                    break approval_id;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if !expires {
+            crate::turn::cancel_turn(state, session).await.unwrap();
+        }
+        turn.await.unwrap().unwrap();
+        let question = state.storage.get_approval(id).await.unwrap().unwrap();
+        assert_ne!(question.state, swage_storage::model::ApprovalState::Pending);
+        let live = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| match event {
+                ServerEvent::ToolEnd {
+                    call_id,
+                    execution,
+                    status,
+                    ..
+                } if call_id == "update" => Some((execution.unwrap(), status)),
+                _ => None,
+            })
+            .expect("the call ended");
+        assert_eq!(live.0.completion, ToolCompletion::NotRun);
+        assert_eq!(live.1, if expires { "expired" } else { "cancelled" });
+        let conversation = crate::service::ConversationService::new(
+            state.storage.clone(),
+            state.topic_store.clone(),
+        )
+        .get_conversation(session)
+        .await
+        .unwrap();
+        let call = conversation
+            .messages
+            .iter()
+            .flat_map(|message| message.tool_calls())
+            .find(|call| call.call_id == "update")
+            .expect("saved call");
+        assert_eq!(call.execution, Some(live.0));
+        assert_eq!(call.status.as_deref(), Some(live.1.as_str()));
+    }
+}
+
+/// A background job in a new group belongs to this update. A service
+/// with its own session may continue to write after output collection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable password-protected Linux sudo and SSH with setsid"]
+async fn only_the_independent_service_survives_the_update() {
+    assert!(std::path::Path::new("/.dockerenv").exists());
+    let gateway = started().await;
+    let _key = crate::secret::tests::with_secret_env().await;
+    let run = executor(&gateway);
+    for (account, host) in [("local", None), ("remote", Some("remote"))] {
+        let value = std::fs::read_to_string(format!("/run/swage-test/{account}")).unwrap();
+        login(&gateway, account, value.trim()).await;
+        let marker = format!("/run/swage-test/{}", uuid::Uuid::new_v4());
+        let script = r#"
+            umask 022
+            set -m
+            (echo job >> "$1"; sleep 2; echo late >> "$1") >/dev/null 2>&1 &
+            setsid /bin/sh -c 'echo service >> "$1"; sleep 3; echo progress; echo done >> "$1"' service "$1" &
+            while [ "$(wc -l < "$1" 2>/dev/null)" != 2 ]; do sleep 0.01; done
+            exit 42
+        "#;
+        let mut args = json!({
+            "command":["/bin/bash","-c",script,"update",marker],
+            "login":format!("login:{account}"), "timeout_secs": 10
+        });
+        if let Some(host) = host {
+            args["machine"] = host.into();
+        }
+        let person = Arc::new(Person {
+            allow_first: true,
+            ..Default::default()
+        });
+        let result = call(&gateway, &run, &person, &args).await.unwrap();
+        assert_eq!(result["exit_code"], 42, "{result}");
+        assert!(result["output_incomplete"].is_string(), "{result}");
+        assert!(
+            gateway
+                .comes_to(async || read_marker(host, &marker).await.ends_with(b"done\n"))
+                .await
+        );
+        let lines = read_marker(host, &marker).await;
+        assert!(
+            !String::from_utf8_lossy(&lines).contains("late"),
+            "{lines:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmed_exit_stands_when_output_collection_is_interrupted() {
+    use swage_protocol::client::conversation::ToolCompletion;
+    use swage_tool::call_stop::CallStop;
+    let gateway = started().await;
+    for end in ["stopped", "timed_out", "dropped"] {
+        let stop = CallStop::default();
+        let progress = swage_tool::context::CallProgress::default();
+        let ctx = gateway
+            .context()
+            .with_call_stop(stop.clone())
+            .with_call_progress(progress.clone());
+        let mut process = tokio::process::Command::new("/bin/sh");
+        process.args([
+            "-c",
+            r#"
+            printf '\036tag:ready\n' >&2
+            dd bs=1 count=1 >/dev/null 2>&1
+            printf '\036tag:started\nupdate failed\036tag:42\n' >&2
+            cat >/dev/null
+        "#,
+        ]);
+        let control = target::private_input(&mut process, None).unwrap();
+        let mut request = Request::read(&json!({"command":["/usr/bin/true"]})).unwrap();
+        if end == "timed_out" {
+            request.timeout_secs = Some(1);
+        }
+        let mut running = Box::pin(execution::run(
+            process, control, "tag", &request, 4096, &ctx,
+        ));
+        tokio::select! {
+            reply = &mut running => panic!("ended before the interruption: {reply:?}"),
+            () = async {
+                while stop.interrupted_execution().completion != ToolCompletion::Confirmed {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        if end == "dropped" {
+            drop(running);
+            assert!(progress.cut_short_account().unwrap().contains("42"));
+        } else {
+            if end == "stopped" {
+                stop.raise().unwrap();
+            }
+            let reply = running.await.unwrap();
+            assert_eq!(reply["exit_code"], 42);
+            assert_eq!(reply["termination"], "ended");
+            assert_eq!(reply["output"], "stderr: update failed");
+            assert!(reply["output_incomplete"].is_string());
+            assert_eq!(
+                execution::outcome(&reply).completion,
+                ToolCompletion::Confirmed
+            );
+        }
+        assert_eq!(
+            stop.interrupted_execution().completion,
+            ToolCompletion::Confirmed
+        );
     }
 }

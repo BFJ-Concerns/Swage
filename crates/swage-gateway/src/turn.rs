@@ -1416,7 +1416,11 @@ async fn coordinate_turn(
             Some(Arc::default()),
         ),
     };
-    let judge = access::JudgeSlot::selected(state, Some(topic_id), &active_graph);
+    let plugin_stop = crate::plugin::invocation::TurnStop {
+        execution: cancel_token.clone(),
+        withdrawal: provider_withdrawal.clone(),
+    };
+    let judge = access::JudgeSlot::selected(state, Some(topic_id), &active_graph, &plugin_stop);
     let conversation_position = crate::plugin::conversation_position::for_turn(
         state.storage.as_ref(),
         &session,
@@ -1436,10 +1440,6 @@ async fn coordinate_turn(
         None => {
             heap_future::build(|| crate::startup::selected_model_provider(state, &config)).await
         }
-    };
-    let plugin_stop = crate::plugin::invocation::TurnStop {
-        execution: cancel_token.clone(),
-        withdrawal: provider_withdrawal.clone(),
     };
     let hook_turn = crate::plugin::slot::HookTurn {
         topic_id: Some(topic_id),

@@ -64,6 +64,38 @@ describe("ToolCallGroup", () => {
     expect(controlledPanel(header)).toHaveTextContent(words);
   });
 
+  it.each([
+    ["error", "ending", /time limit.*still ending/i],
+    ["error", "unconfirmed", /time limit.*may still be running/i],
+    ["interrupted", "ended", /administrator command ended.*42/i],
+    ["interrupted", "ending", /administrator command was still ending/i],
+  ] as const)("keeps administrator evidence on %s when %s", (status, termination, words) => {
+    const confirmed = termination === "ended";
+    const header = renderGroup([makeCall({
+      tool: "administrator_command", status,
+      result: { timed_out: status === "error", termination, exit_code: confirmed ? 42 : null },
+      execution: { outcome: "failed", stage: confirmed ? "finished" : "started", completion: confirmed ? "confirmed" : "unknown" },
+    })]);
+    expect(header).toHaveAccessibleName(words);
+    flushSync(() => header.click());
+    expect(controlledPanel(header)).toHaveTextContent(words);
+    if (confirmed) expect(document.body).not.toHaveTextContent(/completion unconfirmed/i);
+  });
+
+  it.each([
+    ["not_started", "not_run", "cancelled", /stopped before the administrator command ran/i],
+    ["unknown", "unknown", "error", /could not confirm whether the administrator command started/i],
+  ] as const)("does not count an administrator command as run when its start is %s", (stage, completion, status, words) => {
+    const header = renderGroup([makeCall({
+      tool: "administrator_command", status, result: null,
+      execution: { stage, completion, outcome: status === "error" ? "failed" : "cancelled" },
+    })]);
+    expect(header).toHaveAccessibleName(words);
+    expect(header).not.toHaveAccessibleName(/Ran administrator_command/i);
+    flushSync(() => header.click());
+    expect(controlledPanel(header)).toHaveTextContent(words);
+  });
+
   it("says what a running call has done so far, folded and open", () => {
     const header = renderGroup([
       makeCall({ status: null, result: null, duration_ms: null, progress: "Read 20 of 40 pages" }),

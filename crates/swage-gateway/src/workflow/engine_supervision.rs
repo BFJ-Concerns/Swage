@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
 use swage_protocol::client::workflow::{WorkflowRun, WorkflowRunCancellation};
+use swage_provider::live_work::LiveWork;
 use swage_storage::{NewAuditEvent, WorkflowRunRecord};
 use swage_workflow::{EngineLimits, ScriptCapabilities, WorkflowEngine, WorkflowHost};
 use tokio::sync::{Mutex, mpsc};
@@ -206,7 +207,7 @@ pub(super) async fn launch_existing_run_for_start(
             let mut active = state.active_workflow_runs.lock().await;
             install_generation(&state, &mut active, record.id)
         };
-        match prepare_generation(&state, &record, &generation).await {
+        match prepare_generation(&state, &record, &generation, false).await {
             Ok(prepared) => Ok(start_generation(
                 state,
                 record,
@@ -238,7 +239,7 @@ pub(super) async fn relaunch_claimed_run(
     delivery_grant: Option<Value>,
     generation: ActiveWorkflowRun,
 ) -> Result<WorkflowRun, ApiError> {
-    match prepare_generation(&state, &record, &generation).await {
+    match prepare_generation(&state, &record, &generation, true).await {
         Ok(prepared) => Ok(start_generation(
             state,
             record,
@@ -262,12 +263,14 @@ struct PreparedGeneration {
     captured_sources_grant: bool,
     journal: Vec<swage_storage::WorkflowJournalRecord>,
     args_json: String,
+    work: Option<LiveWork>,
 }
 
 async fn prepare_generation(
     state: &AppState,
     record: &WorkflowRunRecord,
     generation: &ActiveWorkflowRun,
+    resuming: bool,
 ) -> Result<PreparedGeneration, ApiError> {
     let captured_sources_grant = captured_sources_grant_for_run(state, record).await?;
     let started = run_wire(record.clone())?;
@@ -306,7 +309,26 @@ async fn prepare_generation(
         captured_sources_grant,
         journal,
         args_json,
+        work: provider_work(state, record, resuming),
     })
+}
+
+/// Reconsider only at a wake, never between workers or their fallbacks.
+/// A child inherits the parent's work until it resumes in its own right.
+fn provider_work(state: &AppState, record: &WorkflowRunRecord, resuming: bool) -> Option<LiveWork> {
+    let mut runs = state
+        .workflow_work
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = runs
+        .get(&record.id)
+        .or_else(|| runs.get(&record.parent_run_id?))?;
+    if !resuming {
+        return Some(work.clone());
+    }
+    let resumed = work.resumed(|account, at| state.provider_standings.recovered(account, at));
+    runs.insert(record.id, resumed.clone());
+    Some(resumed)
 }
 
 /// Put a run whose launch failed back to `interrupted`, where the wake pass
@@ -521,6 +543,7 @@ async fn start_generation(
         captured_sources_grant,
         journal,
         args_json,
+        work,
     } = prepared;
     let topic_id = record.topic_id;
     let run_budget = budget_wire(&record.budget);
@@ -600,12 +623,6 @@ async fn start_generation(
         Arc::clone(&host_admission),
         host_rx,
     );
-    let work = state
-        .workflow_work
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&record.parent_run_id.unwrap_or(record.id))
-        .cloned();
     let host_task = match work {
         Some(work) => tokio::spawn(work.within(host)),
         None => tokio::spawn(host),
