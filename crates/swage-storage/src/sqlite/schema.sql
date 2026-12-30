@@ -2146,3 +2146,16 @@ CREATE TABLE turn_graph_revisions (
 
 CREATE UNIQUE INDEX turn_graph_revisions_one_active
         ON turn_graph_revisions(activation) WHERE activation = 'active';
+
+-- The record includes earlier wording for replies that crossed an edit.
+-- Questions follow the turn when its conversation is removed or cut.
+CREATE TABLE agent_questions (
+    id TEXT PRIMARY KEY NOT NULL,
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    record TEXT NOT NULL CHECK (json_valid(record)),
+    open INTEGER GENERATED ALWAYS AS (json_extract(record, '$.view.progress.status') = 'open'),
+    due INTEGER GENERATED ALWAYS AS (json_array_length(record, '$.arrivals') > 0)
+);
+CREATE INDEX agent_questions_by_turn ON agent_questions(turn_id);
+CREATE INDEX agent_questions_open ON agent_questions(open) WHERE open;
+CREATE INDEX agent_questions_due ON agent_questions(due) WHERE due;

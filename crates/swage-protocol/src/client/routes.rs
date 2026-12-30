@@ -27,6 +27,7 @@ use crate::hosting::{
 
 use super::{
     access::{AccessStatusResponse, PairClientRequest, PairClientResponse, PairingCodeResponse},
+    agent_question::{AgentQuestion, AgentQuestions, AgentQuestionsQuery, RespondToQuestion},
     browser_page::{
         BrowserPageInputRequest, BrowserPageInputResponse, BrowserPageListResponse,
         BrowserPageSummary, BrowserPageView, BrowserPageViewQuery, CloseBrowserPageRequest,
@@ -2805,6 +2806,37 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<CloseBrowserPageResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_agent_questions",
+            method: Method::Get,
+            path: "/api/agent-questions",
+            path_parameters: vec![],
+            query_parameters: query_parameters::<AgentQuestionsQuery>(),
+            summary: "List open questions from agents, or the questions and answers in one thread.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<AgentQuestions>(),
+            },
+        },
+        Route {
+            operation_id: "respond_to_agent_question",
+            method: Method::Post,
+            path: "/api/agent-questions/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Begin, discard or send an answer to an agent's question.",
+            request_optional: false,
+            request: schema::<RespondToQuestion>(),
+            response: Response {
+                status: 200,
+                body: schema::<AgentQuestion>(),
             },
         },
         Route {

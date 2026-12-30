@@ -128,6 +128,7 @@ pub(crate) fn arm(state: &AppState, question: &ApprovalRequest) {
 /// the answers to settled ones still call for, once each change the last
 /// gateway left without a question has been undone.
 pub(crate) async fn restore_timers(state: &AppState) -> Result<(), swage_core::StorageError> {
+    crate::agent_questions::restore(state).await?;
     let due = state.storage.questions_to_follow_up().await?;
     let following = state.clone();
     tokio::spawn(async move {

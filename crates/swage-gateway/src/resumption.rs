@@ -175,6 +175,17 @@ pub(crate) async fn take_up(
     conversation: Uuid,
     answered: Answered<'_>,
 ) -> Result<(), GatewayError> {
+    queue_answer(state, conversation, answered, MessageOrigin::Platform).await
+}
+
+/// The same durable queue entry can join a live turn or start its
+/// successor. Only the person's own answers are candidates for steering.
+pub(crate) async fn queue_answer(
+    state: &AppState,
+    conversation: Uuid,
+    answered: Answered<'_>,
+    origin: MessageOrigin,
+) -> Result<(), GatewayError> {
     let Answered {
         kind,
         id,
@@ -220,6 +231,10 @@ pub(crate) async fn take_up(
             }
         }
     }
+    let found_holding = state.turn_ownership.session(conversation).holder().await;
+    if origin == MessageOrigin::User && attended && found_holding == asked_in {
+        options.steer_turn_id = asked_in;
+    }
     let receipt = NewAuditEvent {
         id: format!("answer-queued-{id}"),
         session_id: Some(conversation),
@@ -232,7 +247,7 @@ pub(crate) async fn take_up(
     let input = NewQueuedTurnInput {
         session_id: conversation,
         thread_id: thread.id,
-        origin: MessageOrigin::Platform,
+        origin,
         content: word.to_owned(),
         attended,
         turn_options: Some(options),
@@ -246,7 +261,6 @@ pub(crate) async fn take_up(
         channel_message_ids: Vec::new(),
         limits_handed_on: limits.stored(),
     };
-    let found_holding = state.turn_ownership.session(conversation).holder().await;
     let state = state.clone();
     tokio::spawn(async move {
         crate::turn_queue::queue_arrival(

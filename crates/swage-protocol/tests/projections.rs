@@ -364,6 +364,8 @@ fn typescript_bindings_are_regenerated() {
     hosting::SecretValidationResponse::export_all(&cfg).expect("export secret validation response");
     hosting::SecretListResponse::export_all(&cfg).expect("export governed secret choices");
     hosting::PresenceSnapshotResponse::export_all(&cfg).expect("export hosting presence");
+    client::agent_question::AgentQuestions::export_all(&cfg).expect("export agent questions");
+    client::agent_question::RespondToQuestion::export_all(&cfg).expect("export question response");
     hosting::ApprovalListResponse::export_all(&cfg).expect("export hosting approvals");
     hosting::ApprovalDecisionRequest::export_all(&cfg).expect("export hosting approval decision");
     hosting::ApprovalDecisionResponse::export_all(&cfg).expect("export hosting approval answer");

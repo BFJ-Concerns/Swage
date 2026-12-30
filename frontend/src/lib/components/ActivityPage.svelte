@@ -20,6 +20,7 @@
   import { workedRun } from "../session-origin-label";
   import { runningWork, type RunningWork } from "../running-work";
   import { relativeTime } from "../utils/relative-time";
+  import AgentQuestionCard from "./AgentQuestionCard.svelte";
   import type { ApprovalSummary } from "../protocol/ApprovalSummary";
   import type { SessionWorkflowWorker } from "../protocol/SessionWorkflowWorker";
   import type { OperatorSessionSummary } from "../protocol/OperatorSessionSummary";
@@ -78,7 +79,8 @@
   const askingRuns = $derived(runs.filter((run) => run.questions.length > 0));
   const waitingRuns = $derived(runs.filter((run) =>
     (run.state === "parked" || run.state === "interrupted") && run.questions.length === 0));
-  const waitingCount = $derived((overview?.approvals.length ?? 0) + askingRuns.length);
+  const questions = $derived(overview?.agent_questions ?? []);
+  const waitingCount = $derived(questions.filter(q => q.waiting).length + (overview?.approvals.length ?? 0) + askingRuns.length);
   const scripts = $derived((overview?.schedules.schedules ?? []).filter(scriptRunning));
   const runningCount = $derived(running.length + activeRuns.length + scripts.length);
   const sessionsById = $derived(new Map(overview?.sessions.map((session) => [session.id, session])));
@@ -418,7 +420,7 @@
           <p class="row-error" role="alert">Stop did not reach this session: {stopErrors[session.id]}</p>
         {/if}
       </div>
-      {#if session.awaiting_approval}
+      {#if session.awaiting_approval || questions.some(q => q.session_id === session.id && q.waiting)}
         <StatusBadge register="wants-a-human" label="Waiting on you" />
       {:else}
         <StatusBadge register="in-motion" label="Running" />
@@ -504,12 +506,36 @@
         </p>
       {/each}
 
+      {#snippet agentQuestion(question: import("../protocol/AgentQuestion").AgentQuestion)}
+        <li class="question">
+          <p class="question-head">
+            <span class="by">Asked by {sessionsById.get(question.session_id)?.agent_display_name ?? question.agent_id}</span>
+            <a href={conversationPath(question.session_id)} onclick={follow}>Open session</a>
+          </p>
+          <AgentQuestionCard {question} refresh={loadOverview} />
+        </li>
+      {/snippet}
+
+      {#if questions.some(q => !q.waiting)}
+        <section class="group" aria-label="Optional questions">
+          <h2>Optional questions</h2>
+          <ul class="ruled-list">
+            {#each questions.filter(q => !q.waiting) as question (question.id)}
+              {@render agentQuestion(question)}
+            {/each}
+          </ul>
+        </section>
+      {/if}
+
       <section class="group" aria-labelledby="activity-waiting">
         <h2 id="activity-waiting">Waiting on you{#if waitingCount > 0}<span class="tag">{waitingCount}</span>{/if}</h2>
         {#if waitingCount === 0}
           <p class="quiet">Nothing is waiting on you.</p>
         {:else}
           <ul class="ruled-list">
+            {#each questions.filter(q => q.waiting) as question (question.id)}
+              {@render agentQuestion(question)}
+            {/each}
             {#each overview.approvals as approval (approval.id)}
               {@const sessionId = approvalSessionId(approval)}
               {@const asking = askingSession(approval)}

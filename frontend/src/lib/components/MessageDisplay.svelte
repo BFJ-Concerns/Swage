@@ -136,7 +136,10 @@
 
   // ---- Props ----------------------------------------------------------------
 
+  import QuestionRecord from "./QuestionRecord.svelte";
+  import type { AgentQuestion } from "../protocol/AgentQuestion";
   interface Props {
+    questionHistory?: AgentQuestion[];
     /** Injected by App.svelte once all stores are wired. */
     store?: ConversationStore;
     actions?: WebActions;
@@ -156,7 +159,7 @@
   }
 
   let {
-    actions = unscopedWebActions, store, streamingStore, onNavigate, sendRequest, sendBlockedReason, refreshSendModels, prepareSendRequest,
+    questionHistory = [], actions = unscopedWebActions, store, streamingStore, onNavigate, sendRequest, sendBlockedReason, refreshSendModels, prepareSendRequest,
     displayPreferences = DEFAULT_DISPLAY_PREFERENCES,
     threadAbandoned = false,
     surfaces = [],
@@ -969,6 +972,11 @@
                 <p class="turn-note" class:stopped={message.turn_state === "cancelled"}>{turnEnding(message)}</p>
               {/if}
             {/if}
+          {/each}
+        {/if}
+        {#if questionHistory.length && (isReply ? lastReplyOfTurn(message) : endedWithoutReply(message))}
+          {#each questionHistory.filter(q => q.turn_id === message.turn_id) as question (question.id)}
+            <QuestionRecord {question} />
           {/each}
         {/if}
         {#if message.workflow_run_id}

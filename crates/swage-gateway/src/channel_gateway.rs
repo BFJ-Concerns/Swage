@@ -557,26 +557,32 @@ async fn answer_question(
     text: &str,
     kept: Option<&ChannelInboundMessage>,
 ) -> Result<Option<String>, GatewayError> {
-    let Some(answer) = crate::question::chats::answer_with_origin_meta(
-        state,
-        origin,
-        session_id,
-        text,
-        kept.map_or_else(chrono::Utc::now, |row| row.received_at),
-        kept.and_then(|row| row.sent_at),
-        kept.and_then(|row| row.external_message_id),
-        kept.and_then(|row| row.reply_to_message_id),
-    )
-    .await?
-    else {
-        return Ok(None);
+    let kept_id = kept.map(|row| row.id);
+    let mut taken = if let Some(result) =
+        crate::agent_questions::chats::answer(state, origin, session_id, text, kept).await?
+    {
+        result
+    } else {
+        let Some(answer) = crate::question::chats::answer_with_origin_meta(
+            state,
+            origin,
+            session_id,
+            text,
+            kept.map_or_else(chrono::Utc::now, |row| row.received_at),
+            kept.and_then(|row| row.sent_at),
+            kept.and_then(|row| row.external_message_id),
+            kept.and_then(|row| row.reply_to_message_id),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        answer.give_discarding(state, kept_id).await?
     };
-    let kept = kept.map(|row| row.id);
-    let mut taken = answer.give_discarding(state, kept).await?;
     // For notices or refusals that wrote no approval row, discard the inbox
     // message now (an approval commit already discarded it atomically in the
     // same transaction, making this a clean no-op).
-    if let Some(message_id) = kept
+    if let Some(message_id) = kept_id
         && let Err(error) = state
             .storage
             .discard_channel_messages(vec![message_id], "answered_question")
@@ -1068,7 +1074,7 @@ pub(crate) async fn deliver_question_to_chat(
     attribution: DeliveryAttribution,
     target: &DeliveryTarget,
     content: &str,
-    question: (Uuid, &str),
+    question: Option<(Uuid, &str)>,
 ) -> QuestionChatDelivery {
     let deliveries = send_to_targets(
         state,
@@ -1076,7 +1082,7 @@ pub(crate) async fn deliver_question_to_chat(
         attribution,
         std::slice::from_ref(target),
         content,
-        Some(question),
+        question,
     )
     .await;
     if !deliveries.uncertain.is_empty() {

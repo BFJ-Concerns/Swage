@@ -156,7 +156,7 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
             attribution,
             &chat.home_target(),
             &text,
-            (question.id, &label),
+            Some((question.id, &label)),
         )
         .await;
         match outcome {

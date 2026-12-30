@@ -273,6 +273,7 @@ pub(crate) async fn let_go(
     session_id: Uuid,
     holding_turn_id: Uuid,
 ) -> Result<(), GatewayError> {
+    crate::agent_questions::release(state, holding_turn_id).await?;
     for question in state.storage.list_pending_by_session(session_id).await? {
         let Some(turn_id) = question.owner.turn_id() else {
             continue;

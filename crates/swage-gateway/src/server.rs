@@ -888,6 +888,11 @@ fn api_routes() -> Router<AppState> {
             "/api/browser-pages/{id}/close",
             post(handlers::browser_pages::close_browser_page),
         )
+        .route("/api/agent-questions", get(handlers::agent_questions::list))
+        .route(
+            "/api/agent-questions/{id}",
+            post(handlers::agent_questions::respond),
+        )
         // Approval decisions via REST (same path for the web UI, CLI and external scripts).
         .route("/api/approvals", get(handlers::approvals::list_approvals))
         .route(

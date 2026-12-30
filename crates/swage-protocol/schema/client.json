@@ -71,6 +71,89 @@
       ],
       "type": "string"
     },
+    "AgentQuestion": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "asked_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "deadline": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "drafting": {
+          "type": "boolean"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "progress": {
+          "$ref": "#/$defs/QuestionProgress"
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "thread_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "timed_out": {
+          "type": "boolean"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "waiting": {
+          "type": "boolean"
+        },
+        "wording": {
+          "$ref": "#/$defs/QuestionWording"
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "thread_id",
+        "turn_id",
+        "agent_id",
+        "asked_at",
+        "revision",
+        "wording",
+        "waiting",
+        "drafting",
+        "timed_out",
+        "progress"
+      ],
+      "type": "object"
+    },
+    "AgentQuestions": {
+      "properties": {
+        "questions": {
+          "items": {
+            "$ref": "#/$defs/AgentQuestion"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "questions"
+      ],
+      "type": "object"
+    },
     "AllowStoredLoginRequest": {
       "description": "Let the agent that asked for a login use one the person already has.",
       "properties": {
@@ -6190,7 +6273,7 @@
     },
     "HitlConfig": {
       "additionalProperties": false,
-      "description": "How long a question to the person waits for an answer.\n\nA question has no timer unless one is set: it waits until the person\nanswers it or the turn is stopped. `timeout` sets a timer for every\nkind of question, and a table named for a kind (`[hitl.location]`,\nsay) sets one for that kind alone, field by field. A tool's own entry\nin `require_approval` may set one for that tool's calls. The tables\nfor each kind are unlabelled: they have no Settings control, and a\ngeneral save carries them unchanged.",
+      "description": "How long a question to the person waits for an answer.\n\nA question has no timer unless one is set: it waits until the person\nanswers it or the turn is stopped. `timeout` sets a timer for every\nkind of approval, and a table named for a kind (`[hitl.location]`,\nsay) sets one for that kind alone, field by field. A tool's own entry\nin `require_approval` may set one for that tool's calls. The tables\nfor each kind are unlabelled: they have no Settings control, and a\ngeneral save carries them unchanged.",
       "properties": {
         "location": {
           "anyOf": [
@@ -6202,6 +6285,21 @@
             }
           ],
           "description": "The timer for a question about a location outside the granted ones."
+        },
+        "question_minutes": {
+          "default": null,
+          "description": "How long an agent waits for your answer before carrying on without it. Leave blank to wait indefinitely. Approval timers do not apply. Starting an answer pauses this timer.",
+          "format": "uint32",
+          "minimum": 1,
+          "title": "Wait for your answer",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "x-settings-levels": [
+            "Global"
+          ],
+          "x-unit": "minutes"
         },
         "site": {
           "anyOf": [
@@ -6216,7 +6314,7 @@
         },
         "timeout": {
           "default": null,
-          "description": "How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.",
+          "description": "How long a request for permission waits before the timeout policy applies. Leave blank to wait indefinitely unless the request has its own timer.",
           "format": "uint64",
           "minimum": 1,
           "title": "Approval timeout",
@@ -9112,6 +9210,63 @@
         }
       ]
     },
+    "PersonAnswer": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Zero-based positions in the version the person saw.",
+          "properties": {
+            "indices": {
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "choices",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "indices"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "text",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "use_judgement",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "PlacedProviderWrapper": {
       "description": "One wrapper placed around the install's provider calls.",
       "properties": {
@@ -11068,6 +11223,65 @@
       ],
       "type": "string"
     },
+    "QuestionProgress": {
+      "oneOf": [
+        {
+          "properties": {
+            "status": {
+              "const": "open",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "status": {
+              "const": "unanswered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "answer": {
+              "$ref": "#/$defs/PersonAnswer"
+            },
+            "answered_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "status": {
+              "const": "answered",
+              "type": "string"
+            },
+            "wording": {
+              "$ref": "#/$defs/QuestionWording"
+            }
+          },
+          "required": [
+            "status",
+            "revision",
+            "wording",
+            "answer",
+            "answered_at"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "QuestionSubject": {
       "description": "What the person is asked to allow.",
       "oneOf": [
@@ -11369,6 +11583,29 @@
       },
       "type": "object"
     },
+    "QuestionWording": {
+      "properties": {
+        "multiple": {
+          "type": "boolean"
+        },
+        "question": {
+          "type": "string"
+        },
+        "suggestions": {
+          "description": "The first suggestion is the agent's recommendation. May be empty.",
+          "items": {
+            "$ref": "#/$defs/SuggestedAnswer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "question",
+        "suggestions",
+        "multiple"
+      ],
+      "type": "object"
+    },
     "QueuedAttachmentResponse": {
       "properties": {
         "attachment": {
@@ -11474,6 +11711,11 @@
             "string",
             "null"
           ]
+        },
+        "awaiting_answer": {
+          "default": false,
+          "description": "An agent is waiting for information. This grants no permissions.",
+          "type": "boolean"
         },
         "awaiting_approval": {
           "description": "The running turn is held on a request only the person can answer.",
@@ -12441,6 +12683,71 @@
         "open"
       ],
       "type": "object"
+    },
+    "RespondToQuestion": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "begin",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "revision"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "discard",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "revision"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "send",
+              "type": "string"
+            },
+            "answer": {
+              "$ref": "#/$defs/PersonAnswer"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "revision",
+            "answer"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "RestartStatusResponse": {
       "properties": {
@@ -17623,6 +17930,21 @@
           "type": "string"
         }
       ]
+    },
+    "SuggestedAnswer": {
+      "properties": {
+        "explanation": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "explanation"
+      ],
+      "type": "object"
     },
     "SurfaceAnnotationView": {
       "description": "A note left on one of a surface's modules. `body` and `tags` are the author's\nown words: other parties' work product, to be read as data.",
@@ -23858,6 +24180,9 @@
     "activate_turn_graph_request": {
       "$ref": "#/$defs/ActivateTurnGraphRequest"
     },
+    "agent_questions": {
+      "$ref": "#/$defs/AgentQuestions"
+    },
     "allow_stored_login_request": {
       "$ref": "#/$defs/AllowStoredLoginRequest"
     },
@@ -24196,6 +24521,9 @@
     },
     "resource_refusal": {
       "$ref": "#/$defs/ResourceRefusal"
+    },
+    "respond_to_question": {
+      "$ref": "#/$defs/RespondToQuestion"
     },
     "restart_status": {
       "$ref": "#/$defs/RestartStatusResponse"
@@ -24613,6 +24941,8 @@
     "browser_page_input_response",
     "close_browser_page",
     "close_browser_page_response",
+    "agent_questions",
+    "respond_to_question",
     "pending_questions",
     "answer_pending_question",
     "pending_question_answer",

@@ -912,13 +912,13 @@ runtime_settings! {
     ///
     /// A question has no timer unless one is set: it waits until the person
     /// answers it or the turn is stopped. `timeout` sets a timer for every
-    /// kind of question, and a table named for a kind (`[hitl.location]`,
+    /// kind of approval, and a table named for a kind (`[hitl.location]`,
     /// say) sets one for that kind alone, field by field. A tool's own entry
     /// in `require_approval` may set one for that tool's calls. The tables
     /// for each kind are unlabelled: they have no Settings control, and a
     /// general save carries them unchanged.
     section hitl in "automation" as HitlConfig / PartialHitlConfig {
-        /// How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.
+        /// How long a request for permission waits before the timeout policy applies. Leave blank to wait indefinitely unless the request has its own timer.
         #[ts(as = "Option<u32>")]
         timeout: Option<u64> = None => {
             label: "Approval timeout",
@@ -931,6 +931,13 @@ runtime_settings! {
             label: "Timeout policy",
             levels: [Global, Topic, Agent],
             input_label: "Approval timeout policy",
+        },
+        /// How long an agent waits for your answer before carrying on without it. Leave blank to wait indefinitely. Approval timers do not apply. Starting an answer pauses this timer.
+        question_minutes: Option<u32> = None => {
+            label: "Wait for your answer",
+            levels: [Global],
+            at_least: 1,
+            unit: "minutes",
         },
         /// The timer for a question about a tool's call.
         tool_call: Option<QuestionTimerConfig> = None,

@@ -1,0 +1,405 @@
+use super::*;
+use crate::agent_questions::Edit;
+use crate::{
+    ApprovalStore, NewThread, NewTurn, SessionStore, ThreadStore, TopicStore, TurnState, TurnStore,
+};
+use swage_protocol::client::agent_question::{
+    PersonAnswer, QuestionProgress, QuestionWording, RespondToQuestion, SuggestedAnswer,
+};
+
+async fn run(db: &SqliteStorage) -> Uuid {
+    let topic = db.general_scope().await.unwrap();
+    let session = db
+        .create_session(crate::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        db,
+        NewThread {
+            session_id: session.id,
+            agent_id: "writer".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db.create_turn(NewTurn {
+        thread_id: thread.id,
+        agent_id: "writer".into(),
+        state: TurnState::Processing,
+        user_input: Some("Plan a trip".into()),
+        parent_turn_id: None,
+    })
+    .await
+    .unwrap()
+    .id
+}
+
+fn wording(label: &str) -> QuestionWording {
+    QuestionWording {
+        question: "How should we travel?".into(),
+        suggestions: vec![SuggestedAnswer {
+            label: label.into(),
+            explanation: "Direct".into(),
+        }],
+        multiple: false,
+    }
+}
+
+async fn ask(db: &SqliteStorage, turn: Uuid, wait: bool) -> Record {
+    db.change_agent_questions(
+        turn,
+        Change::Edit {
+            edits: vec![Edit::Ask {
+                wording: wording("Train"),
+                wait,
+            }],
+            minutes: Some(15),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .remove(0)
+}
+
+fn response(id: Uuid, response: RespondToQuestion) -> Change {
+    Change::Respond { id, response }
+}
+
+fn send(id: Uuid) -> Change {
+    response(
+        id,
+        RespondToQuestion::Send {
+            revision: 1,
+            answer: PersonAnswer::Choices { indices: vec![0] },
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_keeps_the_question_and_an_answer_names_the_version_seen_once_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ask.db");
+    let db = SqliteStorage::open(&path).unwrap();
+    let turn = run(&db).await;
+    let q = ask(&db, turn, false).await;
+    let id = q.view.id;
+    assert_eq!(q.view.deadline, None);
+    db.change_agent_questions(turn, response(id, RespondToQuestion::Begin { revision: 1 }))
+        .await
+        .unwrap()
+        .unwrap();
+    let review = db
+        .change_agent_questions(turn, Change::Review)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(review[0].view.drafting);
+    assert!(
+        db.change_agent_questions(turn, Change::Review)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    let changed = db
+        .change_agent_questions(
+            turn,
+            Change::Edit {
+                edits: vec![Edit::Revise {
+                    id,
+                    wording: Some(wording("Bus")),
+                    wait: true,
+                }],
+                minutes: Some(2),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(changed[0].view.waiting);
+    assert_eq!(changed[0].view.deadline, None);
+    db.update_turn_state(turn, TurnState::Interrupted)
+        .await
+        .unwrap();
+    drop(db);
+    let db = SqliteStorage::open(&path).unwrap();
+    let open = db.agent_questions(Scope::Open).await.unwrap();
+    assert_eq!(open, changed);
+    let other = SqliteStorage::open(&path).unwrap();
+    let (a, b) = tokio::join!(
+        db.change_agent_questions(turn, send(id)),
+        other.change_agent_questions(turn, send(id))
+    );
+    let results = [a.unwrap(), b.unwrap()];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert!(results.contains(&Err(Refused::Closed)));
+    assert!(db.agent_questions(Scope::Open).await.unwrap().is_empty());
+    let pending = db.agent_questions(Scope::PendingDelivery).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let row = &pending[0];
+    assert_eq!(row.arrivals.len(), 1);
+    assert_eq!(row.view.wording, wording("Bus"));
+    let QuestionProgress::Answered {
+        wording: answered,
+        revision: 1,
+        ..
+    } = &row.view.progress
+    else {
+        panic!()
+    };
+    assert_eq!(*answered, wording("Train"));
+    db.change_agent_questions(
+        turn,
+        Change::Sent {
+            id,
+            notice: row.arrivals[0].id,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        db.agent_questions(Scope::PendingDelivery)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(db.list_approvals().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_keeps_waits_and_drafts_until_discard_but_stop_takes_everything_back() {
+    let db = SqliteStorage::in_memory().unwrap();
+    for state in [
+        TurnState::Completed,
+        TurnState::Cancelled,
+        TurnState::Failed,
+        TurnState::Incomplete,
+        TurnState::Refused,
+    ] {
+        let turn = run(&db).await;
+        let q = ask(&db, turn, true).await;
+        let optional = ask(&db, turn, false).await;
+        let draft = ask(&db, turn, false).await.view.id;
+        db.change_agent_questions(
+            turn,
+            response(draft, RespondToQuestion::Begin { revision: 1 }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        db.update_turn_state(turn, state.clone()).await.unwrap();
+        let history = db
+            .agent_questions(Scope::Thread(q.view.thread_id))
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].view.id, optional.view.id);
+        assert_eq!(history[1].view.progress, QuestionProgress::Unanswered);
+        if state == TurnState::Completed {
+            assert!(history[0].view.waiting && history[2].view.drafting);
+            db.change_agent_questions(
+                turn,
+                response(draft, RespondToQuestion::Discard { revision: 1 }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            db.change_agent_questions(turn, send(q.view.id))
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            assert_eq!(
+                db.change_agent_questions(turn, send(q.view.id))
+                    .await
+                    .unwrap(),
+                Err(Refused::Closed)
+            );
+        }
+        assert!(db.agent_questions(Scope::Open).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expiry_releases_the_wait_once_and_only_a_living_turn_takes_the_late_answer() {
+    let db = SqliteStorage::in_memory().unwrap();
+    let turn = run(&db).await;
+    let q = ask(&db, turn, true).await;
+    assert_eq!(
+        q.view.deadline.unwrap() - q.view.asked_at,
+        chrono::Duration::minutes(15)
+    );
+    db.with_conn(|c| c.execute("UPDATE agent_questions SET record=json_set(record, '$.view.deadline', '2020-01-01T00:00:00Z')", [])).await.unwrap();
+    assert!(
+        db.change_agent_questions(turn, Change::Review)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    let row = db.agent_questions(Scope::Open).await.unwrap().remove(0);
+    assert!(row.view.timed_out && !row.view.waiting);
+    assert_eq!(row.arrivals.len(), 1);
+    assert!(row.arrivals[0].answer.is_none());
+    let sent = db
+        .change_agent_questions(turn, send(q.view.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent[0].arrivals.len(), 2);
+    assert!(sent[0].arrivals[1].answer.is_some());
+    assert_ne!(sent[0].arrivals[1].id, sent[0].arrivals[0].id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_edits_and_replies_cannot_change_other_questions_or_other_turns() {
+    let db = SqliteStorage::in_memory().unwrap();
+    let turn = run(&db).await;
+    let other = run(&db).await;
+    let q = ask(&db, turn, true).await;
+    let id = q.view.id;
+    assert_eq!(
+        db.change_agent_questions(other, send(id)).await.unwrap(),
+        Err(Refused::Closed)
+    );
+    let bad = Change::Edit {
+        edits: vec![
+            Edit::Withdraw { id },
+            Edit::Ask {
+                wording: wording(" "),
+                wait: false,
+            },
+        ],
+        minutes: None,
+    };
+    assert_eq!(
+        db.change_agent_questions(turn, bad).await.unwrap(),
+        Err(Refused::Invalid)
+    );
+    for indices in [vec![], vec![1], vec![0, 0]] {
+        let invalid = response(
+            id,
+            RespondToQuestion::Send {
+                revision: 1,
+                answer: PersonAnswer::Choices { indices },
+            },
+        );
+        assert_eq!(
+            db.change_agent_questions(turn, invalid).await.unwrap(),
+            Err(Refused::Invalid)
+        );
+    }
+    assert_eq!(db.agent_questions(Scope::Open).await.unwrap(), [q]);
+    let released = db
+        .change_agent_questions(turn, Change::Release)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(released[0].open() && !released[0].view.waiting);
+    db.with_conn(|conn| conn.execute("DELETE FROM sessions", []))
+        .await
+        .unwrap();
+    assert!(db.agent_questions(Scope::Open).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registered_values_in_the_question_and_the_answer_are_private() {
+    use crate::store::SecretStore;
+    let db = SqliteStorage::in_memory().unwrap();
+    let turn = run(&db).await;
+    db.registered_secret_values()
+        .replace(vec!["sensitive words".into()]);
+    let q = db
+        .change_agent_questions(
+            turn,
+            Change::Edit {
+                edits: vec![Edit::Ask {
+                    wording: wording("sensitive words"),
+                    wait: false,
+                }],
+                minutes: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .remove(0);
+    assert!(
+        !q.view.wording.suggestions[0]
+            .label
+            .contains("sensitive words")
+    );
+    db.change_agent_questions(
+        turn,
+        response(
+            q.view.id,
+            RespondToQuestion::Send {
+                revision: 1,
+                answer: PersonAnswer::Text {
+                    text: "without sensitive words".into(),
+                },
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let result = db
+        .agent_questions(Scope::PendingDelivery)
+        .await
+        .unwrap()
+        .remove(0);
+    let QuestionProgress::Answered {
+        answer: PersonAnswer::Text { text },
+        ..
+    } = result.view.progress
+    else {
+        panic!("expected a written answer");
+    };
+    assert!(text.contains("without") && !text.contains("sensitive words"));
+    db.update_turn_state(turn, TurnState::Cancelled)
+        .await
+        .unwrap();
+    assert!(
+        db.agent_questions(Scope::PendingDelivery)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_up_a_draft_suspends_the_clock_and_discard_resumes_only_the_time_left() {
+    let db = SqliteStorage::in_memory().unwrap();
+    let turn = run(&db).await;
+    let q = ask(&db, turn, true).await;
+    let id = q.view.id;
+    let almost_over = Utc::now() + chrono::Duration::seconds(30);
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE agent_questions SET record=json_set(record, '$.view.deadline', ?1)",
+            [almost_over.to_rfc3339()],
+        )
+    })
+    .await
+    .unwrap();
+    let paused = db
+        .change_agent_questions(turn, response(id, RespondToQuestion::Begin { revision: 1 }))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(paused[0].view.drafting && paused[0].view.deadline.is_none());
+    let before = Utc::now();
+    let resumed = db
+        .change_agent_questions(
+            turn,
+            response(id, RespondToQuestion::Discard { revision: 1 }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let deadline = resumed[0].view.deadline.unwrap();
+    assert!(deadline > before && deadline <= Utc::now() + chrono::Duration::seconds(30));
+}

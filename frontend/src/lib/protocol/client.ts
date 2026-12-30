@@ -4,6 +4,8 @@
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
 import type { ActivateTurnGraphRequest } from "./ActivateTurnGraphRequest";
+import type { AgentQuestion } from "./AgentQuestion";
+import type { AgentQuestions } from "./AgentQuestions";
 import type { AllowStoredLoginRequest } from "./AllowStoredLoginRequest";
 import type { AnswerSetupRequest } from "./AnswerSetupRequest";
 import type { AnswerWorkflowRunHoldRequest } from "./AnswerWorkflowRunHoldRequest";
@@ -97,6 +99,7 @@ import type { RememberedAnswerListResponse } from "./RememberedAnswerListRespons
 import type { RenameSurfaceRequest } from "./RenameSurfaceRequest";
 import type { ReplyControlOffers } from "./ReplyControlOffers";
 import type { ReplyControlOutcome } from "./ReplyControlOutcome";
+import type { RespondToQuestion } from "./RespondToQuestion";
 import type { RestartStatusResponse } from "./RestartStatusResponse";
 import type { RotateSecretRequest } from "./RotateSecretRequest";
 import type { SavePluginSettingsSection } from "./SavePluginSettingsSection";
@@ -957,6 +960,19 @@ export async function useBrowserPage(id: string, body: BrowserPageInputRequest):
 /** Finish with a page: hand it back to the conversation's agent, or close it undone. */
 export async function closeBrowserPage(id: string, body: CloseBrowserPageRequest): Promise<CloseBrowserPageResponse> {
   return request<CloseBrowserPageResponse>("POST", `/api/browser-pages/${encodeURIComponent(id)}/close`, body);
+}
+
+/** List open questions from agents, or the questions and answers in one thread. */
+export async function listAgentQuestions(threadId?: string | null): Promise<AgentQuestions> {
+  const query = new URLSearchParams();
+  if (threadId != null) query.set("thread_id", threadId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<AgentQuestions>("GET", `/api/agent-questions${suffix}`);
+}
+
+/** Begin, discard or send an answer to an agent's question. */
+export async function respondToAgentQuestion(id: string, body: RespondToQuestion): Promise<AgentQuestion> {
+  return request<AgentQuestion>("POST", `/api/agent-questions/${encodeURIComponent(id)}`, body);
 }
 
 /** List the questions sessions are waiting on the person to answer, optionally those one agent asked. */

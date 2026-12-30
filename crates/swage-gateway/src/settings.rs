@@ -1492,6 +1492,11 @@ fn refuse_what_an_agent_may_not_reach(
     changed: &Value,
     change: &serde_json::Map<String, Value>,
 ) -> Result<(), ApiError> {
+    if document["hitl"]["question_minutes"] != changed["hitl"]["question_minutes"] {
+        return Err(ApiError::forbidden(
+            "Only you can change how long an agent waits for your answer.",
+        ));
+    }
     for path in swage_protocol::client::runtime_settings::host_reach_fields() {
         let held_in = |document: &Value| {
             path.iter()

@@ -244,6 +244,9 @@ pub struct OperatorWorkflowRunSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct OperatorOverviewResponse {
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub agent_questions: Vec<crate::client::agent_question::AgentQuestion>,
     pub gateway: OperatorGatewaySummary,
     pub sessions: Vec<OperatorSessionSummary>,
     pub workflow_runs: Vec<OperatorWorkflowRunSummary>,

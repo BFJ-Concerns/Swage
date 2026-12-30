@@ -1,4 +1,5 @@
 //! Storage layer with SQLite persistence.
+pub mod agent_questions;
 
 pub mod branch_copy;
 mod context_report;

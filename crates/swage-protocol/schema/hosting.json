@@ -125,6 +125,75 @@
       },
       "type": "object"
     },
+    "AgentQuestion": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "asked_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "deadline": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "drafting": {
+          "type": "boolean"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "progress": {
+          "$ref": "#/$defs/QuestionProgress"
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "thread_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "timed_out": {
+          "type": "boolean"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "waiting": {
+          "type": "boolean"
+        },
+        "wording": {
+          "$ref": "#/$defs/QuestionWording"
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "thread_id",
+        "turn_id",
+        "agent_id",
+        "asked_at",
+        "revision",
+        "wording",
+        "waiting",
+        "drafting",
+        "timed_out",
+        "progress"
+      ],
+      "type": "object"
+    },
     "AllowStoredLoginRequest": {
       "description": "Let the agent that asked for a login use one the person already has.",
       "properties": {
@@ -2432,6 +2501,13 @@
     },
     "OperatorOverviewResponse": {
       "properties": {
+        "agent_questions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AgentQuestion"
+          },
+          "type": "array"
+        },
         "approvals": {
           "items": {
             "$ref": "#/$defs/ApprovalSummary"
@@ -2805,6 +2881,63 @@
           "const": "unrestricted",
           "description": "Asks nothing and runs without the sandbox, within its grants.",
           "type": "string"
+        }
+      ]
+    },
+    "PersonAnswer": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Zero-based positions in the version the person saw.",
+          "properties": {
+            "indices": {
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "choices",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "indices"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "text",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "use_judgement",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -3218,6 +3351,65 @@
       ],
       "type": "string"
     },
+    "QuestionProgress": {
+      "oneOf": [
+        {
+          "properties": {
+            "status": {
+              "const": "open",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "status": {
+              "const": "unanswered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "answer": {
+              "$ref": "#/$defs/PersonAnswer"
+            },
+            "answered_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "status": {
+              "const": "answered",
+              "type": "string"
+            },
+            "wording": {
+              "$ref": "#/$defs/QuestionWording"
+            }
+          },
+          "required": [
+            "status",
+            "revision",
+            "wording",
+            "answer",
+            "answered_at"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "QuestionSubject": {
       "description": "What the person is asked to allow.",
       "oneOf": [
@@ -3476,6 +3668,29 @@
           "type": "object"
         }
       ]
+    },
+    "QuestionWording": {
+      "properties": {
+        "multiple": {
+          "type": "boolean"
+        },
+        "question": {
+          "type": "string"
+        },
+        "suggestions": {
+          "description": "The first suggestion is the agent's recommendation. May be empty.",
+          "items": {
+            "$ref": "#/$defs/SuggestedAnswer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "question",
+        "suggestions",
+        "multiple"
+      ],
+      "type": "object"
     },
     "ReplyActionRef": {
       "description": "One invocation of a control on a stored reply.",
@@ -5307,6 +5522,21 @@
       "required": [
         "path",
         "source"
+      ],
+      "type": "object"
+    },
+    "SuggestedAnswer": {
+      "properties": {
+        "explanation": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "explanation"
       ],
       "type": "object"
     },

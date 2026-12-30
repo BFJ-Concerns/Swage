@@ -74,6 +74,13 @@ pub async fn operator_overview(state: &AppState) -> Result<OperatorOverviewRespo
     };
 
     Ok(OperatorOverviewResponse {
+        agent_questions: state
+            .storage
+            .agent_questions(swage_storage::agent_questions::Scope::Open)
+            .await?
+            .into_iter()
+            .map(|row| row.view)
+            .collect(),
         gateway,
         sessions,
         workflow_runs,

@@ -288,7 +288,7 @@ impl Said {
         self.scope
     }
 
-    pub(super) fn is_bare(self) -> bool {
+    pub(crate) fn is_bare(self) -> bool {
         self.bare
     }
 
@@ -509,6 +509,20 @@ pub(crate) async fn answer(
         return Ok(None);
     };
     let open = open_in(state, session_id).await?;
+    if said.bare
+        && !open.is_empty()
+        && state
+            .storage
+            .agent_questions(swage_storage::agent_questions::Scope::Open)
+            .await?
+            .iter()
+            .any(|q| {
+                q.view.session_id == session_id
+                    && thread_id.is_none_or(|thread| thread == q.view.thread_id)
+            })
+    {
+        return Err(GatewayError::ValidationError("There is also a question from the agent. Answer on the question, or say “allow” or “don’t allow” for permission.".into()));
+    }
     let front = if let Some(target_id) = shown_approval_id {
         if let Some(target) = open.into_iter().find(|question| question.id == target_id) {
             target

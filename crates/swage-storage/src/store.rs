@@ -3537,6 +3537,7 @@ pub trait Storage:
     + TurnOpeningStore
     + SkillActivationStore
     + SkillSwitchStore
+    + crate::agent_questions::AgentQuestionStore
     + ApprovalStore
     + AgentMessageStore
     + ScheduleStore
@@ -3580,6 +3581,7 @@ impl<T> Storage for T where
         + TurnOpeningStore
         + SkillActivationStore
         + SkillSwitchStore
+        + crate::agent_questions::AgentQuestionStore
         + ApprovalStore
         + AgentMessageStore
         + ScheduleStore
@@ -3610,6 +3612,22 @@ mod tests {
     /// This struct exists only to verify the trait bounds compile correctly.
     /// It panics if any method is actually called.
     struct StubStorage;
+    #[async_trait]
+    impl crate::agent_questions::AgentQuestionStore for StubStorage {
+        async fn agent_questions(
+            &self,
+            _: crate::agent_questions::Scope,
+        ) -> Result<Vec<crate::agent_questions::Record>, StorageError> {
+            unreachable!()
+        }
+        async fn change_agent_questions(
+            &self,
+            _: Uuid,
+            _: crate::agent_questions::Change,
+        ) -> Result<crate::agent_questions::Changed, StorageError> {
+            unreachable!()
+        }
+    }
 
     #[async_trait]
     impl TopicStore for StubStorage {

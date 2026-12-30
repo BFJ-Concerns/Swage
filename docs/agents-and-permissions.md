@@ -1939,8 +1939,15 @@ browser step.
 
 ### Timeout behaviour
 
-A question has no timer by default: it waits until you answer it or stop the
-turn, however long you are away. To give questions a timer, set **Approval
+When an agent waits for information, **Wait for your answer** under
+**Settings → Tools** sets how many minutes it waits. Leave it blank for
+no time limit, or set `question_minutes` under `[hitl]` to a positive
+whole number. Starting an answer pauses the timer. If time runs out, the
+agent can carry on and you can still answer while it works. An answer
+grants no permission. Approval timers and policies apply separately.
+
+A request for permission waits until you answer it or stop the turn,
+however long you are away. To give these requests a timer, set **Approval
 timeout** under **Settings → Tools**, or `hitl.timeout`, in seconds. When a
 timer runs out the **Timeout policy** applies. **Deny request and continue**
 (`reject`), the default, treats the question as refused, tells the agent, and

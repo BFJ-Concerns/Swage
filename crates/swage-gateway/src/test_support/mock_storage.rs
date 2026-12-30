@@ -719,6 +719,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) snapshots: HashMap<Uuid, (String, chrono::DateTime<chrono::Utc>)>,
     // Carried by branch copies independently of their context snapshots.
     history_compacted: HashSet<Uuid>,
+    agent_questions: Vec<swage_storage::agent_questions::Record>,
     pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
     pub(crate) audit_events: Vec<swage_storage::AuditEvent>,
     /// What a list of model calls shows of each call recorded.
@@ -7166,3 +7167,5 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
 #[cfg(test)]
 #[path = "mock_storage/branch_tests.rs"]
 mod branch_tests;
+
+mod agent_questions;

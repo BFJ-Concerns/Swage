@@ -486,6 +486,21 @@ export const settingsControls = [
           "null"
         ]
       },
+      "question_minutes": {
+        "default": null,
+        "description": "How long an agent waits for your answer before carrying on without it. Leave blank to wait indefinitely. Approval timers do not apply. Starting an answer pauses this timer.",
+        "format": "uint32",
+        "minimum": 1,
+        "title": "Wait for your answer",
+        "type": [
+          "integer",
+          "null"
+        ],
+        "x-settings-levels": [
+          "Global"
+        ],
+        "x-unit": "minutes"
+      },
       "site": {
         "additionalProperties": false,
         "description": "The timer for a question about an unfamiliar site.",
@@ -534,7 +549,7 @@ export const settingsControls = [
       },
       "timeout": {
         "default": null,
-        "description": "How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.",
+        "description": "How long a request for permission waits before the timeout policy applies. Leave blank to wait indefinitely unless the request has its own timer.",
         "format": "uint64",
         "minimum": 1,
         "title": "Approval timeout",
