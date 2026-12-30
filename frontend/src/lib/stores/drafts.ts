@@ -15,6 +15,7 @@ import { get, writable, type Readable } from "svelte/store";
 
 import type { Shelf } from "../kept-in-browser";
 import { randomUuid } from "../random-uuid";
+import { forgetBoardDrafts, keepBoardDrafts } from "./board-drafts";
 
 /** A picture that goes with the next message. */
 export interface DraftPicture {
@@ -337,7 +338,9 @@ export async function keepDrafts(on: Shelf): Promise<void> {
       // The draft on this page stands where the other tab's cannot be read.
     });
   });
+  const restoreBoardDrafts = keepBoardDrafts(on);
   const kept = await on.entries();
+  restoreBoardDrafts(kept);
   const read = new Map<string, Draft>();
   for (const [key, value] of kept) {
     const conversation = conversationOf(key);
@@ -377,6 +380,7 @@ export async function keepDrafts(on: Shelf): Promise<void> {
 
 /** Forget every draft and stop keeping them: for a test's clean start. */
 export function forgetDraftsForTest(): void {
+  forgetBoardDrafts();
   all.set(new Map());
   touchedLocally.clear();
   revisions.clear();

@@ -170,11 +170,26 @@ pub(super) async fn session_tool_surface(
 ) -> SessionToolSurface {
     let device = crate::device::resolve_device(state, session_metadata).await;
     let active = state.active_config();
+    // The session identifies an admitted worker. Neither an agent definition
+    // nor a tool grant gives a session a place on the board.
+    let board_member = match &attribution {
+        Some(owner) if super::agent_call_scope(session_metadata).is_some() => {
+            match crate::workflow::board_worker(state, owner.session_id).await {
+                Ok(worker) => worker.is_some(),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot determine board membership for tool offers");
+                    false
+                }
+            }
+        }
+        _ => false,
+    };
     let mut base_registry = scoped_builtin_registry(
         state.active_tool_dispatcher().registry(),
         &active.runtime.tools,
         config,
         browser,
+        board_member,
     );
     let permissions = build_permission_config(
         config,
@@ -1703,12 +1718,18 @@ fn scoped_builtin_registry(
     installed: &swage_config::ToolConfig,
     config: &swage_config::ResolvedConfig,
     browser: Option<Arc<crate::browser::BrowserTurn>>,
+    board_member: bool,
 ) -> swage_tool::registry::ToolRegistry {
     use crate::tool::web_search::WebSearchTool;
 
     let mut replacements: Vec<Arc<dyn swage_tool::tool::Tool>> = browser
         .map(|browser| crate::tool::browser::browser_tools(Some(browser)))
         .unwrap_or_default();
+    if board_member {
+        use crate::tool::workflows::{CONTROL, INSPECT};
+        replacements.push(Arc::new(INSPECT.for_board_member()));
+        replacements.push(Arc::new(CONTROL.for_board_member()));
+    }
     // The advertised deadline and the host executor follow the same
     // session settings as the sandbox child.
     let settings = &config.runtime.tools;
@@ -2497,11 +2518,14 @@ pub(crate) fn turn_offered_tools(
     let names = registry
         .list()
         .into_iter()
-        .filter(|name| registry.is_listed(name) && tool_permission_offers(&permissions, name))
+        .filter(|name| registry.is_listed(name))
         .filter(|name| {
-            registry
-                .get(name)
-                .is_some_and(|tool| filter.as_ref().is_none_or(|filter| filter(tool.as_ref())))
+            registry.get(name).is_some_and(|tool| {
+                swage_tool::operation::of_tool(name).any(|key| {
+                    tool.offers_grant(key)
+                        && swage_tool::permission::check_permission(&permissions, key).is_ok()
+                }) && filter.as_ref().is_none_or(|filter| filter(tool.as_ref()))
+            })
         })
         .map(str::to_string)
         .collect();
