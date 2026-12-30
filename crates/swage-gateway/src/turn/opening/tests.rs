@@ -1925,3 +1925,50 @@ async fn discovery_keeps_the_opening_but_loses_access_to_a_withdrawn_tool() {
         "Lost the original opening on withdrawal of {changed:?}"
     );
 }
+
+#[tokio::test]
+async fn a_specialists_skill_list_stays_bounded_with_or_without_the_discovery_tools() {
+    for (denied, full) in [
+        (&["skill_activate"][..], false),
+        (&["tool_help"], false),
+        (&["tool_search", "skill_activate"], false),
+        (&[][..], false),
+        (&["skill_activate"], true),
+    ] {
+        let conversation = Conversation::new(vec![says("Done.")]).await;
+        conversation.configure(|config| {
+            config.runtime.tools.permissions.allow = vec!["*".into()];
+            config.runtime.tools.permissions.deny =
+                denied.iter().map(|name| (*name).into()).collect();
+            if full {
+                config.experimentation.locations.insert(
+                    crate::experimentation::LOCATION_TOOL_OFFER.into(),
+                    swage_config::model::ExperimentLocationConfig {
+                        enabled: true,
+                        forced_variant: Some("in-full".into()),
+                    },
+                );
+            }
+        });
+        let names = (0..320)
+            .map(|i| format!("filing-in-department-{i:03}"))
+            .collect::<Vec<_>>();
+        for name in &names {
+            conversation.write_skill(name, "File it.");
+        }
+        conversation.turn("Hello").await;
+        let request = &conversation.requests()[0];
+        let text = system_text(request);
+        let listed = names.iter().filter(|name| text.contains(*name)).count();
+        assert!(listed > 0, "{denied:?}");
+        assert_eq!(listed == names.len(), full, "{denied:?}: {listed}");
+        assert_eq!(
+            request
+                .tool_definitions
+                .iter()
+                .any(|tool| tool["name"] == "tool_search"),
+            denied.is_empty(),
+            "{denied:?}"
+        );
+    }
+}

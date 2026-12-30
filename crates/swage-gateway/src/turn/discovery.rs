@@ -187,6 +187,47 @@ use swage_context::tool_discovery::{
     self as words, CALL_TOOL, HELP_TOOL, Kind, Listed, SEARCH_TOOL,
 };
 
+fn context_window(config: &swage_config::ResolvedConfig) -> usize {
+    config
+        .models
+        .default_model()
+        .and_then(|model| model.context_window_in_force())
+        .map_or(32768, |limit| limit.value as usize)
+}
+
+fn listing_budget(window: usize) -> usize {
+    (window / 20).clamp(256, 1500)
+}
+
+impl Policy {
+    /// Even without the discovery tools, orientation can list skills the
+    /// person can load. Bound that list too, including for a child without
+    /// a dispatcher. Active skills and the catalogue used by calls are separate.
+    pub(super) fn opening_skills(
+        self,
+        mut skills: Vec<AvailableSkill>,
+        listing: Option<&str>,
+        offered: &swage_tool::registry::OfferedTools,
+        config: &swage_config::ResolvedConfig,
+        tokeniser: &dyn Tokeniser,
+    ) -> Vec<AvailableSkill> {
+        if listing.is_some() {
+            return Vec::new();
+        }
+        if matches!(self, Self::Discover) {
+            let budget = listing_budget(context_window(config));
+            let can_activate = offered.is_offered(SKILL_ACTIVATE_TOOL);
+            let fits = |n| {
+                tokeniser.count_text(&available_skill_list(&skills[..n], can_activate)) <= budget
+            };
+            if !skills.is_empty() && !fits(skills.len()) {
+                skills.truncate(fitting_count(skills.len() - 1, fits));
+            }
+        }
+        skills
+    }
+}
+
 /// Short lists cost less than teaching the model to use three more tools.
 /// Keep an already small offer intact, including a specialist's own tools.
 pub(super) async fn prepare(
@@ -207,11 +248,7 @@ pub(super) async fn prepare(
         return full(dispatcher);
     }
     let catalogue = Catalogue::current(&dispatcher, skills.to_vec()).await;
-    let window = config
-        .models
-        .default_model()
-        .and_then(|model| model.context_window_in_force())
-        .map_or(32768, |limit| limit.value as usize);
+    let window = context_window(config);
     let standing = standing.filter(|opening| {
         opening.for_model(config) && opening.sent_tool_names().contains(CALL_TOOL)
     });
@@ -227,7 +264,7 @@ pub(super) async fn prepare(
     ) else {
         return full(dispatcher);
     };
-    let budget = (window / 20).clamp(256, 1500);
+    let budget = listing_budget(window);
     // A short skills list alone need not introduce three tools or change
     // how the session learns about a tool added to its full set later.
     if plan.listed.is_empty()
@@ -359,15 +396,20 @@ fn render(entries: &[Entry<'_>], tokeniser: &dyn Tokeniser, budget: usize) -> St
         )
         .expect("at least one tool or skill")
     };
+    show(fitting_count(2 * total, |n| {
+        tokeniser.count_text(&show(n)) <= budget
+    }))
+}
+
+fn fitting_count(mut high: usize, fits: impl Fn(usize) -> bool) -> usize {
     let mut low = 0;
-    let mut high = 2 * total;
     while low < high {
         let mid = (low + high).div_ceil(2);
-        if tokeniser.count_text(&show(mid)) <= budget {
+        if fits(mid) {
             low = mid;
         } else {
             high = mid - 1;
         }
     }
-    show(low)
+    low
 }
