@@ -94,6 +94,7 @@ pub(super) enum HostCommand {
         reply: oneshot::Sender<Result<Value, String>>,
     },
     PostEvent {
+        cancellation: CancellationToken,
         event: RunEventPost,
         reply: oneshot::Sender<Result<Value, String>>,
     },
@@ -140,6 +141,8 @@ pub(super) struct ChannelWorkflowHost {
 
 #[derive(Default)]
 pub(super) struct HostCommandAdmission {
+    /// Closes the queue before a limit stops work already in flight.
+    pub(super) closed: CancellationToken,
     pub(super) seq: Arc<AtomicU64>,
     pub(super) legacy_worker_options_through: Option<u64>,
     /// Present when an engine drives the host. Closed when its thread ends.
@@ -174,9 +177,12 @@ impl HostCommand {
     }
 
     pub(super) fn reject_parked(self) {
-        let message = "WorkflowCancelledError: workflow run parked";
+        self.reject("WorkflowCancelledError: workflow run parked");
+    }
+
+    pub(super) fn reject(self, message: &str) {
         match self {
-            Self::Attended { command, .. } => command.reject_parked(),
+            Self::Attended { command, .. } => command.reject(message),
             Self::Agent { reply, .. } | Self::DispatchAgent { reply, .. } => {
                 let _ = reply.send(Err(WorkflowHostError::Message(message.into())));
             }
@@ -449,10 +455,14 @@ impl WorkflowHost for ChannelWorkflowHost {
     async fn post_run_event(
         &self,
         event: RunEventPost,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::PostEvent { event, reply })?;
+        let _unheard = self.ask(HostCommand::PostEvent {
+            event,
+            cancellation,
+            reply,
+        })?;
         receive
             .await
             .map_err(|_| "workflow host dropped event reply".to_string())?

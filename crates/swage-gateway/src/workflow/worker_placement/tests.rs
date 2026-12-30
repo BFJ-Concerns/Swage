@@ -1257,3 +1257,207 @@ async fn cancelling_a_run_during_worker_checkout_stops_git_before_dispatch() {
     assert_eq!(placement.status, "failed");
     assert!(!journal.iter().any(|row| row.kind == "agent_call"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_workers_keep_their_results_when_the_script_returns_after_restart() {
+    use crate::workflow::staged_pauses::{
+        PAUSE_BEFORE_WORKER_WORKTREE_FINISH,
+        workflow_cleanup_test_hook::{Point, install_at},
+        workflow_pause_test_hook,
+    };
+    use swage_protocol::client::workflow::PostWorkflowRunEventRequest;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    seed_git_repo(&repo);
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap().id;
+    grant_workspace(&storage, topic, &repo).await;
+    let tool = Arc::new(PlacementWriteTool::default());
+    let gateway = || {
+        AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(PlacementWritingProvider::default()),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(
+                vec![tool.clone() as Arc<dyn crate::tool::Tool>],
+            ),
+            None,
+        )
+        .with_worktree_root(fixture.path().join("workers"))
+    };
+    let state = gateway();
+    let finish = workflow_pause_test_hook::install(PAUSE_BEFORE_WORKER_WORKTREE_FINISH, topic);
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                const options = { cwd: args.repo, isolation: "worktree" };
+                await agent("write first-marker", options);
+                await agent("write second-marker", options);
+                await agent("leave worktree unchanged", options);
+                await awaitEvent({ kinds: ["operator.continue"] });
+                return "finished";
+            "#
+            .into(),
+            args: serde_json::json!({"repo":repo}),
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    // Commit the first worker's edit before it finishes. Its status will
+    // be clean, but its detached HEAD is the only copy of the commit.
+    tokio::time::timeout(crate::test_support::HANG_BOUND, finish.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let committed = tool.writes.lock().unwrap()[0].1.clone();
+    for args in [
+        &["add", "first-marker"][..],
+        &["commit", "-m", "worker edit"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&committed)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    finish.release.add_permits(1);
+    wait_for_run_state(&storage, run.id, "parked").await;
+    crate::workflow::test_support::wait_for_active_workflow_run_release(&state, run.id).await;
+    let changed = tool.writes.lock().unwrap()[1].1.clone();
+    let unchanged = storage
+        .list_workflow_journal(run.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.kind == "agent_call" && row.request["prompt"] == "leave worktree unchanged")
+        .unwrap()
+        .result
+        .unwrap()["working_directory"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!std::path::Path::new(&unchanged).exists());
+    let marker = changed.join("second-marker");
+    assert!(marker.exists());
+    crate::shutdown::shutdown_active_turns(&state).await;
+    drop(state);
+
+    storage
+        .record_gateway_interruption(chrono::Utc::now())
+        .await
+        .unwrap();
+    let restarted = gateway();
+    restarted
+        .worktree_host
+        .recover(&restarted.worktree_recovery_claims().await.unwrap())
+        .await
+        .unwrap();
+    let cleanup = install_at(run.id, Point::ReturnedCleanup);
+    crate::workflow::run_event::post_run_event(
+        State(restarted.clone()),
+        Default::default(),
+        Path(run.id),
+        Json(PostWorkflowRunEventRequest {
+            kind: "operator.continue".into(),
+            payload: Value::Null,
+        }),
+    )
+    .await
+    .unwrap();
+    let ended = wait_for_run_state(&storage, run.id, "completed").await;
+    assert_eq!(ended.final_output, Some(serde_json::json!("finished")));
+    tokio::time::timeout(crate::test_support::HANG_BOUND, cleanup.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    assert!(
+        !std::path::Path::new(&unchanged).exists(),
+        "replay recreated a clean checkout"
+    );
+    cleanup.release.add_permits(1);
+    tokio::time::timeout(crate::test_support::HANG_BOUND, cleanup.finished.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    assert_eq!(tool.writes.lock().unwrap().len(), 2);
+    let saved = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&committed)
+        .args(["show", "HEAD:first-marker"])
+        .output()
+        .unwrap();
+    assert_eq!(saved.stdout, b"first-marker");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "second-marker");
+    assert!(!std::path::Path::new(&unchanged).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_mid_checkout_retries_the_same_placement_on_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    seed_git_repo(&repo);
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch checkout-started\nexec sleep 90\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let root = fixture.path().join("workers");
+    let (state, storage) = crate::workflow::test_support::workflow_test_state();
+    let topic = storage.general_scope().await.unwrap().id;
+    grant_workspace(&storage, topic, &repo).await;
+    let state = state.with_worktree_root(&root);
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"await agent("work", {cwd:args.repo, isolation:"worktree"}); return true;"#
+                .into(),
+            args: serde_json::json!({"repo":repo}),
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let checkout = root.join(run.id.to_string()).join("worker-0");
+    crate::test_support::observe_until(async || {
+        checkout.join("checkout-started").exists().then_some(())
+    })
+    .await
+    .expect("Git reached checkout");
+    crate::shutdown::shutdown_active_turns(&state).await;
+    crate::workflow::test_support::wait_for_active_workflow_run_release(&state, run.id).await;
+    let before = storage.list_workflow_journal(run.id).await.unwrap();
+    assert_eq!(before[0].status, "started");
+    std::fs::remove_file(hook).unwrap();
+    storage
+        .record_gateway_interruption(chrono::Utc::now())
+        .await
+        .unwrap();
+    let (restarted, _) = crate::workflow::test_support::scripted_state(
+        &storage,
+        vec![scripted_text_output("finished")],
+    );
+    let restarted = restarted.with_worktree_root(root);
+    assert_eq!(
+        crate::workflow::resumption::resume_owed_workflow_runs(&restarted).await,
+        1
+    );
+    wait_for_run_state(&storage, run.id, "completed").await;
+    let after = storage.list_workflow_journal(run.id).await.unwrap();
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(after[0].status, "completed");
+    assert!(!checkout.exists());
+}
