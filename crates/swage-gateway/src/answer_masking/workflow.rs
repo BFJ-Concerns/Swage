@@ -253,6 +253,8 @@ fn mask_attempt_cause(cause: &mut WorkflowAttemptCause, secrets: &[String]) {
         } => {
             mask_record_text(primary_failure, secrets);
         }
-        WorkflowAttemptCause::First | WorkflowAttemptCause::AfterInterruption => {}
+        WorkflowAttemptCause::First
+        | WorkflowAttemptCause::AfterAnswer
+        | WorkflowAttemptCause::AfterInterruption => {}
     }
 }

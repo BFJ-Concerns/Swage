@@ -19720,6 +19720,12 @@
             "$ref": "#/components/schemas/WorkflowCallUsage",
             "description": "What the call spent, or why that is not known. A call the provider\nreported no usage for reads as unavailable with a reason, so budget\nreconstruction never reads absence as zero spend."
           },
+          "waiting_for_permission": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "worktree": {
             "anyOf": [
               {
@@ -19896,6 +19902,19 @@
             "properties": {
               "cause": {
                 "const": "first",
+                "type": "string"
+              }
+            },
+            "required": [
+              "cause"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The worker continued after a permission decision.",
+            "properties": {
+              "cause": {
+                "const": "after_answer",
                 "type": "string"
               }
             },

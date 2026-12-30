@@ -1349,6 +1349,17 @@ impl ApprovalStore for SqliteStorage {
             };
             let mut matched = None;
             for (answer, stored_digest) in unused {
+                // A worker continues on its own answer. Another worker
+                // sharing the conversation must not spend its one-off yes.
+                if let Some(place) = &answer.place
+                    && sessions.first() != Some(&place.session_id)
+                    && tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND origin_kind='workflow_worker')",
+                        [place.session_id.to_string()], |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    continue;
+                }
                 let masked_without_digest = stored_digest.is_none()
                     && (answer
                         .tool_name
@@ -1869,6 +1880,8 @@ impl ApprovalStore for SqliteStorage {
                    AND id IN (SELECT id FROM session_questions WHERE session_id IS NULL)",
                 [],
             )?;
+            let rows_changed =
+                rows_changed + super::workflow::close_finished_worker_questions(conn, None)?;
             Ok(rows_changed as u64)
         })
         .await

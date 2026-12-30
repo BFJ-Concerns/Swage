@@ -470,6 +470,37 @@ const NEVER_GOES_ON: &str =
     "(r.state IN ('completed','failed','cancelled') OR (r.state = 'interrupted' AND
     json_extract(r.terminal_account_json,'$.ending.ending') IS 'interrupted_without_resume'))";
 
+/// Withdraw permission questions in the same transaction as the worker
+/// or run ending. A session can work on successive calls, so only the
+/// asking turn identifies a failed call. At startup also cover runs that
+/// ended before the gateway began withdrawing these questions.
+pub(super) fn close_finished_worker_questions(
+    conn: &rusqlite::Connection,
+    run: Option<&str>,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        &format!(
+            "UPDATE approval_requests AS q
+             SET state='expired', offered='[]', decided_at=?2,
+                 decision_reason='The workflow work that asked has ended.'
+             WHERE q.state='pending' AND q.owner_session_id IS NOT NULL
+               AND json_extract(q.subject,'$.kind') NOT IN ('keep_change','schedule_needs','unrestricted')
+               AND json_extract(q.place,'$.turn_id') IS NOT NULL
+               AND EXISTS (
+                 SELECT 1 FROM sessions s JOIN workflow_runs r ON r.id=s.origin_source_id
+                 WHERE s.id=json_extract(q.place,'$.session_id') AND s.origin_kind='workflow_worker'
+                   AND (?1 IS NULL OR r.id=?1)
+                   AND ({NEVER_GOES_ON} OR EXISTS (
+                     SELECT 1 FROM workflow_journal j, json_each(j.dispatch_attempts_json) a
+                     WHERE j.run_id=r.id AND j.kind='agent_call' AND j.status!='started'
+                       AND json_extract(a.value,'$.turn_id')=json_extract(q.place,'$.turn_id')
+                   ))
+               )"
+        ),
+        params![run, Utc::now().to_rfc3339()],
+    )
+}
+
 /// The questions run `?1` posted as events that nobody has answered, `q` the
 /// event and `asked` the journal entry that posted it.
 fn open_event_questions() -> String {
@@ -1118,6 +1149,7 @@ impl WorkflowStore for SqliteStorage {
             if !claimed {
                 return Ok(Ok(None));
             }
+            close_finished_worker_questions(&tx, Some(&run_id))?;
             tx.execute("UPDATE workflow_run_holds SET state='closed' WHERE run_id=?1 AND state='open'", [&run_id])?;
             let (count, mut order): (i64, i64) = tx.query_row(
                 "SELECT COUNT(*), COALESCE(MAX(completed_order), 0) FROM workflow_journal WHERE run_id=?1",
@@ -1657,7 +1689,7 @@ impl WorkflowStore for SqliteStorage {
             )?;
             let order: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(completed_order),0)+1 FROM workflow_journal WHERE run_id=?1",
-                [run_id],
+                [&run_id],
                 |row| row.get(0),
             )?;
             tx.execute(
@@ -1667,6 +1699,7 @@ impl WorkflowStore for SqliteStorage {
                      ELSE json_patch(COALESCE(terminal_metadata_json, '{}'), ?6) END WHERE id=?1",
                 params![id.to_string(), error_message, order, now.to_rfc3339(), request, terminal_metadata],
             )?;
+            close_finished_worker_questions(&tx, Some(&run_id))?;
             tx.commit()?;
             conn.query_row(
                 &format!("SELECT {JOURNAL_COLUMNS} FROM workflow_journal WHERE id=?1"),

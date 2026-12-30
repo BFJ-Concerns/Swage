@@ -548,7 +548,7 @@
                 {:else if entry.status === "failed"}
                   <span class="detail">{entry.error_message ?? "failed"}</span>
                 {:else}
-                  <span class="detail">still working</span>
+                  <span class="detail">{entry.agent_call?.waiting_for_permission ? "waiting for your permission in Activity" : "still working"}</span>
                 {/if}
               </li>
             {/each}
