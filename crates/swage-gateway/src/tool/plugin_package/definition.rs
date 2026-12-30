@@ -22,8 +22,9 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      the person nothing was installed. Use a new `install` call to get fresh approval for \
      the current package and what it would change.\n\n\
      Installing a provider wrapper package leaves enablement unchanged whatever the scope. \
-     A wrapper takes effect only after you place its revision in the provider call list \
-     with `settings` and the gateway restarts. Installation enables other plugins in the \
+     Changes to the provider call list made with `settings` take effect on restart. \
+     Installing a revision can immediately block or restore calls under the current list. \
+     Installation enables other plugins in the \
      chosen scope unless `scope` is `none`. A topic's own `enable` or `disable` overrides \
      the install's there. `remove` takes a plugin out everywhere, with its \
      enablement, its grants and its saved settings. One shipped with Swage can only be \

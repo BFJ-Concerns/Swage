@@ -184,25 +184,23 @@ pub(crate) async fn preview(
     digest: &str,
     enable: &PluginInstallEnablement,
     shown_topic_id: Option<Uuid>,
-) -> PluginControlPreview {
+) -> Result<PluginControlPreview, PluginServiceError> {
     let enable = effective_enablement(manifest, enable.clone());
     let prospect = Prospect::Install {
         manifest,
         enable: &enable,
     };
-    ControlSettings::read_with(
-        state,
-        account_topic(&enable, shown_topic_id),
-        None,
-        Some(prospect),
-    )
-    .await
-    .preview(
+    let topic = account_topic(&enable, shown_topic_id);
+    let effects = super::provider_wrapper_settings::install_effects(state, manifest).await?;
+    let settings = ControlSettings::read_with(state, topic, None, Some(prospect)).await;
+    Ok(settings.preview(
         manifest,
         digest.to_owned(),
         enable,
         state.plugins.summary(&manifest.name),
-    )
+        topic,
+        effects,
+    ))
 }
 
 pub struct Shown<'a> {
@@ -224,7 +222,7 @@ impl Agreement<'_> {
     ) -> Result<(), PluginServiceError> {
         match self {
             Self::Page(state, shown) => {
-                let now = preview(state, manifest, digest, enable, shown.topic_id).await;
+                let now = preview(state, manifest, digest, enable, shown.topic_id).await?;
                 if now != *shown.preview {
                     return Err(PluginServiceError::Stale(format!(
                         "What this install would change is no longer what was shown: {}. Nothing was installed. Check the package and install again.",
@@ -246,7 +244,6 @@ impl Agreement<'_> {
 /// An install question also accounts for the conversation's own agent.
 pub(crate) struct Review {
     pub preview: PluginControlPreview,
-    pub topic_id: Option<Uuid>,
     pub agent: Option<(String, ControlSettings)>,
 }
 
@@ -265,7 +262,7 @@ impl Review {
         let enable = effective_enablement(manifest, enable.clone());
         let topic_id =
             account_topic(&enable, None).or_else(|| session.as_ref().map(|s| s.topic_id));
-        let preview = preview(state, manifest, digest, &enable, topic_id).await;
+        let preview = preview(state, manifest, digest, &enable, topic_id).await?;
         let agent = match session {
             Some(session) if Some(session.topic_id) == topic_id => {
                 let after = Prospect::Install {
@@ -283,11 +280,7 @@ impl Review {
             }
             _ => None,
         };
-        Ok(Self {
-            preview,
-            topic_id,
-            agent,
-        })
+        Ok(Self { preview, agent })
     }
 
     pub(crate) fn identity(&self) -> serde_json::Value {
@@ -305,7 +298,7 @@ impl Review {
             );
             (name, choices)
         });
-        serde_json::json!([self.preview, self.topic_id, agent])
+        serde_json::json!([self.preview, agent])
     }
 }
 
@@ -369,6 +362,12 @@ fn changes_since(shown: &PluginControlPreview, now: &PluginControlPreview) -> Ve
         "adds the reply button",
         &mut changes,
     );
+    if shown.provider_call_effects != now.provider_call_effects {
+        changes.push("the effect on provider calls has changed".into());
+    }
+    if shown.controls_topic_id != now.controls_topic_id {
+        changes.push("the topic shown for the controls has changed".into());
+    }
     if shown.package_digest != now.package_digest {
         changes.push("the package contents have changed".into());
     }

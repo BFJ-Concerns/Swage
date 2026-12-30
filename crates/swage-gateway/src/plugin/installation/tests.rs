@@ -1638,3 +1638,103 @@ parameters = { type = "object" }
         std::fs::read(command).unwrap()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_with_a_new_label_is_still_available_in_the_preview_topic() {
+    let f = fixture().await;
+    let dir = clip_package(f.root.path(), "greeter", true);
+    let shown = f.preview(&dir, None).await;
+    assert_eq!(f.install_shown(&dir, None, &shown).await.0, StatusCode::OK);
+    let path = dir.join("plugin.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, text.replace("Clip", "Keep")).unwrap();
+    let upgrade = f.preview(&dir, Some(f.topic)).await;
+    assert_eq!(upgrade["removed_reply_controls"], json!([]));
+    assert_eq!(upgrade["reply_controls"][0]["label"], "Keep");
+    assert_eq!(
+        upgrade["reply_controls"][0]["topic_choice"],
+        "plugin greeter"
+    );
+    assert_eq!(upgrade["controls_topic_id"], json!(f.topic));
+    assert_eq!(
+        f.install_shown(&dir, None, &upgrade).await.0,
+        StatusCode::CONFLICT
+    );
+}
+
+fn placement(revision: u32) -> swage_config::ProviderCallPlacement {
+    swage_config::ProviderCallPlacement {
+        wrappers: vec![swage_config::PlacedWrapper {
+            plugin: "greeter".into(),
+            wrapper: "check".into(),
+            revision,
+        }],
+    }
+}
+
+fn wrapper_package(f: &Fixture) -> PathBuf {
+    let dir = f.package();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        r#"
+name = "greeter"
+version = "1"
+description = "Checks requests."
+script = "plugin.js"
+[[provides.provider_wrappers]]
+name = "check"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("plugin.js"),
+        r#"swage.provide.providerWrapper("check", { request() { return { action: "continue" }; } });"#,
+    )
+    .unwrap();
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_can_block_live_calls_and_restore_the_saved_placement() {
+    use crate::plugin::provider_wrapper::InstallCallWrapper;
+
+    let mut f = fixture().await;
+    let dir = wrapper_package(&f);
+    let shown = f.preview(&dir, None).await;
+    assert_eq!(f.install_shown(&dir, None, &shown).await.0, StatusCode::OK);
+    f.state
+        .place_provider_wrappers(InstallCallWrapper::for_placement(placement(1)).unwrap());
+    placement(2).save(f.root.path()).unwrap();
+    let upgrade = f.preview(&dir, None).await;
+    let effects = &upgrade["provider_call_effects"];
+    let live = effects[0].as_str().unwrap();
+    assert!(
+        live.contains("immediately") && live.contains("stop all"),
+        "{live}"
+    );
+    assert!(
+        live.contains("check") && live.contains("revision 1"),
+        "{live}"
+    );
+    let saved = effects[1].as_str().unwrap();
+    assert!(
+        saved.contains("restart") && saved.contains("available"),
+        "{saved}"
+    );
+
+    // Even a package which no longer declares wrappers affects this placement.
+    let withdrawn = f.preview(&f.package(), None).await;
+    assert_eq!(withdrawn["provider_wrappers"], json!([]));
+    assert_eq!(withdrawn["provider_call_effects"][0], live);
+    let dir = wrapper_package(&f);
+    placement(1).save(f.root.path()).unwrap();
+    assert_eq!(
+        f.install_shown(&dir, None, &upgrade).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(f.state.plugins.summary("greeter").unwrap().revision, 1);
+    let fresh = f.preview(&dir, None).await;
+    assert_eq!(f.install_shown(&dir, None, &fresh).await.0, StatusCode::OK);
+    let listed = super::list(&f.state).await.unwrap();
+    assert!(listed.provider_calls.wrappers[0].problem.is_some());
+}

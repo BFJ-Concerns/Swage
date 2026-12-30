@@ -8683,6 +8683,14 @@
     "PluginControlPreview": {
       "description": "The controls of the page a package on disk offers, before installation:\neach with who serves it once the package is installed and enabled as\nasked.",
       "properties": {
+        "controls_topic_id": {
+          "description": "Topic described by the controls, including those being withdrawn.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "disabled_topics": {
           "items": {
             "format": "uuid",
@@ -8716,6 +8724,13 @@
         "package_digest": {
           "description": "SHA-384 of the package tree, including process commands and helpers.",
           "type": "string"
+        },
+        "provider_call_effects": {
+          "description": "Effects on Swage’s provider calls immediately and after a restart.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "provider_wrappers": {
           "items": {
@@ -8765,6 +8780,7 @@
         "package_digest",
         "grants",
         "provider_wrappers",
+        "provider_call_effects",
         "enable",
         "enabled_for_install",
         "enabled_topics",

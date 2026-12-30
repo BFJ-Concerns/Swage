@@ -74,16 +74,16 @@ pub async fn preview_plugin_controls(
         .await
         .map_err(plugin_service_error)?;
     let _installing = state.plugins.hold_installs().await;
-    Ok(Json(
-        installation::preview(
-            &state,
-            &manifest,
-            &digest,
-            &request.enable,
-            request.shown_topic_id,
-        )
-        .await,
-    ))
+    installation::preview(
+        &state,
+        &manifest,
+        &digest,
+        &request.enable,
+        request.shown_topic_id,
+    )
+    .await
+    .map(Json)
+    .map_err(plugin_service_error)
 }
 
 /// `POST /api/plugins` — install a package from a directory on this host as

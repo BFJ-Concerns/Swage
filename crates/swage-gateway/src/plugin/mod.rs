@@ -818,6 +818,30 @@ impl PluginService {
         .await
     }
 
+    // Removed revisions still count, even when there is no installed summary.
+    async fn install_history(
+        &self,
+        name: &str,
+    ) -> Result<(Vec<PluginRevisionRecord>, u32), PluginServiceError> {
+        let history: Vec<_> = self
+            .storage
+            .list_plugin_revisions()
+            .await?
+            .into_iter()
+            .filter(|revision| revision.plugin_name == name)
+            .collect();
+        let next_revision = history
+            .last()
+            .map_or(0, |record| record.revision)
+            .checked_add(1)
+            .ok_or_else(|| {
+                PluginServiceError::Refused(format!(
+                    "plugin '{name}' has reached the maximum revision number"
+                ))
+            })?;
+        Ok((history, next_revision))
+    }
+
     /// Install the package at `source` where `agreed` passes its manifest.
     /// What `agreed` sees is the manifest of the copy taken for this
     /// install, which is the one that serves, whatever the directory held
@@ -844,22 +868,7 @@ impl PluginService {
             }
         }
         function::validate_functions(&package.manifest, &self.read(), reserved_tool_names)?;
-        let history: Vec<_> = self
-            .storage
-            .list_plugin_revisions()
-            .await?
-            .into_iter()
-            .filter(|revision| revision.plugin_name == name)
-            .collect();
-        let next_revision = history
-            .last()
-            .map_or(0, |record| record.revision)
-            .checked_add(1)
-            .ok_or_else(|| {
-                PluginServiceError::Refused(format!(
-                    "plugin '{name}' has reached the maximum revision number"
-                ))
-            })?;
+        let (history, next_revision) = self.install_history(&name).await?;
 
         #[cfg(test)]
         crate::settings::config_write_pause::wait(source).await;

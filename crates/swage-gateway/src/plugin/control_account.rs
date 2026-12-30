@@ -177,6 +177,8 @@ impl ControlSettings {
         package_digest: String,
         enable: PluginInstallEnablement,
         previous: Option<swage_protocol::client::plugin::PluginSummary>,
+        controls_topic_id: Option<Uuid>,
+        provider_call_effects: Vec<String>,
     ) -> PluginControlPreview {
         let offering = self
             .standings
@@ -191,9 +193,11 @@ impl ControlSettings {
         removed
             .web_actions
             .retain(|old| !web_actions.iter().any(|new| new.name == old.name));
-        removed
-            .reply_controls
-            .retain(|old| !reply_controls.contains(old));
+        removed.reply_controls.retain(|old| {
+            !reply_controls
+                .iter()
+                .any(|new| new.name == old.name && new.shared == old.shared)
+        });
         let mut preview = PluginControlPreview {
             name: manifest.name.clone(),
             version: manifest.version.clone(),
@@ -203,6 +207,8 @@ impl ControlSettings {
             enabled_topics: offering.enabled_topics.iter().copied().collect(),
             disabled_topics: offering.disabled_topics.iter().copied().collect(),
             replaced_revision,
+            controls_topic_id,
+            provider_call_effects,
             grants: manifest
                 .grants
                 .iter()

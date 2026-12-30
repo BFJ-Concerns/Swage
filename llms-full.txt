@@ -7417,7 +7417,8 @@ its `plugin_installed` event and the requested enablement with its
 `plugin_enabled` event commit in one transaction (`install_from`), so a failed
 write leaves the earlier revision and enablement in force. A package with any
 `provides.provider_wrappers` is installed as `unchanged` whatever `enable`
-says: it takes effect only by [placement](#placing-wrappers) and a restart. At
+says. A restart takes up a new [placement](#placing-wrappers), but each call
+checks the revisions in the running list against the installed plugins. At
 start, `PluginService::install_shipped` installs each shipped package
 (provenance `shipped`) whose version has no shipped revision yet, enabled for
 the install where the install scope has no saved decision. A package already
@@ -7449,7 +7450,9 @@ For `POST /api/plugins`, reuse `source_path`, `enable` and `shown_topic_id`
 and pass the entire `PluginControlPreview` as `shown`. Omitting it skips
 comparison. The preview includes `name`, `version`, `package_digest`
 (SHA-384 over the package tree including helpers and file modes), `grants`,
-`provider_wrappers`, `replaced_revision`, effective `enable`,
+`provider_wrappers`, `provider_call_effects` (immediate effects and those of
+a different saved list after restart), `controls_topic_id` (the topic of the
+control choices), `replaced_revision`, effective `enable`,
 `enabled_for_install`, `enabled_topics`, `disabled_topics`, `web_actions`,
 `reply_controls`, `removed_web_actions` and `removed_reply_controls`.
 A reply control’s `shared` distinguishes a shared button from a private one.
@@ -7544,8 +7547,8 @@ checked at execution (`VersionReview`). If the copy to install or its effects
 differ from what was approved, tell the person nothing was installed. Make a
 new `install` call so the person can review and approve what would happen now.
 A provider wrapper package leaves enablement unchanged whatever the requested
-`scope`. Its wrapper takes effect only after [placement](#placing-wrappers)
-of that revision and a gateway restart.
+`scope`. The [placement](#placing-wrappers) in force can stop or resume
+provider calls immediately when a revision is installed.
 
 The note for an install or enablement gives the plugin's name, version,
 profile, grants, tools, hooks, placements, browser controls and reply controls

@@ -240,7 +240,9 @@ impl super::Tool for PluginPackageTool {
                     .await
                     .map_err(service_error)?;
                 Ok(json!({
-                    "plugins": listed.plugins.iter().map(plugin_view).collect::<Vec<_>>()
+                    "plugins": listed.plugins.iter().map(|plugin| {
+                        plugin_view(plugin, ControlsIn::Conversation(topic_id))
+                    }).collect::<Vec<_>>()
                 }))
             }
             Request::Install { source_path, scope } => {
@@ -257,9 +259,10 @@ impl super::Tool for PluginPackageTool {
                 )
                 .await
                 .map_err(service_error)?;
+                let topic_id = topic_of(&target);
                 let changed = match target {
                     _ if !summary.provides.provider_wrappers.is_empty() => format!(
-                        "Installed plugin {} revision {}. Enablement is unchanged. Its wrapper takes effect only after placement and a gateway restart.",
+                        "Installed plugin {} revision {}. Enablement is unchanged. Provider calls use the wrapper list in force, which names exact revisions.",
                         summary.name, summary.revision
                     ),
                     PluginInstallEnablement::Unchanged => format!(
@@ -273,7 +276,9 @@ impl super::Tool for PluginPackageTool {
                         installation::scope_label(topic_of(&target))
                     ),
                 };
-                Ok(json!({ "changed": changed, "plugin": plugin_view(&summary) }))
+                Ok(
+                    json!({ "changed": changed, "plugin": plugin_view(&summary, ControlsIn::Target(topic_id)) }),
+                )
             }
             Request::Enable { plugin, scope } => {
                 switch(state, context, &plugin, scope, true, session_id).await
@@ -302,7 +307,7 @@ impl super::Tool for PluginPackageTool {
                 let summary = bind(state, context, &plugin, request).await?;
                 Ok(json!({
                     "changed": format!("Granted plugin {plugin} the secret {secret_id} as {secret_name}."),
-                    "plugin": plugin_view(&summary),
+                    "plugin": plugin_view(&summary, ControlsIn::Target(None)),
                 }))
             }
             Request::RevokeSecret {
@@ -317,7 +322,7 @@ impl super::Tool for PluginPackageTool {
                 let summary = bind(state, context, &plugin, request).await?;
                 Ok(json!({
                     "changed": format!("Revoked plugin {plugin}'s secret {secret_name}."),
-                    "plugin": plugin_view(&summary),
+                    "plugin": plugin_view(&summary, ControlsIn::Target(None)),
                 }))
             }
         }
@@ -360,7 +365,7 @@ async fn switch(
         summary.name,
         installation::scope_label(topic_id)
     );
-    Ok(json!({ "changed": changed, "plugin": plugin_view(&summary) }))
+    Ok(json!({ "changed": changed, "plugin": plugin_view(&summary, ControlsIn::Target(topic_id)) }))
 }
 
 fn gateway_state(context: &dyn ToolContext) -> Result<&AppState, ToolError> {
@@ -430,10 +435,20 @@ fn service_error(error: PluginServiceError) -> ToolError {
     }
 }
 
+enum ControlsIn {
+    Conversation(Option<Uuid>),
+    Target(Option<Uuid>),
+}
+
 /// A plugin as the agent reads it: what it is, where it serves, what it
 /// can do and where it attaches.
-fn plugin_view(plugin: &PluginSummary) -> Value {
+fn plugin_view(plugin: &PluginSummary, scope: ControlsIn) -> Value {
+    let (topic_id, choice) = match scope {
+        ControlsIn::Conversation(id) => (id, "served_in_this_topic_by"),
+        ControlsIn::Target(id) => (id, "served_in_target_topic_by"),
+    };
     json!({
+        "controls_topic_id": topic_id,
         "name": plugin.name,
         "version": plugin.version,
         "revision": plugin.revision,
@@ -456,13 +471,13 @@ fn plugin_view(plugin: &PluginSummary) -> Value {
             "name": action.name,
             "control": action.label,
             "served_for_install_by": action.installation_choice,
-            "served_in_this_topic_by": action.topic_choice,
+            (choice): action.topic_choice,
         })).collect::<Vec<_>>(),
         "reply_controls": plugin.provides.reply_controls.iter().map(|button| json!({
             "name": button.name,
             "button": button.label,
             "served_for_install_by": button.installation_choice,
-            "served_in_this_topic_by": button.topic_choice,
+            (choice): button.topic_choice,
         })).collect::<Vec<_>>(),
         "secrets": plugin.secrets.iter().map(|secret| json!({
             "name": secret.name,
@@ -659,6 +674,9 @@ fn describe_account(
     if actions.is_empty() && buttons.is_empty() {
         return;
     }
+    if let Some(id) = topic_id {
+        lines.push(format!("Controls in topic {id}"));
+    }
     let unread = "could not read settings";
     let account = |label: &str,
                    kind: FunctionKind,
@@ -778,10 +796,11 @@ async fn inspect_install(
     )];
     lines.push(match preview.replaced_revision {
         Some(revision) => {
-            format!("It replaces revision {revision} and serves wherever that plugin is enabled.")
+            format!("It replaces revision {revision} across the installation.")
         }
         None => "It is a new plugin.".to_owned(),
     });
+    lines.extend(preview.provider_call_effects.iter().cloned());
     lines.push(format!("Runs as: {}", manifest.profile().as_str()));
     lines.push(format!("Grants: {}", list_or_none(preview.grants.clone())));
     lines.push(format!(
@@ -828,7 +847,7 @@ async fn inspect_install(
                 &preview.removed_reply_controls,
             ),
             topic_only,
-            review.topic_id,
+            preview.controls_topic_id,
             review.agent.as_ref(),
             true,
         );
@@ -841,7 +860,7 @@ async fn inspect_install(
             &preview.reply_controls,
         ),
         topic_only,
-        review.topic_id,
+        preview.controls_topic_id,
         review.agent.as_ref(),
         false,
     );
@@ -863,7 +882,10 @@ async fn inspect_install(
             scope_line(state, &preview.enable).await
         ));
     } else {
-        lines.push(format!("Provider call wrappers: {}. Enablement stays unchanged. A wrapper takes effect only after placement and a gateway restart.", preview.provider_wrappers.join(", ")));
+        lines.push(format!(
+            "Provider call wrappers: {}. Enablement stays unchanged.",
+            preview.provider_wrappers.join(", ")
+        ));
     }
     if preview.replaced_revision.is_some() {
         lines.push(format!("Installation default after the upgrade: {}. Topics switched on separately: {}. Topics switched off separately: {}.",

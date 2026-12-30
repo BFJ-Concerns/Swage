@@ -1434,7 +1434,20 @@ async fn an_install_answer_does_not_cover_a_rebuilt_package() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn installing_a_provider_wrapper_reports_no_enablement() {
-    let f = fixture().await;
+    use crate::plugin::provider_wrapper::InstallCallWrapper;
+    use swage_config::{PlacedWrapper, ProviderCallPlacement};
+
+    let mut f = fixture().await;
+    let mut placement = ProviderCallPlacement {
+        wrappers: vec![PlacedWrapper {
+            plugin: "guarded".into(),
+            wrapper: "guarded".into(),
+            revision: 2,
+        }],
+    };
+    placement.save(f.root.path()).unwrap();
+    f.state
+        .place_provider_wrappers(InstallCallWrapper::for_placement(placement.clone()).unwrap());
     let source = f.package();
     std::fs::write(
         source.join("plugin.toml"),
@@ -1458,13 +1471,36 @@ name = "guarded"
     let dispatcher = f.reviewed();
     dispatcher.review_subject(NAME, &args, &ctx).await.unwrap();
     let prompt = dispatcher.approval_prompt(NAME, None, &args, &ctx).await;
-    let result = f.call(f.in_topic, args).await.unwrap();
+    let result = f.call(f.in_topic, args.clone()).await.unwrap();
     assert_eq!(result["plugin"]["enabled_topics"], json!([]));
     assert!(
         prompt.contains("wrapper") && !prompt.contains("Enables it for: the topic"),
         "{prompt}, {result}"
     );
     assert!(!result["changed"].as_str().unwrap().contains("enabled it"));
+
+    let fresh = ctx.with_call_admission(Default::default());
+    let Err(ToolError::RequiresApproval { call }) = dispatcher
+        .dispatch(NAME, args.clone(), &fresh, "gateway")
+        .await
+    else {
+        panic!("expected a question")
+    };
+    let upgrade = dispatcher.approval_prompt(NAME, None, &args, &fresh).await;
+    assert!(
+        upgrade.contains("no longer block") && upgrade.contains("immediately"),
+        "{upgrade}"
+    );
+    placement.wrappers[0].revision = 1;
+    placement.save(f.root.path()).unwrap();
+    dispatcher
+        .dispatch_approved(NAME, call.arguments, &fresh, "gateway")
+        .await
+        .unwrap_err();
+    assert_eq!(f.state.plugins.summary("guarded").unwrap().revision, 1);
+    f.call(f.in_topic, args).await.unwrap();
+    let listed = super::installation::list(&f.state).await.unwrap();
+    assert!(listed.provider_calls.wrappers[0].problem.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1513,4 +1549,36 @@ async fn an_upgrade_question_accounts_for_buttons_lost_and_checks_their_successo
         prompt.contains("Clip") && prompt.contains("plugin keeper"),
         "{prompt}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_topics_controls_are_identified_in_the_question_and_result() {
+    let f = fixture().await;
+    let source = clip_package(f.root.path(), "clipper");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let base = f.context(f.general);
+    let ctx = GatewayToolContext::new(&base, tx, f.storage.clone())
+        .with_app_state(Some(f.state.clone()))
+        .with_call_admission(Default::default());
+    let args = json!({"action":"install", "source_path":source, "topic_id":f.topic});
+    let question = f.reviewed().approval_prompt(NAME, None, &args, &ctx).await;
+    assert!(
+        question.contains(&format!("Controls in topic {}", f.topic)),
+        "{question}"
+    );
+    let installed = f.call(f.general, args).await.unwrap();
+    let disabled = f
+        .call(
+            f.general,
+            json!({"action":"disable","plugin":"clipper","topic_id":f.topic}),
+        )
+        .await
+        .unwrap();
+    for result in [installed, disabled] {
+        let plugin = &result["plugin"];
+        assert_eq!(plugin["controls_topic_id"], json!(f.topic));
+        let button = &plugin["reply_controls"][0];
+        assert!(button["served_in_target_topic_by"].is_string(), "{result}");
+        assert!(button.get("served_in_this_topic_by").is_none());
+    }
 }

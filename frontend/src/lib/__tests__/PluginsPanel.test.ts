@@ -56,7 +56,7 @@ function packageDirectory() {
 /** The preview of a package that touches no control of the page. */
 const NOTHING_SHOWN: PluginControlPreview = {
   name: "package", version: "1", package_digest: "build", enable: { scope: "install" },
-  enabled_for_install: true, enabled_topics: [], disabled_topics: [], provider_wrappers: [], grants: [],
+  enabled_for_install: true, enabled_topics: [], disabled_topics: [], provider_wrappers: [], provider_call_effects: [], grants: [],
   web_actions: [], reply_controls: [], removed_web_actions: [], removed_reply_controls: [],
 };
 
@@ -537,6 +537,7 @@ describe("PluginsPanel", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ plugins: [] }));
     const preview = {
       ...NOTHING_SHOWN, provider_wrappers: ["guarded"], enable: { scope: "unchanged" as const },
+      provider_call_effects: ["Calls will stop immediately.", "The saved list will work after a restart."],
       removed_web_actions: [{ name: "copy_message", label: "Copy message", installation_choice: "Swage’s built-in control" }],
       removed_reply_controls: [{ name: "clip", label: "Clip", shared: true, installation_choice: "plugin alpha" }],
     };
@@ -548,6 +549,7 @@ describe("PluginsPanel", () => {
     await waitForPreview();
     const form = installForm();
     expect(form.textContent).toMatch(/guarded.*unchanged/i);
+    for (const effect of preview.provider_call_effects) expect(form.textContent).toContain(effect);
     expect(form.textContent).toMatch(/Copy message.*built-in control/);
     expect(form.textContent).toMatch(/Clip.*shared.*plugin alpha/);
     expect(form.querySelector("select")).toBeNull();

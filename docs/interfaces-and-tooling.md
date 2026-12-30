@@ -4268,8 +4268,12 @@ then applies to the named action alone. A tool that omits
 
 The install request can enable a plugin at the same time. For a package
 with a provider call wrapper, enablement stays as it was whatever you
-request. [Place the wrapper](#place-a-wrapper) and restart the gateway
-to use it. For other packages, `POST /api/plugins` takes `source_path`
+request. A change to the [wrapper list](#place-a-wrapper) takes effect
+when the gateway restarts. Each call checks the exact revisions in the
+current list. Even reinstalling the same package gives it a new revision.
+Before you install, Settings and an agent’s question show whether that
+will stop calls or let a previously missing wrapper serve them again.
+For other packages, `POST /api/plugins` takes `source_path`
 and an optional `enable`.
 
 | `enable` | Enables the plugin for |

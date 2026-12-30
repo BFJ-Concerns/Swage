@@ -12,7 +12,15 @@ export type PluginControlPreview = { name: string, version: string,
 /**
  * SHA-384 of the package tree, including process commands and helpers.
  */
-package_digest: string, grants: Array<string>, provider_wrappers: Array<string>, replaced_revision?: number | null,
+package_digest: string, grants: Array<string>, provider_wrappers: Array<string>,
+/**
+ * Effects on Swage’s provider calls immediately and after a restart.
+ */
+provider_call_effects: Array<string>,
+/**
+ * Topic described by the controls, including those being withdrawn.
+ */
+controls_topic_id?: string | null, replaced_revision?: number | null,
 /**
  * The effective change and the resulting scopes, including existing overrides.
  */

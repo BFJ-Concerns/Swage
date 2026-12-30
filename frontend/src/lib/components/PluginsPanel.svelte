@@ -599,11 +599,19 @@
       {:else if preview}
         {@const showTopic = !!previewTopic && previewTopic === topicId}
         <p><strong>{preview.name}</strong> v{preview.version}{preview.replaced_revision ? ` replaces revision ${preview.replaced_revision}` : " is a new plugin"}.</p>
+        {#if preview.provider_call_effects.length}
+          <div class="notice warning" role="status">
+            <strong>Swage’s provider calls</strong>
+            {#each preview.provider_call_effects as effect}
+              <p>{effect}</p>
+            {/each}
+          </div>
+        {/if}
         {#if preview.grants.length}
           <p>Host grants requested: {preview.grants.join(", ")}.</p>
         {/if}
         {#if preview.provider_wrappers.length}
-          <p>Provider call wrappers: {preview.provider_wrappers.join(", ")}. Enablement stays unchanged. Place the wrapper in Settings → Providers and restart Swage for it to take effect.</p>
+          <p>Provider call wrappers: {preview.provider_wrappers.join(", ")}. Enablement stays unchanged.</p>
         {:else}
           <p>{preview.enabled_for_install ? "Enabled for this installation." : "Off for this installation."}
             {#if showTopic && topicId}This topic is {topicAnswer(preview, topicId)}.{/if}

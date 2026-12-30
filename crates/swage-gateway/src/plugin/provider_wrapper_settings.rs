@@ -20,6 +20,9 @@
 //! whatever has become of its plugin: taking it out is a choice about what
 //! calls may leave without, and is never made for the person.
 
+mod install;
+pub(super) use install::install_effects;
+
 use sha2::{Digest, Sha384};
 use swage_config::provider_calls::SaveOutcome;
 use swage_config::{PlacedWrapper, ProviderCallPlacement};

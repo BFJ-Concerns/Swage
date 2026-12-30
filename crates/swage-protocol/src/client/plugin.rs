@@ -301,6 +301,10 @@ pub struct PluginControlPreview {
     pub package_digest: String,
     pub grants: Vec<String>,
     pub provider_wrappers: Vec<String>,
+    /// Effects on Swage’s provider calls immediately and after a restart.
+    pub provider_call_effects: Vec<String>,
+    /// Topic described by the controls, including those being withdrawn.
+    pub controls_topic_id: Option<Uuid>,
     pub replaced_revision: Option<u32>,
     /// The effective change and the resulting scopes, including existing overrides.
     pub enable: PluginInstallEnablement,
