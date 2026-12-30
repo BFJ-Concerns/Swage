@@ -1694,6 +1694,8 @@ in the branch you are writing in and you have not answered it: then it goes to
 the agent. In a linked chat, if your reply could answer more than one
 question, Swage leaves them all open and asks which one you mean. Add the
 number shown beside that question to your answer, as in “allow #3” or “allow 3”.
+In Telegram you can also use **Reply** on the question itself. Only that
+question can take the answer. If you include a number, it must match.
 A message with other words, or one that starts with a slash, goes to the agent. If a question runs out just as you answer it,
 or cannot be allowed for whom you say, Swage says that your answer changed
 nothing. Asked to use a page yourself, you open it with **Open the page**, since
@@ -1826,7 +1828,9 @@ An agent that makes a schedule for you says what its runs will need, and Swage
 asks you for what of that waits for your yes, once, as the schedule is made. The
 question shows the script the runs start with, where there is one. If the
 schedule changes before you answer, the question changes with it, and it goes
-when the schedule is deleted.
+when the schedule is deleted. If each run opens a fresh conversation, allowing
+something for the conversation that made the schedule leaves the schedule’s
+question open.
 
 For [administrator commands](guides/run-administrator-commands.md), the
 agent can declare several commands and computers together. The question

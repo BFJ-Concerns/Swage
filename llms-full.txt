@@ -2034,8 +2034,11 @@ is answered in the control that raised it, never in words.
 
 In a linked chat, a reply that could answer several open questions allows
 nothing. Swage asks which question the person means and offers an explicit
-choice in that chat. One reply answers at most one question, however often
-the inbox is read.
+choice in that chat. A Telegram reply names the exact message it answers.
+Any question number in the reply must agree. Without either reference, a
+later question closed elsewhere still blocks an answer to an earlier one,
+even after another question was answered in this chat. One reply answers
+at most one question, however often the inbox is read.
 
 A person's message that is an answer and nothing more is taken as one
 (`question/in_words.rs`): over the WebSocket, from a channel and from
