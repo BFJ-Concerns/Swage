@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use swage_context::working_norms::ModelFamily;
 use swage_core::ToolError;
 use swage_tool::context::ToolContext;
+use swage_tool::tool::AboutOtherTools;
 use uuid::Uuid;
 
 use crate::{state::AppState, tool::Tool};
@@ -76,11 +77,16 @@ pub(crate) async fn models_for_session(
     Ok(listing)
 }
 
+const RELATED_SETTINGS: &str = " The providers behind these \
+    models, each model's default effort and whether its earlier reasoning is sent back \
+    to it are read and changed with `model_provider`, and the effort of this session \
+    with `session_effort`.";
+
 pub struct ModelListTool;
 
 #[async_trait]
 impl Tool for ModelListTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 
@@ -89,7 +95,7 @@ impl Tool for ModelListTool {
     }
 
     fn description(&self) -> &str {
-        "List the models this gateway serves to this session: the ids a workflow's `agent()` \
+        const CATALOGUE: &str = "List the models this gateway serves to this session: the ids a workflow's `agent()` \
          call can give as `model` or `fallbackModel`, and an agent definition as its model. An \
          id outside the list fails the call that names it. Each entry gives the `id`, any \
          `aliases` that name the same model, `model` (the provider's own name for it), \
@@ -109,10 +115,19 @@ impl Tool for ModelListTool {
          `model` and `family`: a workflow call runs on it when neither the call nor its \
          script's `defaults` gives a `model`, an `agent` or a `task`. The listing is read from configuration: it \
          uses no provider credential, calls no provider and changes nothing, so a listed \
-         model can still be unavailable when a call is made. The providers behind these \
-         models, each model's default effort and whether its earlier reasoning is sent back \
-         to it are read and changed with `model_provider`, and the effort of this session \
-         with `session_effort`."
+         model can still be unavailable when a call is made.";
+        static DESCRIPTION: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| [CATALOGUE, RELATED_SETTINGS].concat());
+        &DESCRIPTION
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        // One sentence covers both settings. The individual tools still
+        // describe their own jobs when only one of them is available.
+        &[AboutOtherTools {
+            tools: &["model_provider", "session_effort"],
+            text: RELATED_SETTINGS,
+        }]
     }
 
     fn parameters(&self) -> Value {

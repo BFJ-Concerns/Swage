@@ -274,6 +274,14 @@ impl swage_storage::WorkflowStore for MockStorage {
         unimplemented!()
     }
 
+    async fn board_prefixes(
+        &self,
+        _: Uuid,
+        _: Uuid,
+    ) -> Result<std::collections::HashMap<Uuid, swage_storage::BoardPrefix>, StorageError> {
+        unimplemented!()
+    }
+
     async fn send_board_post(
         &self,
         _: NewBoardPost,

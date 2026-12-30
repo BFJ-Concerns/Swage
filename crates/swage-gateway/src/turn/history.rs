@@ -60,9 +60,26 @@ pub(super) struct RebuiltHistory {
     pub told_at: Vec<usize>,
     /// The message a change this turn tells goes on, by its place in either.
     pub tell_on: Option<usize>,
+    /// Input row by turn, including a fallback that reused an earlier input.
+    pub inputs: HashMap<Uuid, usize>,
 }
 
 impl RebuiltHistory {
+    /// Keep both openings in step, including when a retry has no message
+    /// of its own. The task, attachments and time stay on the same row.
+    pub(super) fn prefix_request(&mut self, index: usize, prefix: &str) {
+        for messages in std::iter::once(&mut self.messages).chain(self.under_opening.as_mut()) {
+            let mut message = messages[index].as_ref().clone();
+            message.content.insert(
+                0,
+                swage_core::ContentPart::Text {
+                    text: prefix.to_owned(),
+                },
+            );
+            messages[index] = message.into();
+        }
+    }
+
     /// Each form with [`keep_reasoning_sent_back`] applied, which leaves
     /// every message in its place.
     pub(super) fn keep_reasoning_sent_back(
@@ -77,6 +94,7 @@ impl RebuiltHistory {
                 .map(|messages| keep_reasoning_sent_back(messages, config, reach)),
             told_at: self.told_at,
             tell_on: self.tell_on,
+            inputs: self.inputs,
         }
     }
 }
@@ -439,7 +457,7 @@ async fn rebuild_thread_history(
     // tool round. Where the retry stands is read from the order its rows
     // were written in, not from its clock, and a later retry of the same
     // message dates it last.
-    let mut retries: Vec<(usize, chrono::DateTime<chrono::Utc>)> = turns
+    let mut retries: Vec<_> = turns
         .iter()
         .filter(|turn| {
             !turns_sent_input.contains(&turn.id)
@@ -449,12 +467,14 @@ async fn rebuild_thread_history(
         })
         .map(|turn| {
             let start = turn_starts.get(&turn.id).copied().unwrap_or(rebuilt.len());
-            (start, turn.created_at)
+            (start, turn.created_at, turn.id)
         })
         .collect();
-    retries.sort_by_key(|(start, _)| *start);
-    for (start, began) in retries {
+    retries.sort_by_key(|(start, _, _)| *start);
+    let mut reused_inputs = Vec::new();
+    for (start, began, turn_id) in retries {
         if let Some(&index) = person_messages.iter().rev().find(|&&index| index < start) {
+            reused_inputs.push((turn_id, index));
             rebuilt[index] = swage_context::turn_time::restamped(rebuilt[index].clone(), began);
         }
     }
@@ -516,11 +536,15 @@ async fn rebuild_thread_history(
         under_opening = differs.then_some(messages);
     }
     let tell_on = for_turn.and_then(|(turn_id, _)| tell_on(turn_id));
+    for (turn, index) in reused_inputs {
+        first_sent.entry(turn).or_insert(index);
+    }
     Ok(RebuiltHistory {
         messages: rebuilt,
         under_opening,
         told_at,
         tell_on,
+        inputs: first_sent,
     })
 }
 

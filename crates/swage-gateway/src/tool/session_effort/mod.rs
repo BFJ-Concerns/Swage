@@ -106,6 +106,10 @@ impl super::Tool for SessionEffortTool {
         definition::DESCRIPTION
     }
 
+    fn about_other_tools(&self) -> &[swage_tool::tool::AboutOtherTools] {
+        definition::ABOUT_OTHER_TOOLS
+    }
+
     fn parameters(&self) -> Value {
         definition::parameters()
     }

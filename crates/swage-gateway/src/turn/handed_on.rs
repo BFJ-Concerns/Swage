@@ -378,14 +378,28 @@ impl Limits {
         }
         // Each call of a tool the person listed for that run is reviewed here
         // too, whether or not that run was given it.
-        for name in tool_names(&access.asks) {
+        // Compare the tools the helper already reviews, including ones
+        // reached by a bundle or another tool's review. A second, direct
+        // rule would take precedence over the helper's own timer.
+        let incoming = tool_names(&access.asks)
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let reviews: Vec<_> = permissions
+            .require_approval
+            .iter()
+            .cloned()
+            .map(super::approval_entry)
+            .collect();
+        for name in &incoming {
             let waits = access.standing(&Resource::here(ResourceItem::Tool { name: name.clone() }))
                 > Standing::CanTake;
-            let listed = permissions
-                .require_approval
-                .iter()
-                .any(|entry| entry.tool_name() == name);
-            if waits && !listed {
+            let reviewed = swage_tool::permission::approval_rule(
+                &reviews,
+                name,
+                |entry, tool| super::in_bundle(permissions, entry, tool),
+                true,
+            );
+            if waits && reviewed.is_none() {
                 permissions
                     .require_approval
                     .push(swage_config::RequireApprovalEntry::Simple(name.clone()));

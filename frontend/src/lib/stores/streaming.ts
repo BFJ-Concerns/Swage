@@ -1173,7 +1173,8 @@ export function createStreamingStore(
             break;
 
           case "tool_preparation_ended":
-            writePreviews(stream, () => []);
+            writePreviews(stream, (tools) => event.index == null
+              ? [] : tools.filter((tool) => tool.index !== event.index));
             break;
 
           case "context_compaction":

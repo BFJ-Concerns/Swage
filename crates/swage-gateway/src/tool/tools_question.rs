@@ -3387,8 +3387,11 @@ mod tests {
                 allow: vec!["*".into()],
                 require_approval: tools
                     .iter()
-                    .map(|t| swage_tool::permission::RequireApprovalEntry {
-                        tool_name: t.name().into(),
+                    .flat_map(|tool| swage_tool::operation::of_tool(tool.name()))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|name| swage_tool::permission::RequireApprovalEntry {
+                        tool_name: name.into(),
                         ..Default::default()
                     })
                     .collect(),
@@ -3455,8 +3458,8 @@ mod tests {
             }
         };
 
-        let schema_keys = |tool: &dyn Tool| -> BTreeSet<String> {
-            tool.parameters()["properties"]
+        let schema_keys = |parameters: &Value| -> BTreeSet<String> {
+            parameters["properties"]
                 .as_object()
                 .unwrap()
                 .keys()
@@ -3465,7 +3468,7 @@ mod tests {
         };
 
         // --- 1. `schedule` (create + update + send_again cover every schema property) ---
-        let sched_schema = schema_keys(&crate::tool::schedule::ScheduleTool);
+        let sched_schema = schema_keys(&crate::tool::schedule::ScheduleTool.parameters());
         let sched_base_create = json!({
             "action": "create",
             "message": "Base job",
@@ -3666,7 +3669,7 @@ mod tests {
         }
 
         // --- 2. `workflow_run` ---
-        let wf_run_schema = schema_keys(&crate::tool::workflow_run::WorkflowRunTool);
+        let wf_run_schema = schema_keys(&crate::tool::workflow_run::WorkflowRunTool.parameters());
         // `wait` only controls whether the tool call waits for completion and
         // changes nothing about what runs.
         let wf_run_ignored = ["wait"];
@@ -3706,7 +3709,8 @@ mod tests {
         }
 
         // --- 3. `workflow_save` ---
-        let wf_save_schema = schema_keys(&crate::tool::workflow_save::WorkflowSaveTool);
+        let wf_save_schema =
+            schema_keys(&crate::tool::workflow_save::WorkflowSaveTool.parameters());
         let wf_save_pairs: Vec<(&str, Value, Value)> = vec![
             (
                 "action",
@@ -3746,7 +3750,14 @@ mod tests {
         }
 
         // --- 4. `agent_definition` ---
-        let agent_schema = schema_keys(&crate::tool::agent_definition::AgentDefinitionTool);
+        // Only arguments offered to the caller can vary between requests.
+        // Dispatch adds its own grant binding when validating the call.
+        let offered = dispatcher.tool_definitions();
+        let agent = offered
+            .iter()
+            .find(|tool| tool["name"] == "agent_definition")
+            .unwrap();
+        let agent_schema = schema_keys(&agent["parameters"]);
         let agent_base = json!({
             "action": "create",
             "id": "custom-a",
@@ -3772,6 +3783,11 @@ mod tests {
                 v["id"] = json!("custom-b");
                 v
             }),
+            (
+                "topic",
+                json!({"action": "set_default", "id": "assistant", "topic": general_id}),
+                json!({"action": "set_default", "id": "assistant", "topic": topic_b.id}),
+            ),
             ("scope", agent_base.clone(), {
                 let mut v = agent_base.clone();
                 v["scope"] = json!("topic");
@@ -3840,7 +3856,8 @@ mod tests {
         }
 
         // --- 5. `task_definition` ---
-        let task_schema = schema_keys(&crate::tool::task_definition::TaskDefinitionTool);
+        let task_schema =
+            schema_keys(&crate::tool::task_definition::TaskDefinitionTool.parameters());
         let task_base = json!({
             "action": "upsert",
             "id": "task-a",

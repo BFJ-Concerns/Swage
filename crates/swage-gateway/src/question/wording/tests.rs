@@ -36,6 +36,19 @@ async fn a_question_names_what_it_is_about_as_the_person_knows_it() {
     )
     .await
     .unwrap();
+    let question = asked(
+        &gateway,
+        QuestionSubject::ToolCall {
+            tool: "topic".into(),
+            action: Some("set_default_agent".into()),
+        },
+        (
+            "agent_definition",
+            json!({"action":"clear_default","topic":topic.id}),
+        ),
+    )
+    .await;
+    assert!(question.contains("Garden notes"), "{question}");
     let attach = json!({
         "operation": "attach_topic_workspace",
         "path": {"id": topic.id},

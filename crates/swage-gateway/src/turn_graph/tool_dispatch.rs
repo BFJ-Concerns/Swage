@@ -81,6 +81,18 @@ impl ToolDispatchSite {
 
 #[async_trait]
 impl ToolCallHook for ToolDispatchSite {
+    fn may_rewrite(&self, call_id: Option<&str>, name: &str) -> bool {
+        self.hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.may_rewrite(call_id, name))
+            || self
+                .graph
+                .graph
+                .steps_at(TurnSlot::ToolDispatch, StepPosition::Before)
+                .next()
+                .is_some()
+    }
+
     async fn before_dispatch(
         &self,
         tool_name: &str,
@@ -261,6 +273,11 @@ impl ModelChoiceGuard {
 
 #[async_trait]
 impl ToolCallHook for ModelChoiceGuard {
+    fn may_rewrite(&self, call_id: Option<&str>, name: &str) -> bool {
+        self.inner.may_rewrite(call_id, name)
+            || self.choices.chosen(call_id, name).as_deref() != Some(name)
+    }
+
     async fn before_dispatch(
         &self,
         tool_name: &str,
@@ -544,10 +561,18 @@ mod tests {
             );
             let hook = ToolDispatchSite::for_turn(None, graph, runner)
                 .expect("the revision adds steps at tool dispatch");
-            ToolDispatcher::allow_all(vec![Arc::new(
-                swage_tool::fixtures::EchoTool::with_optional_text().returning_text_under("echoed"),
-            ) as Arc<dyn swage_tool::tool::Tool>])
-            .with_call_hook(hook)
+            ToolDispatcher::allow_all(vec![
+                Arc::new(
+                    swage_tool::fixtures::EchoTool::with_optional_text()
+                        .returning_text_under("echoed"),
+                ) as Arc<dyn swage_tool::tool::Tool>,
+                Arc::new(crate::tool::knowledge::KnowledgeSearchTool),
+            ])
+            .with_call_hook(Arc::new(ModelChoiceGuard::new(
+                hook,
+                ModelChoices::default(),
+                state.storage.registered_secret_values(),
+            )))
             .with_execution_strategy(Arc::new(
                 crate::tool_executor::GatewayExecutionStrategy::new(
                     None,
@@ -584,7 +609,14 @@ mod tests {
             added("label", StepPosition::After),
         ])
         .await;
-        let output = dispatcher(Arc::clone(&graph))
+        let search = swage_core::ToolCall {
+            call_id: "call-1".into(),
+            name: "knowledge_search".into(),
+            arguments: json!({"query": "weather"}),
+        };
+        let with_rewrite = dispatcher(Arc::clone(&graph));
+        assert!(!with_rewrite.only_observes(&search));
+        let output = with_rewrite
             .dispatch(
                 "echo",
                 json!({ "text": "quiet hush-1234" }),
@@ -639,7 +671,12 @@ mod tests {
             added("relabel", StepPosition::After),
         ])
         .await;
-        let output = dispatcher(graph)
+        let results_only = dispatcher(graph);
+        assert!(
+            results_only.only_observes(&search),
+            "a result step leaves searches free to overlap"
+        );
+        let output = results_only
             .dispatch("echo", json!({ "text": "twice" }), &ctx, "gateway")
             .await
             .unwrap();

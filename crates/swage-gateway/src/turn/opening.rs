@@ -714,6 +714,7 @@ pub(super) async fn settle(
         under_opening,
         told_at,
         tell_on,
+        ..
     } = history;
     if turn.policy == OpeningPolicy::BuiltEachTurn {
         return Ok(SettledOpening {

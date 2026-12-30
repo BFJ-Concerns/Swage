@@ -22,7 +22,7 @@ use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::inline_thinking::{InlineThinking, ReplyPiece, join_openings};
 use crate::provider::{
     CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness, ProviderConfig,
-    spawn_stream_forwarder,
+    complete_object, spawn_stream_forwarder,
 };
 use crate::retry::{Correction, resend_stream, resend_whole};
 pub(crate) use swage_config::effort_control::{
@@ -960,15 +960,18 @@ impl OpenAiProvider {
                 ProviderError::InvalidResponse("no choices in response".to_string())
             })?;
 
-        let tool_calls = choice
-            .message
-            .tool_calls
-            .as_deref()
-            .map(Self::parse_tool_calls)
-            .transpose()?
-            .unwrap_or_default();
-
         let (content, finish_reason) = Self::message_outcome(&choice, report);
+        let calls = choice.message.tool_calls.as_deref().unwrap_or_default();
+        let tool_calls = match finish_reason {
+            FinishReason::Refusal => Vec::new(),
+            FinishReason::Length | FinishReason::ContentFilter => calls
+                .iter()
+                .filter_map(|call| {
+                    complete_object(&call.id, &call.function.name, &call.function.arguments)
+                })
+                .collect(),
+            _ => Self::parse_tool_calls(calls)?,
+        };
         Ok(ToolCompletionResponse {
             content,
             usage: response.reported,
@@ -1774,9 +1777,37 @@ impl OpenAiProvider {
             chunks.extend(refusal);
 
             for tc in choice.delta.tool_calls.iter().flatten() {
+                if let Some(call) = tool_acc.calls.get(tc.index).filter(|call| call.sent) {
+                    let bad_id = tc
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| !id.is_empty() && id != call.id);
+                    let bad_name = tc
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.name.as_deref())
+                        .is_some_and(|name| !name.trim().is_empty() && name != call.name);
+                    // Trailing whitespace can arrive after the closing brace.
+                    let extra_args = tc
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.arguments.as_deref())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if bad_id || bad_name || extra_args {
+                        chunks.extend(usage);
+                        chunks.push(StreamChunk::Error {
+                            message: "Chat Completions continued a completed tool call".into(),
+                        });
+                        return chunks;
+                    }
+                    continue;
+                }
                 if let Some(progress) = tool_acc.accumulate(tc) {
                     chunks.push(progress);
                 }
+            }
+            if !*refused {
+                tool_acc.send_ready(&mut chunks);
             }
             if let Some(ref reason) = choice.finish_reason {
                 let finish = if *refused {
@@ -1786,11 +1817,11 @@ impl OpenAiProvider {
                 };
 
                 // A limit or filter can cut off a call mid-arguments.
-                let calls = if matches!(finish, FinishReason::Length | FinishReason::ContentFilter)
-                {
-                    Ok(tool_acc.take_finished())
-                } else {
-                    tool_acc.take()
+                let calls = match finish {
+                    FinishReason::Refusal | FinishReason::Length | FinishReason::ContentFilter => {
+                        Ok(Vec::new())
+                    }
+                    _ => tool_acc.take(),
                 };
                 let terminal = match calls {
                     Ok(calls) => {
@@ -2007,10 +2038,12 @@ struct ToolCallAccumulator {
     calls: Vec<AccumulatingToolCall>,
 }
 
+#[derive(Default)]
 struct AccumulatingToolCall {
     id: String,
     name: String,
     arguments: String,
+    sent: bool,
 }
 
 impl ToolCallAccumulator {
@@ -2022,11 +2055,7 @@ impl ToolCallAccumulator {
     fn accumulate(&mut self, tc: &StreamingToolCall) -> Option<StreamChunk> {
         // Grow the vec if needed.
         while self.calls.len() <= tc.index {
-            self.calls.push(AccumulatingToolCall {
-                id: String::new(),
-                name: String::new(),
-                arguments: String::new(),
-            });
+            self.calls.push(AccumulatingToolCall::default());
         }
 
         let entry = &mut self.calls[tc.index];
@@ -2057,19 +2086,48 @@ impl ToolCallAccumulator {
         })
     }
 
+    /// A closed argument object can finish before an earlier one. In
+    /// that case tell the turn which names are still ahead of the call,
+    /// so it can decide whether running it now preserves effect order.
+    fn send_ready(&mut self, chunks: &mut Vec<StreamChunk>) {
+        let mut gap = false;
+        for index in 0..self.calls.len() {
+            let entry = &mut self.calls[index];
+            if entry.sent {
+                continue;
+            }
+            let Some(call) = complete_object(&entry.id, &entry.name, &entry.arguments) else {
+                gap = true;
+                continue;
+            };
+            entry.sent = true;
+            entry.arguments.clear();
+            chunks.push(if gap {
+                StreamChunk::ToolUseAt {
+                    index: index as u64,
+                    earlier: self.calls[..index]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (i as u64, c.name.clone()))
+                        .collect(),
+                    call,
+                }
+            } else {
+                StreamChunk::ToolUse {
+                    call_id: call.call_id,
+                    name: call.name,
+                    arguments: call.arguments,
+                }
+            });
+        }
+    }
+
     /// Drain all accumulated tool calls, returning them as complete ToolCalls.
     fn take(&mut self) -> Result<Vec<ToolCall>, ProviderError> {
         self.calls
             .drain(..)
+            .filter(|call| !call.sent)
             .map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments))
-            .collect()
-    }
-
-    /// Drain the accumulated tool calls whose arguments arrived whole.
-    fn take_finished(&mut self) -> Vec<ToolCall> {
-        self.calls
-            .drain(..)
-            .filter_map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments).ok())
             .collect()
     }
 }

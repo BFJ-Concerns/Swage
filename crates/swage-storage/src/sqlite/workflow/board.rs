@@ -191,7 +191,9 @@ fn read_post(row: &rusqlite::Row<'_>) -> rusqlite::Result<BoardPost> {
 
 // A closed worker can never take another turn, even if the script later
 // opens a worker with the same agent or name.
-const WORKER_CLOSED: &str = "EXISTS(SELECT 1 FROM workflow_journal j
+const WORKER_CLOSED_BY: &str =
+    "(SELECT COALESCE(json_extract(j.request_json,'$.closed_by'),'script')
+    FROM workflow_journal j
     WHERE j.run_id=m.run_id AND j.kind='worker' AND j.status='completed'
       AND json_extract(j.request_json,'$.action')='close'
       AND json_extract(j.request_json,'$.worker_id')=m.worker_id)";
@@ -200,7 +202,7 @@ fn available(conn: &Connection, run: &str, member: &str) -> rusqlite::Result<boo
     conn.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM workflow_board_members m
-        WHERE m.run_id=?1 AND m.id=?2 AND NOT {WORKER_CLOSED})"
+        WHERE m.run_id=?1 AND m.id=?2 AND {WORKER_CLOSED_BY} IS NULL)"
         ),
         params![run, member],
         |r| r.get(0),
@@ -244,7 +246,7 @@ fn read_board(conn: &Connection, run_id: Uuid) -> rusqlite::Result<WorkflowBoard
     // possible. Parking or interrupting a resumable run leaves mail waiting.
     let sql = format!(
         "SELECT d.post_id, d.member_id, d.state, d.inbox_at, d.turn_id,
-                d.notice_only, d.missed_reason, {WORKER_CLOSED}
+                d.notice_only, d.missed_reason, {WORKER_CLOSED_BY}
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
          JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
@@ -264,12 +266,16 @@ fn read_board(conn: &Connection, run_id: Uuid) -> rusqlite::Result<WorkflowBoard
                 "missed" => BoardDeliveryState::Missed {
                     reason: row.get(6)?,
                 },
-                "waiting" if ended => BoardDeliveryState::Missed {
-                    reason: "The run ended before this post reached the worker.".into(),
-                },
-                "waiting" if row.get::<_, bool>(7)? => BoardDeliveryState::Missed {
-                    reason: "The worker closed before receiving this post.".into(),
-                },
+                "waiting" if row.get::<_, Option<String>>(7)?.as_deref() == Some("script") => {
+                    BoardDeliveryState::Missed {
+                        reason: "The worker closed before receiving this post.".into(),
+                    }
+                }
+                "waiting" if ended || row.get::<_, Option<String>>(7)?.is_some() => {
+                    BoardDeliveryState::Missed {
+                        reason: "The run ended before this post reached the worker.".into(),
+                    }
+                }
                 "waiting" => BoardDeliveryState::Waiting,
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
@@ -549,7 +555,7 @@ pub(super) fn worker(
     session_id: Uuid,
 ) -> rusqlite::Result<Option<(Uuid, Uuid)>> {
     conn.prepare_cached(&format!(
-        "SELECT m.run_id,m.worker_id {WORKER_CALL} AND s.id=?1 AND NOT {WORKER_CLOSED}"
+        "SELECT m.run_id,m.worker_id {WORKER_CALL} AND s.id=?1 AND {WORKER_CLOSED_BY} IS NULL"
     ))?
     .query_row([session_id.to_string()], |r| {
         Ok((uuid(r.get(0)?)?, uuid(r.get(1)?)?))

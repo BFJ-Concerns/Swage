@@ -54,7 +54,7 @@ async fn script_discussions_keep_their_links_and_a_follower_who_left_stays_out_o
                     { worker_id: writer.workerId, address: "writer", responsibility: "Draft copy" }
                 ] });
                 const draft = { title: "Draft", body: "Read the opening." };
-                const first = await openDiscussion({ ...draft, followers: ["writer", "operator"] });
+                const first = await openDiscussion({ ...draft, followers: ["@writer", "operator"] });
                 const second = await openDiscussion(draft);
                 await awaitEvent({ kinds: ["operator.continue"] });
                 return { board, first, second };
@@ -2644,6 +2644,69 @@ async fn parking_lets_a_recorded_worker_win_without_an_event() {
     .await;
     assert_eq!(ended.final_output, Some(serde_json::json!("ready")));
     assert!(provider.requests.lock().expect("requests").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn board_archive_distinguishes_a_closed_worker_from_one_held_until_run_end() {
+    use swage_protocol::client::workflow::board::BoardDeliveryState;
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    let Json(run) = start_inline_run(
+        State(state.clone()), Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                const writer = await session();
+                const editor = await session();
+                await openBoard({workers:[
+                    {worker_id:writer.workerId, address:"writer", responsibility:"Write"},
+                    {worker_id:editor.workerId, address:"editor", responsibility:"Check"}
+                ]});
+                await openDiscussion({title:"Cover", body:"Use linen", followers:["writer","editor"]});
+                await close(writer);
+                await awaitEvent({kinds:["operator.continue"]});
+            "#.into(), args:Value::Null, budget:None,
+        })
+    ).await.unwrap();
+    wait_for_run_state(&storage, run.id, "parked").await;
+    let board = storage.board_snapshot(run.id).await.unwrap();
+    let writer = board
+        .directory
+        .members
+        .iter()
+        .find(|m| m.address == "writer")
+        .unwrap()
+        .id;
+    let BoardDeliveryState::Missed { reason } = &board
+        .deliveries
+        .iter()
+        .find(|d| d.member_id == writer)
+        .unwrap()
+        .delivery
+    else {
+        panic!("the writer cannot get another turn")
+    };
+    crate::workflow::run_event::post_run_event(
+        State(state),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+        Json(PostWorkflowRunEventRequest {
+            kind: "operator.continue".into(),
+            payload: Value::Null,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_run_state(&storage, run.id, "completed").await;
+    let archived = storage.board_snapshot(run.id).await.unwrap();
+    assert!(archived.ended);
+    assert_eq!(archived.deliveries.len(), 2);
+    for item in archived.deliveries {
+        let BoardDeliveryState::Missed { reason: why } = item.delivery else {
+            panic!("neither worker received a turn")
+        };
+        assert_eq!(why == *reason, item.member_id == writer, "{why}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

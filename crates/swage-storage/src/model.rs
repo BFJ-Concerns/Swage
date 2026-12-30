@@ -4340,6 +4340,12 @@ pub enum BoardRefusal {
 
 pub type BoardResult<T> = Result<T, BoardRefusal>;
 
+/// The part of one board post that came with a worker's task.
+pub struct BoardPrefix {
+    pub turn_id: Uuid,
+    pub shown_chars: usize,
+}
+
 /// A script opening commits the journal result with the post.
 /// Other authors have only a receipt.
 pub struct BoardPublication {

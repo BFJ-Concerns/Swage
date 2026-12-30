@@ -7,11 +7,134 @@ use swage_config::MaskedString;
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, EffortCapability, NativeReasoning,
     NativeReasoningFormat, ProviderAttemptDestination, ProviderError, ReasoningReplay, StreamChunk,
-    TokenUsage, ToolCompletionRequest, ToolCompletionResponse,
+    TokenUsage, ToolCall, ToolCompletionRequest, ToolCompletionResponse,
 };
 use swage_protocol::client::settings::InstructionLayout;
 
 use crate::corrections::Corrections;
+
+/// Before a normal finish an empty string is indistinguishable from
+/// the opening fragment of a call. Only an explicit object is complete.
+pub(crate) fn complete_object(id: &str, name: &str, json: &str) -> Option<ToolCall> {
+    if id.trim().is_empty() || name.trim().is_empty() || !json.trim_end().ends_with('}') {
+        return None;
+    }
+    let arguments @ serde_json::Value::Object(_) = serde_json::from_str(json).ok()? else {
+        return None;
+    };
+    Some(ToolCall {
+        call_id: id.to_owned(),
+        name: name.to_owned(),
+        arguments,
+    })
+}
+
+/// A call can be complete before the provider closes its output block.
+/// Keep the identity and argument fragments together by block index.
+#[derive(Default)]
+pub(crate) struct PendingCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// State of one tool call block in a streamed reply.
+pub(crate) enum BlockSlot {
+    Pending(PendingCall),
+    Emitted(ToolCall),
+}
+
+/// Only tool blocks occupy reply positions. A closed slot keeps the
+/// emitted call so later confirmations can be checked and duplicates
+/// cannot repeat it. Distinct slots may have the same call id.
+#[derive(Default)]
+pub(crate) struct ToolBlocks(std::collections::BTreeMap<u64, BlockSlot>);
+
+impl ToolBlocks {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, index: u64) -> Option<&BlockSlot> {
+        self.0.get(&index)
+    }
+
+    pub fn slot_identity(&self, index: u64) -> Option<(&str, &str)> {
+        match self.0.get(&index)? {
+            BlockSlot::Pending(call) => Some((call.call_id.as_str(), call.name.as_str())),
+            BlockSlot::Emitted(call) => Some((call.call_id.as_str(), call.name.as_str())),
+        }
+    }
+
+    pub fn pending_indices(&self) -> Vec<u64> {
+        self.0
+            .iter()
+            .filter_map(|(&index, slot)| matches!(slot, BlockSlot::Pending(_)).then_some(index))
+            .collect()
+    }
+
+    pub fn all_identities(&self) -> impl Iterator<Item = (u64, &str, &str)> {
+        self.0.iter().map(|(&index, slot)| match slot {
+            BlockSlot::Pending(call) => (index, call.call_id.as_str(), call.name.as_str()),
+            BlockSlot::Emitted(call) => (index, call.call_id.as_str(), call.name.as_str()),
+        })
+    }
+
+    pub fn emitted(&self, index: u64) -> Option<&ToolCall> {
+        match self.0.get(&index) {
+            Some(BlockSlot::Emitted(call)) => Some(call),
+            _ => None,
+        }
+    }
+
+    pub fn pending(&mut self, index: u64) -> Option<&mut PendingCall> {
+        match self
+            .0
+            .entry(index)
+            .or_insert_with(|| BlockSlot::Pending(PendingCall::default()))
+        {
+            BlockSlot::Pending(call) => Some(call),
+            BlockSlot::Emitted(_) => None,
+        }
+    }
+
+    pub fn ready(&mut self, index: u64) -> Option<StreamChunk> {
+        let BlockSlot::Pending(pending) = self.0.get(&index)? else {
+            return None;
+        };
+        let call = complete_object(&pending.call_id, &pending.name, &pending.arguments)?;
+        Some(self.finished(index, call))
+    }
+
+    pub fn finished(&mut self, index: u64, call: ToolCall) -> StreamChunk {
+        self.0.insert(index, BlockSlot::Emitted(call.clone()));
+        let earlier = if self
+            .0
+            .range(..index)
+            .any(|(_, slot)| matches!(slot, BlockSlot::Pending(_)))
+        {
+            self.0
+                .range(..index)
+                .map(|(&index, slot)| {
+                    (
+                        index,
+                        match slot {
+                            BlockSlot::Pending(p) => p.name.clone(),
+                            BlockSlot::Emitted(_) => String::new(),
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        StreamChunk::ToolUseAt {
+            index,
+            earlier,
+            call,
+        }
+    }
+}
 
 /// Whether a stream chunk commits the current provider attempt because response
 /// content the user could observe has escaped the reliability wrappers.
@@ -22,7 +145,9 @@ use crate::corrections::Corrections;
 pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     match chunk {
         StreamChunk::Delta { content } => !content.trim().is_empty(),
-        StreamChunk::Reasoning { .. } | StreamChunk::ToolUse { .. } => true,
+        StreamChunk::Reasoning { .. }
+        | StreamChunk::ToolUseAt { .. }
+        | StreamChunk::ToolUse { .. } => true,
         // Held back and never shown: an attempt that fails holding it is
         // tried again, and the wrapper lets the text go.
         StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => false,
@@ -112,6 +237,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         StreamChunk::Delta { content } => !content.trim().is_empty(),
         StreamChunk::Reasoning { .. }
         | StreamChunk::ToolPreparing { .. }
+        | StreamChunk::ToolUseAt { .. }
         | StreamChunk::ToolUse { .. }
         | StreamChunk::ProviderRetryStarted { .. }
         | StreamChunk::ProviderRetrySettled { .. }
