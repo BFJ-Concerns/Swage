@@ -341,12 +341,17 @@ run is kept even when the conversation it came from is deleted.
 them, so an agent can tell you what is waiting. It can refuse one where you
 tell it to. No agent can allow one: only you can.
 
-`surface` lists and reads any conversation's surfaces and the surface library,
-and makes the changes the surface panel and the library make: create and
-rename a surface, write, move and remove its modules, leave, edit, resolve and
-delete notes, put a removed module or note back, save a surface to the
-library, change a library entry's name, description or tags, and delete a
-library entry. A note it leaves or edits is recorded as that agent's.
+`surface_read` lists this conversation's surfaces and opens one by title or
+id. `surface_write` creates and changes them, adds and resolves notes and
+saves a fresh copy to the Library. `surface_library` lists saved surfaces
+and adds a copy to this conversation. The `surfaces-read` bundle includes
+that last ability as well as `surface_read`.
+
+The separate `surface` permission extends all three tools to other
+conversations. It also lets the agent read resolved notes, edit or remove
+notes, restore a removed module or note, read the content of a saved entry
+and change or delete the entry. Changes are recorded as the agent's.
+Questions about this wider permission still cover one operation at a time.
 
 The workflow tools keep the permissions of each part. You can give
 `workflow_run` to start runs and any of these separately.
@@ -1710,6 +1715,8 @@ in the branch you are writing in and you have not answered it: then it goes to
 the agent. In a linked chat, if your reply could answer more than one
 question, Swage leaves them all open and asks which one you mean. Add the
 number shown beside that question to your answer, as in “allow #3” or “allow 3”.
+In Telegram you can also use **Reply** on the question itself. Only that
+question can take the answer. If you include a number, it must match.
 A message with other words, or one that starts with a slash, goes to the agent. If a question runs out just as you answer it,
 or cannot be allowed for whom you say, Swage says that your answer changed
 nothing. Asked to use a page yourself, you open it with **Open the page**, since
@@ -1842,7 +1849,9 @@ An agent that makes a schedule for you says what its runs will need, and Swage
 asks you for what of that waits for your yes, once, as the schedule is made. The
 question shows the script the runs start with, where there is one. If the
 schedule changes before you answer, the question changes with it, and it goes
-when the schedule is deleted.
+when the schedule is deleted. If each run opens a fresh conversation, allowing
+something for the conversation that made the schedule leaves the schedule’s
+question open.
 
 For [administrator commands](guides/run-administrator-commands.md), the
 agent can declare several commands and computers together. The question

@@ -79,7 +79,7 @@ struct Asker {
     conversation: Uuid,
     agent_id: String,
     call: (Option<String>, Option<Value>),
-    place: QuestionPlace,
+    turn_id: Option<Uuid>,
 }
 
 /// Ask the person, once and for every run of `schedule` as it now is, for
@@ -109,7 +109,6 @@ pub(crate) async fn ask(
         return Ok(Vec::new());
     }
     let access = runs.now().await;
-    let place = runs_in(state, schedule).await?.place;
     let logins = state.secret_manager.usable_logins().await?;
     let mut waits: Vec<Resource> = Vec::new();
     for named in needs {
@@ -129,16 +128,7 @@ pub(crate) async fn ask(
         conversation: crate::resumption::conversation_of(state, session_id).await?,
         agent_id: agent_id.to_owned(),
         call: (Some(call.0), Some(call.1)),
-        place: QuestionPlace {
-            // A fresh run opens a session of its own; until there is one,
-            // the question is the maker's.
-            session_id: match place.session_id {
-                own if own.is_nil() => session_id,
-                continued => continued,
-            },
-            turn_id,
-            ..place
-        },
+        turn_id,
     };
     let asked = put_together(state, schedule, &waits, Some(asker)).await?;
     Ok(asked.unwrap_or(waits))
@@ -198,7 +188,7 @@ impl Asker {
             // The call supplied with the earlier question can show the
             // old script. Only a fresh call describes this edit.
             call: (None, None),
-            place: question.place.clone().unwrap_or_default(),
+            turn_id: waiting::asked_in(question),
         }
     }
 }
@@ -278,11 +268,18 @@ async fn put_together(
             schedule_id: schedule.id,
             needs,
         };
+        // The maker owns the question and its follow-up. Permission is
+        // checked where the work runs, including when an edit replaces the
+        // question. A fresh run has no conversation to inherit a yes from.
+        let place = QuestionPlace {
+            turn_id: asker.turn_id,
+            ..runs_in(state, schedule).await?.place
+        };
         let asked = NewApprovalRequest {
             alternatives: subject.alternatives(),
             owner: QuestionOwner::Session(asker.conversation),
             agent_id: asker.agent_id,
-            offered: subject.offered_scopes(&asker.place),
+            offered: subject.offered_scopes(&place),
             prompt,
             subject,
             tool_name: asker.call.0,
@@ -291,7 +288,7 @@ async fn put_together(
             context,
             timeout_at: None,
             timeout_policy: Default::default(),
-            place: Some(asker.place),
+            place: Some(place),
         };
         let replaced = earlier
             .iter()

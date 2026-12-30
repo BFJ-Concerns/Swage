@@ -1,4 +1,6 @@
-- A waiting workflow can use the same provider key again when it resumes
-  if the provider has answered a message sent since it refused the key.
-  You can use **Check again** on a model on that account before continuing
-  the run. Reading the model list alone does not lift the refusal.
+- If a provider refuses your key, a late reply to an earlier message no
+  longer clears the refusal. To check the key, choose **Check again**
+  on a model in **Settings → Providers**. A waiting workflow can use
+  the key again when it resumes if the provider has answered a new
+  message since the refusal. A list of models alone doesn’t confirm
+  that the key works.
