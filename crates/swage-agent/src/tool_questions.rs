@@ -97,6 +97,7 @@ impl Agent {
         );
         let outcome = self
             .handle_approval_gate(
+                None,
                 execution,
                 question.subject,
                 Some(question.tool_name),

@@ -349,15 +349,25 @@ pub enum StreamChunk {
     /// A completed provider response contained no usable model output.
     ProviderAnomaly { message: String },
     /// The provider has named a call whose arguments are still arriving.
-    /// This is provisional progress. It cannot trigger execution or commit
-    /// an attempt that might have to be retried.
+    /// A name can identify an earlier call holding up completed calls.
+    /// This progress cannot start the proposed call or commit an attempt.
     ToolPreparing {
         index: u32,
         name: Option<String>,
         arguments: String,
     },
-    /// The model is invoking a tool. The turn processor uses this to trigger
-    /// execution.
+    /// A complete call with the index of its ToolPreparing fragments.
+    /// Block indexes can include text and reasoning. When the call overtook
+    /// unfinished calls, earlier lists all preceding tools in source order
+    /// with their provider indexes and names (empty if still unknown).
+    /// Otherwise it is empty and this call fills the next gap like ToolUse.
+    ToolUseAt {
+        index: u64,
+        earlier: Vec<(u64, String)>,
+        call: ToolCall,
+    },
+    /// A complete call in order. Any preview uses its zero-based tool
+    /// position, as in Chat Completions.
     ToolUse {
         /// Provider-assigned call ID; correlates with the ToolResult returned
         /// to the model.
@@ -413,6 +423,7 @@ impl ReportedHeldText {
             | StreamChunk::ProviderRedirected { .. }
             | StreamChunk::ProviderAnomaly { .. }
             | StreamChunk::ToolPreparing { .. }
+            | StreamChunk::ToolUseAt { .. }
             | StreamChunk::ToolUse { .. } => {}
         }
     }

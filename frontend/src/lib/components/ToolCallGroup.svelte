@@ -14,7 +14,7 @@
   import ToolCallDisplay, { OPENED_INSIDE_CONTEXT } from "./ToolCallDisplay.svelte";
   import { displayedTool } from "../tool-call-outcome";
   import {
-    countCallSeconds, didNotRunWords, durationWords, summariseToolRun, stoppedTools, stoppedWords, timesWords, toolRunWords,
+    activeRunningCalls, countCallSeconds, didNotRunWords, durationWords, groupedRunningTools, summariseToolRun, stoppedTools, stoppedWords, timesWords, toolRunWords,
   } from "../tool-call-summary";
   import { callsOf, type RunEntry } from "../message-parts";
   import ReasoningPassage from "./ReasoningPassage.svelte";
@@ -74,11 +74,16 @@
     ? (hasReasoning ? reasoningLabel : "")
     : `Tool calls. ${toolRunWords(summary)}. ${open ? "Hide" : "Show"} the calls${hasReasoning ? " and reasoning" : ""}`].filter(Boolean).join(". "));
 
-  // The running call's time so far, counted from when it began: a run found
-  // already at work, on coming back to its conversation, shows the call's
-  // own time and not the time since the page drew it.
-  const runningId = $derived(summary.running?.call_id);
-  const runningSince = $derived(summary.running?.started_at_ms);
+  // The running calls' time so far, counted from when the earliest active call began.
+  const activeRunning = $derived(activeRunningCalls(summary));
+  const runningGrouped = $derived(groupedRunningTools(activeRunning));
+  const runningId = $derived(activeRunning[0]?.call_id);
+  const runningSince = $derived(
+    activeRunning.reduce<number | undefined>((earliest, call) => {
+      if (call.started_at_ms === undefined) return earliest;
+      return earliest === undefined ? call.started_at_ms : Math.min(earliest, call.started_at_ms);
+    }, undefined),
+  );
   let elapsedSeconds = $state(0);
   $effect(() => {
     if (runningId === undefined) return;
@@ -98,12 +103,19 @@
     <span class="station" aria-hidden="true"></span>
     <span class="run-words">
       {#if skillLabel}<span class="ran">{skillLabel}</span>{/if}
-      {#if summary.running}
+      {#if activeRunning.length === 1 && summary.running}
         <span class="running">
           Running <span class="tool">{displayedTool(summary.running)}</span>
           {#if summary.running.summary && !summary.running.admitted_as}<span class="headline">{summary.running.summary}</span>{/if}
         </span>
         {#if summary.running.progress}<span class="progress">{summary.running.progress}</span>{/if}
+      {:else if activeRunning.length > 1}
+        <span class="running">
+          Running
+          {#each runningGrouped as entry, index (entry.tool)}
+            {#if entry.count > 1}{entry.count}{" "}{/if}<span class="tool">{entry.tool}</span>{index < runningGrouped.length - 1 ? ", " : ""}
+          {/each}
+        </span>
       {/if}
       {#if hasReasoning}
         <span class:thinking>{reasoningLabel}</span>

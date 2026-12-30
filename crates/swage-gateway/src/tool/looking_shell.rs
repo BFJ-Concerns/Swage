@@ -140,7 +140,7 @@ const LISTS: &str = "Find files by name, with a command that can list the sessio
 
 #[async_trait]
 impl Tool for LookingShellTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 

@@ -66,6 +66,60 @@ describe("a running turn's output", () => {
     }), CONVERSATION);
   });
 
+  it("keeps overlapping searches paired when the first to start finishes first", () => {
+    // A repeated provider id is replaced before dispatch. Follow those same
+    // two ids through the live events, a fresh attachment and settlement.
+    const live = openStore();
+    const joined = openStore();
+    const search = (call_id: string, query: string): ServerEvent =>
+      ({ type: "tool_start", call_id, tool: "knowledge_search", arguments: { query } });
+    const result = (call_id: string, text: string): ServerEvent =>
+      ({ type: "tool_end", call_id, tool: "knowledge_search", result: text, status: "success", duration_ms: 1, truncated: false });
+    const frames: ServerEvent[] = [
+      started("one"), search("same", "a"), search("replacement", "b"),
+      { type: "tool_start", call_id: "child", parent_call_id: "same", tool: "read", arguments: {} },
+      { type: "tool_end", call_id: "child", parent_call_id: "same", tool: "read", result: "source a", status: "success", duration_ms: 1, truncated: false },
+      { type: "tool_progress", call_id: "replacement", message: "Reading b" },
+      result("same", "result a"),
+    ];
+    live.send(attached(), ...frames);
+    joined.send(attached("one"), { type: "turn_replay_started", turn_id: "one" },
+      ...frames, { type: "turn_replay_ended", turn_id: "one" });
+    for (const view of [live, joined]) {
+      expect(view.stream().activeToolCalls).toMatchObject([
+        { arguments: { query: "a" }, result: "result a", sub_calls: [{ result: "source a" }] },
+        { arguments: { query: "b" }, status: null, progress: "Reading b" },
+      ]);
+      view.send(result("replacement", "result b"), token("Done"), { type: "turn_complete", turn_id: "one" });
+      expect(view.messages[0].parts).toMatchObject([
+        { call: { arguments: { query: "a" }, result: "result a" } },
+        { call: { arguments: { query: "b" }, result: "result b" } },
+        { text: "Done" },
+      ]);
+    }
+  });
+
+  it("shows only the unfinished preview while the reply stays open after a result", () => {
+    const live = openStore();
+    const joined = openStore();
+    const next: ServerEvent = { type: "tool_preparing", index: 5, tool: "file_list" };
+    live.send(attached(), started("one"), { type: "tool_preparing", index: 3, tool: "file_list" }, next,
+      { type: "tool_arguments", index: 5, content: "{", replace: false },
+      { type: "tool_preparation_ended", index: 3 }, toolStart("first"));
+    expect(live.stream().preparingTools).toMatchObject([{ index: 5, arguments: "{" }]);
+    live.send(toolEnd("first"));
+    joined.send(attached("one"), { type: "turn_replay_started", turn_id: "one" },
+      started("one"), next, toolStart("first"), toolEnd("first"),
+      { type: "tool_arguments", index: 5, content: "{", replace: true },
+      { type: "turn_replay_ended", turn_id: "one" });
+    for (const view of [live, joined]) {
+      expect(listed(view.stream().parts)).toEqual(["first:success"]);
+      expect(view.stream().preparingTools).toMatchObject([{ index: 5, arguments: "{" }]);
+      view.send({ type: "tool_preparation_ended", index: 5 }, toolEnd("refused"));
+      expect(view.stream().preparingTools).toEqual([]);
+    }
+  });
+
   it("replays provisional tool progress without recording a call or leaking it into another turn", () => {
     const { send, stream, messages } = openStore();
     const preparing = (index: number, tool: string): ServerEvent => ({ type: "tool_preparing", index, tool });

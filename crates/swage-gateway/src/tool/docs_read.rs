@@ -23,7 +23,7 @@ pub struct DocsReadTool {
 
 #[async_trait]
 impl Tool for DocsReadTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 

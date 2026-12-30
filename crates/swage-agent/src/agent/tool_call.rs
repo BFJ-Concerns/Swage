@@ -16,6 +16,14 @@ use super::{
     tool_dispatch_result, tool_result_reference,
 };
 
+/// Settlements and deferred `ToolEnd` events held in memory until the turn's
+/// ending commit (`end_turn`) makes them durable.
+#[derive(Default)]
+pub(super) struct CallEnding {
+    pub(super) settlements: Vec<swage_storage::model::ToolCallSettlement>,
+    pub(super) events: Vec<AgentEvent>,
+}
+
 /// A call that has settled, as the model is handed it.
 pub(super) struct SettledCall {
     pub(super) content: String,
@@ -99,6 +107,24 @@ fn reason_for_ending(tool: &str, times: u32, all_refused: bool, last: &str) -> S
 }
 
 impl Agent {
+    /// Tokio queues readers and writers fairly. A change waits for all
+    /// earlier observations and holds back later calls until it settles.
+    pub(super) async fn call_slot<'a>(
+        &self,
+        order: &'a tokio::sync::RwLock<()>,
+        call: &ToolCall,
+    ) -> impl Send + use<'a> {
+        if self
+            .tool_dispatcher
+            .as_ref()
+            .is_some_and(|dispatcher| dispatcher.only_observes(call))
+        {
+            (Some(order.read().await), None)
+        } else {
+            (None, Some(order.write().await))
+        }
+    }
+
     /// Read a call before the steps after the model call see it. The provider
     /// owns the id, even when the arguments supply the tool to call.
     pub(super) fn resolve_call(&self, call: &ToolCall) -> Option<ToolCall> {
@@ -138,7 +164,7 @@ impl Agent {
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
-        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
+        ending_calls: &mut CallEnding,
     ) -> Result<SettledCall, AgentError> {
         // A stopped turn starts no further call. Whoever holds the turn's
         // partial reply ends it.
@@ -248,7 +274,12 @@ impl Agent {
                             Ok(question) => question,
                             Err(refusal) => return tool_dispatch_result(Err(refusal)),
                         };
-                        if approval_scope.passes_hook_review(&subject) {
+                        let asking = approval_scope
+                            .review_needed(self.tool_dispatcher.as_ref(), cancel_token, |scope| {
+                                scope.passes_hook_review(&subject)
+                            })
+                            .await?;
+                        if asking.is_none() {
                             self.dispatch_tool_call_in_turn(
                                 call,
                                 execution,
@@ -280,6 +311,7 @@ impl Agent {
                             };
                             match self
                                 .ask_about_call(
+                                    asking,
                                     execution,
                                     Some(&call.call_id),
                                     subject,
@@ -452,17 +484,19 @@ impl Agent {
             &dispatch_result.execution,
         ));
         let settled = if interruption.is_some() {
-            ending_calls.push(swage_storage::model::ToolCallSettlement {
-                id: record.id,
-                result: result_content.clone(),
-                model_result: model_result.clone(),
-                status: status.clone(),
-                duration_ms: duration_ms as i64,
-                truncated: result_metadata.truncated,
-                total_bytes: result_metadata.total_bytes,
-                execution: Some(dispatch_result.execution),
-                admitted_as: admitted_as.clone(),
-            });
+            ending_calls
+                .settlements
+                .push(swage_storage::model::ToolCallSettlement {
+                    id: record.id,
+                    result: result_content.clone(),
+                    model_result: model_result.clone(),
+                    status: status.clone(),
+                    duration_ms: duration_ms as i64,
+                    truncated: result_metadata.truncated,
+                    total_bytes: result_metadata.total_bytes,
+                    execution: Some(dispatch_result.execution),
+                    admitted_as: admitted_as.clone(),
+                });
             Ok(())
         } else {
             self.storage
@@ -493,7 +527,7 @@ impl Agent {
         } else if let Some(outputs) = dispatch_result.outputs {
             outputs.retain_named(&immediate_result);
         }
-        let _ = event_tx.send(AgentEvent::ToolEnd {
+        let end_event = AgentEvent::ToolEnd {
             admitted_as,
             execution: Some(dispatch_result.execution),
             call_id: call.call_id.clone(),
@@ -501,14 +535,23 @@ impl Agent {
             result: end_result,
             status: end_status,
             duration_ms: Some(duration_ms),
-        });
+        };
+        if interruption.is_some() {
+            // Settlement is held in `ending_calls` until the turn's ending
+            // commits; announce `ToolEnd` only once that write succeeds.
+            ending_calls.events.push(end_event);
+        } else {
+            let _ = event_tx.send(end_event);
+        }
+        // Keep the interrupting cause (e.g. approval/question timeout or a
+        // required step failure) ahead of sibling cancellation while unwinding.
+        if let Some(error) = interruption.or_else(|| self.required_step_error()) {
+            return Err(error);
+        }
         // The call's own result is saved even if it answered a Stop.
         // Settle the partial reply before processing any further work.
         if cancel_token.is_cancelled() {
             return Err(AgentError::Cancelled);
-        }
-        if let Some(error) = interruption.or_else(|| self.required_step_error()) {
-            return Err(error);
         }
 
         if !is_error && let Some(dispatcher) = &self.tool_dispatcher {
