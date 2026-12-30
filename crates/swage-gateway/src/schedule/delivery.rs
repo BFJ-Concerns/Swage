@@ -176,10 +176,35 @@ async fn send_one(
         }),
         turn_id: delivery.turn_id,
     };
-    let received_before = delivery.received_bytes;
+    let mut advanced = false;
+    let mut checked = None;
     loop {
+        if matches!(
+            target,
+            DeliveryTarget::Channel {
+                integration: crate::channel_gateway::ExternalChannelIntegration::Telegram,
+                ..
+            }
+        ) {
+            let secrets = state.storage.registered_secret_values().current();
+            if checked
+                .as_ref()
+                .is_none_or(|previous| !std::sync::Arc::ptr_eq(previous, &secrets))
+            {
+                // Mask before splitting. A newly registered value may span
+                // two parts, neither of which contains it on its own.
+                if !mask_before_split(delivery, &secrets) {
+                    if advanced || delivery.status != RunDeliveryStatus::Uncertain {
+                        delivery.status = RunDeliveryStatus::Failed;
+                    }
+                    delivery.error = Some("A newly saved secret overlaps the part already sent. Swage could not safely send the rest.".into());
+                    return Ok(true);
+                }
+                checked = Some(secrets);
+            }
+        }
         if !may_send(state, delivery, &target, until).await? {
-            if delivery.received_bytes > received_before {
+            if advanced {
                 delivery.status = RunDeliveryStatus::Waiting;
                 state
                     .storage
@@ -213,7 +238,7 @@ async fn send_one(
             Ok(DeliveryOutcome::Stopped) => {
                 // Stop arrived during storage or token lookup. Undo the
                 // provisional sending mark, keeping earlier receipts.
-                if delivery.received_bytes > received_before {
+                if advanced {
                     delivery.status = RunDeliveryStatus::Waiting;
                 }
                 state
@@ -225,6 +250,7 @@ async fn send_one(
             Ok(DeliveryOutcome::Sent { .. }) => {
                 delivery.received_bytes += part.len();
                 if delivery.received_bytes < delivery.content.len() {
+                    advanced = true;
                     delivery.error = None;
                     continue;
                 }
@@ -233,8 +259,7 @@ async fn send_one(
             Ok(DeliveryOutcome::NotSent(why)) => (RunDeliveryStatus::NotSent, Some(why.into())),
             Err(failure) => (
                 if failure.unanswered
-                    || (delivery.status == RunDeliveryStatus::Uncertain
-                        && delivery.received_bytes == received_before)
+                    || (delivery.status == RunDeliveryStatus::Uncertain && !advanced)
                 {
                     RunDeliveryStatus::Uncertain
                 } else {
@@ -245,6 +270,30 @@ async fn send_one(
         };
         return Ok(true);
     }
+}
+
+/// Keep the receipt at the end of the same text, even when a replacement
+/// changes the number of bytes before it. If masking across that boundary
+/// loses it, sending from the start risks another copy of an accepted part.
+fn mask_before_split(delivery: &mut ScheduleDelivery, secrets: &[String]) -> bool {
+    if secrets.is_empty() {
+        return true;
+    }
+    let mut masked = delivery.content.clone();
+    if !swage_core::secret_masking::mask_record_text(&mut masked, secrets) {
+        return true;
+    }
+    let Some(prefix) = delivery.content.get(..delivery.received_bytes) else {
+        return false;
+    };
+    let mut received = prefix.to_owned();
+    swage_core::secret_masking::mask_record_text(&mut received, secrets);
+    if !masked.starts_with(&received) || received.len() == masked.len() {
+        return false;
+    }
+    delivery.received_bytes = received.len();
+    delivery.content = masked;
+    true
 }
 
 /// Whether the next request may be made, with its record written if so.
@@ -413,7 +462,7 @@ fn problem_at(deliveries: &[ScheduleDelivery], destination: Option<u32>) -> Opti
         };
         if is_partial(delivery) {
             words.push_str(
-                " The first part of the message arrived. Sending it again sends the rest.",
+                " The first part of the message arrived. A retry skips the parts already confirmed.",
             );
         }
         problems.push(words);

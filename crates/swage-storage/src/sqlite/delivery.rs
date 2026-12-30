@@ -411,8 +411,27 @@ impl DeliveryStore for SqliteStorage {
         while_running: bool,
     ) -> Result<bool, StorageError> {
         let delivery = delivery.clone();
-        self.with_conn(move |conn| write_progress(conn, &delivery, while_running))
-            .await
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let written = write_progress(&tx, &delivery, while_running)?;
+            // A Telegram retry may have masked a newly registered secret.
+            // The offset belongs to that text. Save them together, without
+            // rewriting an unchanged message for every part.
+            if written && delivery.target["integration"] == "telegram" {
+                tx.execute(
+                    "UPDATE schedule_deliveries SET content = ?3
+                     WHERE run_id = ?1 AND position = ?2 AND content <> ?3",
+                    params![
+                        delivery.run_id.to_string(),
+                        delivery.position,
+                        delivery.content
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(written)
+        })
+        .await
     }
 
     async fn settle_schedule_delivery(

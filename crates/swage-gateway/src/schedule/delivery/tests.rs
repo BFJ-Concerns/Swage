@@ -967,3 +967,57 @@ async fn a_cut_short_answer_is_kept_but_only_the_failure_notice_goes_out() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_telegram_retry_masks_a_new_secret_across_parts_and_keeps_the_new_boundary() {
+    let mut fixture = fixture(0, |_| {}).await;
+    let telegram = Destination::new([Status(403), Status(200), Status(403)]).await;
+    let (id, _) = with_telegram(&mut fixture, &telegram).await;
+    let report = format!("{}swordfish-4711{}", "x".repeat(4090), "ü".repeat(80));
+    std::fs::write(fixture._dir.path().join("report"), &report).unwrap();
+    let run = fixture.run(id).await;
+    assert_eq!(statuses(&run), [Failed]);
+
+    let state = &fixture.state;
+    state
+        .storage
+        .registered_secret_values()
+        .replace(vec!["swordfish-4711".into()]);
+    let again =
+        async || send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON).await;
+    assert!(again().await.is_err());
+    let done = again().await.unwrap();
+    assert_eq!(statuses(&done), [Sent]);
+    let received = telegram.received();
+    assert_eq!(received.len(), 4);
+    assert_eq!(received[2], received[3]);
+    let delivered = [&received[1][..], &received[3][..]].concat();
+    assert!(delivered.starts_with(&"x".repeat(4090)));
+    assert!(delivered.ends_with(&"ü".repeat(80)));
+    assert!(!delivered.contains("swordfish"));
+    assert!(!delivered.contains("4711"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_secret_across_a_receipt_never_starts_the_message_over() {
+    let mut fixture = fixture(0, |_| {}).await;
+    let telegram = Destination::new([Status(200), Status(504)]).await;
+    let (id, _) = with_telegram(&mut fixture, &telegram).await;
+    let report = format!("{}swordfish-4711 and more", "x".repeat(4090));
+    std::fs::write(fixture._dir.path().join("report"), &report).unwrap();
+    let run = fixture.run(id).await;
+    assert_eq!(statuses(&run), [Uncertain]);
+    let state = &fixture.state;
+    state
+        .storage
+        .registered_secret_values()
+        .replace(vec!["swordfish-4711".into()]);
+    let error = send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("secret"));
+    assert_eq!(telegram.received().len(), 2);
+    let after = latest_run(state, id).await;
+    assert_eq!(statuses(&after), [Uncertain]);
+    assert!(after.deliveries[0].partly_received);
+}
