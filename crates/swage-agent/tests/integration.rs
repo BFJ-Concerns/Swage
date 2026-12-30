@@ -5804,8 +5804,9 @@ mod concurrent_calls {
     /// authorised queued change.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queued_change_never_starts_when_fetch_finishes_in_same_poll_as_terminal_frame() {
+        type SamePollItem = (StreamChunk, Option<tokio::sync::oneshot::Sender<()>>);
         struct SamePollReleaseStream {
-            rx: mpsc::UnboundedReceiver<(StreamChunk, Option<tokio::sync::oneshot::Sender<()>>)>,
+            rx: mpsc::UnboundedReceiver<SamePollItem>,
         }
         impl futures::Stream for SamePollReleaseStream {
             type Item = StreamChunk;
@@ -5825,16 +5826,7 @@ mod concurrent_calls {
                 }
             }
         }
-        struct SamePollProvider(
-            Mutex<
-                Option<
-                    mpsc::UnboundedReceiver<(
-                        StreamChunk,
-                        Option<tokio::sync::oneshot::Sender<()>>,
-                    )>,
-                >,
-            >,
-        );
+        struct SamePollProvider(Mutex<Option<mpsc::UnboundedReceiver<SamePollItem>>>);
         #[async_trait]
         impl LlmProvider for SamePollProvider {
             fn model_id(&self) -> &str {
