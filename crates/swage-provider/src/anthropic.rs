@@ -1135,6 +1135,17 @@ impl ToolUseAccumulator {
                         arguments: String::new(),
                     });
                 }
+                if let Some(index) = payload.index {
+                    self.next_index = self.next_index.max(index.saturating_add(1));
+                    if self.tools.get(index.into()).is_some() {
+                        return Some(StreamChunk::Error {
+                            message: format!(
+                                "Anthropic stream reused tool_use block index {index} as '{}'",
+                                payload.content_block.block_type
+                            ),
+                        });
+                    }
+                }
                 None
             }
             Some("content_block_delta") => {

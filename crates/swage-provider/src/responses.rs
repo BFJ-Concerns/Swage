@@ -449,18 +449,47 @@ pub(crate) fn summary_text(items: &[Value]) -> String {
 
 /// Some servers omit output_index. Use item_id (item.id on an item
 /// event) to recognise a repeat, and only match without an index when
-/// unambiguous. An unknown item_id arriving while unnamed items are open
+/// unambiguous. An unknown item_id arriving while unnamed items exist
 /// waits until an event pairs it with its position.
 #[derive(Default)]
 struct OutputPositions {
     by_id: BTreeMap<String, u64>,
     by_index: BTreeMap<u64, String>,
     open_unnamed: std::collections::BTreeSet<u64>,
+    /// All indices (open or closed) that have never been bound to an item_id.
+    unnamed: std::collections::BTreeSet<u64>,
     open: std::collections::BTreeSet<u64>,
     next: u64,
 }
 
 impl OutputPositions {
+    fn is_unnamed(&self, index: u64) -> bool {
+        !self.by_index.contains_key(&index)
+    }
+
+    fn bind(&mut self, index: u64, id: &str) -> Result<(), String> {
+        if let Some(&prev) = self.by_id.get(id)
+            && prev != index
+        {
+            return Err(format!(
+                "Responses stream moved item '{id}' from output_index {prev} to {index}"
+            ));
+        }
+        if let Some(prev_id) = self.by_index.get(&index)
+            && prev_id != id
+        {
+            return Err(format!(
+                "Responses stream reused output_index {index} for item '{id}' (was '{prev_id}')"
+            ));
+        }
+        self.by_id.insert(id.to_owned(), index);
+        self.by_index.insert(index, id.to_owned());
+        self.open_unnamed.remove(&index);
+        self.unnamed.remove(&index);
+        self.next = self.next.max(index.saturating_add(1));
+        Ok(())
+    }
+
     fn resolve(
         &mut self,
         payload: &Value,
@@ -475,59 +504,46 @@ impl OutputPositions {
         let explicit = payload["output_index"].as_u64();
         let index = match (explicit, id) {
             (Some(idx), Some(id)) => {
-                if let Some(&prev) = self.by_id.get(id)
-                    && prev != idx
-                {
-                    return Err(format!(
-                        "Responses stream moved item '{id}' from output_index {prev} to {idx}"
-                    ));
-                }
-                if let Some(prev_id) = self.by_index.get(&idx)
-                    && prev_id != id
-                {
-                    return Err(format!(
-                        "Responses stream reused output_index {idx} for item '{id}' (was '{prev_id}')"
-                    ));
-                }
-                self.by_id.insert(id.to_owned(), idx);
-                self.by_index.insert(idx, id.to_owned());
-                self.open_unnamed.remove(&idx);
+                self.bind(idx, id)?;
                 idx
             }
             (Some(idx), None) => {
-                if !done && !self.by_index.contains_key(&idx) {
-                    self.open_unnamed.insert(idx);
+                if !self.by_index.contains_key(&idx) {
+                    self.unnamed.insert(idx);
+                    if !done {
+                        self.open_unnamed.insert(idx);
+                    }
                 }
                 idx
             }
             (None, Some(id)) => {
                 if let Some(&idx) = self.by_id.get(id) {
                     idx
-                } else if done && !self.open_unnamed.is_empty() {
-                    // An item can open without an item id and supply it for the
-                    // first time on output_item.done without output_index. Bind
-                    // it to the open unnamed slot when unambiguous so we confirm
-                    // rather than duplicate the call.
+                } else if done && !self.unnamed.is_empty() {
+                    // An item can open (and even confirm once) without an item
+                    // id and supply item.id on output_item.done without
+                    // output_index. Bind it to the matching unnamed slot when
+                    // unambiguous so we confirm rather than duplicate the call.
                     let matched = if let Some(tools) = tools {
                         let is_fn = payload["item"]["type"].as_str() == Some("function_call");
-                        let candidates: Vec<u64> = self
+                        let open_candidates: Vec<u64> = self
                             .open_unnamed
                             .iter()
                             .copied()
                             .filter(|&idx| tools.get(idx).is_some() == is_fn)
                             .collect();
-                        if candidates.len() == 1 {
-                            Some(candidates[0])
-                        } else if candidates.len() > 1 && is_fn {
+                        if open_candidates.len() == 1 {
+                            Some(open_candidates[0])
+                        } else if open_candidates.len() > 1 && is_fn {
                             let item_call_id = payload["item"]["call_id"].as_str().unwrap_or("");
                             let item_name = payload["item"]["name"].as_str().unwrap_or("");
-                            let any_missing_id = candidates.iter().any(|&idx| {
+                            let any_missing_id = open_candidates.iter().any(|&idx| {
                                 tools
                                     .slot_identity(idx)
                                     .is_some_and(|(stored_id, _)| stored_id.is_empty())
                             });
                             let matches: Vec<u64> = if !item_call_id.is_empty() && !any_missing_id {
-                                candidates
+                                open_candidates
                                     .iter()
                                     .copied()
                                     .filter(|&idx| {
@@ -551,10 +567,80 @@ impl OutputPositions {
                                     "Responses output_item.done for item '{id}' omitted output_index while multiple unnamed calls were open"
                                 ));
                             }
-                        } else if candidates.len() > 1 {
+                        } else if open_candidates.len() > 1 {
                             return Err(format!(
                                 "Responses output_item.done for item '{id}' omitted output_index while multiple unnamed items were open"
                             ));
+                        } else if is_fn {
+                            // No open unnamed function_call matched; check closed
+                            // unnamed function_calls for a repeated confirmation
+                            // carrying item.id for the first time.
+                            let closed_candidates: Vec<u64> = self
+                                .unnamed
+                                .iter()
+                                .copied()
+                                .filter(|idx| {
+                                    !self.open_unnamed.contains(idx) && tools.get(*idx).is_some()
+                                })
+                                .collect();
+                            if closed_candidates.is_empty() {
+                                None
+                            } else {
+                                let parsed =
+                                    ResponsesProvider::parse_function_call_item(&payload["item"])
+                                        .ok();
+                                let exact: Vec<u64> = parsed
+                                    .as_ref()
+                                    .map(|call| {
+                                        closed_candidates
+                                            .iter()
+                                            .copied()
+                                            .filter(|&idx| tools.emitted(idx) == Some(call))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                match exact.as_slice() {
+                                    [only] => Some(*only),
+                                    [_, _, ..] => {
+                                        return Err(format!(
+                                            "Responses output_item.done for item '{id}' omitted output_index while multiple closed unnamed calls matched"
+                                        ));
+                                    }
+                                    [] => {
+                                        let item_call_id =
+                                            payload["item"]["call_id"].as_str().unwrap_or("");
+                                        let item_name =
+                                            payload["item"]["name"].as_str().unwrap_or("");
+                                        let id_matches: Vec<u64> = if !item_call_id.is_empty() {
+                                            closed_candidates
+                                                .iter()
+                                                .copied()
+                                                .filter(|&idx| {
+                                                    tools.slot_identity(idx).is_some_and(
+                                                        |(stored_id, stored_name)| {
+                                                            stored_id == item_call_id
+                                                                && (stored_name.is_empty()
+                                                                    || item_name.is_empty()
+                                                                    || stored_name == item_name)
+                                                        },
+                                                    )
+                                                })
+                                                .collect()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        match id_matches.as_slice() {
+                                            [only] => Some(*only),
+                                            [_, _, ..] => {
+                                                return Err(format!(
+                                                    "Responses output_item.done for item '{id}' omitted output_index while multiple closed unnamed calls shared call_id '{item_call_id}'"
+                                                ));
+                                            }
+                                            [] => None,
+                                        }
+                                    }
+                                }
+                            }
                         } else {
                             None
                         }
@@ -564,31 +650,30 @@ impl OutputPositions {
                         None
                     };
                     let idx = matched.unwrap_or(self.next);
-                    self.by_id.insert(id.to_owned(), idx);
-                    self.by_index.insert(idx, id.to_owned());
-                    self.open_unnamed.remove(&idx);
+                    self.bind(idx, id)?;
                     idx
-                } else if !opening && !done && !self.open_unnamed.is_empty() {
-                    // Ambiguous: one or more unnamed blocks are open, so an
-                    // unknown item_id without output_index must wait until an
-                    // event binds it unambiguously.
+                } else if !opening && !done && !self.unnamed.is_empty() {
+                    // Ambiguous: one or more unnamed items exist, so an unknown
+                    // item_id without output_index must wait until an event
+                    // binds it unambiguously.
                     return Ok(None);
                 } else {
                     let idx = self.next;
-                    self.by_id.insert(id.to_owned(), idx);
-                    self.by_index.insert(idx, id.to_owned());
+                    self.bind(idx, id)?;
                     idx
                 }
             }
             (None, None) => {
                 if opening {
                     let idx = self.next;
+                    self.unnamed.insert(idx);
                     self.open_unnamed.insert(idx);
                     idx
                 } else if self.open.len() == 1 {
                     *self.open.iter().next().expect("one open item")
                 } else if self.open.is_empty() {
                     let idx = self.next;
+                    self.unnamed.insert(idx);
                     if !done {
                         self.open_unnamed.insert(idx);
                     }
@@ -634,15 +719,22 @@ impl OutputPositions {
         {
             return idx;
         }
-        if tools.get(index).is_some() {
+        let item_call_id = item["call_id"].as_str().unwrap_or("");
+        let item_name = item["name"].as_str().unwrap_or("");
+        if let Some((stored_id, stored_name)) = tools.slot_identity(index)
+            && (stored_id.is_empty() || item_call_id.is_empty() || stored_id == item_call_id)
+            && (stored_name.is_empty() || item_name.is_empty() || stored_name == item_name)
+        {
             return index;
         }
-        if let Some(call_id) = item["call_id"].as_str().filter(|s| !s.is_empty()) {
-            let name = item["name"].as_str().unwrap_or("");
+        if !item_call_id.is_empty() {
             let matches: Vec<u64> = tools
-                .emitted_entries()
-                .filter_map(|(idx, call)| {
-                    (call.call_id == call_id && (name.is_empty() || call.name == name))
+                .all_identities()
+                .filter_map(|(idx, stored_id, stored_name)| {
+                    (stored_id == item_call_id
+                        && (stored_name.is_empty()
+                            || item_name.is_empty()
+                            || stored_name == item_name))
                         .then_some(idx)
                 })
                 .collect();
@@ -654,14 +746,32 @@ impl OutputPositions {
     }
 }
 
+/// Unplaced tool argument events buffered under an `item_id` that has not yet
+/// been bound to an `output_index`.
+#[derive(Default)]
+struct UnplacedToolArgs {
+    /// Concatenated `response.function_call_arguments.delta` fragments in order.
+    deltas: String,
+    /// Whole argument strings from `response.function_call_arguments.done` in order.
+    dones: Vec<String>,
+}
+
+impl UnplacedToolArgs {
+    fn has_content(&self) -> bool {
+        !self.deltas.trim().is_empty() || !self.dones.is_empty()
+    }
+}
+
 /// One output item can have several summary parts. A part's deltas are
 /// fragments of one paragraph, while each new part starts a fresh passage.
 #[derive(Default)]
 struct SeenOutput {
     tools: crate::provider::ToolBlocks,
     /// Arguments arriving with an item_id whose output_index is not yet
-    /// unambiguous while unnamed items are open.
-    unplaced_args: BTreeMap<String, String>,
+    /// unambiguous while unnamed items exist.
+    unplaced_args: BTreeMap<String, UnplacedToolArgs>,
+    /// Observed Responses item type per output index, to reject type changes.
+    item_types: BTreeMap<u64, String>,
     tool_call: bool,
     error: Option<Value>,
     positions: OutputPositions,
@@ -670,18 +780,165 @@ struct SeenOutput {
 }
 
 impl SeenOutput {
+    fn check_buffered_against_emitted(
+        index: u64,
+        emitted: &ToolCall,
+        buffered: &UnplacedToolArgs,
+    ) -> Result<(), String> {
+        if !buffered.deltas.trim().is_empty() {
+            return Err(format!(
+                "Responses stream sent extra tool arguments after call '{}' at index {index} completed",
+                emitted.name
+            ));
+        }
+        for raw in &buffered.dones {
+            match serde_json::from_str::<Value>(raw) {
+                Ok(parsed) if parsed == emitted.arguments => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "Responses stream confirmed conflicting arguments for '{}' at index {index}",
+                        emitted.name
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Responses stream sent malformed arguments confirmation for '{}' at index {index}: {error}",
+                        emitted.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_buffered_for_pending(
+        index: u64,
+        name: &str,
+        pending_args: &str,
+        expected: &Value,
+        buffered: &UnplacedToolArgs,
+    ) -> Result<(), String> {
+        if pending_args.is_empty()
+            && !buffered.deltas.trim().is_empty()
+            && let Ok(parsed) = serde_json::from_str::<Value>(&buffered.deltas)
+            && parsed != *expected
+        {
+            return Err(format!(
+                "Responses stream confirmed conflicting arguments for '{name}' at index {index}"
+            ));
+        }
+        for raw in &buffered.dones {
+            match serde_json::from_str::<Value>(raw) {
+                Ok(parsed) if parsed == *expected => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "Responses stream confirmed conflicting arguments for '{name}' at index {index}"
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Responses stream sent malformed arguments confirmation for '{name}' at index {index}: {error}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_consistent_dones(index: u64, dones: &[String]) -> Result<Option<Value>, String> {
+        let mut agreed: Option<Value> = None;
+        for raw in dones {
+            let parsed = serde_json::from_str::<Value>(raw).map_err(|error| {
+                format!(
+                    "Responses stream sent malformed arguments confirmation at index {index}: {error}"
+                )
+            })?;
+            if let Some(prev) = &agreed
+                && *prev != parsed
+            {
+                return Err(format!(
+                    "Responses stream sent conflicting arguments confirmations at index {index}"
+                ));
+            }
+            agreed = Some(parsed);
+        }
+        Ok(agreed)
+    }
+
+    /// Emit any pending calls that are now complete and no longer risk missing
+    /// buffered fragments from an unbound `item_id`.
+    fn emit_ready(&mut self, focus: Option<u64>, chunks: &mut Vec<StreamChunk>) {
+        if let Some(index) = focus
+            && (self.unplaced_args.is_empty() || !self.positions.is_unnamed(index))
+            && let Some(call) = self.tools.ready(index)
+        {
+            self.tool_call = true;
+            chunks.push(call);
+        }
+        if self.unplaced_args.is_empty() {
+            for index in self.tools.pending_indices() {
+                if let Some(call) = self.tools.ready(index) {
+                    self.tool_call = true;
+                    chunks.push(call);
+                }
+            }
+        }
+    }
+
     /// A call's identity and its arguments need not arrive together.
     /// A done event carries the entire argument string, even if there
     /// were no deltas. Once emitted, the same item can only confirm it;
     /// conflicting or malformed continuations are reported as errors.
     fn tool_progress(&mut self, kind: &str, payload: &Value) -> Vec<StreamChunk> {
         let opening = kind == "response.output_item.added";
-        if opening && payload["item"]["type"] != "function_call" {
-            // Still track non-function items in positions so indices stay accurate.
-            let _ = self
-                .positions
-                .resolve(payload, true, false, Some(&self.tools));
+        if opening && payload.get("item").is_none() {
             return Vec::new();
+        }
+        if opening && payload["item"]["type"] != "function_call" {
+            let item_type = payload["item"]["type"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned();
+            let index = match self
+                .positions
+                .resolve(payload, true, false, Some(&self.tools))
+            {
+                Ok(Some(index)) => index,
+                Ok(None) => return Vec::new(),
+                Err(message) => return vec![StreamChunk::Error { message }],
+            };
+            if self.tools.get(index).is_some() {
+                return vec![StreamChunk::Error {
+                    message: format!(
+                        "Responses stream changed item type at index {index} from 'function_call' to '{item_type}'"
+                    ),
+                }];
+            }
+            if let Some(id) = payload["item"]["id"].as_str().filter(|s| !s.is_empty())
+                && self
+                    .unplaced_args
+                    .remove(id)
+                    .is_some_and(|b| b.has_content())
+            {
+                return vec![StreamChunk::Error {
+                    message: format!(
+                        "Responses stream sent tool arguments for non-function item '{id}' at index {index}"
+                    ),
+                }];
+            }
+            if let Some(prev) = self.item_types.get(&index)
+                && *prev != item_type
+            {
+                return vec![StreamChunk::Error {
+                    message: format!(
+                        "Responses stream changed item type at index {index} from '{prev}' to '{item_type}'"
+                    ),
+                }];
+            }
+            self.item_types.insert(index, item_type);
+            let mut chunks = Vec::new();
+            self.emit_ready(None, &mut chunks);
+            return chunks;
         }
         let item = if opening { &payload["item"] } else { payload };
         if item["status"] == "incomplete" {
@@ -721,17 +978,33 @@ impl SeenOutput {
                         self.unplaced_args
                             .entry(id.to_owned())
                             .or_default()
+                            .deltas
                             .push_str(delta);
                     } else if kind == "response.function_call_arguments.done"
                         && let Some(args) = payload["arguments"].as_str()
                     {
-                        self.unplaced_args.insert(id.to_owned(), args.to_owned());
+                        self.unplaced_args
+                            .entry(id.to_owned())
+                            .or_default()
+                            .dones
+                            .push(args.to_owned());
                     }
                 }
                 return Vec::new();
             }
             Err(message) => return vec![StreamChunk::Error { message }],
         };
+        if let Some(prev) = self.item_types.get(&index)
+            && prev != "function_call"
+        {
+            return vec![StreamChunk::Error {
+                message: format!(
+                    "Responses stream changed item type at index {index} from '{prev}' to 'function_call'"
+                ),
+            }];
+        }
+        self.item_types.insert(index, "function_call".to_owned());
+
         // Reconcile any arguments previously buffered under this item_id.
         let bound_id = payload["item_id"]
             .as_str()
@@ -740,7 +1013,16 @@ impl SeenOutput {
         let buffered = bound_id.and_then(|id| self.unplaced_args.remove(id));
 
         if let Some(emitted) = self.tools.emitted(index) {
-            return Self::check_emitted_continuation(index, emitted, kind, payload, item);
+            if let Some(buffered) = &buffered
+                && let Err(message) = Self::check_buffered_against_emitted(index, emitted, buffered)
+            {
+                return vec![StreamChunk::Error { message }];
+            }
+            let mut chunks = Self::check_emitted_continuation(index, emitted, kind, payload, item);
+            if chunks.is_empty() && buffered.is_some() {
+                self.emit_ready(None, &mut chunks);
+            }
+            return chunks;
         }
 
         let mut chunks = Vec::new();
@@ -760,13 +1042,29 @@ impl SeenOutput {
                 let Some(call) = self.tools.pending(index) else {
                     return chunks;
                 };
-                if let Some(buffered) = buffered
-                    && call.arguments.is_empty()
-                {
-                    call.arguments = buffered;
+                let mut preview = String::new();
+                if let Some(buffered) = buffered {
+                    if !buffered.dones.is_empty() {
+                        if let Err(message) = Self::parse_consistent_dones(index, &buffered.dones) {
+                            return vec![StreamChunk::Error { message }];
+                        }
+                        if !delta.trim().is_empty() {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream sent extra tool arguments after arguments.done at index {index}"
+                                ),
+                            }];
+                        }
+                        call.arguments.clone_from(&buffered.dones[0]);
+                        preview.push_str(&buffered.dones[0]);
+                    } else if !buffered.deltas.is_empty() {
+                        call.arguments.push_str(&buffered.deltas);
+                        preview.push_str(&buffered.deltas);
+                    }
                 }
                 call.arguments.push_str(delta);
-                (None, delta)
+                preview.push_str(delta);
+                (None, preview)
             }
             _ => {
                 if kind == "response.function_call_arguments.done"
@@ -791,11 +1089,14 @@ impl SeenOutput {
                 let Some(call) = self.tools.pending(index) else {
                     return chunks;
                 };
-                if let Some(buffered) = buffered
-                    && call.arguments.is_empty()
-                {
-                    call.arguments = buffered;
-                }
+                let buffered_dones = if let Some(buffered) = buffered {
+                    if !buffered.deltas.is_empty() {
+                        call.arguments.push_str(&buffered.deltas);
+                    }
+                    buffered.dones
+                } else {
+                    Vec::new()
+                };
                 if let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty()) {
                     if !call.call_id.is_empty() && call.call_id != id {
                         return vec![StreamChunk::Error {
@@ -823,6 +1124,41 @@ impl SeenOutput {
                 if let Some(name) = name {
                     name.clone_into(&mut call.name);
                 }
+                if !buffered_dones.is_empty() {
+                    let agreed = match Self::parse_consistent_dones(index, &buffered_dones) {
+                        Ok(agreed) => agreed,
+                        Err(message) => return vec![StreamChunk::Error { message }],
+                    };
+                    if let Some(args) = item["arguments"].as_str()
+                        && (!opening
+                            || (!args.is_empty()
+                                && !serde_json::from_str::<serde_json::Map<String, Value>>(args)
+                                    .is_ok_and(|fields| fields.is_empty())))
+                    {
+                        match serde_json::from_str::<Value>(args) {
+                            Ok(parsed) if agreed.as_ref() == Some(&parsed) => {}
+                            Ok(_) => {
+                                return vec![StreamChunk::Error {
+                                    message: format!(
+                                        "Responses stream confirmed conflicting arguments at index {index}"
+                                    ),
+                                }];
+                            }
+                            Err(error) => {
+                                return vec![StreamChunk::Error {
+                                    message: format!(
+                                        "Responses stream sent malformed arguments confirmation at index {index}: {error}"
+                                    ),
+                                }];
+                            }
+                        }
+                    }
+                    if call.arguments.is_empty()
+                        || serde_json::from_str::<Value>(&call.arguments).is_err()
+                    {
+                        call.arguments.clone_from(&buffered_dones[0]);
+                    }
+                }
                 // An opening frame can carry a placeholder. Never replace
                 // arguments that arrived before the name with that prefix.
                 if let Some(args) = item["arguments"].as_str()
@@ -833,7 +1169,7 @@ impl SeenOutput {
                 {
                     args.clone_into(&mut call.arguments);
                 }
-                (name.map(str::to_owned), call.arguments.as_str())
+                (name.map(str::to_owned), call.arguments.clone())
             }
         };
         if (name.is_some() || kind == "response.function_call_arguments.delta")
@@ -842,13 +1178,10 @@ impl SeenOutput {
             chunks.push(StreamChunk::ToolPreparing {
                 index,
                 name,
-                arguments: fragment.to_owned(),
+                arguments: fragment,
             });
         }
-        if let Some(call) = self.tools.ready(index) {
-            self.tool_call = true;
-            chunks.push(call);
-        }
+        self.emit_ready(Some(index), &mut chunks);
         chunks
     }
 
@@ -1596,6 +1929,10 @@ impl ResponsesProvider {
                     let Some(item) = payload.get("item") else {
                         return Vec::new();
                     };
+                    let item_type = item
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
                     let index =
                         match seen
                             .positions
@@ -1609,9 +1946,45 @@ impl ResponsesProvider {
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .and_then(|id| seen.unplaced_args.remove(id));
-                    if item.get("type").and_then(Value::as_str) != Some("function_call") {
-                        return seen.finished_summary(index, item);
+                    if item_type != "function_call" {
+                        if seen.tools.get(index).is_some() {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream changed item type at index {index} from 'function_call' to '{item_type}'"
+                                ),
+                            }];
+                        }
+                        if buffered.as_ref().is_some_and(UnplacedToolArgs::has_content) {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream sent tool arguments for non-function item at index {index}"
+                                ),
+                            }];
+                        }
+                        if let Some(prev) = seen.item_types.get(&index)
+                            && prev != item_type
+                        {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream changed item type at index {index} from '{prev}' to '{item_type}'"
+                                ),
+                            }];
+                        }
+                        seen.item_types.insert(index, item_type.to_owned());
+                        let mut chunks = seen.finished_summary(index, item);
+                        seen.emit_ready(None, &mut chunks);
+                        return chunks;
                     }
+                    if let Some(prev) = seen.item_types.get(&index)
+                        && prev != "function_call"
+                    {
+                        return vec![StreamChunk::Error {
+                            message: format!(
+                                "Responses stream changed item type at index {index} from '{prev}' to 'function_call'"
+                            ),
+                        }];
+                    }
+                    seen.item_types.insert(index, "function_call".to_owned());
                     // The output limit leaves a call `incomplete`, its arguments cut
                     // off; the `response.incomplete` that follows says why.
                     if item["status"] == "incomplete" {
@@ -1625,29 +1998,18 @@ impl ResponsesProvider {
                         return Vec::new();
                     }
                     if let Some(emitted) = seen.tools.emitted(index) {
-                        if let Some(buffered) = buffered {
-                            match serde_json::from_str::<Value>(&buffered) {
-                                Ok(parsed) if parsed == emitted.arguments => {}
-                                Ok(_) => {
-                                    return vec![StreamChunk::Error {
-                                        message: format!(
-                                            "Responses stream sent conflicting arguments for '{}' at index {index}",
-                                            emitted.name
-                                        ),
-                                    }];
-                                }
-                                Err(error) => {
-                                    return vec![StreamChunk::Error {
-                                        message: format!(
-                                            "Responses stream sent malformed arguments for '{}' at index {index}: {error}",
-                                            emitted.name
-                                        ),
-                                    }];
-                                }
-                            }
+                        if let Some(buffered) = &buffered
+                            && let Err(message) =
+                                SeenOutput::check_buffered_against_emitted(index, emitted, buffered)
+                        {
+                            return vec![StreamChunk::Error { message }];
                         }
                         return match Self::parse_function_call_item(item) {
-                            Ok(parsed) if parsed == *emitted => Vec::new(),
+                            Ok(parsed) if parsed == *emitted => {
+                                let mut chunks = Vec::new();
+                                seen.emit_ready(None, &mut chunks);
+                                chunks
+                            }
                             Ok(_) => vec![StreamChunk::Error {
                                 message: format!(
                                     "Responses stream confirmed conflicting function_call at index {index}"
@@ -1658,6 +2020,7 @@ impl ResponsesProvider {
                     }
                     match Self::parse_function_call_item(item) {
                         Ok(call) => {
+                            let mut pending_args = String::new();
                             if let Some(pending) = seen.tools.pending(index) {
                                 if !pending.call_id.is_empty() && pending.call_id != call.call_id {
                                     return vec![StreamChunk::Error {
@@ -1675,9 +2038,23 @@ impl ResponsesProvider {
                                         ),
                                     }];
                                 }
+                                pending_args.clone_from(&pending.arguments);
+                            }
+                            if let Some(buffered) = &buffered
+                                && let Err(message) = SeenOutput::check_buffered_for_pending(
+                                    index,
+                                    &call.name,
+                                    &pending_args,
+                                    &call.arguments,
+                                    buffered,
+                                )
+                            {
+                                return vec![StreamChunk::Error { message }];
                             }
                             seen.tool_call = true;
-                            vec![seen.tools.finished(index, call)]
+                            let mut chunks = vec![seen.tools.finished(index, call)];
+                            seen.emit_ready(None, &mut chunks);
+                            chunks
                         }
                         Err(message) => vec![StreamChunk::Error { message }],
                     }
@@ -1696,17 +2073,34 @@ impl ResponsesProvider {
                 // go ahead of the outcome so the account keeps them.
                 let mut chunks = Vec::new();
                 let mut output_error: Option<String> = None;
+                let mut final_calls: Vec<(u64, ToolCall)> = Vec::new();
+                let mut claimed_tool_indices = std::collections::BTreeSet::new();
+                let mut unlabelled_non_tools: Vec<(u64, String)> = Vec::new();
                 if let Some(items) = response["output"].as_array() {
                     for (index, item) in items.iter().enumerate() {
+                        let item_type = item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
                         chunks.extend(seen.finished_summary(index as u64, item));
-                        if output_error.is_none()
-                            && item.get("type").and_then(Value::as_str) == Some("function_call")
-                        {
+                        if item_type == "function_call" {
                             let resolved = seen.positions.final_index_for_tool(
                                 index as u64,
                                 item,
                                 &seen.tools,
                             );
+                            claimed_tool_indices.insert(resolved);
+                            let item_id = item["id"].as_str().filter(|s| !s.is_empty());
+                            if let Some(id) = item_id
+                                && let Err(message) = seen.positions.bind(resolved, id)
+                                && output_error.is_none()
+                            {
+                                output_error = Some(message);
+                            }
+                            let buffered = item_id.and_then(|id| seen.unplaced_args.remove(id));
+                            if output_error.is_some() {
+                                continue;
+                            }
                             if let Some(emitted) = seen.tools.emitted(resolved) {
                                 if item["status"] == "incomplete" {
                                     output_error = Some(format!(
@@ -1714,6 +2108,15 @@ impl ResponsesProvider {
                                         emitted.name
                                     ));
                                 } else {
+                                    if let Some(buffered) = &buffered
+                                        && let Err(message) =
+                                            SeenOutput::check_buffered_against_emitted(
+                                                resolved, emitted, buffered,
+                                            )
+                                    {
+                                        output_error = Some(message);
+                                        continue;
+                                    }
                                     match Self::parse_function_call_item(item) {
                                         Ok(parsed) if parsed == *emitted => {}
                                         Ok(_) => {
@@ -1725,14 +2128,108 @@ impl ResponsesProvider {
                                         Err(message) => output_error = Some(message),
                                     }
                                 }
-                            } else if kind == "response.completed"
-                                && seen.tools.get(resolved).is_some()
-                                && item["status"] != "incomplete"
-                                && let Err(message) = Self::parse_function_call_item(item)
+                            } else if kind == "response.completed" && item["status"] != "incomplete"
                             {
-                                output_error = Some(message);
+                                if let Some(prev) = seen.item_types.get(&resolved)
+                                    && prev != "function_call"
+                                {
+                                    output_error = Some(format!(
+                                        "Responses {kind} changed item type at index {resolved} from '{prev}' to 'function_call'"
+                                    ));
+                                    continue;
+                                }
+                                match Self::parse_function_call_item(item) {
+                                    Ok(call) => {
+                                        if let Some((stored_id, stored_name)) =
+                                            seen.tools.slot_identity(resolved)
+                                        {
+                                            if !stored_id.is_empty() && stored_id != call.call_id {
+                                                output_error = Some(format!(
+                                                    "Responses {kind} changed call_id at index {resolved} from '{stored_id}' to '{}'",
+                                                    call.call_id
+                                                ));
+                                                continue;
+                                            }
+                                            if !stored_name.is_empty() && stored_name != call.name {
+                                                output_error = Some(format!(
+                                                    "Responses {kind} changed tool name at index {resolved} from '{stored_name}' to '{}'",
+                                                    call.name
+                                                ));
+                                                continue;
+                                            }
+                                        }
+                                        if let Some(buffered) = &buffered {
+                                            let pending_args = match seen.tools.get(resolved) {
+                                                Some(crate::provider::BlockSlot::Pending(p)) => {
+                                                    p.arguments.as_str()
+                                                }
+                                                _ => "",
+                                            };
+                                            if let Err(message) =
+                                                SeenOutput::check_buffered_for_pending(
+                                                    resolved,
+                                                    &call.name,
+                                                    pending_args,
+                                                    &call.arguments,
+                                                    buffered,
+                                                )
+                                            {
+                                                output_error = Some(message);
+                                                continue;
+                                            }
+                                        }
+                                        final_calls.push((resolved, call));
+                                    }
+                                    Err(message) => output_error = Some(message),
+                                }
+                            }
+                        } else if output_error.is_none() {
+                            if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                                if seen
+                                    .unplaced_args
+                                    .remove(id)
+                                    .is_some_and(|b| b.has_content())
+                                {
+                                    output_error = Some(format!(
+                                        "Responses {kind} bound tool arguments to non-function item '{id}'"
+                                    ));
+                                } else if let Some(&resolved) = seen.positions.by_id.get(id)
+                                    && seen.tools.get(resolved).is_some()
+                                {
+                                    output_error = Some(format!(
+                                        "Responses {kind} changed item type at index {resolved} from 'function_call' to '{item_type}'"
+                                    ));
+                                }
+                            } else {
+                                unlabelled_non_tools.push((index as u64, item_type.to_owned()));
                             }
                         }
+                    }
+                }
+                if output_error.is_none() {
+                    for (idx, item_type) in unlabelled_non_tools {
+                        if !claimed_tool_indices.contains(&idx) && seen.tools.get(idx).is_some() {
+                            output_error = Some(format!(
+                                "Responses {kind} changed item type at index {idx} from 'function_call' to '{item_type}'"
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if kind == "response.completed"
+                    && output_error.is_none()
+                    && seen
+                        .unplaced_args
+                        .values()
+                        .any(UnplacedToolArgs::has_content)
+                {
+                    output_error =
+                        Some("Responses stream finished with unbound tool arguments".to_owned());
+                }
+                if output_error.is_none() {
+                    for (resolved, call) in final_calls {
+                        seen.tool_call = true;
+                        chunks.push(seen.tools.finished(resolved, call));
                     }
                 }
                 if let Some(usage) = response.get("usage").and_then(ResponsesUsage::from_event) {

@@ -66,10 +66,17 @@ impl ToolBlocks {
         }
     }
 
-    pub fn emitted_entries(&self) -> impl Iterator<Item = (u64, &ToolCall)> {
-        self.0.iter().filter_map(|(&index, slot)| match slot {
-            BlockSlot::Emitted(call) => Some((index, call)),
-            BlockSlot::Pending(_) => None,
+    pub fn pending_indices(&self) -> Vec<u64> {
+        self.0
+            .iter()
+            .filter_map(|(&index, slot)| matches!(slot, BlockSlot::Pending(_)).then_some(index))
+            .collect()
+    }
+
+    pub fn all_identities(&self) -> impl Iterator<Item = (u64, &str, &str)> {
+        self.0.iter().map(|(&index, slot)| match slot {
+            BlockSlot::Pending(call) => (index, call.call_id.as_str(), call.name.as_str()),
+            BlockSlot::Emitted(call) => (index, call.call_id.as_str(), call.name.as_str()),
         })
     }
 
