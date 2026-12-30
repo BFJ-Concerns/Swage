@@ -2464,7 +2464,7 @@ pub(crate) fn call_hook_for(
     ))
 }
 
-/// The tools the model will be offered on this turn, by name, read before
+/// The tools and grants the model will be offered on this turn, read before
 /// the turn's dispatcher exists — context is assembled first, and text in it
 /// that names a tool must not name one the model cannot call. The gates are
 /// the ones the turn applies: the tool registered for the agent
@@ -2473,7 +2473,7 @@ pub(crate) fn call_hook_for(
 /// build builds it), and admitted by the device advertisement filter for the
 /// session's host (`build_gateway_advertisement_filter`). A granted tool that
 /// still needs approval is offered: the turn asks when it is called. Where
-/// the dispatcher already exists, ask it (`ToolDispatcher::offered_tools`)
+/// the dispatcher already exists, ask it (`ToolDispatcher::offered`)
 /// instead.
 pub(crate) fn turn_offered_tools(
     state: &AppState,
@@ -2494,18 +2494,13 @@ pub(crate) fn turn_offered_tools(
         &state.tool_names(),
     );
     let filter = build_gateway_advertisement_filter(device, agent_config);
-    let names = registry
-        .list()
-        .into_iter()
-        .filter(|name| registry.is_listed(name) && tool_permission_offers(&permissions, name))
-        .filter(|name| {
-            registry
-                .get(name)
-                .is_some_and(|tool| filter.as_ref().is_none_or(|filter| filter(tool.as_ref())))
-        })
-        .map(str::to_string)
-        .collect();
-    registry.offered(names)
+    registry.offered(
+        |name, key| {
+            registry.is_listed(name)
+                && swage_tool::permission::check_permission(&permissions, key).is_ok()
+        },
+        |tool| filter.as_ref().is_none_or(|filter| filter(tool)),
+    )
 }
 
 /// Whether the grants reach the tool `name`, asked about or not.

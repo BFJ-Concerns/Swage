@@ -952,18 +952,22 @@ impl ToolDispatcher {
     /// advertises, for a caller that composes text around tools and must not
     /// name one the model cannot call.
     pub fn offered_tools(&self) -> std::collections::BTreeSet<String> {
-        self.registry
-            .list()
-            .into_iter()
-            .filter(|name| self.offered_tool(name).is_some())
-            .map(str::to_string)
-            .collect()
+        self.offered().names
     }
 
-    /// The offered set with each tool's secret-resolving parameters, from
-    /// the registry's own declarations.
+    /// Current grants and secret-resolving parameters, independent of the
+    /// definitions retained for a conversation.
     pub fn offered(&self) -> crate::registry::OfferedTools {
-        self.registry.offered(self.offered_tools())
+        self.registry.offered(
+            |name, key| self.offers_grant(name, key),
+            |tool| self.advertised(tool),
+        )
+    }
+
+    fn advertised(&self, tool: &dyn Tool) -> bool {
+        self.advertisement_filter
+            .as_ref()
+            .is_none_or(|filter| filter(tool))
     }
 
     fn offers_grant(&self, tool_name: &str, key: &str) -> bool {
@@ -982,10 +986,7 @@ impl ToolDispatcher {
             return None;
         }
         let tool = self.registry.get(tool_name)?;
-        self.advertisement_filter
-            .as_ref()
-            .is_none_or(|filter| filter(tool.as_ref()))
-            .then_some(tool)
+        self.advertised(tool.as_ref()).then_some(tool)
     }
 
     /// Returns tool schemas suitable for `ToolCompletionRequest.tool_definitions`.
@@ -1326,7 +1327,7 @@ impl ToolDispatcher {
             None => execute_direct(tool, params, ctx).await,
         }
         .map_err(ToolError::execution_uncertain)?;
-        self.point_to_tools_held(&mut raw_output);
+        self.point_to_tools_held(tool, &mut raw_output);
         let execution = tool.execution_outcome(&raw_output);
         if let Some(stop) = ctx.call_stop() {
             stop.report_execution(execution);
@@ -1362,19 +1363,22 @@ impl ToolDispatcher {
     /// is told of: the one named or, where it is not told of that, one that
     /// does the same (`Tool::stands_in_for`). Where there is none, the call
     /// stays if it would run and is left out if not.
-    fn point_to_tools_held(&self, result: &mut Value) {
+    fn point_to_tools_held(&self, producer: &dyn Tool, result: &mut Value) {
+        let continuations = producer.continuation_fields();
+        if continuations.is_empty() {
+            return;
+        }
         let Some(fields) = result.as_object_mut() else {
             return;
         };
         fields.retain(|field, next| {
+            if !continuations.contains(&field.as_str()) {
+                return true;
+            }
             let Some(tool) = next["tool"].as_str() else {
                 return true;
             };
-            // What a plugin's result means by such a field is its own affair.
-            if !field.ends_with("follow_up")
-                || !crate::registry::is_built_in_name(tool)
-                || self.offered_tool(tool).is_some()
-            {
+            if !crate::registry::is_built_in_name(tool) || self.offered_tool(tool).is_some() {
                 return true;
             }
             let stand_in = self

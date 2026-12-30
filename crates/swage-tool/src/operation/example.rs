@@ -201,6 +201,11 @@ async fn a_bundle_can_give_just_the_old_read_and_a_hook_cannot_turn_it_into_a_wr
         json!(["look"])
     );
     assert!(!definition["description"].as_str().unwrap().contains("put"));
+    let offered = dispatch.offered();
+    assert!(offered.is_offered("cupboard"));
+    assert!(!offered.is_offered("cupboard_list"));
+    assert!(offered.offers_grant("cupboard", "cupboard_list"));
+    assert!(!offered.offers_grant("cupboard", "cupboard_store"));
     assert_eq!(
         dispatch
             .dispatch("cupboard_list", json!({}), &ctx, "a")
