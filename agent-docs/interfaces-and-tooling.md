@@ -4180,32 +4180,28 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 ### Workflow
 
-A tool that serves the users of a skill says so (`Tool::comes_with_a_skill`)
-and is unlisted unless a skill that is on names it in its frontmatter's
-`tools` or the agent's allow list names it; its grant stands, a call reaches
-it, and a run that names it in `needs` is told of it. `workflow_list`,
-`workflow_save`, `workflow_hold`, `workflow_run_account`, `run_event_post`,
-`workflow` and `workflow_question` are such tools, named by
-`workflow-authoring`, which ships on.
+The tools under `tool/workflows` and `tool/workflow_run.rs` are available
+independently of Workflow Authoring. Each projects its definition from the
+grants the caller holds. `swage-tool/src/operation/workflows.rs` maps the
+arguments to the grant, effect and approval subject before execution.
+Former calls keep their arguments and results. For the grants see
+[workflow permissions](../docs/agents-and-permissions.md#tools-outside-the-bundle).
 
 | Tool | Use |
 |---|---|
 | `workflow_run` | Start a workflow: exactly one of `name`, a saved one, or `source`, JavaScript to run once unsaved; optional `args`, `budget` and `wait`. `wait: true` returns when the run first leaves `running`, or after ten minutes. |
-| `workflow_list` | List workflows available to the session. |
+| `workflow_scripts` | `list` workflows available to the session, `read` a saved script by name, `save` or `update` one in the session's topic. |
+| `workflow_inspect` | List runs and unacknowledged endings, read one run by `run_id`, with worker and event pages, or its terminal account with `view: "ending"`. `topic_id` for a listing or `any_topic: true` for one run selects the separate `workflow` grant. With that grant `view: "journal"` reads the whole run. |
+| `workflow_control` | `answer` a question by `question_id` and `verdict`, `post_event` with `kind` and `payload`, `stop` or `resume` a run. `for_person: true` on an answer or event needs `workflow_question` and a fresh approval. |
 | `model_list` | `model_list.rs` — the model the conversation is on (`conversation_model`) and the calling agent's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
-| `workflow_save` | Save a workflow script for future runs. |
-| `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
-| `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
-| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, or reads one named run (`run_id`) in any state. Each run gives its newest five undelivered events, five open holds and five workers as summaries, with `pending_event_count`, `open_hold_count` and `worker_count` for the whole. A summary leaves out a payload unless it is a small `decision.needed` (`payload_omitted`). With `run_id`, one of these narrows the answer: `event_seq` (one event in full; `latest_decision_seq` names the newest unanswered question), `before_event_seq` or `before_worker_seq` (an older page), or `worker_id` (one worker in full). `ended_runs` lists up to 100 endings the session has not acknowledged, a run that was interrupted and cannot resume among them (state `interrupted`), `more_ended_runs` says whether there are more, and `acknowledge_run_ids` clears them. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
 
 | Tool | Use |
 |---|---|
-| `surface_read` | `surface.rs` — the calling session's surfaces |
-| `surface_write` | `surface.rs` — create, write, annotate, or save to the library |
-| `surface_library` | `surface.rs` — the whole catalogue, the entries carrying one of the session's topic tags first; one tag's entries on request, with a count of those left out; add an entry to the session |
-| `run_event_post` | Post an event to a workflow run. |
+| `surface_read` | List the session's surfaces or open one by id or exact title with its page address, modules, revisions and open notes. The `surface` grant adds `session_id` and `resolved_notes`. |
+| `surface_write` | Create, rename, append, edit one passage, rewrite, move, remove, annotate, resolve or save a new library entry. The `surface` grant adds other sessions, note edits and removal, and restoration of modules and notes. |
+| `surface_library` | List summaries, optionally by tag, with topic matches first, or add a copy. The `surface` grant adds copies in other sessions and opening, updating and deleting saved entries. |
 
 ### Scheduling
 
@@ -4224,7 +4220,7 @@ it, and a run that names it in `needs` is told of it. `workflow_list`,
 ### Configuration
 
 `model_provider`, `topic`, `conversation`, `conversation_turn`,
-`pending_question`, `surface`, `workflow`, `workflow_question`,
+`pending_question`,
 `security_settings`, `plugin_settings`, `settings`, `skill`, `channel`,
 `turn_graph`, `secret`, `remembered_answer` and `recovery_export`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
@@ -4247,7 +4243,7 @@ it, and a run that names it in `needs` is told of it. `workflow_list`,
 |---|---|
 | `session_values` | Set or remove a named session value. |
 | `session_effort` | `tool/session_effort/` — `read`, or `set` with `effort` (a level or `null`), for the calling session only; see [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation). In the `session-authoring` bundle with `session_values` |
-| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. While the instructions are already in what the model is sent, it returns `name`, `directory` and `status` without them. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the skill in that directory, also after its files change. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway runs a read-only copy, checked against the version that was asked about. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
+| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. While the instructions are already in what the model is sent, it returns `name`, `directory` and `status` without them. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the skill in that directory, also after its files change. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway runs a read-only copy, checked against the version that was asked about. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists the names and descriptions that fit. With `list_from` in place of `name`, the call returns a page of names and descriptions from that position (counting from 1) and loads nothing. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — replaces an entry whole; held by the platform's memory curator alone, withheld from every other agent; takes the `revision` its body was built from, as `memory_read` or its own last write returned it, and is refused with nothing changed unless the entry still stands at that revision, or, given none, unless no entry stands (`memory/revision.rs`) |
 | `memory_save` | `memory.rs` — adds to an entry or opens one, citing the operator message the turn answers; `Tool::person_conversation_only` |

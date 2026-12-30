@@ -666,24 +666,43 @@ pub(super) fn forget_remembered_answer(
     Ok(())
 }
 
-/// Discard a pending channel inbox message inside the active approval
-/// transaction so a crash after committing the decision can never replay
-/// the accepted answer as ordinary input or against another question.
-fn discard_inbox_message_in_tx(
+/// The answer, the chat that gave it and consumption of its message
+/// stand or fall together, even if the gateway stops before replying.
+fn record_answer_source(
     conn: &rusqlite::Connection,
-    inbox_message_id: Option<Uuid>,
+    id: Uuid,
+    source: Option<crate::model::ChatAnswerSource>,
 ) -> rusqlite::Result<()> {
-    let Some(message_id) = inbox_message_id else {
+    let Some(source) = source else {
         return Ok(());
     };
-    conn.execute(
-        "UPDATE channel_inbound_messages
-         SET state = 'discarded', discard_reason = 'answered_question'
-         WHERE id = ?1
-           AND state = 'pending'
-           AND NOT EXISTS (SELECT 1 FROM turn_queue_channel_messages q WHERE q.message_id = channel_inbound_messages.id)",
-        params![message_id.to_string()],
+    let chat = source.chat;
+    let marked = conn.execute(
+        "UPDATE approval_chat_deliveries SET answered_here = 1
+         WHERE approval_id = ?1 AND integration = ?2 AND account = ?3 AND conversation = ?4",
+        params![
+            id.to_string(),
+            chat.integration,
+            chat.account,
+            chat.conversation
+        ],
     )?;
+    if marked != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    if let Some(message_id) = source.inbox_id {
+        let consumed = conn.execute(
+            "UPDATE channel_inbound_messages
+             SET state = 'discarded', discard_reason = 'answered_question'
+             WHERE id = ?1 AND integration = ?2 AND account = ?3 AND conversation = ?4
+               AND state = 'pending'
+               AND NOT EXISTS (SELECT 1 FROM turn_queue_channel_messages q WHERE q.message_id = channel_inbound_messages.id)",
+            params![message_id.to_string(), chat.integration, chat.account, chat.conversation],
+        )?;
+        if consumed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+    }
     Ok(())
 }
 
@@ -966,7 +985,7 @@ impl ApprovalStore for SqliteStorage {
         session_id: Uuid,
         id: Uuid,
         decision: crate::model::SessionQuestionDecision,
-        discard_inbox_id: Option<Uuid>,
+        answer_source: Option<crate::model::ChatAnswerSource>,
     ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
         use crate::model::SessionQuestionDecision;
 
@@ -1057,7 +1076,7 @@ impl ApprovalStore for SqliteStorage {
                         ],
                     )?;
                     sync_tool_call_status(tx, id, &outcome.to_string())?;
-                    discard_inbox_message_in_tx(tx, discard_inbox_id)?;
+                    record_answer_source(tx, id, answer_source)?;
                     Ok(true)
                 })
             })
@@ -1168,14 +1187,14 @@ impl ApprovalStore for SqliteStorage {
         id: Uuid,
         state: ApprovalState,
         reason: Option<&str>,
-        discard_inbox_id: Option<Uuid>,
+        answer_source: Option<crate::model::ChatAnswerSource>,
     ) -> Result<bool, StorageError> {
         let reason = reason.map(|s| s.to_owned());
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let settled = settle(&tx, id, state, reason.as_deref(), None)?;
             if settled {
-                discard_inbox_message_in_tx(&tx, discard_inbox_id)?;
+                record_answer_source(&tx, id, answer_source)?;
             }
             tx.commit()?;
             Ok(settled)
@@ -1445,7 +1464,7 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn record_chat_delivery_range(
+    async fn record_chat_delivery_parts(
         &self,
         approval_id: Uuid,
         integration: &str,
@@ -1454,26 +1473,24 @@ impl ApprovalStore for SqliteStorage {
         started_at: DateTime<Utc>,
         sent_at: DateTime<Utc>,
         status: crate::model::ChatDeliveryStatus,
-        first_external_message_id: Option<i64>,
-        external_message_id: Option<i64>,
+        external_message_ids: Vec<i64>,
     ) -> Result<(), StorageError> {
         let integration = integration.to_owned();
         let account = account.to_owned();
         let conversation = conversation.to_owned();
         let started_at = started_at.to_rfc3339();
         let sent_at = sent_at.to_rfc3339();
-        let first_id = first_external_message_id.or(external_message_id);
         self.with_conn(move |conn| {
             conn.execute(
                 "INSERT INTO approval_chat_deliveries
-                 (approval_id, integration, account, conversation, started_at, sent_at, delivery_status, first_external_message_id, external_message_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 (approval_id, integration, account, conversation, started_at, sent_at, delivery_status, external_message_ids)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(approval_id, integration, account, conversation) DO UPDATE SET
                    started_at = MIN(COALESCE(approval_chat_deliveries.started_at, excluded.started_at), excluded.started_at),
                    sent_at = excluded.sent_at,
                    delivery_status = excluded.delivery_status,
-                   first_external_message_id = COALESCE(excluded.first_external_message_id, approval_chat_deliveries.first_external_message_id),
-                   external_message_id = excluded.external_message_id",
+                   external_message_ids = excluded.external_message_ids,
+                   pending_part = NULL, pending_part_is_last = 0",
                 params![
                     approval_id.to_string(),
                     integration,
@@ -1482,8 +1499,7 @@ impl ApprovalStore for SqliteStorage {
                     started_at,
                     sent_at,
                     status.as_str(),
-                    first_id,
-                    external_message_id,
+                    to_json_text(&external_message_ids)?,
                 ],
             )?;
             Ok(())
@@ -1501,7 +1517,7 @@ impl ApprovalStore for SqliteStorage {
         status: crate::model::ChatDeliveryStatus,
         external_message_id: Option<i64>,
     ) -> Result<(), StorageError> {
-        self.record_chat_delivery_range(
+        self.record_chat_delivery_parts(
             approval_id,
             integration,
             account,
@@ -1509,10 +1525,60 @@ impl ApprovalStore for SqliteStorage {
             sent_at,
             sent_at,
             status,
-            external_message_id,
-            external_message_id,
+            external_message_id.into_iter().collect(),
         )
         .await
+    }
+
+    async fn expect_question_part(
+        &self,
+        id: Uuid,
+        chat: &crate::model::PendingChannelOrigin,
+        digest: [u8; 48],
+        last: bool,
+    ) -> Result<(), StorageError> {
+        let chat = chat.clone();
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "UPDATE approval_chat_deliveries SET pending_part = ?5, pending_part_is_last = ?6
+                 WHERE approval_id = ?1 AND integration = ?2 AND account = ?3 AND conversation = ?4
+                   AND delivery_status = 'uncertain' AND pending_part IS NULL",
+                params![
+                    id.to_string(),
+                    chat.integration,
+                    chat.account,
+                    chat.conversation,
+                    digest.as_slice(),
+                    last
+                ],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn confirm_question_part(
+        &self,
+        chat: &crate::model::PendingChannelOrigin,
+        digest: [u8; 48],
+        message_id: i64,
+    ) -> Result<(), StorageError> {
+        let chat = chat.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE approval_chat_deliveries
+                 SET external_message_ids = json_insert(external_message_ids, '$[#]', ?5),
+                     sent_at = ?6,
+                     delivery_status = CASE WHEN pending_part_is_last THEN 'delivered' ELSE 'uncertain' END,
+                     pending_part = NULL, pending_part_is_last = 0
+                 WHERE integration = ?1 AND account = ?2 AND conversation = ?3 AND pending_part = ?4",
+                params![chat.integration, chat.account, chat.conversation, digest.as_slice(), message_id, Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        }).await
     }
 
     async fn remove_chat_delivery(
@@ -1536,28 +1602,6 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn mark_chat_delivery_answered(
-        &self,
-        approval_id: Uuid,
-        integration: &str,
-        account: &str,
-        conversation: &str,
-    ) -> Result<(), StorageError> {
-        let integration = integration.to_owned();
-        let account = account.to_owned();
-        let conversation = conversation.to_owned();
-        self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE approval_chat_deliveries
-                 SET answered_here = 1
-                 WHERE approval_id = ?1 AND integration = ?2 AND account = ?3 AND conversation = ?4",
-                params![approval_id.to_string(), integration, account, conversation],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
     async fn chat_delivery_records_for(
         &self,
         integration: &str,
@@ -1569,7 +1613,7 @@ impl ApprovalStore for SqliteStorage {
         let conversation = conversation.to_owned();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS}, q.chat_code, COALESCE(d.started_at, d.sent_at) AS delivery_started_at, d.sent_at, d.delivery_status, d.first_external_message_id, d.external_message_id, d.answered_here
+                "SELECT {APPROVAL_COLUMNS}, q.chat_code, COALESCE(d.started_at, d.sent_at) AS delivery_started_at, d.sent_at, d.delivery_status, d.external_message_ids, d.answered_here
                  FROM approval_chat_deliveries d
                  JOIN session_questions q ON q.id = d.approval_id
                  WHERE d.integration = ?1 AND d.account = ?2 AND d.conversation = ?3
@@ -1583,9 +1627,7 @@ impl ApprovalStore for SqliteStorage {
                 let started_at = parse_dt(&row.get::<_, String>("delivery_started_at")?)?;
                 let sent_at = parse_dt(&row.get::<_, String>("sent_at")?)?;
                 let status_str: String = row.get("delivery_status")?;
-                let first_external_message_id: Option<i64> =
-                    row.get("first_external_message_id")?;
-                let external_message_id: Option<i64> = row.get("external_message_id")?;
+                let ids = row.as_ref().column_index("external_message_ids")?;
                 let answered_here = row.get::<_, i64>("answered_here")? != 0;
                 Ok(crate::model::ChatQuestionDelivery {
                     question,
@@ -1593,8 +1635,7 @@ impl ApprovalStore for SqliteStorage {
                     started_at,
                     sent_at,
                     status: crate::model::ChatDeliveryStatus::from_column(&status_str),
-                    first_external_message_id,
-                    external_message_id,
+                    external_message_ids: parse_typed_json(&row.get::<_, String>(ids)?, ids)?,
                     answered_here,
                 })
             })?;
@@ -1928,7 +1969,7 @@ impl ApprovalStore for SqliteStorage {
         alternative: Option<u32>,
         answer: RememberedAnswer,
         login: Option<(Uuid, u32)>,
-        discard_inbox_id: Option<Uuid>,
+        answer_source: Option<crate::model::ChatAnswerSource>,
     ) -> Result<Option<bool>, StorageError> {
         let reason = reason.map(str::to_owned);
         self.with_conn(move |conn| {
@@ -1949,7 +1990,7 @@ impl ApprovalStore for SqliteStorage {
             if stands {
                 store_remembered_answer(&transaction, answer, Some(id))?;
             }
-            discard_inbox_message_in_tx(&transaction, discard_inbox_id)?;
+            record_answer_source(&transaction, id, answer_source)?;
             transaction.commit()?;
             Ok(Some(stands))
         })

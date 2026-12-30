@@ -31,7 +31,6 @@ use swage_protocol::client::turn_graph::GraphPlacement;
 use swage_tool::{
     approval_subject::{ReviewedVersion, VersionReview},
     context::ToolContext,
-    normalisation::without_ignored_arguments,
     session_policy::CallEffect,
     tool::AboutOtherTools,
 };
@@ -147,8 +146,8 @@ impl super::Tool for PluginPackageTool {
         definition::parameters()
     }
 
-    fn normalise_call(&self, params: Value) -> Value {
-        without_ignored_arguments(params, "action", definition::IGNORED)
+    fn ignored_arguments(&self) -> &[swage_tool::normalisation::IgnoredArguments] {
+        definition::IGNORED
     }
 
     fn requires_device_execution(&self) -> bool {

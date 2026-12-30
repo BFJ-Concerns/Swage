@@ -30,6 +30,7 @@
   import type { WorkflowFindingDisposition } from "../protocol/WorkflowFindingDisposition";
   import { describeAnswerer, runDecisions, runTakesAnswers, triageQuestion, type RunDecision } from "../workflow-decisions";
   import RenderedMarkdown from "./RenderedMarkdown.svelte";
+  import WorkflowBoardView from "./WorkflowBoardView.svelte";
   import { describeRedispatchCause } from "../run-attempts";
   import { formatRunTime } from "../run-times";
   import { conversationPath } from "../router";
@@ -419,6 +420,12 @@
         <a href={conversationPath(run.dispatching_session_id)} onclick={(event) => navigate(event, conversationPath(run.dispatching_session_id!))}>Parent session</a>
       {/if}
     </header>
+
+    {#if detail?.has_board === true}
+      {#key run.id}
+        <WorkflowBoardView {detail} />
+      {/key}
+    {/if}
 
     {#if run.interruptions.length > 0}
       <section class="interruptions">

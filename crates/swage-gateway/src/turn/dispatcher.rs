@@ -170,11 +170,26 @@ pub(super) async fn session_tool_surface(
 ) -> SessionToolSurface {
     let device = crate::device::resolve_device(state, session_metadata).await;
     let active = state.active_config();
+    // The session identifies an admitted worker. Neither an agent definition
+    // nor a tool grant gives a session a place on the board.
+    let board_member = match &attribution {
+        Some(owner) if super::agent_call_scope(session_metadata).is_some() => {
+            match crate::workflow::board_worker(state, owner.session_id).await {
+                Ok(worker) => worker.is_some(),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot determine board membership for tool offers");
+                    false
+                }
+            }
+        }
+        _ => false,
+    };
     let mut base_registry = scoped_builtin_registry(
         state.active_tool_dispatcher().registry(),
         &active.runtime.tools,
         config,
         browser,
+        board_member,
     );
     let permissions = build_permission_config(
         config,
@@ -183,10 +198,7 @@ pub(super) async fn session_tool_surface(
         &base_registry,
         &state.tool_names(),
     );
-    let mut unlisted =
-        tools_of_skills_not_in_use(state, config, agent_id, topic_id, &base_registry).await;
-    unlisted.extend(shells_with_no_use(config, &permissions).map(str::to_owned));
-    base_registry.leave_unlisted(unlisted);
+    base_registry.leave_unlisted(shells_with_no_use(config, &permissions).map(str::to_owned));
     let runs_here = device
         .as_ref()
         .is_none_or(|device| device.kind == crate::device::DeviceKind::Local);
@@ -241,46 +253,6 @@ fn shells_with_no_use(
     [(changes, READ_ONLY_SHELL), (reads, LISTING_SHELL)]
         .into_iter()
         .filter_map(|(no_use, shell)| no_use.then_some(shell))
-}
-
-/// The tools of `registry` that serve only those who use some skill
-/// ([`swage_tool::tool::Tool::comes_with_a_skill`]), where no skill switched on
-/// here names them and neither do the agent's own rules.
-async fn tools_of_skills_not_in_use(
-    state: &AppState,
-    config: &swage_config::ResolvedConfig,
-    agent_id: &str,
-    topic_id: Option<Uuid>,
-    registry: &swage_tool::registry::ToolRegistry,
-) -> Vec<String> {
-    let mut serving: Vec<String> = registry
-        .list()
-        .into_iter()
-        .filter(|name| {
-            registry
-                .get(name)
-                .is_some_and(|tool| tool.comes_with_a_skill())
-        })
-        .map(str::to_owned)
-        .collect();
-    let rules = &config.runtime.tools.permissions;
-    let named = super::expanded_names(rules.allow.clone(), &rules.bundles, &state.tool_names());
-    serving.retain(|name| !named.contains(name));
-    let Some(topic_id) = topic_id.filter(|_| !serving.is_empty()) else {
-        return serving;
-    };
-    // A workflow's own workers have no agent of their own for a skill to be
-    // kept with.
-    let agent = (agent_id != swage_config::RESERVED_WORKFLOW_AGENT_ID).then_some(agent_id);
-    match crate::skill::discover_available_for_topic(state, topic_id, agent, &state.config_root)
-        .await
-    {
-        Ok(skills) => {
-            serving.retain(|name| !skills.iter().any(|skill| skill.tools.contains(name)));
-        }
-        Err(error) => tracing::warn!(%error, "cannot tell which tools the skills in use need"),
-    }
-    serving
 }
 
 pub(crate) struct GatewayDispatcherRequest<'a> {
@@ -1696,12 +1668,18 @@ fn scoped_builtin_registry(
     installed: &swage_config::ToolConfig,
     config: &swage_config::ResolvedConfig,
     browser: Option<Arc<crate::browser::BrowserTurn>>,
+    board_member: bool,
 ) -> swage_tool::registry::ToolRegistry {
     use crate::tool::web_search::WebSearchTool;
 
     let mut replacements: Vec<Arc<dyn swage_tool::tool::Tool>> = browser
         .map(|browser| crate::tool::browser::browser_tools(Some(browser)))
         .unwrap_or_default();
+    if board_member {
+        use crate::tool::workflows::{CONTROL, INSPECT};
+        replacements.push(Arc::new(INSPECT.for_board_member()));
+        replacements.push(Arc::new(CONTROL.for_board_member()));
+    }
     // The advertised deadline and the host executor follow the same
     // session settings as the sandbox child.
     let settings = &config.runtime.tools;
@@ -2172,6 +2150,37 @@ impl DispatcherEnvironment {
             .with_turn_sandbox(Arc::clone(&self.turn_sandbox))
             .with_call_policy(call_policy)
         };
+        // Bind to the scope after plugins join, before deriving the nested
+        // registries. The opening decides what fits once it has the schemas.
+        let registry = if self.advertisement_filter.is_none()
+            && tool_permission_offers(&permissions, swage_context::tool_discovery::SEARCH_TOOL)
+        {
+            let mut scoped = registry.withholding(&[]);
+            let view = ToolDispatcher::new(
+                registry,
+                permissions.clone(),
+                Arc::new(RateLimiter::new()),
+                RateLimitConfig::default(),
+                Arc::new(LeakDetector::default()),
+                false,
+            )
+            .with_call_policy(call_policy)
+            .with_execution_strategy(Arc::new(strategy()));
+            let register =
+                if tool_permission_offers(&permissions, swage_context::tool_discovery::HELP_TOOL) {
+                    super::discovery::register
+                } else {
+                    super::discovery::register_search
+                };
+            register(&mut scoped, Arc::new(view)).map_err(|error| {
+                swage_core::SandboxError::SpawnFailed {
+                    message: error.to_string(),
+                }
+            })?;
+            Arc::new(scoped)
+        } else {
+            registry
+        };
         let dispatcher = ToolDispatcher::new(
             Arc::clone(&registry),
             permissions.clone(),
@@ -2490,11 +2499,14 @@ pub(crate) fn turn_offered_tools(
     let names = registry
         .list()
         .into_iter()
-        .filter(|name| registry.is_listed(name) && tool_permission_offers(&permissions, name))
+        .filter(|name| registry.is_listed(name))
         .filter(|name| {
-            registry
-                .get(name)
-                .is_some_and(|tool| filter.as_ref().is_none_or(|filter| filter(tool.as_ref())))
+            registry.get(name).is_some_and(|tool| {
+                swage_tool::operation::of_tool(name).any(|key| {
+                    tool.offers_grant(key)
+                        && swage_tool::permission::check_permission(&permissions, key).is_ok()
+                }) && filter.as_ref().is_none_or(|filter| filter(tool.as_ref()))
+            })
         })
         .map(str::to_string)
         .collect();
@@ -2506,7 +2518,8 @@ fn tool_permission_offers(
     permissions: &swage_tool::permission::PermissionConfig,
     name: &str,
 ) -> bool {
-    swage_tool::permission::check_permission(permissions, name).is_ok()
+    swage_tool::operation::of_tool(name)
+        .any(|key| swage_tool::permission::check_permission(permissions, key).is_ok())
 }
 
 /// Build a dispatcher for a turn nobody attends — a delegated child — whose

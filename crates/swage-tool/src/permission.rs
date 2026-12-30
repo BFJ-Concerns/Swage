@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use swage_core::{ApprovalTimeoutPolicy, PermissionDeniedReason, ToolError};
 
+use crate::operation;
+
 // ---------------------------------------------------------------------------
 // RequireApprovalEntry
 // ---------------------------------------------------------------------------
@@ -49,6 +51,19 @@ pub enum PermissionCheckResult {
         /// Per-entry timeout policy override; `None` defers to agent-level config.
         timeout_policy: Option<ApprovalTimeoutPolicy>,
     },
+}
+
+impl PermissionCheckResult {
+    /// Demand a review without losing a configured timer.
+    pub(crate) fn requiring_review(self) -> Self {
+        match self {
+            Self::Allowed => Self::RequiresApproval {
+                timeout_secs: None,
+                timeout_policy: None,
+            },
+            review => review,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -137,19 +152,23 @@ pub fn expands_name(
     bundle_members: Option<&[String]>,
     is_tool: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    let Some(members) = bundle_members else {
-        return vec![current_name(name).to_owned()];
-    };
-    let mut reached = Vec::with_capacity(members.len() + 1);
-    for member in members {
-        let current = current_name(member);
-        if !reached.iter().any(|existing| existing == current) {
-            reached.push(current.to_owned());
-        }
-    }
+    let mut reached = Vec::new();
     let own = current_name(name);
-    if is_tool(own) && !reached.iter().any(|existing| existing == own) {
-        reached.push(own.to_owned());
+    let include_own = bundle_members.is_none()
+        || is_tool(own)
+        || operation::grants().any(|grant| grant.names().any(|alias| alias == own));
+    for member in bundle_members
+        .unwrap_or_default()
+        .iter()
+        .map(String::as_str)
+        .chain(include_own.then_some(own))
+    {
+        let member = current_name(member);
+        for key in operation::keys(member) {
+            if !reached.iter().any(|existing| existing == key) {
+                reached.push(key.to_owned());
+            }
+        }
     }
     reached
 }
@@ -162,10 +181,19 @@ fn old_names_of(tool: &str) -> impl Iterator<Item = &str> {
         .map(|(old, _)| *old)
 }
 
-/// The names that stand for `tool` in a rule: its own, and those of the tools
-/// it replaced.
-fn names_of(tool: &str) -> impl Iterator<Item = &str> {
+/// Joining tools must not give an existing denial pattern new reach.
+/// Only whole-tool replacements carry patterns across names.
+fn pattern_names(tool: &str) -> impl Iterator<Item = &str> {
     std::iter::once(tool).chain(old_names_of(tool))
+}
+
+/// Exact rules and literal bundle members can also name a joined tool.
+fn names_of(tool: &str) -> impl Iterator<Item = &str> {
+    pattern_names(tool).chain(
+        operation::grant(tool)
+            .into_iter()
+            .flat_map(|grant| grant.aliases.iter().copied()),
+    )
 }
 
 /// The tools whose work `tool` does besides, under another rule's name.
@@ -194,6 +222,11 @@ fn allows_name(
     tool_name: &str,
     bundle_contains: impl Fn(&str, &str) -> bool,
 ) -> bool {
+    if operation::named_only(tool_name) {
+        return allow
+            .iter()
+            .any(|entry| entry == tool_name || bundle_contains(entry, tool_name));
+    }
     allow.iter().any(|entry| {
         entry == "*"
             || names_of(tool_name).any(|name| entry == name || bundle_contains(entry, name))
@@ -224,17 +257,11 @@ pub fn denies_name(
     bundle_contains: impl Fn(&str, &str) -> bool,
 ) -> bool {
     deny.iter().any(|entry| {
-        let pattern = entry
-            .contains(['*', '?', '['])
-            .then(|| glob::Pattern::new(entry).ok())
-            .flatten();
-        names_of(tool_name).any(|name| {
-            entry == name
-                || bundle_contains(entry, name)
-                || pattern
-                    .as_ref()
-                    .is_some_and(|pattern| pattern.matches(name))
-        })
+        names_of(tool_name).any(|name| entry == name || bundle_contains(entry, name))
+            || (entry.contains(['*', '?', '['])
+                && glob::Pattern::new(entry).is_ok_and(|pattern| {
+                    pattern_names(tool_name).any(|name| pattern.matches(name))
+                }))
     })
 }
 
@@ -434,13 +461,18 @@ mod tests {
     }
 
     #[test]
-    fn a_wildcard_reaches_every_tool_and_a_denial_still_withholds_one() {
+    fn a_wildcard_omits_cross_topic_workflow_access_and_respects_denials() {
         let mut permissions = PermissionConfig {
             allow: vec!["*".into()],
             ..Default::default()
         };
         for resource in crate::configuration::RESOURCES {
-            assert!(check_permission(&permissions, resource.kind()).is_ok());
+            let name = resource.kind();
+            assert_eq!(
+                check_permission(&permissions, name).is_ok(),
+                !matches!(name, "workflow" | "workflow_question"),
+                "{name}"
+            );
         }
         permissions.deny.push("security_settings".into());
         assert!(check_permission(&permissions, "security_settings").is_err());

@@ -167,13 +167,31 @@ struct Call {
     body: Option<Value>,
 }
 
-/// The tool of every resource in the catalogue.
+/// The original surface routes remain callable by saved programs.
+/// Only the three tools that now own their operations are registered.
+pub(super) fn legacy_surface() -> Arc<ResourceTool> {
+    static TOOL: std::sync::LazyLock<Arc<ResourceTool>> =
+        std::sync::LazyLock::new(|| Arc::new(ResourceTool::new(&surface::SURFACE, &routes())));
+    Arc::clone(&TOOL)
+}
+
+/// The resources still registered under their own names.
 pub fn resource_tools() -> Vec<Arc<dyn Tool>> {
     let manifest = routes();
     catalogue::RESOURCES
         .iter()
+        .filter(|resource| resource.resource != surface::SURFACE.resource)
         .map(|resource| Arc::new(ResourceTool::new(resource, &manifest)) as Arc<dyn Tool>)
         .collect()
+}
+
+pub(super) fn workflow_route(name: &str) -> Option<Arc<dyn Tool>> {
+    static ROUTES: std::sync::LazyLock<[Arc<dyn Tool>; 2]> = std::sync::LazyLock::new(|| {
+        let manifest = routes();
+        [&workflow::WORKFLOW, &workflow_question::WORKFLOW_QUESTION]
+            .map(|resource| Arc::new(ResourceTool::new(resource, &manifest)) as Arc<dyn Tool>)
+    });
+    ROUTES.iter().find(|tool| tool.name() == name).cloned()
 }
 
 impl ResourceTool {
@@ -205,6 +223,31 @@ impl ResourceTool {
             .iter()
             .find(|route| route.operation_id == id)
     }
+}
+
+/// Use the same resource and route as the full definition, retaining
+/// only the references to other tools the caller was allowed to see.
+pub(crate) fn operation_definition(
+    tool: &str,
+    operation: &str,
+    visible: &Value,
+) -> Option<(String, Value)> {
+    let resource = catalogue::RESOURCES.iter().find(|resource| {
+        resource.resource.kind() == tool && resource.operations.contains(&operation)
+    })?;
+    let route = routes()
+        .into_iter()
+        .find(|route| route.operation_id == operation)?;
+    let mut about = resource.about.to_owned();
+    for stretch in resource.about_other_tools {
+        if !visible.as_str()?.contains(stretch.text) {
+            about = about.replacen(stretch.text, "", 1);
+        }
+    }
+    Some((
+        definition::description(&about, std::slice::from_ref(&route)),
+        definition::operation_parameters(&route),
+    ))
 }
 
 /// The line the manifest has for `operation` of the resource tool `tool`.
@@ -255,6 +298,30 @@ impl Tool for ResourceTool {
         &self.description
     }
 
+    fn describe_with_grants(
+        &self,
+        _: &[&swage_tool::operation::Operation],
+        held: &dyn Fn(&str) -> bool,
+    ) -> Option<(String, Value)> {
+        // An agent allowed to read only the terminal account has
+        // workflow_inspect, but cannot see questions through it.
+        if self.kind == "pending_question"
+            && !["workflow_run_status", "workflow", "workflow_hold"]
+                .into_iter()
+                .any(held)
+        {
+            let stretch = self
+                .about_other_tools
+                .iter()
+                .find(|s| s.tools.contains(&"workflow_inspect"))?;
+            return Some((
+                self.description.replacen(stretch.text, "", 1),
+                self.parameters(),
+            ));
+        }
+        None
+    }
+
     fn about_other_tools(&self) -> &[AboutOtherTools] {
         self.about_other_tools
     }
@@ -265,11 +332,6 @@ impl Tool for ResourceTool {
 
     fn requires_device_execution(&self) -> bool {
         true
-    }
-
-    fn comes_with_a_skill(&self) -> bool {
-        self.kind == workflow::WORKFLOW.resource.kind()
-            || self.kind == workflow_question::WORKFLOW_QUESTION.resource.kind()
     }
 
     fn effect(&self, params: &Value) -> CallEffect {

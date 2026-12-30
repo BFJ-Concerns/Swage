@@ -527,18 +527,11 @@ pub(crate) async fn decide_discarding(
     question: &ApprovalRequest,
     decision: ApprovalDecision,
     allow_after_all: bool,
-    discard_inbox_id: Option<Uuid>,
+    answer_source: Option<swage_storage::model::ChatAnswerSource>,
 ) -> Result<Option<bool>, ApiError> {
     let (state, question) = (state.clone(), question.clone());
     tokio::spawn(async move {
-        decide_and_follow(
-            &state,
-            &question,
-            decision,
-            allow_after_all,
-            discard_inbox_id,
-        )
-        .await
+        decide_and_follow(&state, &question, decision, allow_after_all, answer_source).await
     })
     .await
     .map_err(|error| ApiError::internal(format!("The answer was not finished: {error}")))?
@@ -549,7 +542,7 @@ async fn decide_and_follow(
     question: &ApprovalRequest,
     decision: ApprovalDecision,
     allow_after_all: bool,
-    discard_inbox_id: Option<Uuid>,
+    answer_source: Option<swage_storage::model::ChatAnswerSource>,
 ) -> Result<Option<bool>, ApiError> {
     let storage = |error: swage_core::StorageError| ApiError::internal(error.to_string());
     let approved = decision.is_approved();
@@ -611,7 +604,7 @@ async fn decide_and_follow(
         };
         match state
             .storage
-            .decide_session_question_discarding(asked_in, question.id, decided, discard_inbox_id)
+            .decide_session_question_discarding(asked_in, question.id, decided, answer_source)
             .await
             .map_err(storage)?
         {

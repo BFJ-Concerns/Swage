@@ -424,7 +424,7 @@ impl Answer {
         self.give_discarding(state, None).await
     }
 
-    /// Like [`Self::give`], discarding `discard_inbox_id` in the same SQLite
+    /// Like [`Self::give`], recording the answering chat and consuming its inbox message in the same SQLite
     /// transaction as the committed approval decision when coming from a chat
     /// inbox. Permanent refusals (`ValidationFailed`, `NotFound`, `Conflict`)
     /// return `Ok(Err(explanation))` so the chat hears the final explanation
@@ -432,7 +432,7 @@ impl Answer {
     pub(crate) async fn give_discarding(
         self,
         state: &AppState,
-        discard_inbox_id: Option<Uuid>,
+        answer_source: Option<swage_storage::model::ChatAnswerSource>,
     ) -> Result<Result<Answered, String>, GatewayError> {
         let Self { question, decision } = self;
         if question.state == ApprovalState::Expired {
@@ -452,7 +452,7 @@ impl Answer {
             &question,
             decision,
             false,
-            discard_inbox_id,
+            answer_source,
         )
         .await
         {

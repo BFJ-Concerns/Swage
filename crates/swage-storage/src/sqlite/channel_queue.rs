@@ -77,11 +77,12 @@ fn row_to_channel_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelIn
         presented_at: presented_at.as_deref().map(parse_dt).transpose()?,
         sent_at: sent_at.as_deref().map(parse_dt).transpose()?,
         external_message_id,
+        reply_to_message_id: row.get(14)?,
     })
 }
 
 const CHANNEL_MESSAGE_COLUMNS: &str = "id, integration, account, conversation, external_id, sender, content, \
-     state, discard_reason, turn_id, received_at, presented_at, sent_at, external_message_id";
+     state, discard_reason, turn_id, received_at, presented_at, sent_at, external_message_id, reply_to_message_id";
 
 #[async_trait]
 impl ChannelQueueStore for SqliteStorage {
@@ -103,8 +104,8 @@ impl ChannelQueueStore for SqliteStorage {
             for message in messages {
                 let affected = tx.execute(
                     "INSERT OR IGNORE INTO channel_inbound_messages
-                     (id, integration, account, conversation, external_id, sender, content, state, received_at, sent_at, external_message_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10)",
+                     (id, integration, account, conversation, external_id, sender, content, state, received_at, sent_at, external_message_id, reply_to_message_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11)",
                     params![
                         Uuid::new_v4().to_string(),
                         message.integration,
@@ -116,6 +117,7 @@ impl ChannelQueueStore for SqliteStorage {
                         &now,
                         message.sent_at.map(|dt| dt.to_rfc3339()),
                         message.external_message_id,
+                        message.reply_to_message_id,
                     ],
                 )?;
                 inserted += affected;

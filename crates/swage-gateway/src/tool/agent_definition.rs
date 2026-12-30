@@ -16,7 +16,7 @@ use swage_protocol::client::settings_labels::SETTINGS_DOCUMENT;
 use swage_storage::{AgentDefinition, NewAgentDefinition};
 use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
-use swage_tool::normalisation::{IgnoredArguments, without_ignored_arguments};
+use swage_tool::normalisation::IgnoredArguments;
 use swage_tool::tool::ToolDisplayHints;
 use uuid::Uuid;
 
@@ -820,32 +820,50 @@ impl Tool for AgentDefinitionTool {
                     "description": "How many times a reply failing `output_schema` is retried before the turn fails, in place of the configured default."
                 }
             },
+            "oneOf": [
+                { "properties": { "action": { "const": "list" } } },
+                { "properties": { "action": { "const": "clear_default" } } },
+                { "properties": { "action": { "enum": ["set_default", "delete"] } }, "required": ["id"] },
+                {
+                    "properties": {
+                        "action": { "const": "create" },
+                        "model_id": true, "light_work": true, "tool_permissions": true,
+                        "skills": true, "output_schema": true, "output_max_retries": true
+                    },
+                    "required": ["id", "display_name", "description", "instructions"]
+                },
+                {
+                    "properties": {
+                        "action": { "const": "update" },
+                        "display_name": true, "description": true, "instructions": true,
+                        "model_id": true, "light_work": true, "tool_permissions": true,
+                        "skills": true, "output_schema": true, "output_max_retries": true
+                    },
+                    "required": ["id"]
+                }
+            ],
             "required": ["action"],
             "additionalProperties": false
         })
     }
 
-    fn normalise_call(&self, params: Value) -> Value {
-        without_ignored_arguments(
-            params,
-            "action",
-            &[IgnoredArguments {
-                action: "list",
-                arguments: &[
-                    "id",
-                    "scope",
-                    "display_name",
-                    "description",
-                    "instructions",
-                    "model_id",
-                    "light_work",
-                    "tool_permissions",
-                    "skills",
-                    "output_schema",
-                    "output_max_retries",
-                ],
-            }],
-        )
+    fn ignored_arguments(&self) -> &[IgnoredArguments] {
+        &[IgnoredArguments {
+            action: "list",
+            arguments: &[
+                "id",
+                "scope",
+                "display_name",
+                "description",
+                "instructions",
+                "model_id",
+                "light_work",
+                "tool_permissions",
+                "skills",
+                "output_schema",
+                "output_max_retries",
+            ],
+        }]
     }
 
     fn requires_device_execution(&self) -> bool {

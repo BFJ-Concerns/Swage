@@ -102,9 +102,26 @@ struct ReviewedChange {
 
 struct BoundReview {
     subject: QuestionSubject,
-    /// Kept with the subject so wording a question never has to inspect
-    /// the version a second time.
-    note: Option<String>,
+    version: Option<InspectedCall>,
+}
+
+/// The subject names the grant. Even when two tools share a grant,
+/// only the registered tool that inspected the call can execute it.
+pub(crate) struct InspectedCall {
+    pub target: String,
+    pub note: String,
+}
+
+impl BoundReview {
+    fn inspection(&self, target: &str, params: &Value) -> Option<&InspectedCall> {
+        let QuestionSubject::ToolVersion { tool, .. } = &self.subject else {
+            return None;
+        };
+        self.version.as_ref().filter(|call| {
+            call.target == target
+                && crate::operation::permission_name(target, params).is_ok_and(|key| key == tool)
+        })
+    }
 }
 
 /// The invocation one raised call was handed to execution as, shared between
@@ -145,21 +162,30 @@ impl Admission {
     /// wait. A call reviewed more than once, by a hook and then by its
     /// tool's own requirement, is bound to the latest: each review reads the
     /// resource again.
-    pub(crate) fn bind_review(&self, subject: QuestionSubject, note: Option<String>) {
+    pub(crate) fn bind_review(&self, subject: QuestionSubject, version: Option<InspectedCall>) {
         let mut review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
         if review.as_ref().map(|r| &r.subject) != Some(&subject) {
             self.set_login_marks(None);
         }
-        *review = Some(BoundReview { subject, note });
+        *review = Some(BoundReview { subject, version });
     }
 
-    pub(crate) fn review_note(&self, tool_name: &str) -> Option<String> {
+    pub(crate) fn review_note(&self, target: &str, params: &Value) -> Option<String> {
         let review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
-        let review = review.as_ref()?;
-        match &review.subject {
-            QuestionSubject::ToolVersion { tool, .. } if tool == tool_name => review.note.clone(),
-            _ => None,
-        }
+        Some(review.as_ref()?.inspection(target, params)?.note.clone())
+    }
+
+    /// A hook can ask before a later rewrite. Its inspection belongs
+    /// only to the same target, grant and canonical arguments.
+    pub(crate) fn version_allows(&self, target: &str, params: &Value) -> bool {
+        let review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
+        review.as_ref().is_none_or(|review| match &review.subject {
+            QuestionSubject::ToolVersion { arguments_hash, .. } => {
+                review.inspection(target, params).is_some()
+                    && *arguments_hash == swage_core::canonical_json_hash(params)
+            }
+            _ => true,
+        })
     }
 
     /// Take note that the person was asked about this call and said yes. A

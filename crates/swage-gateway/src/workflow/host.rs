@@ -10,14 +10,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
+use swage_protocol::client::workflow::board::BoardSetup;
 use swage_workflow::{
-    AgentCallRequest, AgentCallResult, AwaitEventRequest, EffectPayload, EffectReceipt,
-    EventDelivery, GateRequest, HeldWorkerOpen, HoldRequest, ResolvedWorkerPlacement, RunEventPost,
-    WorkflowCallRequest, WorkflowHost, WorkflowHostError,
+    AgentCallRequest, AgentCallResult, AwaitEventRequest, DiscussionOpen, EffectPayload,
+    EffectReceipt, EventDelivery, GateRequest, HeldWorkerOpen, HoldRequest,
+    ResolvedWorkerPlacement, RunEventPost, WorkflowCallRequest, WorkflowHost, WorkflowHostError,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
+
+#[derive(serde::Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(super) enum BoardAction {
+    Open { setup: BoardSetup },
+    OpenDiscussion(DiscussionOpen),
+}
 
 pub(super) enum HostCommand {
     /// A command whose caller tells when it has taken the answer: `heard`
@@ -79,6 +87,10 @@ pub(super) enum HostCommand {
     ConfirmTimer {
         timer_id: u64,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    Board {
+        action: BoardAction,
+        reply: oneshot::Sender<Result<Value, String>>,
     },
     PostEvent {
         event: RunEventPost,
@@ -174,6 +186,7 @@ impl HostCommand {
             | Self::CapturedSources { reply }
             | Self::Workflow { reply, .. }
             | Self::Timer { reply, .. }
+            | Self::Board { reply, .. }
             | Self::PostEvent { reply, .. }
             | Self::AwaitEvent { reply, .. }
             | Self::Gate { reply, .. }
@@ -197,6 +210,14 @@ impl HostCommand {
 }
 
 impl ChannelWorkflowHost {
+    async fn board(&self, action: BoardAction) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        let _unheard = self.ask(HostCommand::Board { action, reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped board reply".to_string())?
+    }
+
     /// Send a command whose answer the caller waits for. The caller keeps
     /// what this returns until it has the answer.
     fn ask(&self, command: HostCommand) -> Result<DropGuard, String> {
@@ -397,6 +418,22 @@ impl WorkflowHost for ChannelWorkflowHost {
         receive
             .await
             .map_err(|_| "workflow host dropped timer confirmation".to_string())?
+    }
+
+    async fn open_board(
+        &self,
+        setup: BoardSetup,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        self.board(BoardAction::Open { setup }).await
+    }
+
+    async fn open_discussion(
+        &self,
+        discussion: DiscussionOpen,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        self.board(BoardAction::OpenDiscussion(discussion)).await
     }
 
     async fn post_run_event(

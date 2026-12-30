@@ -102,7 +102,7 @@ fn recent_page<T>(
     (start..end, next)
 }
 
-async fn run_value(
+pub(super) async fn run_value(
     state: &AppState,
     run: &WorkflowRunRecord,
     request: &WorkflowRunStatusRequest,
@@ -318,9 +318,24 @@ pub async fn status_for_session(
     for run in &runs {
         values.push(run_value(state, run, request).await?);
     }
+    let (ended_runs, more) = endings(state, session.topic_id, session_id).await?;
+    Ok(json!({ "runs": values, "ended_runs": ended_runs, "more_ended_runs": more }))
+}
+
+pub(super) async fn endings(
+    state: &AppState,
+    topic_id: Uuid,
+    session_id: Uuid,
+) -> Result<
+    (
+        Vec<swage_protocol::client::workflow::WorkflowRunEndingNotice>,
+        bool,
+    ),
+    String,
+> {
     let mut ended = state
         .storage
-        .list_unacknowledged_workflow_runs(session.topic_id, &format!("lead:{session_id}"), 101)
+        .list_unacknowledged_workflow_runs(topic_id, &format!("lead:{session_id}"), 101)
         .await
         .map_err(|error| error.to_string())?;
     let more = ended.len() > 100;
@@ -330,7 +345,7 @@ pub async fn status_for_session(
         .map(crate::workflow::ending_notice)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.message().to_owned())?;
-    Ok(json!({ "runs": values, "ended_runs": ended_runs, "more_ended_runs": more }))
+    Ok((ended_runs, more))
 }
 
 fn parse_run_id(field: Option<&Value>) -> Result<Option<Uuid>, ToolError> {
@@ -520,9 +535,10 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_run_id_explains_what_to_pass_through_dispatch() {
-        let dispatcher = crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(WorkflowRunStatusTool) as Arc<dyn Tool>,
-        ]);
+        let dispatcher =
+            crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(crate::tool::workflows::INSPECT) as Arc<dyn Tool>
+            ]);
         let context = MockToolContext::new("gateway", Uuid::new_v4().to_string());
         let error = dispatcher
             .dispatch(

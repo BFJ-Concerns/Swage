@@ -163,9 +163,9 @@ pub async fn cancel_run(
         actor,
         requested_at: chrono::Utc::now(),
     };
-    cancel_workflow_run(&state, id, cancellation)
-        .await
-        .map(Json)
+    let mut run = cancel_workflow_run(&state, id, cancellation).await?;
+    super::run_projection::for_run_reader(&state, &caller, std::slice::from_mut(&mut run)).await;
+    Ok(Json(run))
 }
 
 /// How many times a Stop reads a run again that is recorded as running with

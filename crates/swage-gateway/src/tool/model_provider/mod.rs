@@ -17,10 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swage_config::{CapabilitySource, InstructionLayout, Sourced};
 use swage_core::{Effort, EffortCapability, ReasoningReplay, ToolError};
-use swage_tool::{
-    configuration, context::ToolContext, normalisation::without_ignored_arguments,
-    session_policy::CallEffect,
-};
+use swage_tool::{configuration, context::ToolContext, session_policy::CallEffect};
 
 use crate::config_change::{AgentCaller, RouteCaller};
 use crate::error::ApiError;
@@ -288,8 +285,8 @@ impl super::Tool for ModelProviderTool {
         definition::parameters()
     }
 
-    fn normalise_call(&self, params: Value) -> Value {
-        without_ignored_arguments(params, "action", definition::IGNORED)
+    fn ignored_arguments(&self) -> &[swage_tool::normalisation::IgnoredArguments] {
+        definition::IGNORED
     }
 
     fn requires_device_execution(&self) -> bool {

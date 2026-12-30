@@ -222,6 +222,7 @@ fn mask_result(result: &mut WorkflowJournalResult, secrets: &[String]) {
         WorkflowJournalResult::Log
         | WorkflowJournalResult::Phase
         | WorkflowJournalResult::Timer { .. }
+        | WorkflowJournalResult::Board { .. }
         | WorkflowJournalResult::EventDelivery { .. } => {}
     }
 }

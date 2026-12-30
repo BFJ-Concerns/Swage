@@ -3812,8 +3812,7 @@ async fn default_scheduled_session_discovers_topic_workflows() {
         Arc::new(provider),
         swage_config::ResolvedConfig::default(),
         swage_gateway::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(swage_gateway::tool::workflow_list::WorkflowListTool)
-                as Arc<dyn swage_gateway::tool::Tool>,
+            Arc::new(swage_gateway::tool::workflows::SCRIPTS) as Arc<dyn swage_gateway::tool::Tool>,
             Arc::new(swage_gateway::tool::workflow_run::WorkflowRunTool),
         ]),
         None,

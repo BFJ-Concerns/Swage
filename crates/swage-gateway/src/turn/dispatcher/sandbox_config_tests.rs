@@ -17,7 +17,7 @@ async fn host_shell_advertises_and_uses_the_session_default() {
     .unwrap();
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.shell_timeout_secs = 2;
-    let registry = scoped_builtin_registry(&base, &installed, &config, None);
+    let registry = scoped_builtin_registry(&base, &installed, &config, None, false);
     let shell = registry.get("shell").unwrap();
     assert!(
         shell.parameters()["properties"]["timeout_secs"]["description"]
