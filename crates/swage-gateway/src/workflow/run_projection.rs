@@ -144,18 +144,28 @@ fn hide_board_inputs(run: &mut WorkflowRun) {
     run.args = Value::Null;
 }
 
-pub(super) async fn for_run_reader(state: &AppState, caller: &RouteCaller, run: &mut WorkflowRun) {
-    if caller.agent().is_none() {
+pub(super) async fn for_run_reader(
+    state: &AppState,
+    caller: &RouteCaller,
+    runs: &mut [WorkflowRun],
+) {
+    if caller.agent().is_none() || runs.is_empty() {
         return;
     }
+    let ids: Vec<_> = runs.iter().map(|run| run.id).collect();
     // A stop or resume may have committed already. Keep its outcome
-    // even if the directory is unavailable.
-    match state.storage.workflow_board(run.id).await {
-        Ok(None) => return,
-        Ok(Some(_)) => (),
-        Err(error) => tracing::warn!(%error, "withholding run inputs without a board lookup"),
+    // even if we cannot establish which inputs may be shared.
+    match state.storage.workflow_runs_with_board_calls(&ids).await {
+        Ok(private) => {
+            for run in runs.iter_mut().filter(|run| private.contains(&run.id)) {
+                hide_board_inputs(run);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "withholding run inputs without a board lookup");
+            runs.iter_mut().for_each(hide_board_inputs);
+        }
     }
-    hide_board_inputs(run);
 }
 
 pub(crate) async fn get_run_for_caller(
@@ -190,9 +200,7 @@ pub(crate) async fn list_runs_for_caller(
     query: Query<WorkflowRunListQuery>,
 ) -> Result<Json<WorkflowRunListResponse>, ApiError> {
     let Json(mut list) = list_runs(state.clone(), path, query).await?;
-    for run in &mut list.runs {
-        for_run_reader(&state, &caller, run).await;
-    }
+    for_run_reader(&state, &caller, &mut list.runs).await;
     Ok(Json(list))
 }
 

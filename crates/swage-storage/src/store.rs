@@ -2805,6 +2805,13 @@ pub trait WorkflowStore: Send + Sync {
     ) -> Result<bool, StorageError>;
     async fn workflow_board(&self, run_id: Uuid) -> Result<Option<BoardDirectory>, StorageError>;
 
+    /// Include attempts that failed before creating a directory. A run's
+    /// inputs can carry board material from the first attempted call.
+    async fn workflow_runs_with_board_calls(
+        &self,
+        run_ids: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, StorageError>;
+
     async fn board_worker(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError>;
     async fn board_snapshot(&self, run_id: Uuid) -> Result<WorkflowBoard, StorageError>;
 
@@ -5545,6 +5552,13 @@ mod tests {
             _: Uuid,
             _: BoardDirectory,
         ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+
+        async fn workflow_runs_with_board_calls(
+            &self,
+            _: &[Uuid],
+        ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
             unimplemented!()
         }
 

@@ -52,7 +52,7 @@ pub(super) async fn execute(run: &Run, action: BoardAction) -> Outcome<Result<Va
                 // Compare every argument on replay, but the directory and
                 // discussion belong on the board. A run's journal also
                 // goes to observers and live subscribers.
-                request: json!({"action":request["action"]}),
+                request: crate::workflow::journal::board_request(&request),
                 effect_kind: None,
                 idempotency_key: None,
                 target_kind: None,

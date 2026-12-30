@@ -164,7 +164,7 @@ pub async fn cancel_run(
         requested_at: chrono::Utc::now(),
     };
     let mut run = cancel_workflow_run(&state, id, cancellation).await?;
-    super::run_projection::for_run_reader(&state, &caller, &mut run).await;
+    super::run_projection::for_run_reader(&state, &caller, std::slice::from_mut(&mut run)).await;
     Ok(Json(run))
 }
 

@@ -545,6 +545,79 @@ async fn a_run_inspector_cannot_read_a_teams_board_through_the_journal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_failed_board_call_keeps_its_inputs_private_even_without_a_directory() {
+    let (state, session) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(session).await.unwrap().unwrap().topic_id;
+    let create = async |copy: &str| {
+        let mut run = fixtures::new_workflow_run(topic);
+        run.args = json!({"copy":copy});
+        store.create_workflow_run(run).await.unwrap().id
+    };
+    let public = create("ordinary input").await;
+    let failed = create("private input").await;
+    // Exercise the reader with a stored request containing the full action.
+    let request = json!({
+        "action":"open_discussion", "title":"Cover", "body":"unpublished proof",
+        "followers":["press-editor"]
+    });
+    store
+        .create_failed_workflow_journal_entry(
+            swage_storage::NewWorkflowJournalIntent {
+                run_id: failed,
+                seq: 1,
+                kind: "board".into(),
+                args_hash: swage_workflow::journal_args_hash(&request),
+                request,
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            },
+            "No member called press-editor",
+        )
+        .await
+        .unwrap();
+
+    let tools = dispatcher(&["workflow"]);
+    let ctx = context(&state, session, &tools);
+    let journal = tools
+        .dispatch(
+            WORKFLOW_INSPECT,
+            json!({"view":"journal","any_topic":true,"run_id":failed}),
+            &ctx,
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(
+        journal["journal"][0]["request"],
+        json!({"action":"open_discussion"})
+    );
+    assert!(journal["run"]["source"].is_null());
+    let listing = tools
+        .dispatch(
+            "workflow",
+            json!({"operation":"list_workflow_runs","path":{"id":topic}}),
+            &ctx,
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    let runs = listing["runs"].as_array().unwrap();
+    let run = |id| runs.iter().find(|r| r["id"] == json!(id)).unwrap();
+    assert_eq!(run(public)["args"]["copy"], "ordinary input");
+    assert!(run(public)["source"].is_string());
+    assert!(run(failed)["source"].is_null());
+    for view in [journal, listing] {
+        for private in ["private input", "unpublished proof", "press-editor"] {
+            assert!(!view.to_string().contains(private), "{view}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
     use crate::workflow::{BoardAccess, BoardCaller, with_board_posts};
     use swage_protocol::client::workflow::board::{

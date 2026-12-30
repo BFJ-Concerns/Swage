@@ -252,6 +252,13 @@ impl swage_storage::WorkflowStore for MockStorage {
         Ok(false)
     }
 
+    async fn workflow_runs_with_board_calls(
+        &self,
+        _: &[Uuid],
+    ) -> Result<HashSet<Uuid>, StorageError> {
+        Ok(HashSet::new())
+    }
+
     async fn workflow_board(&self, _: Uuid) -> Result<Option<BoardDirectory>, StorageError> {
         Ok(None)
     }

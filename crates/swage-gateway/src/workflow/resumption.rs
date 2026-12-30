@@ -30,7 +30,7 @@ pub(crate) async fn resume_run_for_caller(
     path: Path<Uuid>,
 ) -> Result<Json<WorkflowRun>, ApiError> {
     let Json(mut run) = resume_run(state.clone(), path).await?;
-    super::run_projection::for_run_reader(&state, &caller, &mut run).await;
+    super::run_projection::for_run_reader(&state, &caller, std::slice::from_mut(&mut run)).await;
     Ok(Json(run))
 }
 
