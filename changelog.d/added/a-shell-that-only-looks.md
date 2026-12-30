@@ -5,5 +5,6 @@
   ordinary commands and still let the agent look without asking.
   Where Linux’s Landlock can’t enforce those limits or isn’t available,
   Swage handles listings (`ls`, `rg --files`), searches (`rg` in
-  `shell_read_only`) and reading saved results itself. In that case
-  neither tool can read system files.
+  `shell_read_only`) and reading saved results itself. Neither tool then
+  gets automatic access to system files. `shell_read_only` can still
+  search a system folder you’ve allowed the agent to read.
