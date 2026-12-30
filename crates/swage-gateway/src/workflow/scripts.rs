@@ -54,6 +54,7 @@ pub async fn create_script(
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
+    let _write = state.workflow_script_writes.lock().await;
     let change = crate::service::create_workflow_script(
         &state,
         crate::service::WorkflowScriptDraft {
@@ -175,6 +176,7 @@ pub async fn update_script(
             "carried and built-in workflow scripts are immutable; create a same-named workflow in the topic to customise it".into(),
         ));
     }
+    let _write = state.workflow_script_writes.lock().await;
     crate::service::update_workflow_script(
         &state,
         id,

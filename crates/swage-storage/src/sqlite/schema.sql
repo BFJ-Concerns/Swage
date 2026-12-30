@@ -306,6 +306,8 @@ CREATE TABLE channel_inbound_messages (
     turn_id        TEXT,
     received_at    TEXT NOT NULL,
     presented_at   TEXT,
+    sent_at        TEXT,
+    external_message_id INTEGER,
     UNIQUE (integration, account, external_id)
 );
 
@@ -745,7 +747,12 @@ CREATE TABLE approval_chat_deliveries (
     integration  TEXT NOT NULL,
     account      TEXT NOT NULL,
     conversation TEXT NOT NULL,
+    started_at   TEXT,
     sent_at      TEXT NOT NULL,
+    delivery_status TEXT NOT NULL DEFAULT 'delivered' CHECK (delivery_status IN ('delivered', 'uncertain')),
+    first_external_message_id INTEGER,
+    external_message_id INTEGER,
+    answered_here INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (approval_id, integration, account, conversation)
 );
 

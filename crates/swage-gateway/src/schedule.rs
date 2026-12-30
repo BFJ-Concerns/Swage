@@ -410,7 +410,7 @@ pub async fn update_schedule(
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
 ) -> Result<wire::Schedule, GatewayError> {
-    let schedule = update_schedule_change(
+    update_schedule_change(
         state,
         schedule_id,
         request,
@@ -419,10 +419,7 @@ pub async fn update_schedule(
         Limits::NONE,
     )
     .await
-    .map_err(GatewayError::from)?;
-    let changed = get_schedule(state, schedule_id).await?;
-    crate::question::for_schedule::ask_as_it_now_is(state, &changed).await?;
-    Ok(schedule)
+    .map_err(GatewayError::from)
 }
 
 pub(crate) fn validate_schedule_agent_update(has_agent_id: bool) -> Result<(), GatewayError> {
@@ -433,6 +430,9 @@ pub(crate) fn validate_schedule_agent_update(has_agent_id: bool) -> Result<(), G
     }
     Ok(())
 }
+
+const SCHEDULE_WORK_CHANGED: &str = "this schedule changed while waiting for your answer, so \
+     nothing was done. Review the schedule again before retrying.";
 
 /// Change what a schedule does. Its runs are then held to `limits`, those of
 /// the agent that changed it, and to what the schedule kept already; a
@@ -445,32 +445,69 @@ pub(crate) async fn update_schedule_change(
     asked_in: Option<AskedIn>,
     limits: Limits,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
+    update_schedule_change_expecting(state, schedule_id, request, source, asked_in, limits, None)
+        .await
+}
+
+/// Like [`update_schedule_change`], refusing the write without retrying if the
+/// stored schedule's work digest no longer equals `expected_work_digest`.
+pub(crate) async fn update_schedule_change_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    request: wire::UpdateScheduleRequest,
+    source: &str,
+    asked_in: Option<AskedIn>,
+    limits: Limits,
+    expected_work_digest: Option<serde_json::Value>,
+) -> Result<wire::Schedule, ScheduleChangeError> {
     let session_id = asked_in.map(|asked_in| asked_in.session_id);
     validate_schedule_agent_update(request.agent_id.is_some())?;
     if let Some(wire::ScheduleScriptUpdate::Set(script)) = &request.script {
         script::refuse_stored_secret(state, script)?;
     }
     let by_a_person = asked_in.is_none() && limits == Limits::NONE;
-    let before = read_for_change(state, schedule_id).await?;
-    let (intended, mut update) = resolve_update_schedule(state, &before, request, limits).await?;
-    validate_schedule_shape(&intended)?;
-    validate_resolved_schedule(state, &intended).await?;
-    // Only an effective edit makes the schedule the person's own. Sending
-    // an interval again can re-arm it, but a paused schedule stays paused.
-    if by_a_person && does_the_same(&intended, &before) {
-        return Ok(get_schedule_wire(state, schedule_id).await?);
-    }
-    update.beside = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
-    let changed = save_change(
-        state,
-        &before,
-        update,
-        "update_schedule",
-        source,
-        session_id,
-        format!("updated schedule '{}'", intended.message),
-    )
-    .await?;
+    let (before, changed) = loop {
+        let before = read_for_change(state, schedule_id).await?;
+        let mut req = request.clone();
+        if let Some(expected) = &expected_work_digest {
+            if &swage_storage::model::schedule_work_digest(&before) != expected {
+                return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()).into());
+            }
+            // A reviewed tool write checks the schedule's work against what
+            // the person saw and writes by this reading's revision so a clock
+            // tick moving `next_run_at`/`last_run_at` does not lapse the yes.
+            req.expected_updated_at = Some(before.updated_at);
+        }
+        let (intended, mut update) =
+            resolve_update_schedule(state, &before, req, limits.clone()).await?;
+        validate_schedule_shape(&intended)?;
+        validate_resolved_schedule(state, &intended).await?;
+        // Only an effective edit makes the schedule the person's own. Sending
+        // an interval again can re-arm it, but a paused schedule stays paused.
+        if by_a_person && does_the_same(&intended, &before) {
+            return Ok(get_schedule_wire(state, schedule_id).await?);
+        }
+        update.beside = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
+        match save_change(
+            state,
+            &before,
+            update,
+            "update_schedule",
+            source,
+            session_id,
+            format!("updated schedule '{}'", intended.message),
+        )
+        .await
+        {
+            Ok(changed) => break (before, changed),
+            Err(GatewayError::Storage(StorageError::Superseded { .. }))
+                if expected_work_digest.is_some() => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+    crate::question::validity::on_schedule_changed(state, &changed)
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
     crate::question::for_schedule::say_kept(state, session_id, &before, &changed)
         .await
         .map_err(ScheduleChangeError::Applied)?;
@@ -611,25 +648,48 @@ pub(crate) async fn pause_schedule_change(
     source: &str,
     session_id: Option<Uuid>,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
-    let before = read_for_change(state, schedule_id).await?;
-    // A pause must remain possible even if the agent, gate or session has gone.
-    let mut intended = new_schedule_from_existing(before.clone());
-    intended.status = ScheduleStatus::Paused;
-    validate_schedule_shape(&intended)?;
-    let pause = UpdateSchedule {
-        status: Some(ScheduleStatus::Paused),
-        ..Default::default()
-    };
-    save_change(
-        state,
-        &before,
-        pause,
-        "pause_schedule",
-        source,
-        session_id,
-        format!("paused schedule '{}'", before.message),
-    )
-    .await?;
+    pause_schedule_change_expecting(state, schedule_id, source, session_id, None).await
+}
+
+pub(crate) async fn pause_schedule_change_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    source: &str,
+    session_id: Option<Uuid>,
+    expected_work_digest: Option<serde_json::Value>,
+) -> Result<wire::Schedule, ScheduleChangeError> {
+    loop {
+        let before = read_for_change(state, schedule_id).await?;
+        if let Some(expected) = &expected_work_digest
+            && &swage_storage::model::schedule_work_digest(&before) != expected
+        {
+            return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()).into());
+        }
+        // A pause must remain possible even if the agent, gate or session has gone.
+        let mut intended = new_schedule_from_existing(before.clone());
+        intended.status = ScheduleStatus::Paused;
+        validate_schedule_shape(&intended)?;
+        let pause = UpdateSchedule {
+            status: Some(ScheduleStatus::Paused),
+            ..Default::default()
+        };
+        match save_change(
+            state,
+            &before,
+            pause,
+            "pause_schedule",
+            source,
+            session_id,
+            format!("paused schedule '{}'", before.message),
+        )
+        .await
+        {
+            Ok(_) => break,
+            Err(GatewayError::Storage(StorageError::Superseded { .. }))
+                if expected_work_digest.is_some() => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     get_schedule_wire(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)
@@ -661,35 +721,62 @@ pub(crate) async fn resume_schedule_change(
     asked_in: Option<AskedIn>,
     limits: Limits,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
-    let session_id = asked_in.map(|asked_in| asked_in.session_id);
-    let before = read_for_change(state, schedule_id).await?;
-    let parsed = ParsedSpec::parse_stored(before.kind, &before.expression)?;
-    let mut intended = new_schedule_from_existing(before.clone());
-    (intended.status, intended.next_run_at) = parsed.arm(Utc::now());
-    validate_schedule_shape(&intended)?;
-    validate_resolved_schedule(state, &intended).await?;
+    resume_schedule_change_expecting(state, schedule_id, source, asked_in, limits, None).await
+}
 
-    let resume = UpdateSchedule {
-        status: Some(intended.status),
-        next_run_at: Some(intended.next_run_at),
-        limits_handed_on: if limits == Limits::NONE {
-            None
-        } else {
-            Some(crate::question::for_schedule::keep_limits(state, &before, limits).await?)
-        },
-        beside: crate::work_behind::for_schedule(state, schedule_id, asked_in).await?,
-        ..Default::default()
-    };
-    save_change(
-        state,
-        &before,
-        resume,
-        "resume_schedule",
-        source,
-        session_id,
-        format!("resumed schedule '{}'", before.message),
-    )
-    .await?;
+pub(crate) async fn resume_schedule_change_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    source: &str,
+    asked_in: Option<AskedIn>,
+    limits: Limits,
+    expected_work_digest: Option<serde_json::Value>,
+) -> Result<wire::Schedule, ScheduleChangeError> {
+    let session_id = asked_in.map(|asked_in| asked_in.session_id);
+    loop {
+        let before = read_for_change(state, schedule_id).await?;
+        if let Some(expected) = &expected_work_digest
+            && &swage_storage::model::schedule_work_digest(&before) != expected
+        {
+            return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()).into());
+        }
+        let parsed = ParsedSpec::parse_stored(before.kind, &before.expression)?;
+        let mut intended = new_schedule_from_existing(before.clone());
+        (intended.status, intended.next_run_at) = parsed.arm(Utc::now());
+        validate_schedule_shape(&intended)?;
+        validate_resolved_schedule(state, &intended).await?;
+
+        let resume = UpdateSchedule {
+            status: Some(intended.status),
+            next_run_at: Some(intended.next_run_at),
+            limits_handed_on: if limits == Limits::NONE {
+                None
+            } else {
+                Some(
+                    crate::question::for_schedule::keep_limits(state, &before, limits.clone())
+                        .await?,
+                )
+            },
+            beside: crate::work_behind::for_schedule(state, schedule_id, asked_in).await?,
+            ..Default::default()
+        };
+        match save_change(
+            state,
+            &before,
+            resume,
+            "resume_schedule",
+            source,
+            session_id,
+            format!("resumed schedule '{}'", before.message),
+        )
+        .await
+        {
+            Ok(_) => break,
+            Err(GatewayError::Storage(StorageError::Superseded { .. }))
+                if expected_work_digest.is_some() => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     get_schedule_wire(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)
@@ -779,7 +866,7 @@ fn prepare_script_excerpts(state: &AppState, schedules: &mut [wire::Schedule]) {
 
 /// Resolve a wire-level absence to the general scope before a policy reaches
 /// storage. Fresh policies in storage always name a scope row.
-async fn resolve_session_policy(
+pub(crate) async fn resolve_session_policy(
     state: &AppState,
     policy: SessionPolicy,
 ) -> Result<SessionPolicy, GatewayError> {
@@ -884,15 +971,46 @@ pub(crate) async fn delete_schedule_change(
     source: &str,
     session_id: Option<Uuid>,
 ) -> Result<bool, ScheduleChangeError> {
-    let Some(schedule) = state.storage.get_schedule(schedule_id).await? else {
-        return Ok(false);
-    };
-    let continued = continued_session(&schedule.session_policy);
-    let prior = Some(serde_json::to_value(schedule).unwrap_or(serde_json::Value::Null));
+    delete_schedule_change_expecting(state, schedule_id, source, session_id, None).await
+}
 
-    if !state.storage.delete_schedule(schedule_id).await? {
-        return Ok(false);
-    }
+pub(crate) async fn delete_schedule_change_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    source: &str,
+    session_id: Option<Uuid>,
+    expected_work_digest: Option<serde_json::Value>,
+) -> Result<bool, ScheduleChangeError> {
+    let (continued, prior) = loop {
+        let Some(schedule) = state.storage.get_schedule(schedule_id).await? else {
+            return Ok(false);
+        };
+        if let Some(expected) = &expected_work_digest
+            && &swage_storage::model::schedule_work_digest(&schedule) != expected
+        {
+            return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()).into());
+        }
+        let continued = continued_session(&schedule.session_policy);
+        let revision = schedule.updated_at;
+        let prior = Some(serde_json::to_value(schedule).unwrap_or(serde_json::Value::Null));
+
+        let deleted = match &expected_work_digest {
+            Some(_) => match state
+                .storage
+                .delete_schedule_at_revision(schedule_id, revision)
+                .await
+            {
+                Ok(deleted) => deleted,
+                Err(StorageError::Superseded { .. }) => continue,
+                Err(error) => return Err(GatewayError::from(error).into()),
+            },
+            None => state.storage.delete_schedule(schedule_id).await?,
+        };
+        if !deleted {
+            return Ok(false);
+        }
+        break (continued, prior);
+    };
     notify_schedules_changed(state);
     crate::question::for_schedule::withdraw_about(state, &[schedule_id])
         .await
@@ -977,7 +1095,21 @@ pub(crate) async fn fire_now(
     schedule_id: Uuid,
     caller: RouteCaller,
 ) -> Result<Firing, GatewayError> {
+    fire_now_expecting(state, schedule_id, caller, None).await
+}
+
+pub(crate) async fn fire_now_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    caller: RouteCaller,
+    expected_work_digest: Option<&serde_json::Value>,
+) -> Result<Firing, GatewayError> {
     let schedule = get_schedule(state, schedule_id).await?;
+    if let Some(expected) = expected_work_digest
+        && &swage_storage::model::schedule_work_digest(&schedule) != expected
+    {
+        return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()));
+    }
     let fired_in = crate::work_behind::of_caller(state, &caller).await?;
     let limits = caller.limits().await;
     let trigger = match caller.agent() {
@@ -998,6 +1130,11 @@ pub(crate) async fn fire_now(
     .await
 }
 
+/// The run currently executing a script for `schedule_id`, if any.
+pub(crate) fn running_script_run_id(state: &AppState, schedule_id: Uuid) -> Option<Uuid> {
+    state.running_scripts.running_run_id(schedule_id)
+}
+
 /// Stop the script a schedule is running, for `caller`, and leave the
 /// schedule as it is. Its run ends unfinished and wakes no agent. Answers
 /// with the run as it stands, which is recorded as ended a moment later.
@@ -1006,14 +1143,30 @@ pub(crate) async fn stop_script(
     schedule_id: Uuid,
     caller: RouteCaller,
 ) -> Result<wire::ScheduleRun, GatewayError> {
+    stop_script_expecting(state, schedule_id, None, caller).await
+}
+
+/// Like [`stop_script`], refusing to cancel if a different run is active than
+/// `expected_run_id`.
+pub(crate) async fn stop_script_expecting(
+    state: &AppState,
+    schedule_id: Uuid,
+    expected_run_id: Option<Uuid>,
+    caller: RouteCaller,
+) -> Result<wire::ScheduleRun, GatewayError> {
     let schedule = get_schedule(state, schedule_id).await?;
     let run_id = state
         .running_scripts
-        .stop(schedule_id, &caller)
-        .ok_or_else(|| {
-            GatewayError::ValidationError(
+        .stop_expecting(schedule_id, expected_run_id, &caller)
+        .map_err(|error| match error {
+            script::StopScriptError::NotRunning => GatewayError::ValidationError(
                 "This schedule is running no script now. It may have just ended.".into(),
-            )
+            ),
+            script::StopScriptError::DifferentRun => GatewayError::ValidationError(
+                "this schedule's running script changed while waiting for your answer, so \
+                 nothing was stopped. Review the active run before retrying."
+                    .into(),
+            ),
         })?;
     let run = fetch_run(state, run_id).await?;
     record_act(
@@ -1027,6 +1180,74 @@ pub(crate) async fn stop_script(
     )
     .await;
     run_with_deliveries(state, run).await
+}
+
+/// Resolve the schedule, run, and exact deliveries that `send_run_again`
+/// would resend right now, so callers reviewing a `send_again` action can
+/// bind their approval to the exact destinations and attempts.
+pub(crate) async fn resolve_send_again_targets(
+    state: &AppState,
+    schedule_id: Uuid,
+    run_id: Uuid,
+    destination: Option<u32>,
+) -> Result<(Schedule, ScheduleRun, Vec<swage_storage::ScheduleDelivery>), GatewayError> {
+    let schedule = get_schedule(state, schedule_id).await?;
+    let run = state
+        .storage
+        .get_schedule_run(run_id)
+        .await?
+        .filter(|run| run.schedule_id == schedule_id)
+        .ok_or_else(|| {
+            GatewayError::ValidationError(format!("This schedule has no run {run_id}."))
+        })?;
+    if !run.state.is_terminal() {
+        return Err(GatewayError::ValidationError(
+            "This run is still in progress. Wait for it to finish before sending again.".into(),
+        ));
+    }
+    if delivery::is_sending(state, run_id) {
+        return Err(GatewayError::ValidationError(
+            "This run is already sending its output.".into(),
+        ));
+    }
+    let deliveries =
+        delivery::as_they_stand(state.storage.list_run_deliveries(run_id).await?, false);
+    let again = pick_send_again_deliveries(deliveries, destination)?;
+    if again.is_empty() {
+        return Err(GatewayError::ValidationError(
+            "No failed delivery is on record to retry, so nothing was sent again.".into(),
+        ));
+    }
+    Ok((schedule, run, again))
+}
+
+fn pick_send_again_deliveries(
+    deliveries: Vec<swage_storage::ScheduleDelivery>,
+    destination: Option<u32>,
+) -> Result<Vec<swage_storage::ScheduleDelivery>, GatewayError> {
+    match destination {
+        None => {
+            let next = delivery::goes_next(&deliveries);
+            Ok(deliveries.into_iter().filter(next).collect())
+        }
+        Some(position) => {
+            let chosen = deliveries
+                .into_iter()
+                .find(|one| one.position == position)
+                .ok_or_else(|| {
+                    GatewayError::ValidationError(format!(
+                        "This run has no destination {position}, so nothing was sent again."
+                    ))
+                })?;
+            if !chosen.is_unsent() && chosen.status != wire::RunDeliveryStatus::Uncertain {
+                return Err(GatewayError::ValidationError(
+                    "That destination lacks nothing from this run, so nothing was sent again."
+                        .into(),
+                ));
+            }
+            Ok(vec![chosen])
+        }
+    }
 }
 
 /// Send again, for `caller`, what a run's destinations have not received: to
@@ -1084,29 +1305,7 @@ async fn retry_deliveries(
     let deliveries =
         delivery::as_they_stand(state.storage.list_run_deliveries(run_id).await?, false);
     let destination = request.destination;
-    let again: Vec<_> = match destination {
-        None => {
-            let next = delivery::goes_next(&deliveries);
-            deliveries.into_iter().filter(next).collect()
-        }
-        Some(position) => {
-            let chosen = deliveries
-                .into_iter()
-                .find(|one| one.position == position)
-                .ok_or_else(|| {
-                    GatewayError::ValidationError(format!(
-                        "This run has no destination {position}, so nothing was sent again."
-                    ))
-                })?;
-            if !chosen.is_unsent() && chosen.status != wire::RunDeliveryStatus::Uncertain {
-                return Err(GatewayError::ValidationError(
-                    "That destination lacks nothing from this run, so nothing was sent again."
-                        .into(),
-                ));
-            }
-            vec![chosen]
-        }
-    };
+    let again = pick_send_again_deliveries(deliveries, destination)?;
     // Compare under the sending claim. Even the same address could now
     // have the message if another page retried it and got no answer.
     if let Some(expected) = request.expected

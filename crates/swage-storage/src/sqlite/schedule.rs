@@ -576,6 +576,32 @@ impl ScheduleStore for SqliteStorage {
         .await
     }
 
+    async fn delete_schedule_at_revision(
+        &self,
+        id: Uuid,
+        expected_updated_at: DateTime<Utc>,
+    ) -> Result<bool, StorageError> {
+        let id_text = id.to_string();
+        let outcome = self
+            .with_conn(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                let Some(current) = get_schedule_in(&tx, id)? else {
+                    return Ok(Some(false));
+                };
+                if current.updated_at != expected_updated_at {
+                    return Ok(None);
+                }
+                let affected =
+                    tx.execute("DELETE FROM schedules WHERE id = ?1", params![&id_text])?;
+                tx.commit()?;
+                Ok(Some(affected > 0))
+            })
+            .await?;
+        outcome.ok_or_else(|| StorageError::Superseded {
+            entity: "schedule".into(),
+        })
+    }
+
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
         self.with_conn(move |conn| {
             let id = Uuid::new_v4();

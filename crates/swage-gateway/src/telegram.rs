@@ -323,7 +323,11 @@ impl TelegramClient {
         format!("{}/bot{}/{}", self.base_url, token.value, method)
     }
 
-    pub async fn send_message(&self, chat_id: &str, content: &str) -> Result<(), TelegramError> {
+    pub async fn send_message(
+        &self,
+        chat_id: &str,
+        content: &str,
+    ) -> Result<Option<(i64, i64)>, TelegramError> {
         let (_, token) = self.current_bot(Wanted::Message).await?;
         self.send(&token, chat_id, content).await
     }
@@ -333,7 +337,7 @@ impl TelegramClient {
         account: &str,
         chat_id: &str,
         content: &str,
-    ) -> Result<(), TelegramError> {
+    ) -> Result<Option<(i64, i64)>, TelegramError> {
         let (id, token) = self.current_bot(Wanted::Message).await?;
         if id != account {
             return Err(TelegramError {
@@ -350,7 +354,9 @@ impl TelegramClient {
         token: &BotToken,
         chat_id: &str,
         content: &str,
-    ) -> Result<(), TelegramError> {
+    ) -> Result<Option<(i64, i64)>, TelegramError> {
+        let mut first_message_id = None;
+        let mut last_message_id = None;
         for (confirmed_parts, chunk) in split_telegram_message(content).into_iter().enumerate() {
             let request = SendMessageRequest {
                 chat_id,
@@ -361,18 +367,74 @@ impl TelegramClient {
                 self.answered(token, "sendMessage", Some(&request)).await
             }
             .await;
-            if let Err(mut error) = sent {
-                error.confirmed_parts = confirmed_parts;
-                if confirmed_parts > 0 {
-                    error.words = format!(
-                        "Telegram confirmed the reply up to part {confirmed_parts}. {}",
-                        error.words
-                    );
+            match sent {
+                Ok(response) => {
+                    let body = response
+                        .json::<TelegramResponse<SentMessageResult>>()
+                        .await
+                        .map_err(|error| {
+                            let mut err = TelegramError {
+                                words: format!(
+                                    "Telegram answered sendMessage with a body that could not be read: {}",
+                                    error.without_url()
+                                ),
+                                unanswered: true,
+                                confirmed_parts,
+                            };
+                            if confirmed_parts > 0 {
+                                err.words = format!(
+                                    "Telegram confirmed the reply up to part {confirmed_parts}. {}",
+                                    err.words
+                                );
+                            }
+                            err
+                        })?;
+                    if !body.ok {
+                        let mut err = self.failed(format_args!(
+                            "refused sendMessage: {}",
+                            body.description
+                                .unwrap_or_else(|| "it gave no reason".into())
+                        ));
+                        err.confirmed_parts = confirmed_parts;
+                        if confirmed_parts > 0 {
+                            err.words = format!(
+                                "Telegram confirmed the reply up to part {confirmed_parts}. {}",
+                                err.words
+                            );
+                        }
+                        return Err(err);
+                    }
+                    let Some(message_id) = body.result.and_then(|result| result.message_id) else {
+                        let mut err = TelegramError {
+                            words: "Telegram answered sendMessage without confirming a message id."
+                                .into(),
+                            unanswered: true,
+                            confirmed_parts,
+                        };
+                        if confirmed_parts > 0 {
+                            err.words = format!(
+                                "Telegram confirmed the reply up to part {confirmed_parts}. {}",
+                                err.words
+                            );
+                        }
+                        return Err(err);
+                    };
+                    first_message_id.get_or_insert(message_id);
+                    last_message_id = Some(message_id);
                 }
-                return Err(error);
+                Err(mut error) => {
+                    error.confirmed_parts = confirmed_parts;
+                    if confirmed_parts > 0 {
+                        error.words = format!(
+                            "Telegram confirmed the reply up to part {confirmed_parts}. {}",
+                            error.words
+                        );
+                    }
+                    return Err(error);
+                }
             }
         }
-        Ok(())
+        Ok(first_message_id.zip(last_message_id))
     }
 
     async fn poll(
@@ -622,8 +684,18 @@ struct TelegramUpdate {
     message: Option<TelegramMessage>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SentMessageResult {
+    #[serde(default)]
+    message_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TelegramMessage {
+    #[serde(default)]
+    message_id: Option<i64>,
+    #[serde(default)]
+    date: Option<i64>,
     chat: TelegramChat,
     from: Option<TelegramUser>,
     text: Option<String>,
@@ -765,6 +837,10 @@ async fn ingest_updates(
                 .map(|from| from.id.to_string())
                 .unwrap_or_else(|| message.chat.id.to_string()),
             content: text,
+            sent_at: message
+                .date
+                .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0)),
+            external_message_id: message.message_id,
         });
     }
 
@@ -1229,6 +1305,8 @@ mod tests {
             self.updates.lock().unwrap().push(TelegramUpdate {
                 update_id,
                 message: Some(TelegramMessage {
+                    message_id: Some(update_id),
+                    date: Some(chrono::Utc::now().timestamp()),
                     chat: TelegramChat {
                         id: chat_id,
                         kind: "private".into(),
@@ -1243,6 +1321,8 @@ mod tests {
             self.updates.lock().unwrap().push(TelegramUpdate {
                 update_id,
                 message: Some(TelegramMessage {
+                    message_id: Some(update_id),
+                    date: Some(chrono::Utc::now().timestamp()),
                     chat: TelegramChat {
                         id: chat_id,
                         kind: "group".into(),
@@ -1257,6 +1337,8 @@ mod tests {
             self.updates.lock().unwrap().push(TelegramUpdate {
                 update_id,
                 message: Some(TelegramMessage {
+                    message_id: Some(update_id),
+                    date: Some(chrono::Utc::now().timestamp()),
                     chat: TelegramChat {
                         id: chat_id,
                         kind: "private".into(),
@@ -2158,6 +2240,7 @@ mod tests {
                     external_id: update_id.clone(),
                     sender: chat_id.clone(),
                     content: format!("/link {code}"),
+                    ..Default::default()
                 }],
                 "telegram",
                 &bot_id,
@@ -2733,5 +2816,65 @@ mod tests {
             !durable.contains(&token),
             "durable records must not contain telegram token: {durable}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn incomplete_or_unreadable_telegram_send_response_is_uncertain() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Server that returns valid message_id on part 1 and omits message_id
+        // on part 2, plus a mode that returns an unreadable 200 body.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mode = Arc::new(AtomicUsize::new(0)); // 0 = missing id on 2nd call, 1 = truncated body
+        let calls_for_route = calls.clone();
+        let mode_for_route = mode.clone();
+        let app = Router::new()
+            .route(
+                "/bot{token}/getMe",
+                post(|| async { Json(json!({ "ok": true, "result": { "id": 999 } })) }),
+            )
+            .route(
+                "/bot{token}/sendMessage",
+                post(move || {
+                    let calls = calls_for_route.clone();
+                    let mode = mode_for_route.clone();
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        if mode.load(Ordering::SeqCst) == 1 {
+                            return (StatusCode::OK, "not-valid-json").into_response();
+                        }
+                        if n == 0 {
+                            Json(json!({ "ok": true, "result": { "message_id": 42 } }))
+                                .into_response()
+                        } else {
+                            Json(json!({ "ok": true, "result": {} })).into_response()
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = connect_mock_client(format!("http://{addr}")).await;
+
+        // 1. Multipart message where part 1 gets message_id 42 and part 2 omits
+        //    message_id must fail as unanswered (uncertain), never returning 42.
+        let two_parts = "a".repeat(5000);
+        let err = client
+            .send_message("777", &two_parts)
+            .await
+            .expect_err("missing final message_id must not report delivered");
+        assert!(err.unanswered, "expected unanswered=true, got {err}");
+        assert_eq!(err.confirmed_parts, 1);
+
+        // 2. HTTP 200 with unreadable body must fail as unanswered (uncertain).
+        mode.store(1, Ordering::SeqCst);
+        let err = client
+            .send_message("777", "short question")
+            .await
+            .expect_err("unreadable 200 body must not report delivered");
+        assert!(err.unanswered, "expected unanswered=true, got {err}");
     }
 }

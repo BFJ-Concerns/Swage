@@ -78,7 +78,7 @@ mod launcher;
 mod parking;
 mod reached_ending;
 mod replay_order;
-mod resolution;
+pub(crate) mod resolution;
 mod resumption;
 mod run_event;
 mod run_naming;
