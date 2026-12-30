@@ -26,6 +26,9 @@ use crate::session_policy::TurnCallPolicy;
 use crate::tool::Tool;
 use crate::validation::ValidatorCache;
 
+mod definitions;
+pub use definitions::ToolSelection;
+
 type ToolAdvertisementFilter = dyn Fn(&dyn Tool) -> bool + Send + Sync;
 
 // ---------------------------------------------------------------------------
@@ -347,7 +350,12 @@ enum SentDefinitions {
     /// Include tools the turn takes after opening.
     Kept(Vec<Value>),
     /// Discoveries stay in the conversation, leaving the request prefix alone.
-    Fixed(Vec<Value>),
+    Fixed(FixedDefinitions),
+}
+
+enum FixedDefinitions {
+    Selected(ToolSelection, Value),
+    Settled(Vec<Value>),
 }
 
 /// The review a call of `tool` with `params` meets at dispatch: the session
@@ -878,16 +886,18 @@ impl ToolDispatcher {
     /// a call to a tool that is listed and not offered is refused.
     pub fn with_sent_definitions(mut self, definitions: Vec<Value>) -> Self {
         self.sent_definitions = match self.sent_definitions {
-            SentDefinitions::Fixed(_) => SentDefinitions::Fixed(definitions),
+            SentDefinitions::Fixed(_) => {
+                SentDefinitions::Fixed(FixedDefinitions::Settled(definitions))
+            }
             _ => SentDefinitions::Kept(definitions),
         };
         self
     }
 
-    /// Set the definition list before settling the opening. The opening can
-    /// restore withdrawn definitions without turning growth back on.
-    pub fn with_fixed_definitions(mut self, definitions: Vec<Value>) -> Self {
-        self.sent_definitions = SentDefinitions::Fixed(definitions);
+    /// Keep the selection fixed while the opening settles which other
+    /// definitions it can still send. The call route is always sent verbatim.
+    pub fn with_fixed_definitions(mut self, selected: ToolSelection, route: Value) -> Self {
+        self.sent_definitions = SentDefinitions::Fixed(FixedDefinitions::Selected(selected, route));
         self
     }
 
@@ -949,77 +959,68 @@ impl ToolDispatcher {
     /// `also_listed` names, offered or not: what a definition says of other
     /// tools goes by which of them are listed with it.
     pub fn definitions_beside(&self, also_listed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
-        if let SentDefinitions::Fixed(sent) = &self.sent_definitions {
-            return sent.clone();
+        match &self.sent_definitions {
+            SentDefinitions::Fixed(FixedDefinitions::Settled(sent)) => sent.clone(),
+            SentDefinitions::Fixed(FixedDefinitions::Selected(selected, route)) => {
+                let mut definitions = selected.beside(also_listed);
+                definitions.push(route.clone());
+                definitions.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+                definitions
+            }
+            _ => self
+                .selection(|name| self.offered_tool(name))
+                .beside(also_listed),
         }
-        self.definitions_for(|name| self.offered_tool(name), also_listed)
     }
 
-    /// Search and exact lookup share this view of the scoped registry.
+    /// Search and exact lookup always use the current catalogue.
+    pub async fn discoverable_definitions(&self) -> Vec<Value> {
+        self.discoverable_tools().await.definitions()
+    }
+
     /// A tool the run can obtain by naming it is discoverable too. Keep
     /// explicit denials, device limits and deliberate omissions in force.
-    pub async fn discoverable_definitions(&self) -> Vec<Value> {
+    pub async fn discoverable_tools(&self) -> ToolSelection {
         use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
 
         let access = match &self.execution_strategy {
             Some(strategy) => strategy.discovery_access().await,
             None => None,
         };
-        self.definitions_for(
-            |name| {
-                let Some(access) = &access else {
-                    return self.offered_tool(name);
-                };
-                if !self.registry.is_listed(name)
-                    || access.standing(&Resource::here(ResourceItem::Tool { name: name.into() }))
-                        == Standing::CannotHave
-                {
-                    return None;
-                }
-                match check_permission(&self.permissions, name) {
-                    Ok(_)
-                    | Err(ToolError::PermissionDenied {
-                        reason: swage_core::PermissionDeniedReason::NotAllowed,
-                        ..
-                    }) => self.available_tool(name),
-                    Err(_) => None,
-                }
-            },
-            |_| false,
-        )
+        self.selection(|name| {
+            let Some(access) = &access else {
+                return self.offered_tool(name);
+            };
+            if !self.registry.is_listed(name)
+                || access.standing(&Resource::here(ResourceItem::Tool { name: name.into() }))
+                    == Standing::CannotHave
+            {
+                return None;
+            }
+            match check_permission(&self.permissions, name) {
+                Ok(_)
+                | Err(ToolError::PermissionDenied {
+                    reason: swage_core::PermissionDeniedReason::NotAllowed,
+                    ..
+                }) => self.available_tool(name),
+                Err(_) => None,
+            }
+        })
     }
 
-    fn definitions_for(
-        &self,
-        include: impl Fn(&str) -> Option<Arc<dyn Tool>>,
-        also_listed: impl Fn(&str) -> bool,
-    ) -> Vec<Value> {
-        let offered: Vec<_> = self
+    fn selection(&self, include: impl Fn(&str) -> Option<Arc<dyn Tool>>) -> ToolSelection {
+        let tools = self
             .registry
             .list()
             .into_iter()
             .filter_map(include)
-            .collect();
-        let listed =
-            |name: &str| also_listed(name) || offered.iter().any(|tool| tool.name() == name);
-        offered
-            .iter()
             .map(|tool| {
-                let mut description = tool.description().to_owned();
-                for stretch in tool.about_other_tools() {
-                    if !stretch.tools.iter().all(|name| listed(name)) {
-                        description = description.replacen(stretch.text, "", 1);
-                    }
-                }
-                let mut parameters = tool.parameters();
-                crate::run_access::explain_needs_once(tool.as_ref(), &mut parameters, listed);
-                serde_json::json!({
-                    "name": tool.name(),
-                    "description": description,
-                    "parameters": parameters,
-                })
+                let description = tool.description().to_owned();
+                let parameters = tool.parameters();
+                (tool, description, parameters)
             })
-            .collect()
+            .collect();
+        ToolSelection { tools }
     }
 
     /// Run the tool invocation pipeline for a single call.

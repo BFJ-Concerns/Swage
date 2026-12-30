@@ -796,12 +796,15 @@ pub(super) async fn settle(
                         })
                         .collect();
                     changed.extend(tool_changes);
-                    let withdrawn_definition_holds_one = definitions.iter().any(|definition| {
-                        !tools.contains_key(definition["name"].as_str().unwrap_or_default())
+                    // Keeping a withdrawn tool can also restore text in
+                    // another definition that a fresh opening would omit.
+                    let restored_definition_holds_one = definitions.iter().any(|definition| {
+                        let name = definition["name"].as_str().unwrap_or_default();
+                        tools.get(name).is_none_or(|(_, fresh)| fresh != definition)
                             && holds_a_secret(&definition.to_string(), values)
                     });
                     let note = change_note(&changed);
-                    if withdrawn_definition_holds_one
+                    if restored_definition_holds_one
                         || note
                             .as_deref()
                             .is_some_and(|note| holds_a_secret(note, values))
