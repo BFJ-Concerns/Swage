@@ -54,6 +54,12 @@ pub enum CallHookDecision {
 /// never slips past the permissions the original would have met.
 #[async_trait]
 pub trait ToolCallHook: Send + Sync {
+    /// Can this hook change the incoming name or arguments? A result-only
+    /// or observation-only hook leaves the tool's declared effect intact.
+    fn may_rewrite(&self, _call_id: Option<&str>, _name: &str) -> bool {
+        true
+    }
+
     async fn before_dispatch(
         &self,
         tool_name: &str,
@@ -422,6 +428,7 @@ pub fn enforced_approvals(
     let mut named;
     let permissions = if policy.is_some() && !permissions.allow.iter().any(|name| name == "*") {
         named = permissions.clone();
+        // A wildcard alone would lose exceptions the person named.
         named.allow.push("*".into());
         &named
     } else {
@@ -550,6 +557,48 @@ impl ToolDispatcher {
         &self.registry
     }
 
+    /// An unfinished call is a barrier unless its name alone guarantees
+    /// an independent observation. Never guess an action from {}.
+    pub fn always_observes(&self, name: &str) -> bool {
+        self.call_hook
+            .as_ref()
+            .is_none_or(|hook| !hook.may_rewrite(None, name))
+            && self.registry.get(name).is_some_and(|tool| {
+                !tool.requires_call_order()
+                    && operation::operations(name).map_or_else(
+                        || tool.fixed_effect() == CallEffect::Observe,
+                        |ops| {
+                            !ops.is_empty() && ops.iter().all(|op| op.effect == CallEffect::Observe)
+                        },
+                    )
+            })
+    }
+
+    /// Only independent reads may overlap. Check the resolved tool before
+    /// any approval wait, including when a hook can still change the call.
+    pub fn only_observes(&self, call: &swage_core::ToolCall) -> bool {
+        if self
+            .call_hook
+            .as_ref()
+            .is_some_and(|hook| hook.may_rewrite(Some(&call.call_id), &call.name))
+        {
+            return false;
+        }
+        let Ok((target, params)) = operation::adapt(&call.name, call.arguments.clone()) else {
+            return false;
+        };
+        self.registry.get(target).is_some_and(|tool| {
+            if tool.requires_call_order() {
+                return false;
+            }
+            let params = tool.normalise_call(params);
+            matches!(
+                operation::authority(tool.as_ref(), &params),
+                Ok((_, CallEffect::Observe))
+            ) && !tool.changes_limits(&params)
+        })
+    }
+
     /// Scan plain text with the dispatcher's leak detector, applying the same
     /// credential-pattern redaction as a tool call that returned normally.
     pub fn scan_output_text(&self, text: &str) -> String {
@@ -570,6 +619,9 @@ impl ToolDispatcher {
 
     fn canonical_call(&self, tool: &dyn Tool, params: Value, session: &str) -> Value {
         let mut params = tool.normalise_call(params);
+        operation::agents::bind_grant(tool.name(), &mut params, |key| {
+            self.offers_grant(tool.name(), key)
+        });
         operation::surfaces::bind_session(tool.name(), &mut params, session, |key| {
             self.grant_for_tool(tool, key)
         });

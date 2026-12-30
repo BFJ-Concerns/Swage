@@ -1822,6 +1822,10 @@ CREATE TABLE workflow_board_deliveries (
     inbox_at TEXT,
     turn_id TEXT,
     notice_only INTEGER CHECK (notice_only IN (0, 1)),
+    -- What accompanied the original task. A later tool read may upgrade
+    -- the receipt without changing what belongs in that earlier turn.
+    prefix_turn_id TEXT,
+    prefix_chars INTEGER CHECK (prefix_chars >= 0),
     missed_reason TEXT,
     -- The sole answer link. Read in reverse for BoardPostRequest.answers.
     answer_post_id TEXT,
@@ -1832,6 +1836,8 @@ CREATE TABLE workflow_board_deliveries (
     CHECK ((state = 'inbox') = (inbox_at IS NOT NULL)),
     CHECK ((state = 'sent') = (turn_id IS NOT NULL)),
     CHECK ((state = 'sent') = (notice_only IS NOT NULL)),
+    CHECK ((prefix_turn_id IS NULL) = (prefix_chars IS NULL)),
+    CHECK (prefix_turn_id IS NULL OR state = 'sent'),
     CHECK ((state = 'missed') = (missed_reason IS NOT NULL)),
     FOREIGN KEY (run_id, post_id) REFERENCES workflow_board_posts(run_id, id) ON DELETE CASCADE,
     FOREIGN KEY (run_id, member_id) REFERENCES workflow_board_members(run_id, id),

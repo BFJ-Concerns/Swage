@@ -2121,3 +2121,5 @@ async fn a_wrapper_write_the_agent_cannot_confirm_is_not_reported_as_invalid_arg
     assert!(changes[0].metadata["new_state"].is_null());
     assert!(!changes[0].metadata.to_string().contains(UNFINISHED));
 }
+
+mod agent_choice;

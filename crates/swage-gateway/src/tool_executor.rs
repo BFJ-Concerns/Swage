@@ -826,7 +826,21 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             let changed =
                 tools_question::changed_by(state, ctx.session_id(), tool.name(), params).await?;
             if let Some(admission) = ctx.call_admission() {
-                admission.bind_change(changed.as_ref().map(DefinedTools::as_change));
+                // A topic name can refer to a different row by the time
+                // the answer arrives. Keep its identity with the question.
+                let change = if tool.name() == crate::tool::agent_definition::NAME
+                    && matches!(
+                        params["action"].as_str(),
+                        Some("set_default" | "clear_default")
+                    )
+                    && let Some(name) = params["topic"].as_str()
+                {
+                    let topic = crate::tool::agent_definition::named_topic(state, name).await?;
+                    Some(serde_json::json!({"topic_id":topic.id}))
+                } else {
+                    changed.as_ref().map(DefinedTools::as_change)
+                };
+                admission.bind_change(change);
             }
             if changed.is_some() {
                 return Ok(Some(QuestionSubject::for_resource(

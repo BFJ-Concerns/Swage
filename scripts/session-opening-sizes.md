@@ -18,22 +18,22 @@ For the last two columns, use `--switch-on email --settings FILE` with
 `[tools]`, `allow = ["*", "workflow", "workflow_question"]` and
 `deny = []` on separate lines. This switches on every shipped skill and
 adds two grants that extend the workflow tools. With the wildcard alone
-and email on, the default request costs 9,160 tokens.
+and email on, the default request costs 9,178 tokens.
 
 | Part | Full list | Default | Full list with everything on | Default with everything on |
 |---|---:|---:|---:|---:|
-| orientation | 1,289 | 2,151 | 1,356 | 2,175 |
+| orientation | 1,299 | 2,174 | 1,367 | 2,193 |
 | working norms | 202 | 202 | 202 | 202 |
 | memory index | 450 | 450 | 450 | 450 |
 | prompts | 0 | 0 | 0 | 0 |
 | active skills | 0 | 0 | 0 | 0 |
 | history | 36 | 36 | 36 | 36 |
-| tool definitions | 42,710 | 6,313 | 43,728 | 6,313 |
-| **everything** | **44,678** | **9,143** | **45,763** | **9,167** |
+| tool definitions | 42,973 | 6,313 | 43,989 | 6,313 |
+| **everything** | **44,951** | **9,166** | **46,035** | **9,185** |
 
 The total counts the start of a request once. Each part counts it too.
 In the full list, the four workflow definitions together cost 3,194 tokens
-by default and 4,212 with both named grants. Switching off Workflow Authoring
+by default and 4,210 with both named grants. Switching off Workflow Authoring
 leaves the tools available.
 
 ## Tool definitions in the default request
@@ -56,3 +56,8 @@ includes the short list. Search still covers entries that do not fit.
 | `tool_search` | 217 |
 | `tool_help` | 204 |
 | `tool_call` | 183 |
+
+## Starting-agent choice with the full list
+
+With the single starting-agent choice, `agent_definition` costs 1,821
+tokens and `topic` costs 1,267 in both full-list configurations.

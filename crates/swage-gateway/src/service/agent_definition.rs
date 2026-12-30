@@ -200,6 +200,14 @@ pub async fn effective_agent_definitions(
     storage: &dyn Storage,
     topic_id: Uuid,
 ) -> Result<Vec<EffectiveAgentDefinition>, GatewayError> {
+    agent_catalogue(storage, Some(topic_id)).await
+}
+
+/// A global choice cannot name an agent local to General or any other topic.
+pub(crate) async fn agent_catalogue(
+    storage: &dyn Storage,
+    topic_id: Option<Uuid>,
+) -> Result<Vec<EffectiveAgentDefinition>, GatewayError> {
     let mut effective = BTreeMap::new();
     for definition in storage
         .list_agent_definitions(None)
@@ -208,14 +216,15 @@ pub async fn effective_agent_definitions(
     {
         effective.insert(definition.id.clone(), stored_definition(definition));
     }
-    for definition in storage
-        .list_agent_definitions(Some(topic_id))
-        .await
-        .map_err(GatewayError::from)?
-    {
-        effective.insert(definition.id.clone(), stored_definition(definition));
+    if let Some(topic_id) = topic_id {
+        for definition in storage
+            .list_agent_definitions(Some(topic_id))
+            .await
+            .map_err(GatewayError::from)?
+        {
+            effective.insert(definition.id.clone(), stored_definition(definition));
+        }
     }
-
     // `gateway` is a reserved creation selector whose behaviour is supplied
     // by shipped configuration, never by an authored registry row.
     effective.insert(

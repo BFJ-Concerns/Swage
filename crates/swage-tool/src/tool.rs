@@ -169,11 +169,24 @@ pub trait Tool: Send + Sync {
         &[]
     }
 
+    /// What is known about every invocation before its arguments arrive.
+    /// A tool that can change anything must wait for its arguments.
+    fn fixed_effect(&self) -> crate::session_policy::CallEffect {
+        crate::session_policy::CallEffect::Act
+    }
+
     /// What this invocation can do outside the conversation. Classify the
     /// final arguments, after any hook rewrite and `normalise_call`.
     /// Arbitrary code is an action.
     fn effect(&self, _params: &Value) -> crate::session_policy::CallEffect {
-        crate::session_policy::CallEffect::Act
+        self.fixed_effect()
+    }
+
+    /// Whether even a read must keep its place among the turn's calls.
+    /// A tool may change shared session state, such as the browser's
+    /// current page, without needing permission to act on a site.
+    fn requires_call_order(&self) -> bool {
+        false
     }
 
     /// Rendering hints for this tool's calls. Defaults to none — override

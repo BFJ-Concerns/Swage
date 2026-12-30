@@ -35,7 +35,7 @@ impl Tool for FileReadTool {
     fn name(&self) -> &str {
         "file_read"
     }
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 

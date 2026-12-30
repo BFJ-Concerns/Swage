@@ -106,7 +106,7 @@ impl Tool for Reader {
     fn requires_device_execution(&self) -> bool {
         true
     }
-    fn effect(&self, _: &Value) -> CallEffect {
+    fn fixed_effect(&self) -> CallEffect {
         CallEffect::Observe
     }
     fn about_other_tools(&self) -> &[AboutOtherTools] {

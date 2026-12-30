@@ -491,9 +491,7 @@ async fn opening(
     (request.tool_definitions, said)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_session_can_still_ask_for_the_full_list() {
-    let mut config = allowing(&["*"]);
+fn offer_full_list(config: &mut swage_config::ResolvedConfig) {
     config.experimentation.locations.insert(
         crate::experimentation::LOCATION_TOOL_OFFER.into(),
         swage_config::model::ExperimentLocationConfig {
@@ -501,6 +499,12 @@ async fn a_session_can_still_ask_for_the_full_list() {
             forced_variant: Some("in-full".into()),
         },
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_can_still_ask_for_the_full_list() {
+    let mut config = allowing(&["*"]);
+    offer_full_list(&mut config);
     let (tools, _) = opening(config, &[("workflow-authoring", false)]).await;
     let present = |name: &str| tools.iter().any(|tool| tool["name"] == name);
     assert!(present("schedule") && present("workflow_scripts"));
@@ -570,6 +574,75 @@ async fn nothing_in_an_opening_names_a_tool_left_out_of_it() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+}
+
+/// A catalogue or another tool can point to a specialist even when the
+/// broader tool's own guidance is correct. Check the whole first request.
+#[tokio::test(flavor = "multi_thread")]
+async fn model_and_effort_choices_in_the_opening_follow_the_available_tools() {
+    for grants in [
+        &[][..],
+        &["model_provider"],
+        &["session_effort"],
+        &["model_provider", "session_effort"],
+    ] {
+        let mut allowed = vec!["conversation", "settings", "model_list"];
+        allowed.extend_from_slice(grants);
+        let mut config = allowing(&allowed);
+        config.runtime.tools.permissions.deny.clear();
+        let (tools, texts) = Box::pin(opening(config, &[])).await;
+        let offered = |name: &str| tools.iter().find(|tool| tool["name"] == name);
+        for name in &allowed {
+            assert!(offered(name).is_some(), "missing {name} with {allowed:?}");
+        }
+        for (tool, operation) in [
+            ("conversation", "set_conversation_effort"),
+            ("settings", "change_settings"),
+        ] {
+            let actions = &offered(tool).unwrap()["parameters"]["properties"]["operation"]["enum"];
+            assert!(actions.as_array().unwrap().iter().any(|op| op == operation));
+        }
+        for name in [
+            "model_provider",
+            "session_effort",
+            "security_settings",
+            "plugin_settings",
+            "plugin_package",
+        ] {
+            if !grants.contains(&name) {
+                assert!(offered(name).is_none());
+                for text in &texts {
+                    assert!(
+                        !text.contains(name),
+                        "with {allowed:?}, found {name} in {text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The same rule applies when other tools and skills are offered by default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wildcard_opening_omits_denied_model_and_effort_tools() {
+    let mut config = allowing(&["*"]);
+    let denied = ["model_provider", "session_effort"];
+    config.runtime.tools.permissions.deny = denied.map(str::to_owned).to_vec();
+    let (_, catalogue) = Box::pin(opening(config.clone(), &[("email", true)])).await;
+    offer_full_list(&mut config);
+    let (tools, texts) = opening(config, &[("email", true)]).await;
+    for name in ["settings", "conversation", "model_list", "agent_definition"] {
+        assert!(tools.iter().any(|tool| tool["name"] == name));
+    }
+    for name in denied {
+        assert!(
+            !texts
+                .iter()
+                .chain(&catalogue)
+                .any(|text| text.contains(name)),
+            "{name}"
+        );
+    }
 }
 
 /// What a tool says of two others goes by each of them: with one of the two,
@@ -1529,7 +1602,7 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
             "action id",
         ),
         ("agent_definition", "delete", "action id scope", "action id"),
-        ("agent_definition", "list", "action", "action"),
+        ("agent_definition", "list", "action scope", "action"),
         ("task_definition", "delete", "action id", "action id"),
         ("task_definition", "list", "action", "action"),
         ("session_values", "remove", "action name", "action name"),

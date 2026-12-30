@@ -1,6 +1,5 @@
 use super::{
-    AgentConfig, Arc, GatewayToolAdvertisementFilter, Path, PathBuf, PermissionConfig, Tool,
-    ToolRequireApprovalEntry, Uuid,
+    AgentConfig, Arc, GatewayToolAdvertisementFilter, Path, PathBuf, PermissionConfig, Tool, Uuid,
 };
 use crate::service::WorkspacePlace;
 use crate::turn::managed_scratch_workspace;
@@ -781,8 +780,8 @@ pub(super) fn build_permission_config(
 ) -> PermissionConfig {
     let policy = session_policy(config);
 
-    let mut permissions = expanded_permissions(
-        &config.runtime.tools.permissions,
+    let mut permissions = turn_permissions(
+        config,
         &install_config.runtime.tools.permissions,
         tool_names,
     );
@@ -794,6 +793,36 @@ pub(super) fn build_permission_config(
     permissions
 }
 
+/// Settle indirect grants after the installation's denials and any
+/// restrictions handed on with the work have joined the turn's rules.
+/// The dispatcher, the record and the next handover use this same answer.
+pub(crate) fn turn_permissions(
+    config: &swage_config::ResolvedConfig,
+    install: &swage_config::ToolPermissionConfig,
+    names: &std::collections::BTreeSet<String>,
+) -> PermissionConfig {
+    use swage_tool::permission::{LOOKING_SHELLS, denies_name, grants, withholds};
+
+    let mut rules = expanded_permissions(&config.runtime.tools.permissions, install, names);
+    for shell in LOOKING_SHELLS {
+        let narrowed = !config.tool_grant_bounds.is_empty();
+        let shared = super::shared_grant(&config.tool_grant_bounds, &rules.deny, shell);
+        if !shared {
+            rules.allow.retain(|name| name != shell);
+        }
+        // A refusal must travel by the shell's own name too. A later
+        // request for the tool by name cannot turn it into an exception.
+        if withholds(&rules.allow, &rules.deny, shell, |_, _| false) {
+            if names.contains(shell) && !denies_name(&rules.deny, shell, |_, _| false) {
+                rules.deny.push(shell.to_owned());
+            }
+        } else if narrowed && shared && !grants(&rules.allow, &rules.deny, shell, |_, _| false) {
+            rules.allow.push(shell.to_owned());
+        }
+    }
+    rules
+}
+
 /// Resolve each label once, before session policy and remembered answers.
 /// A member is a literal tool even when another bundle has that name.
 /// Keep the result free of bundles so dispatch and audit cannot expand it again.
@@ -802,7 +831,6 @@ pub(crate) fn expanded_permissions(
     install: &swage_config::ToolPermissionConfig,
     names: &std::collections::BTreeSet<String>,
 ) -> PermissionConfig {
-    use swage_config::RequireApprovalEntry;
     PermissionConfig {
         allow: super::expanded_grants(rules.allow.clone(), &rules.bundles, names)
             .into_iter()
@@ -810,17 +838,7 @@ pub(crate) fn expanded_permissions(
         deny: super::joined_denials(rules, install),
         require_approval: super::expanded_approval_entries(rules, names)
             .into_iter()
-            .map(|entry| match entry {
-                RequireApprovalEntry::Simple(tool_name) => ToolRequireApprovalEntry {
-                    tool_name,
-                    ..Default::default()
-                },
-                RequireApprovalEntry::WithOptions(options) => ToolRequireApprovalEntry {
-                    tool_name: options.tool,
-                    timeout_secs: options.timeout,
-                    timeout_policy: options.timeout_policy,
-                },
-            })
+            .map(super::approval_entry)
             .collect(),
         resolved_approvals: true,
         ..Default::default()

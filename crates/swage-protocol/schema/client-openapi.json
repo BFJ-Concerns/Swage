@@ -14689,8 +14689,16 @@
             "type": "object"
           },
           {
-            "description": "Discard all proposals when the attempt ends, even on retry.",
+            "description": "Drop the indexed proposal once it starts or ends without starting.\nNo index discards the whole attempt, including on retry.",
             "properties": {
+              "index": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "type": {
                 "const": "tool_preparation_ended",
                 "type": "string"

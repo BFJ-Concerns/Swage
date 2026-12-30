@@ -12,6 +12,28 @@ pub use swage_protocol::provider::{ToolCall, ToolResult};
 
 use crate::message::{ChatMessage, Role, ToolReplayPart};
 
+/// IDs in one reply, or among an installed program's open calls.
+/// Keep the provider's spelling where possible. A substitute must travel
+/// with the call everywhere, including its result and any signed part.
+#[derive(Default)]
+pub struct CallIds(std::collections::HashSet<String>);
+
+impl CallIds {
+    pub fn claim(&mut self, id: &mut String) {
+        while id.is_empty() || !self.0.insert(id.clone()) {
+            *id = format!("call_{}", Uuid::new_v4().simple());
+        }
+    }
+
+    pub fn release(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Describes a tool the agent can invoke.
 ///
 /// The `input_schema` is a JSON Schema object (type: "object") describing

@@ -56,7 +56,7 @@ began_ms_ago?: number | null, } | { "type": "tool_preparing", index: number, too
  * through counts the wait from its beginning. Absent on the frame
  * sent as it happens.
  */
-began_ms_ago?: number | null, } | { "type": "tool_arguments", index: number, content: string, replace: boolean, } | { "type": "tool_preparation_ended" } | { "type": "skills_loaded", turn_id: string, names: Array<string>, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
+began_ms_ago?: number | null, } | { "type": "tool_arguments", index: number, content: string, replace: boolean, } | { "type": "tool_preparation_ended", index?: number | null, } | { "type": "skills_loaded", turn_id: string, names: Array<string>, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
 /**
  * call_id of the enclosing tool if this is a sub-tool invocation.
  *

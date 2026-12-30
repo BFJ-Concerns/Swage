@@ -281,6 +281,50 @@ fn told_of(request: &CompletionRequest) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_uses_the_exact_name_from_a_listing() {
+    journey(async {
+        let files = Files::new();
+        let project = files.project();
+        for name in [" note ", "note"] {
+            std::fs::write(project.join(name), "same passage").unwrap();
+        }
+        let listing = turn(
+            granted(&["file_list"], &[]),
+            &project,
+            &[("shell_list_only", json!({"command": "ls"}))],
+        )
+        .await;
+        let result = returned(&listing, 0);
+        let name = result["output"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|line| *line == " note ")
+            .expect("listing preserves both spaces");
+        let edits = json!({"changes": [{"path": name, "edits": [
+            {"type": "replace", "old_text": "same passage", "new_text": "changed"}
+        ]}]});
+        let edited = turn(
+            granted(&["file_edit"], &[]),
+            &project,
+            &[("file_edit", edits)],
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(project.join("note")).unwrap(),
+            "same passage"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join(name)).unwrap(),
+            "changed"
+        );
+        assert_eq!(returned(&edited, 0)["files"][0]["path"], name);
+    })
+    .await;
+}
+
 /// Whichever shell an agent has, it finds text inside files by a pattern and
 /// files by name, whether or not the machine has a program for it.
 #[tokio::test(flavor = "multi_thread")]
@@ -534,6 +578,56 @@ async fn naming_a_tool_the_agent_was_not_told_of_has_it_told() {
         .await;
         assert!(!told_of(&requests[0]).contains(&"shell_read_only"));
         assert!(told_of(&requests[1]).contains(&"shell_read_only"));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_can_list_with_a_file_grant_but_cannot_read_after_a_denial() {
+    journey(async {
+        let files = Files::new();
+        let config = granted(&["delegate", "file_write"], &["file_read"]);
+        let mut tools = tools_of(&config, true);
+        tools.push(Arc::new(swage_tool::delegate::DelegateTool));
+        let rounds = vec![
+            call(
+                0,
+                "delegate",
+                json!({"target_agent":"gateway", "task":"Check the project"}),
+            ),
+            call(1, "shell_list_only", json!({"command":"ls src"})),
+            call(
+                2,
+                "shell_read_only",
+                json!({"command":"rg first_error src"}),
+            ),
+            text_round("Finished checking."),
+            text_round("Done."),
+        ];
+        let (provider, requests) = CapturingProvider::new("looks", rounds);
+        let requests = turn_of(
+            provider,
+            &requests,
+            4,
+            tools,
+            None,
+            config,
+            &files.project(),
+        )
+        .await;
+        // The helper sees both results before the parent hears its answer.
+        let helper = &requests[1..4];
+        let listed = returned(helper, 1);
+        assert_eq!(listed["success"], true, "{listed}");
+        assert!(
+            listed["output"].as_str().unwrap().contains("one.rs"),
+            "{listed}"
+        );
+        let read = returned(helper, 2);
+        assert_eq!(
+            read["refused"]["lacks"][0]["standing"], "cannot_have",
+            "{read}"
+        );
     })
     .await;
 }
@@ -1443,6 +1537,28 @@ fn held_ripgrep_matches_ordinary_ripgrep_on_readable_ignore_rules() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_tilde_file_leaves_home_paths_readable() {
+    journey(async {
+        let files = Files::new();
+        std::fs::write(files.project().join("~"), "local file").unwrap();
+        let mut env = ProcessEnvGuard::new();
+        env.set_var("HOME", files.elsewhere());
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = files.project();
+        ctx.allowed_paths.push(files.elsewhere());
+        let read = swage_gateway::tool::file_read::FileReadTool {
+            max_output_bytes: 1024,
+        };
+        let result = read
+            .execute(json!({"path": "~/notes.txt"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result["output"], "kept elsewhere\n");
+    })
+    .await;
 }
 
 /// A search or listing in a workspace with a literal `~` directory reports

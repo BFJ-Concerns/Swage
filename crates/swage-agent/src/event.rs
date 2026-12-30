@@ -111,6 +111,9 @@ pub enum AgentEvent {
         arguments: String,
     },
 
+    /// Connect the proposal to the call that will start or be refused.
+    ToolPrepared { index: u32, call_id: String },
+
     /// A tool call has started; consumers can show a "running…" indicator.
     ToolStart {
         call_id: String,
