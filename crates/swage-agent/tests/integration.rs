@@ -4816,6 +4816,10 @@ mod concurrent_calls {
             CallEffect::Observe
         }
 
+        fn requires_call_order(&self) -> bool {
+            self.0 == "open_page"
+        }
+
         async fn execute(
             &self,
             params: serde_json::Value,
@@ -4939,6 +4943,8 @@ mod concurrent_calls {
             (true, "fetch"),
             (false, "counting"),
             (true, "counting"),
+            (false, "open_page"),
+            (true, "open_page"),
         ] {
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
             let (opened, mut pages) = mpsc::unbounded_channel();
@@ -4957,6 +4963,7 @@ mod concurrent_calls {
                 .provider(provider)
                 .storage(storage.clone())
                 .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(Fetch("open_page", opened.clone())) as Arc<dyn Tool>,
                     Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
                     Arc::new(CountingTool::new()),
                 ]))
@@ -5389,11 +5396,100 @@ mod concurrent_calls {
         }
     }
 
+    fn dispatcher_requiring_approval(
+        tools: swage_tool::registry::ToolRegistry,
+        restricted: &str,
+    ) -> ToolDispatcher {
+        use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
+
+        ToolDispatcher::new(
+            Arc::new(tools),
+            PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![RequireApprovalEntry {
+                    tool_name: restricted.into(),
+                    timeout_secs: None,
+                    timeout_policy: None,
+                }],
+                ..PermissionConfig::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_read_waits_for_a_page_to_open_even_when_opening_needs_approval() {
+        use swage_agent::approval::{AnswerScope, ApprovalDecision, ApprovalDecisionValue};
+
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let mut tools = swage_tool::registry::ToolRegistry::new();
+        tools
+            .register(Arc::new(Fetch("open_page", opened.clone())))
+            .unwrap();
+        tools.register(Arc::new(Fetch("fetch", opened))).unwrap();
+        let dispatcher = dispatcher_requiring_approval(tools, "open_page");
+        let (register, mut questions) = mpsc::unbounded_channel();
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(HeldOpenProvider {
+                chunks: vec![
+                    StreamChunk::ToolUse {
+                        call_id: "open".into(),
+                        name: "open_page".into(),
+                        arguments: json!({"page":1}),
+                    },
+                    fetch(2),
+                ],
+            }))
+            .storage(storage.clone())
+            .tool_dispatcher(dispatcher)
+            .approval_registrar(Arc::new(move |_, sender| {
+                register.send(sender).unwrap();
+                Default::default()
+            }))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Open then read", None);
+        let stop = request.cancellation_token.clone();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let answer = tokio::time::timeout(Duration::from_secs(5), questions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        answer
+            .send(ApprovalDecision {
+                alternative: None,
+                decision: ApprovalDecisionValue::Approved,
+                scope: AnswerScope::Once,
+                reason: None,
+            })
+            .unwrap();
+        let open = next_page(&mut pages).await;
+        assert_eq!(open.number, 1);
+        let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+        let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "the later read started before the page opened"
+        );
+        open.release.send(()).unwrap();
+        let read = next_page(&mut pages).await;
+        assert_eq!(read.number, 2);
+        read.release.send(()).unwrap();
+        stop.cancel();
+        assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_restricted_searches_ask_one_at_a_time_while_a_free_search_runs() {
         use swage_agent::approval::{AnswerScope, ApprovalDecision, ApprovalDecisionValue};
         for scope in [AnswerScope::Once, AnswerScope::Session] {
-            use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
             let (opened, mut pages) = mpsc::unbounded_channel();
             let mut tools = swage_tool::registry::ToolRegistry::new();
@@ -5416,22 +5512,7 @@ mod concurrent_calls {
                     },
                 })
                 .unwrap();
-            let dispatcher = ToolDispatcher::new(
-                Arc::new(tools),
-                PermissionConfig {
-                    allow: vec!["*".into()],
-                    require_approval: vec![RequireApprovalEntry {
-                        tool_name: "private_page".into(),
-                        timeout_secs: None,
-                        timeout_policy: None,
-                    }],
-                    ..PermissionConfig::default()
-                },
-                Arc::new(swage_tool::rate_limit::RateLimiter::new()),
-                swage_tool::rate_limit::RateLimitConfig::default(),
-                Arc::new(LeakDetector::default()),
-                false,
-            );
+            let dispatcher = dispatcher_requiring_approval(tools, "private_page");
             let restricted = |n| StreamChunk::ToolUse {
                 call_id: "private".into(),
                 name: "indirect".into(),

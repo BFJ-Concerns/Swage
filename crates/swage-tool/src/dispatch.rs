@@ -549,21 +549,24 @@ impl ToolDispatcher {
     }
 
     /// An unfinished call is a barrier unless its name alone guarantees
-    /// an observation. In particular, never guess an action from {}.
+    /// an independent observation. Never guess an action from {}.
     pub fn always_observes(&self, name: &str) -> bool {
         self.call_hook
             .as_ref()
             .is_none_or(|hook| !hook.may_rewrite(None, name))
             && self.registry.get(name).is_some_and(|tool| {
-                operation::operations(name).map_or_else(
-                    || tool.fixed_effect() == CallEffect::Observe,
-                    |ops| !ops.is_empty() && ops.iter().all(|op| op.effect == CallEffect::Observe),
-                )
+                !tool.requires_call_order()
+                    && operation::operations(name).map_or_else(
+                        || tool.fixed_effect() == CallEffect::Observe,
+                        |ops| {
+                            !ops.is_empty() && ops.iter().all(|op| op.effect == CallEffect::Observe)
+                        },
+                    )
             })
     }
 
-    /// Classify the resolved call the same way the permission check will.
-    /// A hook that can still change the call needs exclusive access.
+    /// Only independent reads may overlap. Check the resolved tool before
+    /// any approval wait, including when a hook can still change the call.
     pub fn only_observes(&self, call: &swage_core::ToolCall) -> bool {
         if self
             .call_hook
@@ -576,6 +579,9 @@ impl ToolDispatcher {
             return false;
         };
         self.registry.get(target).is_some_and(|tool| {
+            if tool.requires_call_order() {
+                return false;
+            }
             let params = tool.normalise_call(params);
             matches!(
                 operation::authority(tool.as_ref(), &params),

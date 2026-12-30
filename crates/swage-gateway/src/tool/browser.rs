@@ -39,6 +39,9 @@ use audit::{BrowserAudit, finish_audit};
 
 const TEXT_SECRET_KEYS: &[&str] = &["text"];
 
+/// All four tools share one current page. Even a snapshot replaces the
+/// references that the next action uses. Keep them in order from the
+/// point of dispatch, before a question can delay access to the page.
 pub fn browser_tools(browser: Option<Arc<BrowserTurn>>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(BrowserNavigateTool::new(browser.clone())),
@@ -81,6 +84,10 @@ impl BrowserNavigateTool {
 
 #[async_trait]
 impl Tool for BrowserNavigateTool {
+    fn requires_call_order(&self) -> bool {
+        true
+    }
+
     /// Browsing is reading: the site itself is decided by its allowance.
     fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
@@ -502,6 +509,10 @@ impl BrowserSnapshotTool {
 
 #[async_trait]
 impl Tool for BrowserSnapshotTool {
+    fn requires_call_order(&self) -> bool {
+        true
+    }
+
     fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
@@ -550,6 +561,10 @@ struct BrowserActTool {
 
 #[async_trait]
 impl Tool for BrowserActTool {
+    fn requires_call_order(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         act_definition::NAME
     }
@@ -713,6 +728,10 @@ struct BrowserHandOverTool {
 
 #[async_trait]
 impl Tool for BrowserHandOverTool {
+    fn requires_call_order(&self) -> bool {
+        true
+    }
+
     /// The agent reads the page. What is done on it is done by the person.
     fn fixed_effect(&self) -> CallEffect {
         CallEffect::Observe
@@ -1045,6 +1064,27 @@ mod tests {
             none.get(swage_tool::result_images::RESULT_IMAGES_FIELD)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn browser_reads_keep_page_order_even_before_their_arguments_arrive() {
+        let dispatcher = swage_tool::dispatch::ToolDispatcher::allow_all(browser_tools(None));
+        for (name, arguments) in [
+            ("browser_navigate", json!({"url":"https://example.org/"})),
+            ("browser_snapshot", json!({})),
+            ("browser_act", json!({"action":"scroll","direction":"down"})),
+            ("browser_hand_over", json!({"reason":"Sign in"})),
+        ] {
+            let tool = dispatcher.registry().get(name).unwrap();
+            assert_eq!(tool.effect(&arguments), CallEffect::Observe, "{name}");
+            assert!(!dispatcher.always_observes(name), "{name}");
+            let call = swage_core::ToolCall {
+                call_id: "page".into(),
+                name: name.into(),
+                arguments,
+            };
+            assert!(!dispatcher.only_observes(&call), "{name}");
+        }
     }
 
     #[test]

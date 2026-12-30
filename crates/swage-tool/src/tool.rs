@@ -156,6 +156,13 @@ pub trait Tool: Send + Sync {
         self.fixed_effect()
     }
 
+    /// Whether even a read must keep its place among the turn's calls.
+    /// A tool may change shared session state, such as the browser's
+    /// current page, without needing permission to act on a site.
+    fn requires_call_order(&self) -> bool {
+        false
+    }
+
     /// Rendering hints for this tool's calls. Defaults to none — override
     /// where one argument is the call's natural headline.
     fn display_hints(&self) -> ToolDisplayHints {
