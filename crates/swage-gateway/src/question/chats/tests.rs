@@ -948,6 +948,7 @@ async fn message_predating_delivery_by_external_id_or_timestamp_cannot_answer() 
         delivered_at + chrono::Duration::seconds(5),
         Some(delivered_at + chrono::Duration::seconds(5)),
         Some(99),
+        None,
     )
     .await
     .unwrap();
@@ -962,6 +963,7 @@ async fn message_predating_delivery_by_external_id_or_timestamp_cannot_answer() 
         delivered_at + chrono::Duration::seconds(5),
         Some(delivered_at + chrono::Duration::seconds(5)),
         Some(101),
+        None,
     )
     .await
     .unwrap();
@@ -1203,6 +1205,7 @@ async fn same_second_platform_timestamp_without_message_id_cannot_answer() {
         delivered_at + chrono::Duration::milliseconds(500),
         Some(delivered_at),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1219,6 +1222,7 @@ async fn same_second_platform_timestamp_without_message_id_cannot_answer() {
         "allow",
         delivered_at + chrono::Duration::seconds(2),
         Some(delivered_at + chrono::Duration::seconds(1)),
+        None,
         None,
     )
     .await
@@ -1325,6 +1329,7 @@ async fn in_flight_and_uncertain_delivery_blocks_unqualified_reply_to_earlier_qu
         t0 + chrono::Duration::seconds(4),
         Some(t0 + chrono::Duration::seconds(3)),
         Some(102),
+        None,
     )
     .await
     .unwrap();
@@ -1353,6 +1358,7 @@ async fn in_flight_and_uncertain_delivery_blocks_unqualified_reply_to_earlier_qu
         t0 + chrono::Duration::seconds(1),
         Some(t0 + chrono::Duration::seconds(1)),
         Some(101),
+        None,
     )
     .await
     .unwrap();
@@ -1374,6 +1380,7 @@ async fn in_flight_and_uncertain_delivery_blocks_unqualified_reply_to_earlier_qu
         t0 + chrono::Duration::seconds(5),
         Some(t0 + chrono::Duration::seconds(5)),
         Some(103),
+        None,
     )
     .await
     .unwrap();
@@ -1439,7 +1446,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
     gateway
         .state
         .storage
-        .record_chat_delivery_range(
+        .record_chat_delivery_parts(
             q_a.id,
             "dev_dm",
             "local",
@@ -1447,8 +1454,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
             t0,
             t0,
             swage_storage::ChatDeliveryStatus::Delivered,
-            Some(100),
-            Some(100),
+            vec![100],
         )
         .await
         .unwrap();
@@ -1474,7 +1480,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
     gateway
         .state
         .storage
-        .record_chat_delivery_range(
+        .record_chat_delivery_parts(
             q_b.id,
             "dev_dm",
             "local",
@@ -1482,8 +1488,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
             b_started,
             b_finished,
             swage_storage::ChatDeliveryStatus::Delivered,
-            Some(101),
-            Some(103),
+            vec![101, 103],
         )
         .await
         .unwrap();
@@ -1498,6 +1503,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
         t0 + chrono::Duration::seconds(7),
         Some(t0 + chrono::Duration::seconds(3)),
         Some(102),
+        None,
     )
     .await
     .unwrap();
@@ -1534,6 +1540,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
         t0 + chrono::Duration::seconds(7),
         Some(t0 + chrono::Duration::seconds(3)),
         Some(102),
+        None,
     )
     .await
     .unwrap();
@@ -1559,6 +1566,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
         "allow",
         t0 + chrono::Duration::seconds(7),
         Some(t0 + chrono::Duration::seconds(3)),
+        None,
         None,
     )
     .await
@@ -1928,4 +1936,40 @@ async fn bare_allow_never_passes_over_closed_later_question_past_ten_seconds_unl
             .state,
         ApprovalState::Approved
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_allow_reaches_only_an_open_question_with_no_later_closure_elsewhere() {
+    let gateway = started().await;
+    let chat = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let first = put(&gateway).await;
+    let second = put(&gateway).await;
+    let third = put(&gateway).await;
+    gateway
+        .state
+        .storage
+        .withdraw_session_question(gateway.session_id, second.id, "changed")
+        .await
+        .unwrap();
+    let code = gateway
+        .state
+        .storage
+        .chat_code_of(third.id)
+        .await
+        .unwrap()
+        .unwrap();
+    reply(&gateway, &format!("allow #{code}")).await;
+    let [open] = gateway.waiting().await.try_into().unwrap();
+    assert_eq!(open.id, first.id);
+
+    let later = Utc::now() + chrono::Duration::minutes(1);
+    let response = answer(&gateway.state, &chat, gateway.session_id, "allow", later)
+        .await
+        .unwrap()
+        .unwrap()
+        .give_discarding(&gateway.state, None)
+        .await
+        .unwrap();
+    assert_eq!(gateway.waiting().await.len(), 1, "{response}");
+    assert!(response.contains("Which question"), "{response}");
 }
