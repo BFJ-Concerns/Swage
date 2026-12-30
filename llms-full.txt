@@ -199,7 +199,7 @@ Each configurable domain is one tool whose name is also its grant. It is the
 bundle is `agent_definition`, `model_provider`, `topic`, `security_settings`,
 `settings`, `skill`, `channel` and `turn_graph`.
 
-`*` grants every tool. Whether an agent can change its limits without asking
+`*` grants every tool except the parts requiring `workflow` or `workflow_question` by name. Whether an agent can change its limits without asking
 depends on [how the calling turn runs](#what-waits-for-a-yes).
 
 A tool marked route-made below is made from the routes its page calls
@@ -524,8 +524,10 @@ in the asking session's trail.
 
 ### Answering a workflow run
 
-Read what the run asks with `workflow`'s `get_workflow_run`; this tool has no
-readings.
+`workflow_inspect` reads the questions with the `workflow` grant across
+topics. With `workflow_question`, `workflow_control` accepts `for_person: true`
+on `answer` and `post_event`. The question id selects the route for an
+answer. Both routes require a fresh approval each time.
 
 | Operation | Route | Body |
 |---|---|---|
@@ -7022,23 +7024,20 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 ### Workflow
 
-A tool that serves the users of a skill says so (`Tool::comes_with_a_skill`)
-and is unlisted unless a skill that is on names it in its frontmatter's
-`tools` or the agent's allow list names it; its grant stands, a call reaches
-it, and a run that names it in `needs` is told of it. `workflow_list`,
-`workflow_save`, `workflow_hold`, `workflow_run_account`, `run_event_post`,
-`workflow` and `workflow_question` are such tools, named by
-`workflow-authoring`, which ships on.
+The tools under `tool/workflows` and `tool/workflow_run.rs` are available
+independently of Workflow Authoring. Each projects its definition from the
+grants the caller holds. `swage-tool/src/operation/workflows.rs` maps the
+arguments to the grant, effect and approval subject before execution.
+Former calls keep their arguments and results. For the grants see
+[workflow permissions](../docs/agents-and-permissions.md#tools-outside-the-bundle).
 
 | Tool | Use |
 |---|---|
 | `workflow_run` | Start a workflow: exactly one of `name`, a saved one, or `source`, JavaScript to run once unsaved; optional `args`, `budget` and `wait`. `wait: true` returns when the run first leaves `running`, or after ten minutes. |
-| `workflow_list` | List workflows available to the session. |
+| `workflow_scripts` | `list` workflows available to the session, `read` a saved script by name, `save` or `update` one in the session's topic. |
+| `workflow_inspect` | List runs and unacknowledged endings, read one run by `run_id`, with worker and event pages, or its terminal account with `view: "ending"`. `topic_id` for a listing or `any_topic: true` for one run selects the separate `workflow` grant. With that grant `view: "journal"` reads the whole run. |
+| `workflow_control` | `answer` a question by `question_id` and `verdict`, `post_event` with `kind` and `payload`, `stop` or `resume` a run. `for_person: true` on an answer or event needs `workflow_question` and a fresh approval. |
 | `model_list` | `model_list.rs` — the model the conversation is on (`conversation_model`) and the calling agent's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
-| `workflow_save` | Save a workflow script for future runs. |
-| `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
-| `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
-| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, or reads one named run (`run_id`) in any state. Each run gives its newest five undelivered events, five open holds and five workers as summaries, with `pending_event_count`, `open_hold_count` and `worker_count` for the whole. A summary leaves out a payload unless it is a small `decision.needed` (`payload_omitted`). With `run_id`, one of these narrows the answer: `event_seq` (one event in full; `latest_decision_seq` names the newest unanswered question), `before_event_seq` or `before_worker_seq` (an older page), or `worker_id` (one worker in full). `ended_runs` lists up to 100 endings the session has not acknowledged, a run that was interrupted and cannot resume among them (state `interrupted`), `more_ended_runs` says whether there are more, and `acknowledge_run_ids` clears them. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
 
@@ -7047,7 +7046,6 @@ it, and a run that names it in `needs` is told of it. `workflow_list`,
 | `surface_read` | List the session's surfaces or open one by id or exact title with its page address, modules, revisions and open notes. The `surface` grant adds `session_id` and `resolved_notes`. |
 | `surface_write` | Create, rename, append, edit one passage, rewrite, move, remove, annotate, resolve or save a new library entry. The `surface` grant adds other sessions, note edits and removal, and restoration of modules and notes. |
 | `surface_library` | List summaries, optionally by tag, with topic matches first, or add a copy. The `surface` grant adds copies in other sessions and opening, updating and deleting saved entries. |
-| `run_event_post` | Post an event to a workflow run. |
 
 ### Scheduling
 
@@ -7066,7 +7064,7 @@ it, and a run that names it in `needs` is told of it. `workflow_list`,
 ### Configuration
 
 `model_provider`, `topic`, `conversation`, `conversation_turn`,
-`pending_question`, `workflow`, `workflow_question`,
+`pending_question`,
 `security_settings`, `plugin_settings`, `settings`, `skill`, `channel`,
 `turn_graph`, `secret`, `remembered_answer` and `recovery_export`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
@@ -9192,7 +9190,7 @@ Swage trims the kind. Use two or more non-empty segments separated by
 A replayed post returns the recorded event without posting it again.
 Use `seq` to order events and `source` for attribution. The same kind
 validation applies to events posted from an agent
-worker through `run_event_post`. Pass `{action: "post", run_id, kind,
+worker through `workflow_control` with `run_event_post`. Pass `{action: "post_event", run_id, kind,
 payload}` with the target run UUID. The tool reaches only runs in the calling
 session’s topic. A run outside it appears absent.
 
@@ -9240,10 +9238,13 @@ Only a `decision.needed` the script itself posted, with a nonce and at least
 one option, counts as a question. It is answered once a later `await_event`
 entry records a `decision.answer` with its nonce, an offered verdict and, if
 there is a note, text. An optional field given as null is one left out.
-`workflow_run_status` gives the newest unanswered question as
-`latest_decision_seq`, and shows `answered` on the event, which stays readable
-until the script retires it. For a run that has ended it gives no question, and no
-wait of any kind.
+`workflow_inspect` gives each open question a `question_id`, with its
+`asks`, `verdicts`, any extra `answer_fields` and `may_answer`. Pass the id
+with the run id for a question whose details were omitted. Give
+`workflow_control` the same id with `action: "answer"` and a `verdict`.
+The gateway supplies the nonce for an event question and checks that
+a valid reply is neither queued nor delivered when it posts the answer.
+An ended run lists no open questions.
 
 Activity’s *Waiting on you* shows holds and event questions together
 in the order asked. In the note beneath a held `workflow_question` call,
@@ -9304,10 +9305,11 @@ A blank question, a blank verdict or too few choices raises `HoldError`
 before a hold is recorded. The run page shows the question under
 *Decisions*, with a button per verdict and a note field.
 
-Use `workflow_hold` in the agent’s topic to list open holds
-(`action: "list"`) or answer one (`action: "answer"` with `hold_id`,
-an offered `verdict` and an optional text `note`). Swage records the
-answering session. The script does not choose who answers.
+With the `workflow_hold` grant, use `workflow_inspect` with
+`view: "questions"` to list open holds in the agent’s topic. Answer with
+`workflow_control` using `action: "answer"`, `question_id`, an offered
+`verdict` and an optional text `note`. Swage records the answering session.
+The script does not choose who answers.
 
 `POST /api/workflow-runs/{id}/holds` accepts answers from the person’s
 client in any topic. An agent with `workflow_question` can answer on the
@@ -9664,13 +9666,11 @@ Three surfaces expose the terminal account:
    cancellation.
 2. **Run view** — `/workflow-runs/{id}` shows the ending, worker outcomes,
    partial results and agent calls. Fetch the run detail for the full journal.
-3. **`workflow_run_account` tool** — reads one run in the caller’s session
-   topic: a run in another topic reads as absent. Returns
-   `{ run_id, script_name, state, ended: true, account }` when the
-   terminal account is recorded. Without an account it returns
-   `{ run_id, script_name, state, ended: false, note, workers }`.
-   `workers` contains the available journal entries with agent-call
-   detail, including live worker activity.
+3. **`workflow_inspect` with `view: "ending"`** reads the terminal account
+   by `run_id`. The `workflow_run_account` grant sees the session's topic.
+   With `any_topic: true` the `workflow` grant reaches any run and includes
+   `final_output`. Before the account is recorded, `ended` is false and
+   `workers` contains the available journal entries with agent-call detail.
 
 ### Worker directory retention
 
@@ -9701,7 +9701,7 @@ can use saved scripts in its topic and workflows carried by every skill
 available to its topic and agent, even before activation. Switching off a
 skill removes its workflows from listing and launch. `research` and
 `workflow-authoring` ship on and `email` off. Change them in Settings →
-Skills or with the `skill` tool’s `switch_skill`. Use `workflow_list` for
+Skills or with the `skill` tool’s `switch_skill`. Use `workflow_scripts` with `action: "list"` for
 available names and `workflow_run` to start a workflow by `name`. When
 starting a carried workflow, Swage tries to activate its skill in the
 calling session. The result’s `activated_skill` names a newly activated

@@ -613,7 +613,7 @@ impl ToolDispatcher {
         let subject = crate::approval_subject::approval_subject(tool, params);
         // Specific grants (including a change of limits) keep their own
         // rules. Only an ordinary tool question can be narrowed this way.
-        if matches!(subject, QuestionSubject::ToolCall { .. })
+        if let QuestionSubject::ToolCall { tool: grant, .. } = &subject
             && let Some(review) = tool.version_review()
         {
             let inspected = match &self.execution_strategy {
@@ -631,11 +631,17 @@ impl ToolDispatcher {
                         reason: None,
                     })?;
                 let subject = QuestionSubject::ToolVersion {
-                    tool: tool.name().to_owned(),
+                    tool: grant.clone(),
                     arguments_hash: swage_core::canonical_json_hash(params),
                     digest,
                 };
-                admission.bind_review(subject.clone(), Some(note));
+                admission.bind_review(
+                    subject.clone(),
+                    Some(crate::admission::InspectedCall {
+                        target: tool.name().to_owned(),
+                        note,
+                    }),
+                );
                 return Ok(subject);
             }
         }
@@ -759,10 +765,14 @@ impl ToolDispatcher {
         let Some(admission) = ctx.call_admission() else {
             return context;
         };
+        // A hook asks under the former name, before dispatch adapts it.
+        let Ok((tool_name, params)) = operation::adapt(tool_name, arguments.clone()) else {
+            return context;
+        };
         if let (Some(strategy), Some(tool)) =
             (&self.execution_strategy, self.registry.get(tool_name))
         {
-            admission.tell(strategy.also_opens(tool.as_ref(), arguments, ctx).await);
+            admission.tell(strategy.also_opens(tool.as_ref(), &params, ctx).await);
         }
         let mut context = AlsoOpens::kept_in(&admission.to_tell(), context);
         if let Some(change) = admission.reviewed_change() {
@@ -770,7 +780,7 @@ impl ToolDispatcher {
             context =
                 swage_protocol::client::question::keep_reviewed_change_digest(&digest, context);
         }
-        if let Some(note) = admission.review_note(tool_name) {
+        if let Some(note) = admission.review_note(tool_name, &params) {
             context = swage_protocol::client::question::keep_reviewed_version_note(&note, context);
         }
         context
@@ -785,8 +795,13 @@ impl ToolDispatcher {
         arguments: &Value,
         ctx: &dyn ToolContext,
     ) -> Option<String> {
+        let (tool_name, params) = operation::adapt(tool_name, arguments.clone()).ok()?;
+        let arguments = &params;
         let tool = self.registry.get(tool_name)?;
-        let note = match ctx.call_admission().and_then(|a| a.review_note(tool_name)) {
+        let note = match ctx
+            .call_admission()
+            .and_then(|a| a.review_note(tool_name, arguments))
+        {
             Some(note) => note,
             None => match &self.execution_strategy {
                 Some(strategy) => strategy.approval_note(tool.as_ref(), arguments, ctx).await,
@@ -981,6 +996,31 @@ impl ToolDispatcher {
         }
     }
 
+    /// Whether the session has this part of an offered tool.
+    pub fn offers_key(&self, key: &str) -> bool {
+        self.registry.list().into_iter().any(|tool| {
+            operation::of_tool(tool).any(|k| k == key)
+                && self.offers_grant(tool, key)
+                && self.offered_tool(tool).is_some()
+        })
+    }
+
+    /// A result may include another reading only if that reading can go
+    /// ahead without a separate decision.
+    pub fn may_include_reading(&self, key: &str) -> bool {
+        self.offers_key(key)
+            && matches!(
+                review_grant(
+                    &self.permissions,
+                    key,
+                    crate::session_policy::CallEffect::Observe,
+                    self.call_policy.as_ref().map(|p| (&p.session, p.sandboxed)),
+                    || false
+                ),
+                Ok(PermissionCheckResult::Allowed)
+            )
+    }
+
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
         if !operation::of_tool(tool_name).any(|key| self.offers_grant(tool_name, key)) {
             return None;
@@ -1026,8 +1066,12 @@ impl ToolDispatcher {
         offered
             .iter()
             .filter_map(|tool| {
-                let (mut description, mut parameters) =
-                    operation::project(tool.as_ref(), |key| self.offers_grant(tool.name(), key))?;
+                let (mut description, mut parameters) = operation::project(tool.as_ref(), |key| {
+                    offered.iter().any(|other| {
+                        operation::of_tool(other.name()).any(|k| k == key)
+                            && self.offers_grant(other.name(), key)
+                    })
+                })?;
                 for stretch in tool.about_other_tools() {
                     if !stretch.tools.iter().all(|name| listed(name)) {
                         description = description.replacen(stretch.text, "", 1);
@@ -1272,16 +1316,9 @@ impl ToolDispatcher {
         agent_id: &str,
     ) -> Result<ToolOutput, ToolError> {
         let tool_name = tool.name();
-        // A hook can ask before a later rewrite. A version reviewed there
-        // belongs only to the call it described.
-        if let Some(QuestionSubject::ToolVersion {
-            tool,
-            arguments_hash,
-            ..
-        }) = ctx
+        if ctx
             .call_admission()
-            .and_then(|admission| admission.review())
-            && (tool != tool_name || arguments_hash != swage_core::canonical_json_hash(&params))
+            .is_some_and(|admission| !admission.version_allows(tool_name, &params))
         {
             return Err(ToolError::Refused {
                 name: tool_name.to_owned(),
@@ -2629,6 +2666,79 @@ mod tests {
         fn call_id(&self) -> Option<&str> {
             self.base.call_id()
         }
+    }
+
+    #[tokio::test]
+    async fn a_version_review_keeps_the_grant_and_executes_only_the_inspected_call() {
+        use swage_protocol::client::question::{QuestionSubject, reviewed_version_note};
+
+        let dispatcher = crate::operation::example::dispatcher(PermissionConfig {
+            allow: vec!["cupboard".into()],
+            require_approval: vec![RequireApprovalEntry {
+                tool_name: "cupboard_list".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let ctx = RaisedCallContext::raised_as("inventory");
+        let Err(ToolError::RequiresApproval { call }) = dispatcher
+            .dispatch("cupboard_list", json!({}), &ctx, "agent")
+            .await
+        else {
+            panic!("listing needs review");
+        };
+        let args = json!({"action":"look"});
+        assert_eq!(call.name, "cupboard");
+        assert_eq!(call.arguments, args);
+        assert_eq!(
+            call.subject,
+            QuestionSubject::ToolVersion {
+                tool: "cupboard_list".into(),
+                arguments_hash: swage_core::canonical_json_hash(&args),
+                digest: swage_core::canonical_json_hash(&json!(["mug"])),
+            }
+        );
+        for (name, params) in [("cupboard", &args), ("cupboard_list", &json!({}))] {
+            let hook = RaisedCallContext::raised_as("hook");
+            assert_eq!(
+                dispatcher
+                    .review_subject(name, params, &hook)
+                    .await
+                    .unwrap(),
+                call.subject
+            );
+            assert_eq!(
+                dispatcher
+                    .approval_note(name, params, &hook)
+                    .await
+                    .as_deref(),
+                Some("One mug")
+            );
+            let context = dispatcher.question_context(name, params, None, &hook).await;
+            assert_eq!(reviewed_version_note(context.as_ref()), Some("One mug"));
+        }
+        assert!(
+            dispatcher
+                .approval_note(&call.name, &json!({"action":"put"}), &ctx)
+                .await
+                .is_none()
+        );
+        for changed in [json!({"action":"put"}), json!({"action":"look", "shelf":2})] {
+            assert!(matches!(
+                dispatcher
+                    .dispatch_approved(&call.name, changed, &ctx, "agent")
+                    .await,
+                Err(ToolError::Refused { .. })
+            ));
+        }
+        assert_eq!(
+            dispatcher
+                .dispatch_approved(&call.name, call.arguments, &ctx, "agent")
+                .await
+                .unwrap()
+                .result,
+            args
+        );
     }
 
     #[tokio::test]

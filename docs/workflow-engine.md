@@ -747,8 +747,8 @@ resume, not four.
 ## Run events and the wake gate
 
 A workflow script appends to its run's pending queue with
-`postEvent(kind, payload)`. An agent worker with the `run_event_post` tool
-sends `action: "post"`, the target run UUID in `run_id`, a `kind` and a JSON
+`postEvent(kind, payload)`. An agent worker with the `run_event_post` grant
+uses `workflow_control` with `action: "post_event"`, the target run UUID in `run_id`, a `kind` and a JSON
 `payload`. The run must be in the topic of the session that calls the tool: a
 run in another topic is answered as not found, as a run that does not exist
 is. An agent granted `workflow_question` can post to a run in any topic in
@@ -902,21 +902,20 @@ jq -n --arg id "$hold_id" --arg verdict "$verdict" '{hold_id: $id, verdict: $ver
     -H 'Content-Type: application/json' --data-binary @-
 ```
 
-An agent can answer with one of two tools:
+An agent reads a question with `workflow_inspect` and gives
+`workflow_control` the `action` `answer`, the `question_id`, one of the
+offered verdicts as `verdict` and an optional text `note`. This works for
+holds and questions asked by event alike. In the agent's own topic the
+answer is its own.
 
-- `workflow_hold` lists the open holds in the agent's own topic
-  (`action: "list"`) and answers one (`action: "answer"` with the `hold_id`
-  and a `verdict`). It answers as itself, not for you.
-- `workflow_question` answers one in your place, in any topic, except on a run
-  the agent's own work started. See [Tools outside the
-  bundle](agents-and-permissions.md#tools-outside-the-bundle).
-  Where you are asked to allow such a call, the question names the run and
-  says what the run asks. For an event, it says that only where the run
-  would take the event as the answer. Otherwise it says whether the run is
-  waiting for an event of that kind, since one it is not waiting for is kept
-  and may be taken later.
+An agent with `workflow_question` can answer in your place with
+`for_person: true`, in any topic except on a run its own work started.
+See [Tools outside the bundle](agents-and-permissions.md#tools-outside-the-bundle).
+Each time, the question you see names the run and says what it asks.
+For an event, it says that only where the run would take the event as the
+answer. Otherwise it says whether the run is waiting for that kind, since
+an event it is not waiting for is kept and may be taken later.
 
-Both tools accept an optional text `note` with the verdict.
 The script does not choose who answers, and an agent's answer is recorded with
 the session it came from.
 
@@ -1196,8 +1195,9 @@ Three places expose the terminal account:
    where each worker stood, the partial results and each agent call. The rest
    of the journal, such as logs, timers and budget readings, is only in the
    run detail.
-3. **The `workflow_run_account` tool** — an agent tool that reads the terminal
-   account for one run, scoped to the caller's topic. Useful after a run ends
+3. **The ending view** — `workflow_inspect` with `view: "ending"` reads the
+   terminal account for one run in the caller's topic, or across topics
+   with the `workflow` grant and `any_topic: true`. Useful after a run ends
    without returning, to find what survived and where.
 
 ### Worker directory retention
@@ -1231,7 +1231,8 @@ If you start it by ID, look up the new one with
 A skill switched off in Settings → Skills carries no workflows until you
 switch it on again. A session’s workflows are those saved in its topic
 and those carried by the skills available to the session’s topic and agent.
-The skills needn’t be active. An agent with `workflow_list` can list the
+The skills needn’t be active. An agent with the `workflow_list` grant can use
+`workflow_scripts` with `action: "list"` to list the
 workflows. With `workflow_run` it can start one by name even without
 `workflow_list`. Swage then tries to activate the carrying skill in that
 conversation.

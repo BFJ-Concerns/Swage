@@ -109,6 +109,16 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// A definition that can also refer to other operations this caller
+    /// has. Most joined tools describe only their own operations.
+    fn describe_with_grants(
+        &self,
+        operations: &[&crate::operation::Operation],
+        _held: &dyn Fn(&str) -> bool,
+    ) -> Option<(String, Value)> {
+        self.describe_operations(operations)
+    }
+
     /// The stretches of [`description`](Self::description) that serve a model
     /// nothing where it has none of the tools they are about. A request that
     /// lists none of those tools leaves the stretch out.

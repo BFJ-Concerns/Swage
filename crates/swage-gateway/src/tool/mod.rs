@@ -45,11 +45,13 @@ pub mod tool_result_read;
 pub(crate) mod tools_question;
 pub mod url_fetch;
 pub mod web_search;
+pub mod workflow_definitions;
 pub mod workflow_list;
 pub mod workflow_run;
 pub mod workflow_run_account;
 pub mod workflow_run_status;
 pub mod workflow_save;
+pub mod workflows;
 pub mod workspace;
 
 // Re-export the canonical Tool trait, ToolRegistry, and ToolDispatcher from swage-tool.
