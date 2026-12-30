@@ -508,8 +508,7 @@ impl ApiUsage {
 /// `content_block_start` event — announces a new content block (text or tool_use).
 #[derive(Deserialize)]
 struct ContentBlockStartPayload {
-    #[serde(default)]
-    index: u32,
+    index: Option<u32>,
     content_block: ContentBlockInfo,
 }
 
@@ -798,12 +797,6 @@ async fn forward_anthropic_stream(
         }
 
         if let Some(chunk) = tool_acc.process_event(&event) {
-            if matches!(
-                chunk,
-                StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAhead { .. }
-            ) {
-                witness.record_tool_output();
-            }
             if matches!(chunk, StreamChunk::Error { .. }) {
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
@@ -816,8 +809,20 @@ async fn forward_anthropic_stream(
                 )
                 .await;
             }
-            if tx.send(chunk).is_err() {
-                return;
+            let ready = match &chunk {
+                StreamChunk::ToolPreparing { index, .. } => tool_acc.tools.ready((*index).into()),
+                _ => None,
+            };
+            for part in std::iter::once(chunk).chain(ready) {
+                if matches!(
+                    part,
+                    StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAhead { .. }
+                ) {
+                    witness.record_tool_output();
+                }
+                if tx.send(part).is_err() {
+                    return;
+                }
             }
             continue;
         }
@@ -860,7 +865,7 @@ async fn forward_anthropic_stream(
     // closed on arguments that do not parse; the reply reads as cut short,
     // not as a broken stream.
     let unfinished = tool_acc.unparsed.take().or_else(|| {
-        (!tool_acc.pending.is_empty())
+        (!tool_acc.inputs.is_empty())
             .then(|| "Anthropic stream ended before its tool call finished".to_owned())
     });
     let terminal = if let Some(message) = unfinished
@@ -999,7 +1004,11 @@ impl ThinkingAccumulator {
 ///
 /// Gather the JSON fragments by block and emit each complete call once.
 struct ToolUseAccumulator {
-    pending: std::collections::BTreeMap<u32, PendingToolUse>,
+    /// Some compatible servers omit indexes for sequential blocks.
+    next_index: u32,
+    /// An empty opening input can be a placeholder. Use it only at
+    /// block stop if the provider never streamed arguments.
+    inputs: std::collections::BTreeMap<u32, Option<serde_json::Value>>,
     tools: crate::provider::ToolBlocks,
     /// Why a closed tool_use block's arguments did not parse. It is reported
     /// once the stream ends, unless the stop reason shows the output limit
@@ -1007,18 +1016,11 @@ struct ToolUseAccumulator {
     unparsed: Option<String>,
 }
 
-struct PendingToolUse {
-    index: u32,
-    call_id: String,
-    name: String,
-    input: Option<serde_json::Value>,
-    json: String,
-}
-
 impl ToolUseAccumulator {
     fn new() -> Self {
         Self {
-            pending: Default::default(),
+            next_index: 0,
+            inputs: Default::default(),
             tools: Default::default(),
             unparsed: None,
         }
@@ -1027,12 +1029,13 @@ impl ToolUseAccumulator {
     /// Some endpoints omit the index when only one block is open.
     fn block_index(&self, index: Option<u32>) -> Option<u32> {
         match index {
-            None if self.pending.len() == 1 => self.pending.keys().next().copied(),
+            None if self.inputs.len() == 1 => self.inputs.keys().next().copied(),
             _ => index,
         }
     }
 
-    /// Announce the name at the start and the complete call at the end.
+    /// Send progress as fragments arrive. A block stop supplies the call
+    /// only if its arguments did not already complete it.
     fn process_event(&mut self, event: &SseEvent) -> Option<StreamChunk> {
         match event.event_type.as_deref() {
             Some("content_block_start") => {
@@ -1055,19 +1058,30 @@ impl ToolUseAccumulator {
                             message: "Anthropic tool_use block is missing a name".into(),
                         });
                     };
-                    self.tools.opened(payload.index.into(), &name);
-                    self.pending.insert(
-                        payload.index,
-                        PendingToolUse {
-                            index: payload.index,
-                            call_id,
-                            name: name.clone(),
-                            input: payload.content_block.input,
-                            json: String::new(),
-                        },
-                    );
+                    let index = payload.index.unwrap_or(self.next_index);
+                    self.next_index = self.next_index.max(index.saturating_add(1));
+                    let pending = self.tools.pending(index.into())?;
+                    // A non-empty opening input supplies a whole call.
+                    // An empty object can still be a placeholder.
+                    let input = match payload.content_block.input {
+                        Some(serde_json::Value::Object(fields))
+                            if !fields.is_empty() && !call_id.trim().is_empty() =>
+                        {
+                            self.inputs.insert(index, None);
+                            let call = ToolCall {
+                                call_id,
+                                name,
+                                arguments: serde_json::Value::Object(fields),
+                            };
+                            return Some(self.tools.finished(index.into(), call));
+                        }
+                        input => input,
+                    };
+                    pending.call_id = call_id;
+                    pending.name.clone_from(&name);
+                    self.inputs.insert(index, input);
                     return Some(StreamChunk::ToolPreparing {
-                        index: payload.index,
+                        index,
                         name: Some(name),
                         arguments: String::new(),
                     });
@@ -1075,7 +1089,7 @@ impl ToolUseAccumulator {
                 None
             }
             Some("content_block_delta") => {
-                if !self.pending.is_empty() {
+                if !self.inputs.is_empty() {
                     let payload: ContentBlockDeltaPayload = match serde_json::from_str(&event.data)
                     {
                         Ok(payload) => payload,
@@ -1091,10 +1105,13 @@ impl ToolUseAccumulator {
                         && let Some(fragment) = payload.delta.partial_json
                     {
                         let index = self.block_index(payload.index)?;
-                        let pending = self.pending.get_mut(&index)?;
-                        pending.json.push_str(&fragment);
+                        self.inputs.get(&index)?;
+                        self.tools
+                            .pending(index.into())?
+                            .arguments
+                            .push_str(&fragment);
                         return Some(StreamChunk::ToolPreparing {
-                            index: pending.index,
+                            index,
                             name: None,
                             arguments: fragment,
                         });
@@ -1109,11 +1126,12 @@ impl ToolUseAccumulator {
                 }
                 let stop = serde_json::from_str::<Stop>(&event.data).ok()?;
                 let index = self.block_index(stop.index)?;
-                let pending = self.pending.remove(&index)?;
-                let arguments = if pending.json.is_empty() {
-                    pending.input.unwrap_or_else(|| serde_json::json!({}))
+                let input = self.inputs.remove(&index)?;
+                let pending = self.tools.pending(index.into())?;
+                let arguments = if pending.arguments.is_empty() {
+                    input.unwrap_or_else(|| serde_json::json!({}))
                 } else {
-                    match serde_json::from_str(&pending.json) {
+                    match serde_json::from_str(&pending.arguments) {
                         Ok(arguments) => arguments,
                         Err(error) => {
                             self.unparsed =
@@ -1122,14 +1140,12 @@ impl ToolUseAccumulator {
                         }
                     }
                 };
-                Some(self.tools.finished(
-                    index.into(),
-                    swage_core::ToolCall {
-                        call_id: pending.call_id,
-                        name: pending.name,
-                        arguments,
-                    },
-                ))
+                let call = ToolCall {
+                    call_id: std::mem::take(&mut pending.call_id),
+                    name: std::mem::take(&mut pending.name),
+                    arguments,
+                };
+                Some(self.tools.finished(index.into(), call))
             }
             _ => None,
         }

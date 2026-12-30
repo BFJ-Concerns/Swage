@@ -7,37 +7,69 @@ use swage_config::MaskedString;
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, EffortCapability, NativeReasoning,
     NativeReasoningFormat, ProviderAttemptDestination, ProviderError, ReasoningReplay, StreamChunk,
-    TokenUsage, ToolCompletionRequest, ToolCompletionResponse,
+    TokenUsage, ToolCall, ToolCompletionRequest, ToolCompletionResponse,
 };
 use swage_protocol::client::settings::InstructionLayout;
 
 use crate::corrections::Corrections;
 
-/// Providers with numbered content blocks can finish one call while
-/// earlier blocks are open. Only tool blocks occupy reply positions.
-/// Keep the positions of finished calls even when their ids repeat.
+/// Before a normal finish an empty string is indistinguishable from
+/// the opening fragment of a call. Only an explicit object is complete.
+pub(crate) fn complete_object(id: &str, name: &str, json: &str) -> Option<ToolCall> {
+    if id.trim().is_empty() || name.trim().is_empty() || !json.trim_end().ends_with('}') {
+        return None;
+    }
+    let arguments @ serde_json::Value::Object(_) = serde_json::from_str(json).ok()? else {
+        return None;
+    };
+    Some(ToolCall {
+        call_id: id.to_owned(),
+        name: name.to_owned(),
+        arguments,
+    })
+}
+
+/// A call can be complete before the provider closes its output block.
+/// Keep the identity and argument fragments together by block index.
 #[derive(Default)]
-pub(crate) struct ToolBlocks(std::collections::BTreeMap<u64, Option<String>>);
+pub(crate) struct PendingCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Only tool blocks occupy reply positions. A closed slot remains in
+/// the order so later confirmations cannot repeat the call. Distinct
+/// slots may have the same call id.
+#[derive(Default)]
+pub(crate) struct ToolBlocks(std::collections::BTreeMap<u64, Option<PendingCall>>);
 
 impl ToolBlocks {
-    pub fn opened(&mut self, index: u64, name: &str) {
-        // A fragment can identify a tool block before we know its name.
-        // Further fragments must not erase a name or reopen a closed call.
-        let entry = self.0.entry(index).or_insert_with(|| Some(String::new()));
-        if let Some(current) = entry
-            && !name.is_empty()
-        {
-            name.clone_into(current);
-        }
+    pub fn pending(&mut self, index: u64) -> Option<&mut PendingCall> {
+        self.0
+            .entry(index)
+            .or_insert_with(|| Some(PendingCall::default()))
+            .as_mut()
     }
 
-    pub fn finished(&mut self, index: u64, call: swage_core::ToolCall) -> StreamChunk {
+    pub fn ready(&mut self, index: u64) -> Option<StreamChunk> {
+        let pending = self.0.get(&index)?.as_ref()?;
+        let call = complete_object(&pending.call_id, &pending.name, &pending.arguments)?;
+        Some(self.finished(index, call))
+    }
+
+    pub fn finished(&mut self, index: u64, call: ToolCall) -> StreamChunk {
         self.0.insert(index, None);
-        if self.0.range(..index).any(|(_, name)| name.is_some()) {
+        if self.0.range(..index).any(|(_, pending)| pending.is_some()) {
             let earlier = self
                 .0
                 .range(..index)
-                .map(|(&index, name)| (index, name.clone().unwrap_or_default()))
+                .map(|(&index, pending)| {
+                    (
+                        index,
+                        pending.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
+                    )
+                })
                 .collect();
             StreamChunk::ToolUseAhead { earlier, call }
         } else {

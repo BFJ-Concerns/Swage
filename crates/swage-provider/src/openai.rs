@@ -22,7 +22,7 @@ use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::inline_thinking::{InlineThinking, ReplyPiece, join_openings};
 use crate::provider::{
     CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness, ProviderConfig,
-    spawn_stream_forwarder,
+    complete_object, spawn_stream_forwarder,
 };
 use crate::retry::{Correction, resend_stream, resend_whole};
 pub(crate) use swage_config::effort_control::{
@@ -2120,22 +2120,6 @@ impl ToolCallAccumulator {
             .map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments))
             .collect()
     }
-}
-
-/// Before a normal finish an empty string is indistinguishable from
-/// the opening fragment of a call. Only an explicit object is complete.
-fn complete_object(id: &str, name: &str, json: &str) -> Option<ToolCall> {
-    if id.trim().is_empty() || name.trim().is_empty() || !json.trim_end().ends_with('}') {
-        return None;
-    }
-    let arguments @ serde_json::Value::Object(_) = serde_json::from_str(json).ok()? else {
-        return None;
-    };
-    Some(ToolCall {
-        call_id: id.to_owned(),
-        name: name.to_owned(),
-        arguments,
-    })
 }
 
 fn parse_tool_call(call_id: String, name: String, json: &str) -> Result<ToolCall, ProviderError> {

@@ -1339,12 +1339,53 @@ async fn a_complete_call_reaches_the_turn_while_the_provider_holds_the_next_back
         json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"a\"}"}}),
         json!({"type":"content_block_stop","index":0}),
     ], true)).await;
+    check(AnthropicProvider::from_config, events(&[
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"first","name":"search","input":{"q":"a"}}}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.function_call_arguments.done","output_index":3,"item_id":"item","arguments":"{\"q\":\"a\"}"}),
+        json!({"type":"response.output_item.added","item":{"type":"function_call","id":"item","call_id":"first","name":"search","arguments":""}}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"item","call_id":"first","name":"search","arguments":""}}),
+        json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"q\":\"a\"}"}),
+        json!({"type":"response.function_call_arguments.done","output_index":1,"item_id":"item","arguments":"{\"q\":\"a\"}"}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.added","item":{"type":"function_call","id":"item","call_id":"first","name":"search"}}),
+        json!({"type":"response.function_call_arguments.done","item_id":"item","arguments":"{\"q\":\"a\"}"}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"first","name":"search"}}),
+        json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"q\":"}),
+        json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"\"a\"}"}),
+    ], true)).await;
+    check(AnthropicProvider::from_config, events(&[
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"first","name":"search","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"a\"}"}}),
+    ], true)).await;
     check(ResponsesProvider::from_config, events(&[
         json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"first","name":"search","arguments":"{\"q\":\"a\"}"}}),
     ], true)).await;
     check(GoogleProvider::from_config, events(&[
         json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"search","args":{"q":"a"}}}]}}]}),
     ], false)).await;
+}
+
+fn delivered_calls(chunks: &[StreamChunk]) -> Vec<(&str, Value)> {
+    chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::ToolUseAhead { call, .. } => {
+                Some((call.call_id.as_str(), call.arguments.clone()))
+            }
+            StreamChunk::ToolUse {
+                call_id, arguments, ..
+            } => Some((call_id.as_str(), arguments.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -1361,19 +1402,10 @@ async fn interleaved_chat_calls_arrive_once_as_each_finishes() {
     let (config, server) = server("text/event-stream", body);
     let chunks = reply_chunks(OpenAiProvider::from_config(config).stream(request())).await;
     server.join().unwrap();
-    let calls: Vec<_> = chunks
-        .iter()
-        .filter_map(|chunk| match chunk {
-            StreamChunk::ToolUseAhead { call, .. } => {
-                Some((call.call_id.as_str(), call.arguments.clone()))
-            }
-            StreamChunk::ToolUse {
-                call_id, arguments, ..
-            } => Some((call_id.as_str(), arguments.clone())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(calls, [("second", json!({})), ("first", json!({"q":"a"}))]);
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("second", json!({})), ("first", json!({"q":"a"}))]
+    );
 }
 
 #[tokio::test]
@@ -1420,4 +1452,82 @@ async fn a_search_finishing_first_is_delivered_while_the_earlier_search_stays_op
         json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"second\"}"}}),
         json!({"type":"content_block_stop","index":2}),
     ], true)).await;
+}
+
+#[tokio::test]
+async fn responses_confirms_each_interleaved_call_once_even_when_call_ids_repeat() {
+    let first = json!({"type":"function_call","id":"one","call_id":"same","name":"search","arguments":"{\"q\":1}"});
+    let second = json!({"type":"function_call","id":"two","call_id":"same","name":"search","arguments":"{\"q\":2}"});
+    let body = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"one","call_id":"same","name":"search"}}),
+            json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"two","call_id":"same","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"one","delta":"{\"q\":"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"two","arguments":second["arguments"]}),
+            json!({"type":"response.function_call_arguments.done","output_index":2,"arguments":second["arguments"]}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"one","delta":"1}"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"one","arguments":first["arguments"]}),
+            json!({"type":"response.output_item.done","item":first}),
+            json!({"type":"response.output_item.done","item":second}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[first,second]}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    server.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("same", json!({"q":2})), ("same", json!({"q":1}))]
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+}
+
+#[tokio::test]
+async fn responses_needs_a_complete_identified_call_before_a_cut_off() {
+    let body = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"search","call_id":"partial","arguments":"{}"}}),
+            json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":"{\"q\":"}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","name":"search","id":"item-id-only"}}),
+            json!({"type":"response.function_call_arguments.done","output_index":1,"arguments":"{}"}),
+            json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","name":"search","call_id":"empty"}}),
+            json!({"type":"response.function_call_arguments.done","output_index":2,"arguments":""}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    server.join().unwrap();
+    assert_cut_short_at_the_output_limit(&chunks);
+}
+
+#[tokio::test]
+async fn anthropic_block_stops_confirm_streamed_arguments_or_finish_an_empty_call() {
+    let body = events(
+        &[
+            json!({"type":"content_block_start","content_block":{"type":"tool_use","id":"first","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"q\":1}"}}),
+            json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":" "}}),
+            json!({"type":"content_block_stop"}),
+            json!({"type":"content_block_start","content_block":{"type":"tool_use","id":"second","name":"list","input":{}}}),
+            json!({"type":"content_block_stop"}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks = reply_chunks(AnthropicProvider::from_config(config).stream(request())).await;
+    server.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("first", json!({"q":1})), ("second", json!({}))]
+    );
 }

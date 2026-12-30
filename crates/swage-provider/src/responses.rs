@@ -504,6 +504,70 @@ struct SeenOutput {
 }
 
 impl SeenOutput {
+    /// A call's identity and its arguments need not arrive together.
+    /// A done event carries the entire argument string, even if there
+    /// were no deltas. Once emitted, the same item can only confirm it.
+    fn tool_progress(&mut self, kind: &str, payload: &Value) -> Vec<StreamChunk> {
+        let index = self.positions.position(payload, false);
+        let mut chunks = Vec::new();
+        let (name, fragment) = match kind {
+            "response.function_call_arguments.delta" => {
+                let Some(delta) = payload["delta"].as_str() else {
+                    return chunks;
+                };
+                let Some(call) = self.tools.pending(index) else {
+                    return chunks;
+                };
+                call.arguments.push_str(delta);
+                (None, delta)
+            }
+            _ => {
+                let opening = kind == "response.output_item.added";
+                let item = if opening { &payload["item"] } else { payload };
+                if (opening && item["type"] != "function_call") || item["status"] == "incomplete" {
+                    return chunks;
+                }
+                let Some(call) = self.tools.pending(index) else {
+                    return chunks;
+                };
+                if let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty()) {
+                    id.clone_into(&mut call.call_id);
+                }
+                let name = item["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && *s != call.name);
+                if let Some(name) = name {
+                    name.clone_into(&mut call.name);
+                }
+                // An opening frame can carry a placeholder. Never replace
+                // arguments that arrived before the name with that prefix.
+                if let Some(args) = item["arguments"].as_str()
+                    && (!opening
+                        || (call.arguments.is_empty()
+                            && !serde_json::from_str::<serde_json::Map<String, Value>>(args)
+                                .is_ok_and(|fields| fields.is_empty())))
+                {
+                    args.clone_into(&mut call.arguments);
+                }
+                (name.map(str::to_owned), call.arguments.as_str())
+            }
+        };
+        if (name.is_some() || kind == "response.function_call_arguments.delta")
+            && let Ok(index) = u32::try_from(index)
+        {
+            chunks.push(StreamChunk::ToolPreparing {
+                index,
+                name,
+                arguments: fragment.to_owned(),
+            });
+        }
+        if let Some(call) = self.tools.ready(index) {
+            self.tool_call = true;
+            chunks.push(call);
+        }
+        chunks
+    }
+
     fn summary(&mut self, item: u64, part: u64, text: &str, delta: bool) -> Option<StreamChunk> {
         if text.is_empty() {
             return None;
@@ -1017,9 +1081,8 @@ impl ResponsesProvider {
 
     /// Parse one typed SSE event into stream chunks.
     ///
-    /// A complete function call arrives whole on `response.output_item.done`, so there is no
-    /// cross-chunk accumulation. `seen.tool_call` shapes the terminal finish
-    /// reason.
+    /// The first complete arguments release a named call. Servers that
+    /// only send a completed item can still supply the whole call there.
     fn parse_stream_event_chunks(
         provider: &str,
         event: &SseEvent,
@@ -1055,43 +1118,13 @@ impl ResponsesProvider {
                     Err(error) => vec![Self::parse_error(error)],
                 }
             }
-            "response.output_item.added" | "response.function_call_arguments.delta" => {
-                let payload = match serde_json::from_str::<Value>(&event.data) {
-                    Ok(payload) => payload,
-                    Err(error) => return vec![Self::parse_error(error)],
-                };
-                let position = seen.positions.position(&payload, false);
-                let (name, arguments) = if kind == "response.output_item.added" {
-                    let item = &payload["item"];
-                    if item["type"] != "function_call" {
-                        return vec![];
-                    }
-                    let name = item["name"].as_str().unwrap_or_default();
-                    seen.tools.opened(position, name);
-                    if name.is_empty() {
-                        return vec![];
-                    }
-                    (
-                        Some(name.to_owned()),
-                        item["arguments"].as_str().unwrap_or_default(),
-                    )
-                } else {
-                    let Some(delta) = payload["delta"].as_str() else {
-                        return vec![];
-                    };
-                    seen.tools.opened(position, "");
-                    (None, delta)
-                };
-                // An item id can identify the same block even if a later
-                // frame omits the output index.
-                let Ok(index) = u32::try_from(position) else {
-                    return vec![];
-                };
-                vec![StreamChunk::ToolPreparing {
-                    index,
-                    name,
-                    arguments: arguments.to_owned(),
-                }]
+            "response.output_item.added"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done" => {
+                match serde_json::from_str::<Value>(&event.data) {
+                    Ok(payload) => seen.tool_progress(kind, &payload),
+                    Err(error) => vec![Self::parse_error(error)],
+                }
             }
             "response.output_item.done" => match serde_json::from_str::<Value>(&event.data) {
                 Ok(payload) => {
@@ -1104,7 +1137,7 @@ impl ResponsesProvider {
                     }
                     // The output limit leaves a call `incomplete`, its arguments cut
                     // off; the `response.incomplete` that follows says why.
-                    if item.get("status").and_then(Value::as_str) == Some("incomplete") {
+                    if item["status"] == "incomplete" || seen.tools.pending(index).is_none() {
                         return Vec::new();
                     }
                     match Self::parse_function_call_item(item) {
@@ -1654,6 +1687,13 @@ impl ResponsesStreamWitness {
                     let tally = self.item(index, &item_type);
                     tally.item_type = item_type;
                     tally.bytes = tally.bytes.max(content_bytes(item));
+                }
+            }
+            "response.function_call_arguments.done" => {
+                if let Some(args) = payload["arguments"].as_str() {
+                    let index = self.positions.position(&payload, false);
+                    let tally = self.item(index, "function_call");
+                    tally.bytes = tally.bytes.max(args.len() as u64);
                 }
             }
             "response.completed" | "response.incomplete" | "response.failed" => {
