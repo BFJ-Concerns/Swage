@@ -379,7 +379,10 @@ impl swage_storage::WorkflowStore for MockStorage {
     async fn answered_workflow_questions(&self, _: Uuid) -> Result<Vec<u64>, StorageError> {
         Ok(Vec::new())
     }
-    async fn workflow_run_standing(&self, _: Uuid) -> Result<Option<(String, u32)>, StorageError> {
+    async fn workflow_run_standing(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<(String, u32, bool)>, StorageError> {
         Ok(None)
     }
     async fn open_workflow_questions(

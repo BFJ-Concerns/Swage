@@ -195,6 +195,7 @@ pub struct PostWorkflowRunEventResponse {
 pub struct WorkflowRunHold {
     pub id: Uuid,
     pub run_id: Uuid,
+    pub journal_entry_id: Uuid,
     #[ts(type = "number")]
     pub seq: u64,
     /// What is being decided, in the raising script's words. Data for the
@@ -806,6 +807,8 @@ pub struct WorkflowWorkerPlacementRecord {
 pub enum WorkflowAttemptCause {
     /// The call's first dispatch.
     First,
+    /// The worker continued after a permission decision.
+    AfterAnswer,
     /// Replay re-dispatched the call after a gateway death cut the attempt
     /// before it off: that attempt's outcome is unknown, and the tool calls
     /// it issued may have been applied.
@@ -848,6 +851,7 @@ pub struct WorkflowAttemptResolution {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct WorkflowAgentCallDetail {
+    pub waiting_for_permission: Option<bool>,
     pub agent_definition_id: Option<String>,
     pub session_id: Option<Uuid>,
     pub thread_id: Option<Uuid>,
@@ -1085,6 +1089,10 @@ pub struct WorkflowJournalEntry {
 #[ts(optional_fields = nullable)]
 pub struct WorkflowRunStanding {
     pub state: WorkflowRunState,
+    /// A parked or interrupted run can end without resuming.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub cannot_resume: bool,
     pub open_decisions: u32,
 }
 

@@ -797,3 +797,54 @@ fn joined_workflow_and_surface_tools_and_order_sensitive_reads_declare_overlap_e
         assert!(!dispatcher.only_observes(&call(name, args)), "{name}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_topic_lists_a_permanent_interruption_by_when_it_ended() {
+    let (state, session) = sqlite_state_with_session().await;
+    let topic = state.topic_store.general_scope().await.unwrap().id;
+    let start = async || {
+        state
+            .storage
+            .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic))
+            .await
+            .unwrap()
+            .id
+    };
+    let old = start().await;
+    let newer = start().await;
+    state
+        .storage
+        .update_workflow_run_state(newer, "completed", None, None, None)
+        .await
+        .unwrap();
+    state
+        .storage
+        .record_gateway_interruption(chrono::Utc::now())
+        .await
+        .unwrap();
+    state
+        .storage
+        .set_workflow_run_terminal_account(
+            old,
+            json!({
+                "ending":{"ending":"interrupted_without_resume","reason":"script gone"},
+                "settled_at":chrono::Utc::now()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let d = dispatcher(&["workflow"]);
+    let listed = d
+        .dispatch(
+            WORKFLOW_INSPECT,
+            json!({"topic_id":"current"}),
+            &context(&state, session, &d),
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(listed["ended_runs"][0]["run_id"], json!(old));
+    assert_eq!(listed["ended_runs"][1]["run_id"], json!(newer));
+}

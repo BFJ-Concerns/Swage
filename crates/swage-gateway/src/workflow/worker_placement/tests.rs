@@ -291,6 +291,7 @@ async fn worktree_provisioning_journal_replays_lists_and_rejects_changed_argumen
     );
     let (placement_reply, placement_receive) = oneshot::channel();
     tx.send(HostCommand::ProvisionWorker {
+        cancellation: CancellationToken::new(),
         cwd: Some(repo.to_string_lossy().into_owned()),
         isolation: swage_protocol::client::workflow::WorkerIsolation::Worktree,
         reply: placement_reply,
@@ -366,6 +367,7 @@ async fn worktree_provisioning_journal_replays_lists_and_rejects_changed_argumen
     let (reply, receive) = oneshot::channel();
     replay_tx
         .send(HostCommand::ProvisionWorker {
+            cancellation: CancellationToken::new(),
             cwd: Some(repo.to_string_lossy().into_owned()),
             isolation: swage_protocol::client::workflow::WorkerIsolation::Worktree,
             reply,
@@ -411,7 +413,11 @@ async fn worktree_provisioning_journal_replays_lists_and_rejects_changed_argumen
     );
     drop(changed_tx);
     changed_task.await.unwrap();
-    state.worktree_host.shutdown().await;
+    storage
+        .update_workflow_run_state(run.id, "failed", None, None, Some("replay failed"))
+        .await
+        .unwrap();
+    state.worktree_host.shutdown(state.storage.as_ref()).await;
     assert!(
         !fixture
             .path()
@@ -470,6 +476,7 @@ async fn a_run_makes_a_worktree_only_of_what_whoever_started_it_may_read() {
             None,
             Some(repo.to_string_lossy().into_owned()),
             swage_protocol::client::workflow::WorkerIsolation::Worktree,
+            &CancellationToken::new(),
         )
         .await;
         assert_eq!(placed.is_ok(), made, "{placed:?}");
@@ -912,7 +919,7 @@ async fn assert_live_workflow_workers_write_only_inside_their_own_worktrees() {
         .expect("provision a worktree no account names");
     assert!(unclaimed_path.path.exists());
 
-    state.worktree_host.shutdown().await;
+    state.worktree_host.shutdown(state.storage.as_ref()).await;
     assert!(
         !unclaimed_path.path.exists(),
         "shutdown must still reclaim a worktree no terminal account names"
@@ -1090,6 +1097,7 @@ async fn a_run_places_no_worker_where_a_link_took_its_inherited_directory() {
             &AtomicU64::new(0),
             Some(placement),
             &serde_json::from_value(call).expect("a call"),
+            &CancellationToken::new(),
         )
         .await
     };
@@ -1133,4 +1141,119 @@ async fn a_run_places_no_worker_where_a_link_took_its_inherited_directory() {
     .await
     .expect_err("the link leads out of the placement");
     assert!(error.contains("placed workspace root"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_checkout_ends_the_hook_and_settles_the_placement() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    seed_git_repo(&repo);
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch checkout-started\nexec sleep 90\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let root = fixture.path().join("worker-worktrees");
+    let (state, storage) = crate::workflow::test_support::workflow_test_state();
+    let state = state.with_worktree_root(&root);
+    let topic = storage.general_scope().await.unwrap();
+    grant_workspace(&storage, topic.id, &repo).await;
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let checkout = root.join(run.id.to_string()).join("worker-0");
+    let place = |seq| {
+        provision_worker_command(
+            &state,
+            run.id,
+            topic.id,
+            &[],
+            seq,
+            None,
+            Some(repo.to_string_lossy().into_owned()),
+            swage_protocol::client::workflow::WorkerIsolation::Worktree,
+            &stop,
+        )
+    };
+    let interrupt = async {
+        while !checkout.join("checkout-started").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        stop.cancel();
+    };
+    let (result, ()) = tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        tokio::join!(place(0), interrupt)
+    })
+    .await
+    .expect("checkout ends at Stop");
+    assert!(result.is_err());
+    assert!(!checkout.exists());
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal[0].status, "failed");
+    assert!(place(1).await.is_err());
+    assert_eq!(
+        storage.list_workflow_journal(run.id).await.unwrap().len(),
+        1
+    );
+    assert!(state.worktree_host.list_owner(run.id).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_run_during_worker_checkout_stops_git_before_dispatch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    seed_git_repo(&repo);
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch checkout-started\nexec sleep 15\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let root = fixture.path().join("workers");
+    let (state, storage, provider, topic) =
+        crate::workflow::test_support::fallback_test_state(vec![]).await;
+    grant_workspace(&storage, topic, &repo).await;
+    let state = state.with_worktree_root(&root);
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic),
+        Json(StartInlineWorkflowRunRequest {
+            source:
+                r#"await agent("work", {model:"pinned", cwd:args.repo, isolation:"worktree"});"#
+                    .into(),
+            args: serde_json::json!({ "repo": repo }),
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let checkout = root.join(run.id.to_string()).join("worker-0");
+    tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        while !checkout.join("checkout-started").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Git reached the hook");
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        cancel_run(State(state.clone()), Default::default(), Path(run.id))
+            .await
+            .unwrap();
+        wait_for_run_state(&storage, run.id, "cancelled").await;
+    })
+    .await
+    .expect("Stop ends the checkout without waiting for Git");
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(!checkout.exists());
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    let placement = journal
+        .iter()
+        .find(|row| row.kind == "worker_placement")
+        .unwrap();
+    assert_eq!(placement.status, "failed");
+    assert!(!journal.iter().any(|row| row.kind == "agent_call"));
 }

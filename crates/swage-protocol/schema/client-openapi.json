@@ -20269,6 +20269,12 @@
             "$ref": "#/components/schemas/WorkflowCallUsage",
             "description": "What the call spent, or why that is not known. A call the provider\nreported no usage for reads as unavailable with a reason, so budget\nreconstruction never reads absence as zero spend."
           },
+          "waiting_for_permission": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "worktree": {
             "anyOf": [
               {
@@ -20445,6 +20451,19 @@
             "properties": {
               "cause": {
                 "const": "first",
+                "type": "string"
+              }
+            },
+            "required": [
+              "cause"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The worker continued after a permission decision.",
+            "properties": {
+              "cause": {
+                "const": "after_answer",
                 "type": "string"
               }
             },
@@ -22556,6 +22575,10 @@
             "format": "uuid",
             "type": "string"
           },
+          "journal_entry_id": {
+            "format": "uuid",
+            "type": "string"
+          },
           "note": {
             "description": "What the answerer said beside the verdict, where they said anything.\nThe script receives it with the verdict.",
             "type": [
@@ -22604,6 +22627,7 @@
         "required": [
           "id",
           "run_id",
+          "journal_entry_id",
           "seq",
           "content",
           "verdicts",
@@ -22762,6 +22786,10 @@
       },
       "WorkflowRunStanding": {
         "properties": {
+          "cannot_resume": {
+            "description": "A parked or interrupted run can end without resuming.",
+            "type": "boolean"
+          },
           "open_decisions": {
             "format": "uint32",
             "minimum": 0,

@@ -7,6 +7,7 @@ use std::{
 };
 
 use tokio::{process::Command, sync::Mutex};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// The folder of the data root that holds one folder of worktrees for each
@@ -173,12 +174,24 @@ impl WorktreeHost {
         seq: u64,
         repo: &Path,
     ) -> Result<ProvisionedWorktree, String> {
+        self.provision_until(owner_id, seq, repo, &CancellationToken::new())
+            .await
+    }
+
+    pub async fn provision_until(
+        &self,
+        owner_id: Uuid,
+        seq: u64,
+        repo: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<ProvisionedWorktree, String> {
         let path = self
             .config
             .root
             .join(owner_id.to_string())
             .join(format!("worker-{seq}"));
-        self.provision_at(owner_id, seq, repo, path, None).await
+        self.provision_at(owner_id, seq, repo, path, None, cancellation)
+            .await
     }
 
     pub async fn restore(
@@ -188,9 +201,17 @@ impl WorktreeHost {
         repo: &Path,
         path: &Path,
         base_commit: Option<String>,
+        cancellation: &CancellationToken,
     ) -> Result<ProvisionedWorktree, String> {
-        self.provision_at(owner_id, seq, repo, path.to_path_buf(), base_commit)
-            .await
+        self.provision_at(
+            owner_id,
+            seq,
+            repo,
+            path.to_path_buf(),
+            base_commit,
+            cancellation,
+        )
+        .await
     }
 
     async fn provision_at(
@@ -200,7 +221,11 @@ impl WorktreeHost {
         repo: &Path,
         path: PathBuf,
         restored_base_commit: Option<String>,
+        cancellation: &CancellationToken,
     ) -> Result<ProvisionedWorktree, String> {
+        if cancellation.is_cancelled() {
+            return Err("WorkflowCancelledError".into());
+        }
         let key = (owner_id, seq);
         if let Some(existing) = self.inner.lock().await.get(&key) {
             return Ok(existing.clone());
@@ -228,21 +253,20 @@ impl WorktreeHost {
             .await
             .map_err(|error| format!("cannot create worktree root: {error}"))?;
         let target = restored_base_commit.as_deref().unwrap_or("HEAD");
-        let output = host_git("git")
-            .args(["-C", &repo.to_string_lossy(), "worktree", "add", "--detach"])
-            .arg(&path)
-            .arg(target)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .map_err(|error| format!("failed to start git worktree provisioning: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "git worktree provisioning failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+        let new_path = !path.try_exists().map_err(|error| error.to_string())?;
+        let added = add_worktree(&repo, &path, target, cancellation).await;
+        if cancellation.is_cancelled() {
+            // A hook can hold git open even after checkout. Only unwind a
+            // path made for this attempt, never a worker's restored files.
+            if new_path
+                && path.join(".git").is_file()
+                && let Err(error) = remove_checkout(&repo, &path, true).await
+            {
+                tracing::warn!(path = %path.display(), %error, "could not undo a stopped checkout");
+            }
+            return Err("WorkflowCancelledError".into());
         }
-        let base_commit = git_stdout(&path, ["rev-parse", "HEAD"]).await?;
+        let base_commit = added?;
         let worktree = ProvisionedWorktree {
             owner_id,
             seq,
@@ -463,7 +487,10 @@ impl WorktreeHost {
         let _ = tokio::fs::remove_dir(self.config.root.join(owner_id.to_string())).await;
     }
 
-    pub async fn shutdown(&self) {
+    /// A workflow interrupted by shutdown still reads as running until
+    /// the next startup. Its journal can restore the checkout's base commit,
+    /// but only the checkout itself has the worker's uncommitted edits.
+    pub async fn shutdown(&self, storage: &dyn swage_storage::WorkflowStore) {
         let owner_ids = self
             .inner
             .lock()
@@ -472,7 +499,13 @@ impl WorktreeHost {
             .map(|item| item.owner_id)
             .collect::<std::collections::HashSet<_>>();
         for owner_id in owner_ids {
-            self.cleanup_owner(owner_id).await;
+            match storage.get_workflow_run(owner_id).await {
+                Ok(Some(run)) if !crate::tool::workflow_run_status::never_goes_on(&run) => {}
+                Ok(_) => self.cleanup_owner(owner_id).await,
+                Err(error) => {
+                    tracing::warn!(%owner_id, %error, "could not check worktree ownership at shutdown; leaving it for startup recovery");
+                }
+            }
         }
     }
 }
@@ -545,16 +578,78 @@ async fn git_stdout<const N: usize>(repo: &Path, args: [&str; N]) -> Result<Stri
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Keep git and its checkout hooks in one group. Drain stderr before
+/// reaping the leader so its process id still names this group at Stop.
+async fn add_worktree(
+    repo: &Path,
+    path: &Path,
+    target: &str,
+    cancellation: &CancellationToken,
+) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+
+    if cancellation.is_cancelled() {
+        return Err("WorkflowCancelledError".into());
+    }
+    let mut git = host_git("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "add", "--detach"])
+        .arg(path)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("failed to start git worktree provisioning: {error}"))?;
+    let mut pipe = git.stderr.take().expect("git stderr is piped");
+    let mut errors = Vec::new();
+    let status = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => {
+            if let Some(group) = git.id().and_then(|id| libc::pid_t::try_from(id).ok()) {
+                // Safety: git is the unreaped leader of its own group.
+                if unsafe { libc::killpg(group, libc::SIGKILL) } != 0 {
+                    tracing::warn!(error = %std::io::Error::last_os_error(), "could not stop checkout group");
+                    git.start_kill().map_err(|error| error.to_string())?;
+                }
+            }
+            git.wait().await.map_err(|error| error.to_string())?;
+            return Err("WorkflowCancelledError".into());
+        }
+        result = async {
+            pipe.read_to_end(&mut errors).await?;
+            git.wait().await
+        } => result.map_err(|error| format!("failed to wait for git worktree provisioning: {error}"))?,
+    };
+    if !status.success() {
+        return Err(format!(
+            "git worktree provisioning failed: {}",
+            String::from_utf8_lossy(&errors).trim()
+        ));
+    }
+    git_stdout(path, ["rev-parse", "HEAD"]).await
+}
+
 async fn remove_worktree(repo: &Path, path: &Path) -> Result<(), String> {
-    let removed = host_git("git")
-        .args([
-            "-C",
-            &repo.to_string_lossy(),
-            "worktree",
-            "remove",
-            "--force",
-            &path.to_string_lossy(),
-        ])
+    remove_checkout(repo, path, false).await
+}
+
+async fn remove_checkout(repo: &Path, path: &Path, interrupted: bool) -> Result<(), String> {
+    let mut command = host_git("git");
+    command
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "remove", "--force"]);
+    if interrupted {
+        // Git locks a checkout during add. Only the attempt we just
+        // stopped can have left this new directory locked.
+        command.arg("--force");
+    }
+    let removed = command
+        .arg(path)
         .stdin(Stdio::null())
         .output()
         .await
@@ -661,7 +756,9 @@ mod tests {
         assert!(!removed.changed && removed.removed);
         assert!(first.path.exists(), "changed worktree remains for merging");
         assert!(!second.path.exists(), "unchanged worktree is removed");
-        resumed_host.shutdown().await;
+        resumed_host
+            .shutdown(&crate::test_support::MockStorage::new())
+            .await;
         host.cleanup_owner(owner_id).await;
         assert!(!first.path.exists() && !second.path.exists());
         assert!(
@@ -763,7 +860,14 @@ mod tests {
             .expect("recover retained placement");
         assert!(path.path.exists(), "the durable claim survives recovery");
         restarted
-            .restore(owner, 0, &repo, &path.path, Some(path.base_commit.clone()))
+            .restore(
+                owner,
+                0,
+                &repo,
+                &path.path,
+                Some(path.base_commit.clone()),
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         restarted.release(owner).await;
@@ -800,7 +904,8 @@ mod tests {
         let terminal_run = Uuid::new_v4();
         host.retain(terminal_run, &[claimed.path.to_string_lossy().into_owned()])
             .await;
-        host.shutdown().await;
+        host.shutdown(&crate::test_support::MockStorage::new())
+            .await;
 
         assert!(
             claimed.path.exists(),
@@ -828,6 +933,7 @@ mod tests {
                 &repo,
                 &claimed.path,
                 Some(claimed.base_commit.clone()),
+                &CancellationToken::new(),
             )
             .await
             .unwrap();
@@ -982,6 +1088,7 @@ mod tests {
                 &repo,
                 &original.path,
                 Some(original.base_commit.clone()),
+                &CancellationToken::new(),
             )
             .await
             .unwrap();

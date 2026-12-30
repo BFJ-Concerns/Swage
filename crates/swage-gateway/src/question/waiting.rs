@@ -104,6 +104,7 @@ pub(crate) async fn leave(
     };
     let call = (question.tool_name, question.arguments);
     let also_opens = AlsoOpens::told_in(question.context.as_ref());
+    let worker = is_worker(state, session_id).await?;
     let earlier = match place.schedule_id {
         Some(schedule_id) if !super::validity::is_limits_change(&question.subject) => {
             let schedule_access = match state.storage.get_schedule(schedule_id).await? {
@@ -131,6 +132,9 @@ pub(crate) async fn leave(
                     let refused = asked.state == ApprovalState::Rejected;
                     let pending = asked.state == ApprovalState::Pending
                         && matches!(asked.owner, QuestionOwner::Session(_));
+                    if worker && pending && asked_in(asked) != turn_id {
+                        return false;
+                    }
                     if !refused && !pending {
                         return false;
                     }
@@ -167,7 +171,8 @@ pub(crate) async fn leave(
                 .await?
                 .into_iter()
                 .find(|asked| {
-                    asked.subject == question.subject
+                    (!worker || asked_in(asked) == turn_id)
+                        && asked.subject == question.subject
                         && asked.allows_once(
                             &question.subject,
                             Some(&call),
@@ -470,6 +475,7 @@ pub(crate) async fn is_open(
     call: Option<&(String, serde_json::Value)>,
     expected_change_digest: Option<&str>,
 ) -> Result<bool, GatewayError> {
+    let worker = is_worker(state, session_id).await?.then_some(session_id);
     for session_id in asked_from(state, session_id, schedule_id).await? {
         let pending = state.storage.list_pending_by_session(session_id).await?;
         let pending = deadline::pending_questions(state, pending)
@@ -477,6 +483,12 @@ pub(crate) async fn is_open(
             .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
         if pending.iter().any(|question| {
             matches!(question.owner, QuestionOwner::Session(_))
+                && worker.is_none_or(|id| {
+                    question
+                        .place
+                        .as_ref()
+                        .is_some_and(|place| place.session_id == id)
+                })
                 && question.subject == *asked
                 && question.allows_once(asked, call, &[], schedule_id, expected_change_digest)
         }) {
@@ -808,10 +820,31 @@ async fn follow_from(
     }
 }
 
+async fn is_worker(state: &AppState, session_id: Uuid) -> Result<bool, GatewayError> {
+    Ok(state
+        .storage
+        .get_session(session_id)
+        .await?
+        .is_some_and(|session| {
+            matches!(
+                session.origin,
+                swage_storage::SessionOrigin::WorkflowWorker { .. }
+            )
+        }))
+}
+
 async fn follow_decision(
     state: &AppState,
     question: &ApprovalRequest,
 ) -> Result<Option<bool>, GatewayError> {
+    // The script still owns the worker. Its next turn carries the
+    // decision, even after a restart. A separate queued turn would race it.
+    if crate::workflow::worker_asks_for_work(question)
+        && let Some(place) = &question.place
+        && is_worker(state, place.session_id).await?
+    {
+        return Ok(None);
+    }
     if let Some(asked_in) = question.session_id {
         let conversation = conversation_of(state, asked_in).await?;
         match (&question.subject, question.state.clone()) {
@@ -950,7 +983,7 @@ pub(super) async fn say_once(
 /// What the next turn reads of a question that was refused. A delivered notice
 /// reaches the model in a frame saying that nothing in it is an instruction,
 /// so this states what the person decided and gives no instruction.
-fn refused_message(question: &ApprovalRequest) -> String {
+pub(crate) fn refused_message(question: &ApprovalRequest) -> String {
     format!(
         "The user said no to this question, which Swage had put to them:\n\n\
          <question-put>\n\n{}\n\n</question-put>\n\n\
@@ -965,7 +998,7 @@ fn refused_message(question: &ApprovalRequest) -> String {
 /// What the agent reads as its work is started again. It arrives as a message
 /// on the person's side of the conversation, so it says who it is from, and
 /// the question and the call, whose words are not instructions, are in tags.
-fn allowed_message(question: &ApprovalRequest, scope: AnswerScope) -> String {
+pub(crate) fn allowed_message(question: &ApprovalRequest, scope: AnswerScope) -> String {
     let reach = super::chats::reaches(scope);
     let mut message = format!(
         "This is from Swage. The user said yes, {reach}, to this question:\n\n\

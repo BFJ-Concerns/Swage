@@ -2927,8 +2927,12 @@ pub trait WorkflowStore: Send + Sync {
     /// taken. An answer still queued, or one the script passes over, takes
     /// none.
     async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError>;
-    /// What a conversation card needs, without loading worker instructions or results.
-    async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
+    /// State, open decision count and whether the run cannot resume, for a
+    /// conversation card without loading worker instructions or results.
+    async fn workflow_run_standing(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(String, u32, bool)>, StorageError>;
     /// The questions `workflow_run_standing` counts, first asked first,
     /// whichever way the script asked each.
     async fn open_workflow_questions(
@@ -5669,7 +5673,7 @@ mod tests {
         async fn workflow_run_standing(
             &self,
             _: Uuid,
-        ) -> Result<Option<(String, u32)>, StorageError> {
+        ) -> Result<Option<(String, u32, bool)>, StorageError> {
             Ok(None)
         }
         async fn open_workflow_questions(

@@ -1368,6 +1368,17 @@ impl ApprovalStore for SqliteStorage {
             };
             let mut matched = None;
             for (answer, stored_digest) in unused {
+                // A worker continues on its own answer. Another worker
+                // sharing the conversation must not spend its one-off yes.
+                if let Some(place) = &answer.place
+                    && sessions.first() != Some(&place.session_id)
+                    && tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND origin_kind='workflow_worker')",
+                        [place.session_id.to_string()], |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    continue;
+                }
                 let masked_without_digest = stored_digest.is_none()
                     && (answer
                         .tool_name
@@ -1910,6 +1921,8 @@ impl ApprovalStore for SqliteStorage {
                    AND id IN (SELECT id FROM session_questions WHERE session_id IS NULL)",
                 [],
             )?;
+            let rows_changed =
+                rows_changed + super::workflow::close_finished_worker_questions(conn, None)?;
             Ok(rows_changed as u64)
         })
         .await
@@ -2930,6 +2943,66 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_workers_one_off_answer_is_not_a_siblings_to_use() {
+        use swage_protocol::client::question::{QuestionOwner, QuestionPlace};
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (topic, conversation) = make_session(&storage, "workers").await;
+        let run = crate::fixtures::new_workflow_run(topic);
+        let run_id = crate::store::WorkflowStore::create_workflow_run(&storage, run)
+            .await
+            .unwrap()
+            .id;
+        let worker = async || {
+            storage
+                .create_session(NewSession {
+                    origin: crate::model::SessionOrigin::WorkflowWorker { run_id },
+                    ..crate::fixtures::new_session(topic)
+                })
+                .await
+                .unwrap()
+                .id
+        };
+        let asking = worker().await;
+        let sibling = worker().await;
+        let request = NewApprovalRequest {
+            owner: QuestionOwner::Session(conversation),
+            place: Some(QuestionPlace {
+                session_id: asking,
+                topic_id: Some(topic),
+                schedule_id: None,
+                task_id: None,
+                agent_id: None,
+                turn_id: Some(Uuid::new_v4()),
+            }),
+            ..tool_request(Uuid::nil())
+        };
+        let call = (
+            request.tool_name.clone().unwrap(),
+            request.tool_arguments.clone().unwrap(),
+        );
+        let subject = request.subject.clone();
+        let asked = storage.create_approval(request).await.unwrap();
+        storage
+            .decide_session_question(conversation, asked.id, allow(AnswerScope::Once, vec![]))
+            .await
+            .unwrap();
+        let take = |session| {
+            storage.use_answer(
+                vec![session, conversation],
+                None,
+                None,
+                subject.clone(),
+                Some(call.clone()),
+                vec![],
+            )
+        };
+        assert!(take(sibling).await.unwrap().is_none());
+        assert_eq!(take(asking).await.unwrap().unwrap().id, asked.id);
+        assert!(take(asking).await.unwrap().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
