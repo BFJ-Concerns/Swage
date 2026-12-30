@@ -283,7 +283,7 @@ async fn claim_and_relaunch(
     source: String,
     grant: Option<serde_json::Value>,
 ) -> Result<WorkflowRun, ApiError> {
-    let Some(generation) = claim_run(&state, &run).await.map_err(internal)? else {
+    let Some(generation) = claim_run(&state, &run).await? else {
         return Err(ApiError::conflict(format!(
             "workflow run {} is no longer {}; not resuming",
             run.id, run.state
@@ -327,11 +327,7 @@ async fn resumable_workflow_runs(state: &AppState) -> Vec<WorkflowRunRecord> {
 /// ended at the next pass, not when its wake falls due — a wait on an event
 /// may have none for a century.
 async fn parked_workflow_runs(state: &AppState) -> Vec<WorkflowRunRecord> {
-    let furthest = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
-        .and_then(|date| date.and_hms_opt(23, 59, 59))
-        .expect("a valid date")
-        .and_utc();
-    match state.storage.list_due_parked_workflow_runs(furthest).await {
+    match state.storage.list_parked_workflow_runs().await {
         Ok(runs) => runs,
         Err(error) => {
             tracing::warn!(%error, "could not list parked workflow runs");
@@ -379,6 +375,7 @@ async fn end_if_owed(state: &AppState, run: &WorkflowRunRecord) -> bool {
 /// everything else `resumable_workflow_runs` owes. Returns how many runs
 /// were relaunched.
 pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
+    super::child_run::stop_orphaned_generations(state).await;
     let mut resumed = 0;
     let due = resumable_workflow_runs(state).await;
     for run in parked_workflow_runs(state).await {

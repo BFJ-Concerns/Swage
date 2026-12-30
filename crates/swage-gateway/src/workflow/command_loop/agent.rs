@@ -684,13 +684,16 @@ pub(super) async fn admit(
     let recovered_spend = Arc::clone(&run.recovered_spend);
 
     Outcome::Pending(current_seq, async move {
-        let permit = match semaphore.acquire().await {
-            Ok(permit) => permit,
-            Err(_) => {
+        let permit = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err("WorkflowCancelledError"),
+            permit = semaphore.acquire() => permit.map_err(|_| "workflow concurrency gate closed"),
+        };
+        let permit = match permit {
+            Ok(permit) if !cancellation.is_cancelled() => permit,
+            other => {
                 reservations.release(&mut token_budget.lock().await.default);
-                return Err(WorkflowHostError::Message(
-                    "workflow concurrency gate closed".into(),
-                ));
+                return Err(other.err().unwrap_or("WorkflowCancelledError").into());
             }
         };
         let hash = request_hash;

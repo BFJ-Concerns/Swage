@@ -4624,3 +4624,69 @@ async fn a_worker_on_its_fallback_model_records_that_model_during_its_turn() {
         vec![Some("fallback".to_owned())]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_call_waiting_for_a_place_never_dispatches() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (state, provider) = scripted_state(&storage, vec![]);
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let host = tokio::spawn(run_host_commands(
+        state,
+        run.id,
+        topic.id,
+        vec![],
+        vec![],
+        None,
+        None,
+        WorkflowBudget {
+            max_concurrent_agent_calls: Some(1),
+            ..Default::default()
+        },
+        vec![],
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        CancellationToken::new(),
+        PARK_TIMER_THRESHOLD_MS,
+        rx,
+    ));
+    let first = CancellationToken::new();
+    let queued = CancellationToken::new();
+    let dispatch = |prompt, cancellation| {
+        let (reply, receiver) = oneshot::channel();
+        tx.send(HostCommand::Agent {
+            request: worker_call_request(prompt),
+            resolved_working_directory: None,
+            cancellation,
+            reply,
+        })
+        .unwrap();
+        receiver
+    };
+    let busy = dispatch("busy", first.clone());
+    wait_for_provider_requests(&provider, 1).await;
+    let waiting = dispatch("queued", queued.clone());
+    queued.cancel();
+    let result = tokio::time::timeout(crate::test_support::HANG_BOUND, waiting).await;
+    first.cancel();
+    drop(tx);
+    host.await.unwrap();
+    assert!(busy.await.unwrap().is_err());
+    assert!(
+        result
+            .expect("Stop does not wait for a place")
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        storage.list_workflow_journal(run.id).await.unwrap().len(),
+        1
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}

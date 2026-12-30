@@ -1428,3 +1428,134 @@ async fn parking_checks_the_event_beside_a_hold_as_it_writes_the_wait() {
     let ended = wait_for_run_state_in(&storage, run.id, &["completed", "parked"]).await;
     assert_eq!(ended.final_output, Some(serde_json::json!("ship")));
 }
+
+#[tokio::test]
+async fn a_stop_during_a_failed_start_wins_and_a_stale_resume_cannot_restart_it() {
+    for first_start in [true, false] {
+        let (state, storage) = workflow_test_state();
+        let topic = storage.general_scope().await.unwrap();
+        let run = inline_run(&storage, topic.id, "return 1;").await;
+        storage
+            .update_workflow_run_state(run.id, "interrupted", None, None, None)
+            .await
+            .unwrap();
+        let stale = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+        let generation = super::claim_run(&state, &stale).await.unwrap().unwrap();
+        stop(&state, run.id).await.unwrap();
+        if first_start {
+            super::fail_unlaunched_run(&state, &run, generation, "journal unavailable").await;
+        } else {
+            super::return_unlaunched_run(&state, run.id, generation).await;
+            assert!(super::claim_run(&state, &stale).await.unwrap().is_none());
+            resume_owed_workflow_runs(&state).await;
+        }
+        let ended = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+        assert_eq!(ended.state, "cancelled");
+        assert_eq!(
+            ended.terminal_account.unwrap()["cancellation"]["source"],
+            "API request"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stop_after_restart_keeps_the_output_the_engine_already_returned() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    let run = inline_run(&storage, topic.id, "return 'different';").await;
+    let outcome = super::WorkflowRunOutcome {
+        expected_state: "running",
+        state: "completed",
+        output: Some(serde_json::json!("original")),
+        error: None,
+        handover: None,
+        cancellation: None,
+        events: vec![],
+    };
+    storage
+        .create_audit_event(crate::workflow::reached_ending::reached_ending_event(
+            run.id, &outcome,
+        ))
+        .await
+        .unwrap();
+    storage
+        .record_gateway_interruption(chrono::Utc::now())
+        .await
+        .unwrap();
+    stop(&state, run.id).await.unwrap();
+    let ended = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, "completed");
+    assert_eq!(ended.final_output, outcome.output);
+    assert!(
+        !audit_event_kinds(&storage, run.id)
+            .await
+            .iter()
+            .any(|kind| kind == "cancellation_requested")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unwritable_child_ending_does_not_block_other_wakes() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    let parent = inline_run(&storage, topic.id, "return null;").await;
+    let child = storage
+        .create_workflow_run(swage_storage::NewWorkflowRun {
+            parent_run_id: Some(parent.id),
+            parent_seq: Some(0),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .unwrap();
+    storage
+        .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+            run_id: parent.id,
+            seq: 0,
+            kind: "workflow_call".into(),
+            args_hash: "child".into(),
+            request: serde_json::json!({}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    storage
+        .set_workflow_run_parked(child.id, chrono::Utc::now() + chrono::Duration::days(2))
+        .await
+        .unwrap();
+    storage
+        .update_workflow_run_state(parent.id, "interrupted", None, None, None)
+        .await
+        .unwrap();
+    let stop = swage_protocol::client::workflow::WorkflowRunCancellation {
+        source: "API request".into(),
+        actor: None,
+        session_id: None,
+        requested_at: chrono::Utc::now(),
+    };
+    crate::workflow::cancellation::record_cancellation_request(
+        storage.as_ref(),
+        parent.id,
+        None,
+        &stop,
+    )
+    .await
+    .unwrap();
+    let other = inline_run(&storage, topic.id, "return 42;").await;
+    storage
+        .update_workflow_run_state(other.id, "interrupted", None, None, None)
+        .await
+        .unwrap();
+    reject_terminal_budget_completion(&storage, "reject_child", child.id).await;
+    tokio::time::timeout(
+        crate::test_support::HANG_BOUND,
+        resume_owed_workflow_runs(&state),
+    )
+    .await
+    .expect("one wake pass completes");
+    wait_for_run_state(&storage, other.id, "completed").await;
+    drop_trigger(&storage, "reject_child").await;
+    resume_owed_workflow_runs(&state).await;
+    wait_for_run_state(&storage, child.id, "cancelled").await;
+}

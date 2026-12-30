@@ -1437,3 +1437,30 @@ async fn a_caught_child_failure_is_journalled() {
         call.error_message
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_pass_finds_a_working_child_its_parent_never_rejoined() {
+    let (state, storage) = workflow_test_state();
+    let (parent, child) = recorded_parent_and_child(&storage, "interrupted").await;
+    crate::workflow::engine_supervision::launch_existing_run(
+        state.clone(),
+        child.clone(),
+        "for (;;) await wait({timerMs: 25});".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    // The parent ended while its child could not be found. Nothing
+    // running the parent's script remains to report its Stop.
+    storage
+        .update_workflow_run_state(parent.id, "cancelled", None, None, None)
+        .await
+        .unwrap();
+    resume_owed_workflow_runs(&state).await;
+    let ended =
+        crate::workflow::test_support::wait_for_run_state(&storage, child.id, "cancelled").await;
+    assert_ended_for_its_parent(
+        &ended,
+        &storage.list_workflow_journal(child.id).await.unwrap(),
+    );
+}

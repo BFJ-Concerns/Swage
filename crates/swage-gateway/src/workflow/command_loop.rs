@@ -541,8 +541,7 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 cancellation,
                 reply,
             } => {
-                // Stop reaches the worker after the wait for a slot. The
-                // worker owns every attempt, including its fallback.
+                // Stop covers the wait for a slot as well as each attempt.
                 let outcome =
                     agent::admit(&mut run, request, resolved_working_directory, cancellation).await;
                 driver.alongside(
