@@ -1,16 +1,19 @@
 use serde_json::{Value, json};
 use swage_tool::normalisation::IgnoredArguments;
+use swage_tool::tool::AboutOtherTools;
 
 pub(super) const DESCRIPTION: &str = "List the model providers this installation is \
      configured with and the models under each, or change one model's settings. Use it \
      when the person asks which providers or models are configured, or wants a model's \
      settings changed: its reasoning control and default effort, how its reasoning is sent \
      back, whether it reads images or takes tools, or whether it is the default model or \
-     the Light work model. For the model ids and effort levels an agent definition or a \
-     workflow call may name, use `model_list`; to give one agent its own model or mark its \
-     work as light, `agent_definition`; for this session's effort, `session_effort`. \
-     Providers and models are not added, removed or switched on or off here, nor endpoints \
-     or credentials changed: that is done in Settings.\n\n\
+     the Light work model. The model ids and effort levels an agent definition or a \
+     workflow call may name are `model_list`'s. Giving one agent its own model, or marking \
+     its work as light, is `agent_definition`'s. This session's effort is \
+     `session_effort`'s. Providers and models are not added, removed or switched on or off \
+     here, nor endpoints or credentials changed: that is done in Settings. `settings` \
+     makes those changes, and changes to several models in one call; for one configured \
+     model, use this tool.\n\n\
      `list` gives each provider under its id, with its `protocol`, its endpoint and \
      whether a credential is stored, and under it the models the person set up and those \
      its own listing names, less any that cannot hold a conversation. Each model is under \
@@ -40,6 +43,33 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      the whole installation. They apply to turns that start afterwards. A conversation \
      keeps the model it is on and an effort chosen for it. The result gives the answers as \
      `list` does.";
+
+/// The stretches of [`DESCRIPTION`] that are only about other tools.
+pub(super) const ABOUT_OTHER_TOOLS: &[AboutOtherTools] = &[
+    AboutOtherTools {
+        tools: &["model_list"],
+        text: " The model ids and effort levels an agent definition or a workflow call may \
+            name are `model_list`'s.",
+    },
+    AboutOtherTools {
+        tools: &["agent_definition"],
+        text: " Giving one agent its own model, or marking its work as light, is \
+            `agent_definition`'s.",
+    },
+    AboutOtherTools {
+        tools: &["session_effort"],
+        text: " This session's effort is `session_effort`'s.",
+    },
+    AboutOtherTools {
+        tools: &["settings"],
+        text: " `settings` makes those changes, and changes to several models in one call; \
+            for one configured model, use this tool.",
+    },
+    AboutOtherTools {
+        tools: &["topic"],
+        text: ": `topic`'s `list_topics` gives the model each topic opens on",
+    },
+];
 
 pub(super) const SEVERAL_TOOL_CALLS_DESCRIPTION: &str = "Whether the model can make several \
      tool calls in one reply. This records what it can do, and changes neither \
