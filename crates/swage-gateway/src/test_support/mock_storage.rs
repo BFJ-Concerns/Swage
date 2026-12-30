@@ -2224,6 +2224,8 @@ impl InMemoryDb {
             turn_id: None,
             gate: None,
             script: None,
+            sending_notice: false,
+            delivery_interruption: None,
             output_text: None,
             error_message: run.error_message,
             created_at: chrono::Utc::now(),

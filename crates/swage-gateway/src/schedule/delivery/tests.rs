@@ -320,6 +320,7 @@ async fn a_gateway_stopped_while_sending_keeps_the_output_and_what_each_destinat
     assert_eq!(run.output_text.as_deref().map(str::trim), Some("report"));
     assert_eq!(statuses(&run), [Sent, Uncertain, Waiting]);
     let words = run.error_message.unwrap();
+    assert!(words.contains("Swage stopped"), "{words}");
     assert!(
         words.contains("It may have arrived") && words.contains("Nothing has been sent there yet"),
         "{words}"
@@ -555,17 +556,28 @@ async fn deleting_a_runs_conversation_lets_the_message_under_way_finish_and_send
             async move { crate::schedule::trigger_schedule(&state, id).await }
         });
         first.is_holding().await;
-        let session = latest_run(state, id).await.session_id.unwrap();
+        let sending = latest_run(state, id).await;
+        let firing_run = sending.id;
+        let session = sending.session_id.unwrap();
         assert!(fixture.storage.delete_session(session).await.unwrap());
         first.release.notify_one();
         firing.await.unwrap().unwrap();
 
         assert_eq!(second.received().len(), 0);
+        let log = state.storage.list_delivery_records().await.unwrap();
+        assert!(log.iter().any(|entry| entry.run_id == Some(firing_run)
+            && entry.status == "sent"
+            && entry.session_id.is_none()));
         let run = latest_run(state, id).await;
         assert_eq!(statuses(&run), sent);
         let recorded = state.storage.get_schedule_run(run.id).await.unwrap();
         assert_eq!(recorded.unwrap().state, state_of_run);
         if addresses == 2 {
+            let reason = run.error_message.as_deref().unwrap();
+            assert!(
+                reason.contains("deleted") && reason.contains("Nothing has been sent"),
+                "{reason}"
+            );
             let done = send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
                 .await
                 .unwrap();
@@ -892,4 +904,66 @@ async fn deleting_a_schedule_does_not_turn_its_uncertain_delivery_into_a_chat_re
             .iter()
             .all(|channel| channel.uncertain_replies.is_none())
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_short_answer_is_kept_but_only_the_failure_notice_goes_out() {
+    use swage_core::{FinishReason, StreamChunk};
+    for queued in [false, true] {
+        let fixture = fixture(0, |_| {}).await;
+        let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
+            vec![
+                StreamChunk::Delta {
+                    content: "unfinished report".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Length),
+                },
+            ],
+            fixture.storage.clone(),
+            None,
+        )
+        .await;
+        let destination = Destination::new([Status(503)]).await;
+        let mut requested = request("true", ScriptFollowUp::WakeAgent);
+        requested.script = None;
+        requested.session = SessionPolicy::Continuation { session_id };
+        requested.routing = Some(to(&[&destination]));
+        let id = crate::schedule::create_schedule(&state, requested, ScheduleCreator::User)
+            .await
+            .unwrap()
+            .id;
+        if queued {
+            state
+                .occupy_session(session_id, CancellationToken::new())
+                .await;
+        }
+        let first = crate::schedule::trigger_schedule(&state, id)
+            .await
+            .unwrap()
+            .run;
+        if queued {
+            assert_eq!(first.state, ScheduleRunState::Pending);
+            state.vacate_session(session_id).await;
+            let _ = crate::turn_queue::drain_queue(&state, session_id).await;
+        }
+        let run = latest_run(&state, id).await;
+        assert_eq!(run.state, ScheduleRunState::Failed);
+        assert_eq!(run.output_text.as_deref(), Some("unfinished report"));
+        assert_eq!(statuses(&run), [Failed]);
+        let notice = destination.received();
+        assert_eq!(notice.len(), 1);
+        assert!(!notice[0].contains("unfinished report"));
+        assert!(notice[0].contains("cut short"));
+        let sent = send_run_again(&state, id, run.id, Default::default(), RouteCaller::PERSON)
+            .await
+            .unwrap();
+        assert_eq!(statuses(&sent), [Sent]);
+        assert_eq!(sent.state, ScheduleRunState::Failed);
+        assert_eq!(sent.error_message, run.error_message);
+        assert_eq!(
+            destination.received(),
+            [notice[0].clone(), notice[0].clone()]
+        );
+    }
 }

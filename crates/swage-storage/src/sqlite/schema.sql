@@ -210,6 +210,8 @@ CREATE TABLE schedule_runs (
     -- The script as this run ran it and what came of it, as JSON.
     script_json    TEXT,
     output_text    TEXT,
+    sending_notice INTEGER NOT NULL DEFAULT 0 CHECK (sending_notice IN (0, 1)),
+    delivery_interruption TEXT,
     error_message  TEXT,
     created_at     TEXT NOT NULL,
     started_at     TEXT,

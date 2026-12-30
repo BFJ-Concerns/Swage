@@ -231,12 +231,12 @@ impl DeliveryStore for SqliteStorage {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let run_id = new.run_id.to_string();
-            if new.is_output {
-                tx.execute(
-                    "UPDATE schedule_runs SET output_text = ?2 WHERE id = ?1",
-                    params![run_id, new.content],
-                )?;
-            }
+            tx.execute(
+                "UPDATE schedule_runs SET sending_notice = NOT ?3,
+                 output_text = CASE WHEN ?3 THEN ?2 ELSE output_text END
+                 WHERE id = ?1",
+                params![run_id, new.content, new.is_output],
+            )?;
             let begun = schedule_deliveries(&tx, "run_id = ?1", &run_id)?;
             if !begun.is_empty() && begun.iter().all(|one| one.content == new.content) {
                 tx.commit()?;
@@ -286,7 +286,22 @@ impl DeliveryStore for SqliteStorage {
         let mut delivery = delivery.clone();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            let entry = log_entry(&delivery);
+            // A conversation deleted during the request has already been
+            // detached from this destination by the foreign keys.
+            let mut entry = log_entry(&delivery);
+            (entry.session_id, entry.turn_id) = tx.query_row(
+                "SELECT session_id, turn_id FROM schedule_deliveries
+                 WHERE run_id = ?1 AND position = ?2",
+                params![delivery.run_id.to_string(), delivery.position],
+                |row| {
+                    let session: Option<String> = row.get(0)?;
+                    let turn: Option<String> = row.get(1)?;
+                    Ok((
+                        session.as_deref().map(parse_uuid).transpose()?,
+                        turn.as_deref().map(parse_uuid).transpose()?,
+                    ))
+                },
+            )?;
             // For the gateway's own log the entry is the delivery itself.
             // Anywhere else the run's own account of it is enough.
             if let Err(error) = insert_delivery_record(&tx, entry) {
@@ -302,7 +317,8 @@ impl DeliveryStore for SqliteStorage {
                 let id = delivery.run_id.to_string();
                 let remaining = problem(&schedule_deliveries(&tx, "run_id = ?1", &id)?);
                 tx.execute(
-                    "UPDATE schedule_runs SET error_message = ?2,
+                    "UPDATE schedule_runs SET error_message =
+                         COALESCE(delivery_interruption || ' ', '') || ?2,
                      state = CASE WHEN ?2 IS NULL THEN 'completed' ELSE 'failed' END
                      WHERE id = ?1 AND state = 'failed'",
                     params![id, remaining],

@@ -2933,6 +2933,12 @@ pub struct ScheduleRun {
     /// The schedule's script as this run ran it, when it has one.
     pub script: Option<ScriptRun>,
     pub output_text: Option<String>,
+    /// Retrying a notice can never make the work itself successful.
+    #[serde(default)]
+    pub sending_notice: bool,
+    /// Why delivery stopped, independent of what still has to arrive.
+    #[serde(default)]
+    pub delivery_interruption: Option<String>,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -3745,6 +3751,7 @@ pub struct ScheduleRunUpdate {
     /// it starts and again as it ends.
     pub script: Option<ScriptRun>,
     pub output_text: Option<String>,
+    pub delivery_interruption: Option<String>,
     /// Record why nothing was sent in the same write as the ending.
     pub no_delivery: Option<String>,
     pub error_message: Option<String>,

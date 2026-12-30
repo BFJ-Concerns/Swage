@@ -1358,6 +1358,7 @@ async fn retry_deliveries(
 fn only_its_delivery_failed(run: &ScheduleRun) -> bool {
     run.state == ScheduleRunState::Failed
         && run.output_text.is_some()
+        && !run.sending_notice
         && !matches!(
             run.script.as_ref().and_then(|script| script.result),
             Some(ScriptResult::Failed | ScriptResult::Stopped)
@@ -2430,39 +2431,101 @@ async fn run_body(
     )
     .await;
 
-    // Shutdown keeps any stored partial reply on the interrupted run.
-    // Only successful output reaches delivery.
-    if state
-        .turn_shutdown_started
-        .load(std::sync::atomic::Ordering::Acquire)
-        && let Some(turn) = state.storage.get_turn(turn_id).await?
-        && turn.state == swage_storage::TurnState::Interrupted
+    let Some(turn) = state.storage.get_turn(turn_id).await? else {
+        return Err(output
+            .err()
+            .unwrap_or(GatewayError::ConversationNotFound { id: session_id })
+            .into());
+    };
+    if !turn.state.is_terminal() {
+        return Err(output
+            .err()
+            .unwrap_or_else(|| GatewayError::RuntimeError("The agent's turn did not end.".into()))
+            .into());
+    }
+    agent_outcome(state, schedule, run.id, session_id, &turn)
+        .await
+        .map(|output| RunOutcome::Completed { output })
+}
+
+/// A turn has the same ending whether the brief waited in the queue or
+/// ran immediately. Keep unfinished text on the run for inspection. Only
+/// completed work goes out as output.
+async fn agent_outcome(
+    state: &AppState,
+    schedule: &Schedule,
+    run_id: Uuid,
+    session_id: Uuid,
+    turn: &swage_storage::Turn,
+) -> Result<String, RunFailure> {
+    use swage_storage::TurnState;
+
+    let from = (Some(session_id), Some(turn.id));
+    if turn.state == TurnState::Completed {
+        let output = turn.assistant_response.clone().unwrap_or_default();
+        deliver_output(state, schedule, run_id, from, &output)
+            .await
+            .map_err(|message| RunFailure {
+                message,
+                output: Some(output.clone()),
+                delivery_attempted: true,
+            })?;
+        return Ok(output);
+    }
+    if turn.state == TurnState::Interrupted
+        && state
+            .turn_shutdown_started
+            .load(std::sync::atomic::Ordering::Acquire)
     {
         return Err(RunFailure {
             message: crate::shutdown::SCHEDULE_INTERRUPTION_REASON.into(),
-            output: turn.assistant_response,
+            output: turn.assistant_response.clone(),
             delivery_attempted: false,
         });
     }
-    let output = output?;
 
-    // Delivery runs after a successful turn: a failure here still fails the
-    // run, but the output the turn produced is preserved on the row.
-    deliver_output(
-        state,
-        schedule,
-        run.id,
-        (Some(session_id), Some(turn_id)),
-        &output,
-    )
-    .await
-    .map_err(|message| RunFailure {
+    // A provider error can include private details of the request. Keep
+    // those in the conversation and give destinations a short explanation.
+    let explanation = match turn.state {
+        TurnState::Incomplete => "The agent's answer was cut short.",
+        TurnState::Cancelled => "The agent was stopped before it finished.",
+        TurnState::Interrupted => "The agent was interrupted before it finished.",
+        TurnState::Refused => "The model refused the request.",
+        _ => "The agent's turn failed.",
+    };
+    let message = turn
+        .failure_message
+        .clone()
+        .unwrap_or_else(|| explanation.into());
+    state
+        .storage
+        .update_schedule_run(
+            run_id,
+            ScheduleRunUpdate {
+                error_message: Some(message.clone()),
+                output_text: turn.assistant_response.clone(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let name = state
+        .storage
+        .registered_secret_values()
+        .with_current(|secrets| name_in_notice(schedule, secrets));
+    let notice = format!("“{name}”\n\n{explanation} See the run in Swage for details.");
+    let delivery_attempted =
+        match delivery::send_all(state, schedule, run_id, from, &notice, Sends::Notice).await {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%run_id, %error, "could not send word of an agent failure");
+                !state.storage.list_run_deliveries(run_id).await?.is_empty()
+            }
+        };
+    Err(RunFailure {
         message,
-        output: Some(output.clone()),
-        delivery_attempted: true,
-    })?;
-
-    Ok(RunOutcome::Completed { output })
+        output: turn.assistant_response.clone(),
+        delivery_attempted,
+    })
 }
 
 /// Send what a run's work produced to every destination of its schedule, or
@@ -2660,38 +2723,23 @@ pub(crate) async fn settle_queued_run(
     if run.state.is_terminal() {
         return Ok(());
     }
-    let output = turn.assistant_response.clone().unwrap_or_default();
-    if turn.state != swage_storage::TurnState::Completed {
-        fail_run(
-            state,
-            &schedule,
-            run_id,
-            turn.failure_message
-                .clone()
-                .unwrap_or_else(|| format!("queued turn ended {}", turn.state)),
-            turn.assistant_response.clone(),
-            false,
-        )
-        .await?;
-    } else {
-        let session_id = run
-            .session_id
-            .ok_or_else(|| GatewayError::ValidationError("queued run has no session".into()))?;
-        match deliver_output(
-            state,
-            &schedule,
-            run_id,
-            (Some(session_id), Some(turn.id)),
-            &output,
-        )
-        .await
-        {
-            Ok(()) => {
-                complete_run(state, run_id, output).await?;
-            }
-            Err(error) => {
-                fail_run(state, &schedule, run_id, error, Some(output), true).await?;
-            }
+    let session_id = run
+        .session_id
+        .ok_or_else(|| GatewayError::ValidationError("queued run has no session".into()))?;
+    match agent_outcome(state, &schedule, run_id, session_id, turn).await {
+        Ok(output) => {
+            complete_run(state, run_id, output).await?;
+        }
+        Err(failure) => {
+            fail_run(
+                state,
+                &schedule,
+                run_id,
+                failure.message,
+                failure.output,
+                failure.delivery_attempted,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -2760,6 +2808,12 @@ async fn fail_run(
             run_id,
             ScheduleRunUpdate {
                 state: Some(ScheduleRunState::Failed),
+                delivery_interruption: (delivery_attempted
+                    && !recorded.sending_notice
+                    && state
+                        .turn_shutdown_started
+                        .load(std::sync::atomic::Ordering::Acquire))
+                .then(|| crate::shutdown::SCHEDULE_INTERRUPTION_REASON.to_owned()),
                 no_delivery: (!delivery_attempted).then(|| message.clone()),
                 error_message: Some(message),
                 output_text: output,
@@ -4019,7 +4073,11 @@ fn map_run_with_deliveries(
     // A retry can advance between the run and delivery reads. Show the
     // explanation and state belonging to the receipts we actually show.
     if only_its_delivery_failed(&run) && !deliveries.is_empty() {
-        run.error_message = delivery::problem(&deliveries);
+        run.error_message =
+            delivery::problem(&deliveries).map(|problem| match &run.delivery_interruption {
+                Some(why) => format!("{why} {problem}"),
+                None => problem,
+            });
         if run.error_message.is_none() {
             run.state = ScheduleRunState::Completed;
         }
