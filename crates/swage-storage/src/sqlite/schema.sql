@@ -188,7 +188,7 @@ CREATE INDEX idx_schedules_session_id
 -- Independent of run retention and of other unresolved problems.
 CREATE TABLE schedule_notices_sent (
     schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
-    trouble TEXT NOT NULL CHECK (trouble IN ('script_failed', 'agent_missing')),
+    trouble TEXT NOT NULL CHECK (trouble IN ('script_failed', 'agent_missing', 'agent_failed')),
     PRIMARY KEY (schedule_id, trouble)
 );
 
@@ -206,7 +206,7 @@ CREATE TABLE schedule_runs (
     gate_reasoning TEXT,
     -- Which unresolved problem this run tried to report. Cleared when
     -- it ends, so retrying an old notice cannot silence a new incident.
-    active_notice  TEXT CHECK (active_notice IN ('script_failed', 'agent_missing')),
+    active_notice  TEXT CHECK (active_notice IN ('script_failed', 'agent_missing', 'agent_failed')),
     -- The script as this run ran it and what came of it, as JSON.
     script_json    TEXT,
     -- The schedule's instructions and destinations as authorised when this run began.

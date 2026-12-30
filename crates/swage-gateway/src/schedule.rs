@@ -2471,6 +2471,10 @@ async fn agent_outcome(
 
     let from = (Some(session_id), Some(turn.id));
     if turn.state == TurnState::Completed {
+        state
+            .storage
+            .clear_schedule_trouble_told(schedule.id, ScheduleTrouble::AgentFailed)
+            .await?;
         let output = turn.assistant_response.clone().unwrap_or_default();
         deliver_output(state, schedule, run_id, from, &output)
             .await
@@ -2481,13 +2485,27 @@ async fn agent_outcome(
             })?;
         return Ok(output);
     }
-    if turn.state == TurnState::Interrupted
-        && state
+    let stopped_by_shutdown = turn.state == TurnState::Interrupted
+        && (state
             .turn_shutdown_started
             .load(std::sync::atomic::Ordering::Acquire)
-    {
+            || turn.failure_message.as_deref() == Some(crate::shutdown::TURN_SHUTDOWN_REASON));
+    if stopped_by_shutdown {
         return Err(RunFailure {
             message: crate::shutdown::SCHEDULE_INTERRUPTION_REASON.into(),
+            output: turn.assistant_response.clone(),
+            delivery_attempted: false,
+        });
+    }
+    if turn.state == TurnState::Cancelled {
+        // Stopping a run is deliberate, so announce no failure and leave any
+        // ongoing row of failures as it stands.
+        let message = turn
+            .failure_message
+            .clone()
+            .unwrap_or_else(|| "The agent was stopped before it finished.".into());
+        return Err(RunFailure {
+            message,
             output: turn.assistant_response.clone(),
             delivery_attempted: false,
         });
@@ -2497,7 +2515,6 @@ async fn agent_outcome(
     // those in the conversation and give destinations a short explanation.
     let explanation = match turn.state {
         TurnState::Incomplete => "The agent's answer was cut short.",
-        TurnState::Cancelled => "The agent was stopped before it finished.",
         TurnState::Interrupted => "The agent was interrupted before it finished.",
         TurnState::Refused => "The model refused the request.",
         _ => "The agent's turn failed.",
@@ -2506,40 +2523,51 @@ async fn agent_outcome(
         .failure_message
         .clone()
         .unwrap_or_else(|| explanation.into());
-    state
-        .storage
-        .update_schedule_run(
-            run_id,
-            ScheduleRunUpdate {
-                error_message: Some(message.clone()),
-                output_text: turn.assistant_response.clone(),
-                ..Default::default()
-            },
-        )
-        .await?;
+    if turn.assistant_response.is_some() {
+        state
+            .storage
+            .update_schedule_run(
+                run_id,
+                ScheduleRunUpdate {
+                    output_text: turn.assistant_response.clone(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
     let instructions = state
         .storage
         .get_schedule_run(run_id)
         .await?
         .and_then(|run| run.instructions);
-    let name = state
-        .storage
-        .registered_secret_values()
-        .with_current(|secrets| {
-            name_in_notice_for(
-                instructions.as_deref().unwrap_or(&schedule.message),
-                secrets,
-            )
-        });
-    let notice = format!("“{name}”\n\n{explanation} See the run in Swage for details.");
-    let delivery_attempted =
-        match delivery::send_all(state, schedule, run_id, from, &notice, Sends::Notice).await {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::warn!(%run_id, %error, "could not send word of an agent failure");
-                !state.storage.list_run_deliveries(run_id).await?.is_empty()
+    let delivery_attempted = match (Box::pin(tell_of_trouble_from(
+        state,
+        schedule,
+        run_id,
+        ScheduleTrouble::AgentFailed,
+        from,
+        &message,
+        |secrets| {
+            let name =
+                name_in_notice_for(instructions.as_deref().unwrap_or(&schedule.message), secrets);
+            let mut notice = format!("“{name}”\n\n{explanation} See the run in Swage for details.");
+            if schedule.kind != ScheduleKind::OneShot {
+                notice.push_str(
+                    "\n\nIt will be tried again at the schedule's next time. If it goes on failing \
+                     you will not be sent another message until it has worked again.",
+                );
             }
-        };
+            notice
+        },
+    )) as futures::future::BoxFuture<'_, _>)
+    .await
+    {
+        Ok(told) => told,
+        Err(error) => {
+            tracing::warn!(%run_id, %error, "could not send word of an agent failure");
+            !state.storage.list_run_deliveries(run_id).await?.is_empty()
+        }
+    };
     Err(RunFailure {
         message,
         output: turn.assistant_response.clone(),
@@ -2677,6 +2705,27 @@ async fn tell_of_trouble(
     failure: &str,
     notice: impl FnOnce(&[String]) -> String,
 ) -> Result<bool, GatewayError> {
+    tell_of_trouble_from(
+        state,
+        schedule,
+        run_id,
+        trouble,
+        (continued_session(&schedule.session_policy), None),
+        failure,
+        notice,
+    )
+    .await
+}
+
+async fn tell_of_trouble_from(
+    state: &AppState,
+    schedule: &Schedule,
+    run_id: Uuid,
+    trouble: ScheduleTrouble,
+    from: (Option<Uuid>, Option<Uuid>),
+    failure: &str,
+    notice: impl FnOnce(&[String]) -> String,
+) -> Result<bool, GatewayError> {
     if state
         .storage
         .schedule_trouble_told(schedule.id, trouble)
@@ -2696,14 +2745,9 @@ async fn tell_of_trouble(
             swage_core::secret_masking::mask_record_text(&mut text, secrets);
             text
         });
-    let problem = delivery::send_all(
-        state,
-        schedule,
-        run_id,
-        (continued_session(&schedule.session_policy), None),
-        &notice,
-        Sends::Notice,
-    )
+    let problem = (Box::pin(delivery::send_all(
+        state, schedule, run_id, from, &notice, Sends::Notice,
+    )) as futures::future::BoxFuture<'_, _>)
     .await?;
     if let Some(problem) = problem {
         tracing::warn!(schedule_id = %schedule.id, %run_id, %problem, "schedule notice delivery problem");

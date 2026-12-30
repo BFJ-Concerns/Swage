@@ -2820,6 +2820,8 @@ pub enum ScheduleTrouble {
     ScriptFailed,
     /// The agent it runs as was deleted.
     AgentMissing,
+    /// The agent's turn failed or stopped short.
+    AgentFailed,
 }
 
 impl std::fmt::Display for ScheduleTrouble {
@@ -2827,6 +2829,7 @@ impl std::fmt::Display for ScheduleTrouble {
         f.write_str(match self {
             Self::ScriptFailed => "script_failed",
             Self::AgentMissing => "agent_missing",
+            Self::AgentFailed => "agent_failed",
         })
     }
 }
@@ -2838,6 +2841,7 @@ impl FromStr for ScheduleTrouble {
         match s {
             "script_failed" => Ok(Self::ScriptFailed),
             "agent_missing" => Ok(Self::AgentMissing),
+            "agent_failed" => Ok(Self::AgentFailed),
             other => Err(format!("unknown schedule trouble: {other}")),
         }
     }

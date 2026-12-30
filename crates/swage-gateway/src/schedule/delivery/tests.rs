@@ -1189,3 +1189,122 @@ async fn a_queued_report_never_goes_to_a_destination_added_after_start_and_respe
     assert_eq!(settled2.state, ScheduleRunState::Completed);
     assert_eq!(statuses(&settled2), [Sent]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_agent_failures_tell_destinations_once_until_a_run_works_and_stops_stay_quiet() {
+    use swage_core::{FinishReason, StreamChunk};
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let rounds = vec![
+        vec![StreamChunk::Error {
+            message: "provider down 1".into(),
+        }],
+        vec![StreamChunk::Error {
+            message: "provider down 2".into(),
+        }],
+        vec![StreamChunk::Error {
+            message: "provider down 3".into(),
+        }],
+        vec![
+            StreamChunk::Delta {
+                content: "Back to normal".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+        vec![StreamChunk::Error {
+            message: "provider down again".into(),
+        }],
+    ];
+    let provider = Arc::new(crate::test_support::MultiRoundMockProvider::new(rounds));
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        provider,
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let destination = Destination::new([]).await;
+    let mut create = request("true", ScriptFollowUp::WakeAgent);
+    create.script = None;
+    create.routing = Some(to(&[&destination]));
+    let id = crate::schedule::create_schedule(&state, create, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+
+    // 1. First agent failure notifies the destination.
+    let first = crate::schedule::trigger_schedule(&state, id)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(first.state, ScheduleRunState::Failed);
+    assert_eq!(destination.received().len(), 1);
+    assert!(destination.received()[0].contains("will not be sent another message"));
+
+    // 2. Second consecutive failure stays quiet.
+    let second = crate::schedule::trigger_schedule(&state, id)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(second.state, ScheduleRunState::Failed);
+    assert!(second.deliveries.is_empty());
+    assert_eq!(destination.received().len(), 1);
+
+    // 3. A run stopped by the person sends no notice and does not clear the
+    //    ongoing failure row.
+    let stopping_provider = Arc::new(crate::test_support::EmptyPendingProvider {
+        stream_polled: Arc::new(tokio::sync::Notify::new()),
+    });
+    let polled = Arc::clone(&stopping_provider.stream_polled);
+    let stopping_state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        stopping_provider,
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let firing = tokio::spawn({
+        let stopping_state = stopping_state.clone();
+        async move { crate::schedule::trigger_schedule(&stopping_state, id).await }
+    });
+    polled.notified().await;
+    let running = latest_run(&stopping_state, id).await;
+    crate::turn::cancel_turn(&stopping_state, running.session_id.unwrap())
+        .await
+        .unwrap();
+    let cancelled = firing.await.unwrap().unwrap().run;
+    assert_eq!(cancelled.state, ScheduleRunState::Failed);
+    assert!(cancelled.deliveries.is_empty());
+    assert_eq!(destination.received().len(), 1);
+
+    // 4. Another failure after the stop is still suppressed.
+    let third = crate::schedule::trigger_schedule(&state, id)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(third.state, ScheduleRunState::Failed);
+    assert!(third.deliveries.is_empty());
+    assert_eq!(destination.received().len(), 1);
+
+    // 5. A working run sends its output and clears the failure suppression.
+    let worked = crate::schedule::trigger_schedule(&state, id)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(worked.state, ScheduleRunState::Completed);
+    assert_eq!(destination.received().len(), 2);
+    assert_eq!(destination.received()[1], "Back to normal");
+
+    // 6. A new failure after the working run notifies again.
+    let fourth = crate::schedule::trigger_schedule(&state, id)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(fourth.state, ScheduleRunState::Failed);
+    assert_eq!(destination.received().len(), 3);
+    assert!(destination.received()[2].contains("turn failed"));
+}
