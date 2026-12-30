@@ -1104,12 +1104,24 @@ impl ToolDispatcher {
             return self.definitions_beside(|_| false);
         };
         let is_sent = |name: &str| sent.iter().any(|definition| definition["name"] == name);
-        // What the turn has taken since is not in the list it opened with.
-        let taken = self
-            .definitions_beside(is_sent)
-            .into_iter()
-            .filter(|definition| !definition["name"].as_str().is_some_and(is_sent));
-        sent.iter().cloned().chain(taken).collect()
+        // Taking another grant can widen a tool that was already sent.
+        // Keep the opening's order and any withdrawn definitions.
+        let mut definitions = sent.clone();
+        for fresh in self.definitions_beside(is_sent) {
+            let Some(name) = fresh["name"].as_str() else {
+                continue;
+            };
+            if let Some(prior) = definitions.iter_mut().find(|d| d["name"] == name) {
+                if operation::operations(name).is_some()
+                    && operation::of_tool(name).any(|key| self.has_taken(key))
+                {
+                    *prior = fresh;
+                }
+            } else {
+                definitions.push(fresh);
+            }
+        }
+        definitions
     }
 
     /// The offered tools' definitions for a request that also lists the tools

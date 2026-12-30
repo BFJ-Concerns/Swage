@@ -426,3 +426,38 @@ async fn a_private_place_off_the_list_opens_to_the_command_that_names_it() {
         turn.end().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_surface_widens_the_tools_already_sent_once() {
+    let Some(mut turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
+        config.runtime.tools.permissions.allow =
+            vec!["surface_read".into(), "surface_write".into()];
+    })
+    .await
+    else {
+        return;
+    };
+    let opened = turn.dispatcher.tool_definitions();
+    assert!(
+        opened
+            .iter()
+            .filter(|d| d["name"] == "surface_read")
+            .any(|d| d["parameters"]["properties"].get("session_id").is_none())
+    );
+    turn.dispatcher = turn.dispatcher.with_sent_definitions(opened);
+    turn.call("surface_read", json!({"session_id":turn.ctx.session_id()}))
+        .await
+        .unwrap();
+    let definitions = turn.dispatcher.tool_definitions();
+    for name in ["surface_read", "surface_write", "surface_library"] {
+        let mut matching = definitions.iter().filter(|d| d["name"] == name);
+        assert!(
+            matching.next().unwrap()["parameters"]["properties"]
+                .get("session_id")
+                .is_some(),
+            "{name}"
+        );
+        assert!(matching.next().is_none());
+    }
+    turn.end().await;
+}
