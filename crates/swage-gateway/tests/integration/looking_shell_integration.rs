@@ -281,6 +281,50 @@ fn told_of(request: &CompletionRequest) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_uses_the_exact_name_from_a_listing() {
+    journey(async {
+        let files = Files::new();
+        let project = files.project();
+        for name in [" note ", "note"] {
+            std::fs::write(project.join(name), "same passage").unwrap();
+        }
+        let listing = turn(
+            granted(&["file_list"], &[]),
+            &project,
+            &[("shell_list_only", json!({"command": "ls"}))],
+        )
+        .await;
+        let result = returned(&listing, 0);
+        let name = result["output"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|line| *line == " note ")
+            .expect("listing preserves both spaces");
+        let edits = json!({"changes": [{"path": name, "edits": [
+            {"type": "replace", "old_text": "same passage", "new_text": "changed"}
+        ]}]});
+        let edited = turn(
+            granted(&["file_edit"], &[]),
+            &project,
+            &[("file_edit", edits)],
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(project.join("note")).unwrap(),
+            "same passage"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join(name)).unwrap(),
+            "changed"
+        );
+        assert_eq!(returned(&edited, 0)["files"][0]["path"], name);
+    })
+    .await;
+}
+
 /// Whichever shell an agent has, it finds text inside files by a pattern and
 /// files by name, whether or not the machine has a program for it.
 #[tokio::test(flavor = "multi_thread")]
