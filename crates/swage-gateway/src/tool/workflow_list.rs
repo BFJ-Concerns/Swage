@@ -106,10 +106,6 @@ impl Tool for WorkflowListTool {
         WORKFLOW_LIST_TOOL
     }
 
-    fn comes_with_a_skill(&self) -> bool {
-        true
-    }
-
     fn description(&self) -> &str {
         "List the workflows this session can start by name with `workflow_run`. Each entry \
          gives the workflow's `name`, a `description` of what it does, and its \

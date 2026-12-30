@@ -85,7 +85,35 @@ impl Tool for SurfaceTool {
             Self::Write => definition::write_description(offered),
             Self::Library => definition::library_description(offered),
         };
-        Some((description, self.schema(offered)))
+        let mut schema = self.schema(offered);
+        if let Some(first) = ops.first()
+            && ops.iter().all(|op| op.id == first.id)
+        {
+            // The handler's tagged enum owns the fields for each change.
+            // Session and surface targets are resolved before deserialising it.
+            let action = first.id;
+            let variants = match self {
+                Self::Read => return Some((description, schema)),
+                Self::Write => schemars::schema_for!(write::Change).to_value(),
+                Self::Library => schemars::schema_for!(library::Library).to_value(),
+            };
+            let variant = variants["oneOf"]
+                .as_array()?
+                .iter()
+                .find(|v| v["properties"]["action"]["const"] == action)?;
+            let target = matches!(self, Self::Write) && action != "create";
+            schema["properties"].as_object_mut()?.retain(|key, _| {
+                variant["properties"].get(key).is_some()
+                    || (target && matches!(key.as_str(), "surface_id" | "surface_name"))
+                    || (key == "session_id" && (matches!(self, Self::Write) || action == "add"))
+            });
+            schema["required"] = variant["required"].clone();
+            if target {
+                schema["oneOf"] =
+                    json!([{"required":["surface_id"]},{"required":["surface_name"]}]);
+            }
+        }
+        Some((description, schema))
     }
 
     fn parameters(&self) -> Value {

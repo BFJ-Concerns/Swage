@@ -133,7 +133,7 @@ fn parse_delay(tool: &str, text: &str) -> Result<Duration, ToolError> {
 
 pub struct ScheduleTool;
 
-const SCHEDULE_TOOL: &str = swage_tool::configuration::SCHEDULE.kind();
+pub(crate) const SCHEDULE_TOOL: &str = swage_tool::configuration::SCHEDULE.kind();
 
 const ADMINISTRATOR_COMMANDS_DESCRIPTION: &str = "For create and update, give one `administrator_command` argument object per command \
      and destination, with that machine's `login` where needed. Swage asks about all \
@@ -1297,6 +1297,41 @@ impl Tool for ScheduleTool {
                     "additionalProperties": false
                 }
             },
+            "oneOf": [
+                { "properties": { "action": { "const": "list" } } },
+                {
+                    "properties": {
+                        "action": { "enum": ["pause", "resume", "remove", "run_now", "stop_script", "runs"] }
+                    },
+                    "required": ["schedule_id"]
+                },
+                {
+                    "properties": { "action": { "const": "send_again" }, "destination": true },
+                    "required": ["schedule_id", "run_id"]
+                },
+                {
+                    "properties": {
+                        "action": { "const": "create" },
+                        "topic_id": true, "agent_id": true, "continuation_session_id": true,
+                        "at": true, "cron": true, "every": true, "routing": true,
+                        "administrator_commands": true, "runs_need": true,
+                        "gate_model": true, "gate_criteria": true, "gate_observe_files": true,
+                        "script": true, "script_needs": true, "script_then": true, "script_timeout_secs": true
+                    },
+                    "required": ["message", "timing", "session"]
+                },
+                {
+                    "properties": {
+                        "action": { "const": "update" },
+                        "message": true, "timing": true, "gate_action": true, "remove_script": true,
+                        "at": true, "cron": true, "every": true, "routing": true,
+                        "administrator_commands": true, "runs_need": true,
+                        "gate_model": true, "gate_criteria": true, "gate_observe_files": true,
+                        "script": true, "script_needs": true, "script_then": true, "script_timeout_secs": true
+                    },
+                    "required": ["schedule_id"]
+                }
+            ],
             "required": ["action"]
         })
     }
