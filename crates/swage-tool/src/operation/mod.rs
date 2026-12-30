@@ -19,7 +19,10 @@
 use serde_json::Value;
 use swage_core::ToolError;
 
-use crate::{session_policy::CallEffect, tool::Tool};
+use crate::{
+    session_policy::{CallConcurrency, CallEffect},
+    tool::Tool,
+};
 
 pub mod agents;
 pub mod knowledge;
@@ -71,8 +74,23 @@ pub struct Operation {
     pub id: &'static str,
     pub grant: &'static Grant,
     pub effect: CallEffect,
+    /// Overrides the default concurrency implied by `effect` (`Observe` ->
+    /// `Concurrent`, everything else -> `Serial`).
+    pub concurrency: Option<CallConcurrency>,
     /// The original question's action, or None for a whole grant.
     pub action: Option<&'static str>,
+}
+
+impl Operation {
+    pub fn concurrency(&self) -> CallConcurrency {
+        self.concurrency.clone().unwrap_or_else(|| {
+            if self.effect == CallEffect::Observe {
+                CallConcurrency::Concurrent
+            } else {
+                CallConcurrency::Serial
+            }
+        })
+    }
 }
 
 struct JoinedTool {
@@ -165,6 +183,17 @@ pub(crate) fn authority<'a>(
     Ok(match select(tool.name(), args)? {
         Some(op) => (op.grant.name, op.effect),
         None => (tool.name(), tool.effect(args)),
+    })
+}
+
+/// Whether this call may run alongside neighbouring calls in the same reply.
+/// Joined tools use their operation's concurrency (respecting a tool-level
+/// `Serial` override on `fixed_concurrency` only when an operation doesn't
+/// explicitly declare concurrency); ordinary tools use `Tool::concurrency`.
+pub(crate) fn concurrency(tool: &dyn Tool, args: &Value) -> Result<CallConcurrency, ToolError> {
+    Ok(match select(tool.name(), args)? {
+        Some(op) => op.concurrency(),
+        None => tool.concurrency(args),
     })
 }
 

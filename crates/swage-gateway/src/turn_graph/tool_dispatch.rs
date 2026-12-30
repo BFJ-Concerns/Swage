@@ -615,7 +615,7 @@ mod tests {
             arguments: json!({"query": "weather"}),
         };
         let with_rewrite = dispatcher(Arc::clone(&graph));
-        assert!(!with_rewrite.only_observes(&search));
+        assert!(with_rewrite.call_concurrency(&search).is_serial());
         let output = with_rewrite
             .dispatch(
                 "echo",
@@ -673,7 +673,7 @@ mod tests {
         .await;
         let results_only = dispatcher(graph);
         assert!(
-            results_only.only_observes(&search),
+            results_only.call_concurrency(&search).is_concurrent(),
             "a result step leaves searches free to overlap"
         );
         let output = results_only

@@ -9,6 +9,7 @@ const fn read(grant: &'static Grant) -> Operation {
         id: grant.name,
         grant,
         effect: CallEffect::Observe,
+        concurrency: None,
         action: None,
     }
 }

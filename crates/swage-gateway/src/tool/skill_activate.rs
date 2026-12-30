@@ -92,10 +92,10 @@ impl Tool for SkillActivateTool {
         }
     }
 
-    fn requires_call_order(&self) -> bool {
+    fn fixed_concurrency(&self) -> swage_tool::session_policy::CallConcurrency {
         // Activating a skill opens its bundled directory for reads that follow
         // in the same reply, so later calls must wait even while arguments arrive.
-        true
+        swage_tool::session_policy::CallConcurrency::Serial
     }
 
     fn fixed_effect(&self) -> CallEffect {

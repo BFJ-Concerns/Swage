@@ -2,6 +2,8 @@
 //! including one made by another tool, checks its own call first. A granted
 //! call then checks each location or browser destination it tries to reach.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 use swage_core::ToolError;
 use swage_protocol::client::{
@@ -18,6 +20,36 @@ use crate::{
 pub enum TurnAttendance {
     Attended,
     Unattended,
+}
+
+/// Whether a tool call may run alongside neighbouring calls in the same
+/// reply. Separate from [`CallEffect`], which decides whether the person is
+/// asked about the call: a call that changes state outside the conversation
+/// may still stand on its own (such as delegating to a helper or starting a
+/// workflow run), while an observation that mutates shared session state
+/// (such as browser navigation or skill activation) keeps reply order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallConcurrency {
+    /// May run alongside any other non-serial call in the same reply.
+    Concurrent,
+    /// May run alongside non-serial calls that do not share this conflict
+    /// key; calls with the same key run in reply order.
+    Scoped(Cow<'static, str>),
+    /// Must run alone in reply order: waits for earlier calls to finish and
+    /// holds later calls until it completes.
+    Serial,
+}
+
+impl CallConcurrency {
+    /// Whether this call may overlap other calls without holding a conflict key.
+    pub fn is_concurrent(&self) -> bool {
+        matches!(self, Self::Concurrent)
+    }
+
+    /// Whether this call must run alone in reply order.
+    pub fn is_serial(&self) -> bool {
+        matches!(self, Self::Serial)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

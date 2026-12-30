@@ -23,7 +23,7 @@ use crate::permission::{
 };
 use crate::rate_limit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use crate::registry::ToolRegistry;
-use crate::session_policy::{CallEffect, TurnCallPolicy, review_grant};
+use crate::session_policy::{CallConcurrency, CallEffect, TurnCallPolicy, review_grant};
 use crate::tool::Tool;
 use crate::validation::ValidatorCache;
 
@@ -559,45 +559,43 @@ impl ToolDispatcher {
     }
 
     /// An unfinished call is a barrier unless its name alone guarantees
-    /// an independent observation. Never guess an action from {}.
-    pub fn always_observes(&self, name: &str) -> bool {
+    /// that every invocation can run alongside neighbouring calls without
+    /// holding a conflict key. Never guess an action from `{}`.
+    pub fn always_concurrent(&self, name: &str) -> bool {
         self.call_hook
             .as_ref()
             .is_none_or(|hook| !hook.may_rewrite(None, name))
             && self.registry.get(name).is_some_and(|tool| {
-                !tool.requires_call_order()
-                    && operation::operations(name).map_or_else(
-                        || tool.fixed_effect() == CallEffect::Observe,
-                        |ops| {
-                            !ops.is_empty() && ops.iter().all(|op| op.effect == CallEffect::Observe)
-                        },
-                    )
+                operation::operations(name).map_or_else(
+                    || tool.fixed_concurrency().is_concurrent(),
+                    |ops| !ops.is_empty() && ops.iter().all(|op| op.concurrency().is_concurrent()),
+                )
             })
     }
 
-    /// Only independent reads may overlap. Check the resolved tool before
-    /// any approval wait, including when a hook can still change the call.
-    pub fn only_observes(&self, call: &swage_core::ToolCall) -> bool {
+    /// How this call may run relative to neighbouring calls in the same reply,
+    /// independent of whether the person is asked about it (`CallEffect`).
+    /// Checked before any approval wait; calls a hook may rewrite or calls
+    /// that change session limits always stay serial.
+    pub fn call_concurrency(&self, call: &swage_core::ToolCall) -> CallConcurrency {
         if self
             .call_hook
             .as_ref()
             .is_some_and(|hook| hook.may_rewrite(Some(&call.call_id), &call.name))
         {
-            return false;
+            return CallConcurrency::Serial;
         }
         let Ok((target, params)) = operation::adapt(&call.name, call.arguments.clone()) else {
-            return false;
+            return CallConcurrency::Serial;
         };
-        self.registry.get(target).is_some_and(|tool| {
-            if tool.requires_call_order() {
-                return false;
-            }
-            let params = tool.normalise_call(params);
-            matches!(
-                operation::authority(tool.as_ref(), &params),
-                Ok((_, CallEffect::Observe))
-            ) && !tool.changes_limits(&params)
-        })
+        let Some(tool) = self.registry.get(target) else {
+            return CallConcurrency::Serial;
+        };
+        let params = tool.normalise_call(params);
+        if tool.changes_limits(&params) {
+            return CallConcurrency::Serial;
+        }
+        operation::concurrency(tool.as_ref(), &params).unwrap_or(CallConcurrency::Serial)
     }
 
     /// Scan plain text with the dispatcher's leak detector, applying the same

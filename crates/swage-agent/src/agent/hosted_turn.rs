@@ -43,7 +43,7 @@ use swage_tool::admission::Admission;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::tool_call::{CallEnding, IdenticalFailures};
+use super::tool_call::{CallEnding, CallOrder, IdenticalFailures};
 use super::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentToolContext, ChatMessage, NewToolCall,
     PreToolUseOutcome, ReplyEvents, ToolCall, ToolDispatcher, TurnApprovalScope,
@@ -145,7 +145,7 @@ pub struct HostedTurn {
     /// queued call or new question starts while Stop is being recorded.
     withdrawal: CancellationToken,
     progress: Mutex<Progress>,
-    order: tokio::sync::RwLock<()>,
+    order: CallOrder,
     /// How many calls the turn has made, the program's own included.
     calls: AtomicU32,
     /// A program can be doing something itself while calling a session tool.

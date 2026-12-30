@@ -48,10 +48,10 @@ impl Tool for LoginTool {
         TOOL
     }
 
-    fn requires_call_order(&self) -> bool {
+    fn fixed_concurrency(&self) -> swage_tool::session_policy::CallConcurrency {
         // A second `ask` under the same name corrects the first request, so
         // login calls must keep their reply order even while arguments arrive.
-        true
+        swage_tool::session_policy::CallConcurrency::Serial
     }
 
     fn fixed_effect(&self) -> CallEffect {

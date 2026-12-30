@@ -4816,8 +4816,12 @@ mod concurrent_calls {
             CallEffect::Observe
         }
 
-        fn requires_call_order(&self) -> bool {
-            self.0 == "open_page"
+        fn fixed_concurrency(&self) -> swage_tool::session_policy::CallConcurrency {
+            if self.0 == "open_page" {
+                swage_tool::session_policy::CallConcurrency::Serial
+            } else {
+                swage_tool::session_policy::CallConcurrency::Concurrent
+            }
         }
 
         async fn execute(
@@ -6258,5 +6262,170 @@ mod concurrent_calls {
                 .any(|r| r.round == 1 && r.text == "Checking page one."),
             "completed round text was lost on stop: {rounds:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_wait_delegations_run_together_and_same_named_child_stays_serial() {
+        struct Started {
+            call_id: String,
+            release: oneshot::Sender<serde_json::Value>,
+        }
+
+        struct GatedDelegationHandler {
+            tx: mpsc::UnboundedSender<Started>,
+        }
+
+        #[async_trait]
+        impl swage_agent::delegation::DelegationHandler for GatedDelegationHandler {
+            async fn handle_delegation(
+                &self,
+                _target_agent_id: &str,
+                task: &str,
+                _task_definition: Option<&str>,
+                _context: Option<serde_json::Value>,
+                _cwd: Option<String>,
+                _isolation: Option<swage_protocol::client::workflow::WorkerIsolation>,
+                _skills: Option<Vec<String>>,
+                _child: Option<&str>,
+                _composition: swage_core::DispatchContextComposition,
+                delegate_call_id: &str,
+                _sender_agent_id: &str,
+                _sender_turn_id: Uuid,
+                _topic_id: Uuid,
+                _cancel_token: CancellationToken,
+                _completion_mode: swage_core::DelegateCompletionMode,
+                _light_work: bool,
+            ) -> Result<swage_agent::delegation::DelegationOutcome, AgentError> {
+                let (release, released) = oneshot::channel();
+                self.tx
+                    .send(Started {
+                        call_id: delegate_call_id.to_owned(),
+                        release,
+                    })
+                    .unwrap();
+                let value = released
+                    .await
+                    .unwrap_or_else(|_| json!({"response": format!("done {task}")}));
+                Ok(swage_agent::delegation::DelegationOutcome::Completed(value))
+            }
+        }
+
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "d-unnamed-1".into(),
+                    name: "delegate".into(),
+                    arguments: json!({
+                        "target_agent": "worker",
+                        "task": "first",
+                        "completion_mode": "wait"
+                    }),
+                },
+                StreamChunk::ToolUse {
+                    call_id: "d-unnamed-2".into(),
+                    name: "delegate".into(),
+                    arguments: json!({
+                        "target_agent": "worker",
+                        "task": "second",
+                        "completion_mode": "wait"
+                    }),
+                },
+                StreamChunk::ToolUse {
+                    call_id: "d-alice-1".into(),
+                    name: "delegate".into(),
+                    arguments: json!({
+                        "target_agent": "worker",
+                        "task": "alice-1",
+                        "child": "alice",
+                        "completion_mode": "wait"
+                    }),
+                },
+                StreamChunk::ToolUse {
+                    call_id: "d-bob-1".into(),
+                    name: "delegate".into(),
+                    arguments: json!({
+                        "target_agent": "worker",
+                        "task": "bob-1",
+                        "child": "bob",
+                        "completion_mode": "wait"
+                    }),
+                },
+                StreamChunk::ToolUse {
+                    call_id: "d-alice-2".into(),
+                    name: "delegate".into(),
+                    arguments: json!({
+                        "target_agent": "worker",
+                        "task": "alice-2",
+                        "child": "alice",
+                        "completion_mode": "wait"
+                    }),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "All helpers finished.".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider)
+            .storage(storage)
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>,
+            ]))
+            .delegation_handler(Arc::new(GatedDelegationHandler { tx: started_tx }))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Delegate", None);
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+
+        // First four (two unnamed + alice-1 + bob-1) must all start concurrently;
+        // alice-2 must wait until alice-1 finishes.
+        let mut live = std::collections::HashMap::new();
+        for _ in 0..4 {
+            let s = tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("expected four independent delegations to overlap")
+                .expect("delegation channel closed");
+            live.insert(s.call_id, s.release);
+        }
+        assert!(live.contains_key("d-unnamed-1"));
+        assert!(live.contains_key("d-unnamed-2"));
+        assert!(live.contains_key("d-alice-1"));
+        assert!(live.contains_key("d-bob-1"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), started_rx.recv())
+                .await
+                .is_err(),
+            "second call to same named child must wait for the first"
+        );
+
+        live.remove("d-alice-1")
+            .unwrap()
+            .send(json!({"response": "alice 1 done"}))
+            .unwrap();
+        let alice_2 = tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+            .await
+            .expect("second call to alice should start once alice-1 completes")
+            .expect("channel closed");
+        assert_eq!(alice_2.call_id, "d-alice-2");
+
+        for (id, rel) in live {
+            let _ = rel.send(json!({"response": format!("{id} done")}));
+        }
+        let _ = alice_2.release.send(json!({"response": "alice 2 done"}));
+
+        let outbound = turn.await.unwrap().expect("turn should complete");
+        assert_eq!(outbound.response, "All helpers finished.");
     }
 }

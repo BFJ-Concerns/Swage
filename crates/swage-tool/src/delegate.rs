@@ -6,11 +6,14 @@
 //! error variant and orchestrates the delegation via a [`DelegationHandler`],
 //! following the same pattern as `RequiresApproval` for HITL gates.
 
+use std::borrow::Cow;
+
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::{DelegateCompletionMode, ToolError};
 
 use crate::context::ToolContext;
+use crate::session_policy::CallConcurrency;
 use crate::tool::Tool;
 
 /// Tool name used for delegation — reserved in the protected namespace.
@@ -109,6 +112,20 @@ impl Tool for DelegateTool {
             },
             "required": ["target_agent", "task"]
         })
+    }
+
+    fn concurrency(&self, params: &Value) -> CallConcurrency {
+        // Two calls to the same named child must run in order because a named
+        // child takes one turn at a time; distinct named children and unnamed
+        // helpers stand on their own and run alongside neighbouring calls.
+        match params
+            .get("child")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) => CallConcurrency::Scoped(Cow::Owned(format!("delegate:child:{name}"))),
+            None => CallConcurrency::Concurrent,
+        }
     }
 
     fn requires_device_execution(&self) -> bool {
@@ -484,5 +501,54 @@ mod tests {
             json!(["wait", "detach"])
         );
         assert_eq!(params["required"], json!(["target_agent", "task"]));
+    }
+
+    #[test]
+    fn delegate_overlaps_neighbours_while_keeping_act_approval_effect() {
+        use crate::session_policy::{CallConcurrency, CallEffect, SessionPolicy};
+        use swage_protocol::client::permission::PermissionPreset;
+
+        let dispatcher = ToolDispatcher::allow_all(vec![Arc::new(DelegateTool) as Arc<dyn Tool>]);
+        let unnamed = swage_core::ToolCall {
+            call_id: "c1".into(),
+            name: DELEGATE_TOOL_NAME.into(),
+            arguments: json!({"target_agent": "reviewer", "task": "Check A"}),
+        };
+        let named_a = swage_core::ToolCall {
+            call_id: "c2".into(),
+            name: DELEGATE_TOOL_NAME.into(),
+            arguments: json!({"target_agent": "reviewer", "task": "Check B", "child": "alice"}),
+        };
+        let named_b = swage_core::ToolCall {
+            call_id: "c3".into(),
+            name: DELEGATE_TOOL_NAME.into(),
+            arguments: json!({"target_agent": "reviewer", "task": "Check C", "child": "bob"}),
+        };
+
+        assert_eq!(
+            dispatcher.call_concurrency(&unnamed),
+            CallConcurrency::Concurrent
+        );
+        assert_eq!(
+            dispatcher.call_concurrency(&named_a),
+            CallConcurrency::Scoped("delegate:child:alice".into())
+        );
+        assert_ne!(
+            dispatcher.call_concurrency(&named_a),
+            dispatcher.call_concurrency(&named_b)
+        );
+        assert_eq!(DelegateTool.effect(&unnamed.arguments), CallEffect::Act);
+
+        let policy = SessionPolicy {
+            preset: PermissionPreset::Workspace,
+            ask_before_changes: true,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        };
+        assert!(
+            policy.asks_each_time(&DelegateTool, &unnamed.arguments),
+            "overlapping concurrency must not relax ask_before_changes approval"
+        );
     }
 }
