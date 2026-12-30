@@ -107,6 +107,10 @@ pub async fn save(
     {
         return Err(changed());
     }
+    // An install compares the saved list before committing its revision.
+    // Keep that comparison and this save in order, even if the caller
+    // disconnects during the write. Take locks in the Settings order.
+    let catalogue = state.plugins.hold_installs().await;
     if let Some(problem) = placement
         .wrappers
         .iter()
@@ -133,6 +137,7 @@ pub async fn save(
     changes
         .spawn(async move {
             let _config_update = config_update;
+            let _catalogue = catalogue;
             let state = &state;
             if let Confirmation::Uncertain(reason) = write(state, placement.clone(), expected).await? {
                 // Startup compares with the last confirmed configuration

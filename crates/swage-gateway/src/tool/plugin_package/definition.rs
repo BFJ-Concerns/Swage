@@ -15,7 +15,8 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      `taken_by_revision` where the turn graph places it instead, declined or refused with \
      the reason, or `inactive`. `secrets` are those it asks for, each with the \
      `granted_secret_id` or null. Each change returns a summary in \
-     `changed`. All but `remove` also return the updated `plugin` as `list` shows it.\n\n\
+     `changed`. All but `remove` also return the updated `plugin`, with control choices \
+     for the target topic where one was changed.\n\n\
      `install` checks and installs the package at `source_path`. Under a name already \
      installed, it becomes that plugin's new revision. Approval covers only the package and \
      changes the person saw. If Swage refuses an install because either has changed, tell \

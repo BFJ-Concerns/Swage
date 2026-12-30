@@ -4400,8 +4400,11 @@ names a topic other than the conversation's, and on its own means `scope`
 `topic` for that topic; it cannot be given with `install` or `none`. With
 neither `scope` nor `topic_id`, the change applies where the conversation is:
 its topic, or the whole install for a conversation outside any topic. Each
-change returns a sentence saying what changed and, but for a removal, the
-plugin as `list` shows it.
+change returns a sentence saying what changed and, except for a removal,
+the updated plugin. Its control choices refer to the topic you changed.
+The listing describes the conversation’s topic. In both results,
+`controls_topic_id` identifies the topic or is null for installation
+settings alone.
 
 The tool calls the service the HTTP routes call, so its changes meet the same
 checks and leave the same audit events: `plugin_installed`, `plugin_enabled`,

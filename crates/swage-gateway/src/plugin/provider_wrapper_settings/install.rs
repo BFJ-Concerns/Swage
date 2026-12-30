@@ -5,6 +5,7 @@ use swage_config::PlacedWrapper;
 use swage_plugin::{PluginManifest, Profile};
 
 use super::{in_force, load};
+use crate::plugin::provider_wrapper::wrapper_declaration;
 use crate::plugin::{PluginService, PluginServiceError};
 use crate::state::AppState;
 
@@ -70,15 +71,10 @@ fn effect(
             }
             continue;
         }
-        // A successful install has loaded the package. As in placed_wrapper,
-        // only an isolate declaring this wrapper at the exact revision serves.
-        let serves = placed.revision == revision
-            && matches!(manifest.profile(), Profile::Isolate)
-            && manifest
-                .provides
-                .provider_wrappers
-                .iter()
-                .any(|wrapper| wrapper.name == placed.wrapper);
+        // The prediction assumes the new package loads. Otherwise the
+        // install is refused and the serving revision stays as it was.
+        let serves = manifest.profile() == Profile::Isolate
+            && wrapper_declaration(placed, revision, manifest).is_ok();
         let change = match (available, serves) {
             (true, false) => "will no longer be available",
             (false, true) => "will become available",
@@ -91,9 +87,9 @@ fn effect(
         }
     }
     let calls = match (blocked_before, blockers.is_empty()) {
-        (false, false) => "The wrapper list will stop all provider calls",
-        (true, false) => "The wrapper list will still stop all provider calls",
-        (true, true) => "The wrapper list will no longer block provider calls",
+        (false, false) => "The wrapper list will stop all of Swage’s provider calls",
+        (true, false) => "The wrapper list will still stop all of Swage’s provider calls",
+        (true, true) => "The wrapper list will no longer block Swage’s provider calls",
         (false, true) => "All required wrappers will be available",
     };
     let details = if changes.is_empty() {

@@ -273,6 +273,27 @@ struct ServingWrapper {
     evidence: Vec<swage_plugin::EvidenceDeclaration>,
 }
 
+/// What the serving revision must declare, both when previewing a
+/// replacement and when resolving a placement for a call.
+pub(super) fn wrapper_declaration<'a>(
+    placed: &PlacedWrapper,
+    revision: u32,
+    manifest: &'a swage_plugin::PluginManifest,
+) -> Result<&'a swage_plugin::ProviderWrapperDeclaration, String> {
+    if revision != placed.revision {
+        return Err(format!(
+            "is placed at revision {}, and the plugin is serving revision {revision}",
+            placed.revision
+        ));
+    }
+    manifest
+        .provides
+        .provider_wrappers
+        .iter()
+        .find(|declared| declared.name == placed.wrapper)
+        .ok_or_else(|| format!("is not one that revision {revision} declares"))
+}
+
 impl PluginService {
     /// The placed wrapper's serving isolate, or why the placement cannot be
     /// met, in words for the person who placed it. Enablement does not bear
@@ -293,24 +314,8 @@ impl PluginService {
             .get(&placed.plugin)
             .and_then(|plugin| plugin.active.as_ref())
             .ok_or_else(|| unmet("is not installed".to_owned()))?;
-        if active.record.revision != placed.revision {
-            return Err(unmet(format!(
-                "is placed at revision {}, and the plugin is serving revision {}",
-                placed.revision, active.record.revision
-            )));
-        }
-        let Some(declared) = active
-            .manifest
-            .provides
-            .provider_wrappers
-            .iter()
-            .find(|declared| declared.name == placed.wrapper)
-        else {
-            return Err(unmet(format!(
-                "is not one that revision {} declares",
-                placed.revision
-            )));
-        };
+        let declared =
+            wrapper_declaration(placed, active.record.revision, &active.manifest).map_err(unmet)?;
         match &active.execution {
             Ok(Execution::Isolate(runtime)) => Ok(ServingWrapper {
                 placed: placed.clone(),

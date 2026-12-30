@@ -290,3 +290,32 @@ async fn an_unconfirmed_write_is_attributed_and_settings_are_refreshed() {
         Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
     ));
 }
+
+/// The list the person saved must not slip under an install which has
+/// already checked the effect of replacing that revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_during_an_upgrade_cannot_add_the_superseded_revision() {
+    let fixture = Fixture::new().await;
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("plugin.toml"), GUARDED.0).unwrap();
+    std::fs::write(source.path().join("plugin.js"), GUARDED.1).unwrap();
+    let (copying, resume) =
+        crate::settings::config_write_pause::before_write(source.path().to_owned());
+    let upgrade = fixture.state.plugins.install(source.path(), &[], None);
+    let save_during_copy = async {
+        copying.await.unwrap();
+        let caller = RouteCaller::default();
+        let save = save(&fixture.state, Fixture::request(), caller.config_change());
+        let (result, ()) = tokio::join!(biased; save, async { resume.send(()).unwrap() });
+        result
+    };
+    let (installed, saved) = tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        tokio::join!(upgrade, save_during_copy)
+    })
+    .await
+    .unwrap();
+    assert_eq!(installed.unwrap().revision, 2);
+    assert!(saved.is_err());
+    assert!(read(&fixture.state).await.unwrap().saved.is_empty());
+    assert_eq!(fixture.recorded().await, 0);
+}

@@ -1763,3 +1763,34 @@ async fn dropping_an_inspection_stops_the_file_work_it_started() {
     let result = outcome.await.unwrap();
     assert!(result.is_err(), "the inspection ran to completion");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restoring_one_wrapper_does_not_clear_another_placements_block() {
+    use crate::plugin::provider_wrapper::InstallCallWrapper;
+
+    let mut f = fixture().await;
+    let mut list = placement(1);
+    list.wrappers.push(swage_config::PlacedWrapper {
+        plugin: "missing".into(),
+        wrapper: "other".into(),
+        revision: 1,
+    });
+    list.save(f.root.path()).unwrap();
+    f.state
+        .place_provider_wrappers(InstallCallWrapper::for_placement(list).unwrap());
+    let dir = wrapper_package(&f);
+    let shown = f.preview(&dir, None).await;
+    let live = shown["provider_call_effects"][0].as_str().unwrap();
+    assert!(
+        live.contains("still stop") && live.contains("missing"),
+        "{live}"
+    );
+    assert!(
+        live.contains("check") && live.contains("become available"),
+        "{live}"
+    );
+    assert_eq!(f.install_shown(&dir, None, &shown).await.0, StatusCode::OK);
+    let listed = super::list(&f.state).await.unwrap();
+    assert!(listed.provider_calls.wrappers[0].problem.is_none());
+    assert!(listed.provider_calls.wrappers[1].problem.is_some());
+}

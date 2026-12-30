@@ -600,7 +600,7 @@
         {@const showTopic = !!previewTopic && previewTopic === topicId}
         <p><strong>{preview.name}</strong> v{preview.version}{preview.replaced_revision ? ` replaces revision ${preview.replaced_revision}` : " is a new plugin"}.</p>
         {#if preview.provider_call_effects.length}
-          <div class="notice warning" role="status">
+          <div class="notice warning">
             <strong>Swage’s provider calls</strong>
             {#each preview.provider_call_effects as effect}
               <p>{effect}</p>
