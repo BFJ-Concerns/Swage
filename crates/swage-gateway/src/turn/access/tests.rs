@@ -29,6 +29,7 @@ mod taken_back;
 struct Person {
     answer: fn() -> Result<AnswerScope, QuestionError>,
     asked: Mutex<Vec<String>>,
+    timers: Mutex<Vec<(Option<u64>, Option<swage_core::ApprovalTimeoutPolicy>)>>,
     state: AppState,
     session_id: Uuid,
 }
@@ -37,6 +38,10 @@ struct Person {
 impl AskQuestion for Person {
     async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
         self.asked.lock().unwrap().push(question.prompt);
+        self.timers
+            .lock()
+            .unwrap()
+            .push((question.timeout_secs, question.timeout_policy));
         let scope = (self.answer)()?;
         if !scope.is_once() {
             let place = crate::question::question_place(&self.state, self.session_id)
@@ -214,6 +219,14 @@ async fn turn_built(
         .await
         .unwrap();
     let shell = ShellTool::new(&config.runtime.tools, ShellEnvironment::Constructed);
+    let read_shell = crate::tool::looking_shell::LookingShellTool::new(
+        crate::tool::looking_shell::Sees::Contents,
+        &config.runtime.tools,
+    );
+    let list_shell = crate::tool::looking_shell::LookingShellTool::new(
+        crate::tool::looking_shell::Sees::Names,
+        &config.runtime.tools,
+    );
     let mut state = AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         storage as Arc<dyn TopicStore>,
@@ -221,6 +234,8 @@ async fn turn_built(
         config.clone(),
         ToolDispatcher::allow_all([
             Arc::new(shell) as Arc<dyn Tool>,
+            Arc::new(read_shell),
+            Arc::new(list_shell),
             Arc::new(crate::tool::file_write::FileWriteTool),
             Arc::new(crate::tool::file_read::FileReadTool {
                 max_output_bytes: 10_000,
@@ -244,6 +259,7 @@ async fn turn_built(
         Arc::new(Person {
             answer,
             asked: Mutex::default(),
+            timers: Mutex::default(),
             state: state.clone(),
             session_id: session.id,
         })

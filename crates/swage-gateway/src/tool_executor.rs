@@ -1023,8 +1023,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let Some(access) = &self.access else {
             return Err(refusal);
         };
-        if access.tool_standing(tool.name()).await
-            != swage_protocol::client::resource::Standing::CannotHave
+        let key = swage_tool::operation::permission_name(tool.name(), params)?;
+        if access.tool_standing(key).await != swage_protocol::client::resource::Standing::CannotHave
         {
             if !reviewed {
                 self.tell_what_else_it_needs(tool, params, ctx, access)
@@ -1054,7 +1054,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let Some(access) = &self.access else {
             return Ok(());
         };
-        if !access.granted_tool_waits(tool.name()).await {
+        let key = swage_tool::operation::permission_name(tool.name(), params)?;
+        if !access.granted_tool_waits(key).await {
             return Ok(());
         }
         if !reviewed {

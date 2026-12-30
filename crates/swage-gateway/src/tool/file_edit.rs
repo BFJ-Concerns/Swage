@@ -71,7 +71,11 @@ impl Tool for FileEditTool {
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "The file to edit, which must exist: relative to the session's working directory, or absolute."
+                                "description": format!(
+                                    "The file to edit, which must exist: {} {}",
+                                    super::workspace::FILE_PATH_FORMS,
+                                    super::workspace::FILE_WRITE_DEVICE_HOME,
+                                )
                             },
                             "edits": {
                                 "type": "array",

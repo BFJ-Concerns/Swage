@@ -58,7 +58,10 @@ impl Tool for FileReadTool {
                 "max_output_bytes": call_limits::page_schema(),
                 "path": {
                     "type": "string",
-                    "description": "The file to read: relative to the session's working directory, or absolute. Where reading there waits for the person's yes, the call itself asks them."
+                    "description": format!(
+                        "The file to read: {} Where reading the file waits for the person's yes, the call itself asks them.",
+                        super::workspace::FILE_PATH_FORMS,
+                    )
                 },
                 "start_line": {
                     "type":"integer", "minimum":1,

@@ -15,6 +15,17 @@ use swage_tool::context::{TOOL_OUTPUT_ROOT, ToolContext};
 /// The text classification sample size, before completing a split character.
 const BINARY_SAMPLE_BYTES: usize = 8192;
 
+/// Shared wording for how file tools interpret relative, absolute, `~/` and
+/// `./~/` paths.
+pub(super) const FILE_PATH_FORMS: &str = "relative to the session's working directory, absolute, \
+    or in the home folder where the path starts with `~/`. A listing or search made in the \
+    working directory can show a file in a folder named `~` there as `~/…`: give that file as \
+    `./~/…`.";
+
+/// Shared wording for write tools (`file_write`, `file_edit`) on paired devices.
+pub(super) const FILE_WRITE_DEVICE_HOME: &str = "A call that runs on another device refuses a \
+    path starting `~/`: give the absolute path instead.";
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -450,6 +461,13 @@ pub fn location_approval_error(
     access: LocationAccess,
     directory_target: bool,
 ) -> ToolError {
+    if let Err(message) = named_path(ctx.working_directory(), requested) {
+        return ToolError::ExecutionFailed {
+            name: tool_name.to_owned(),
+            message,
+        }
+        .before_execution();
+    }
     let private = private_places(ctx);
     let path = approval_root_for_request(ctx, requested, directory_target)
         .unwrap_or_else(|| PathBuf::from(requested));
@@ -518,7 +536,7 @@ fn resolve_existing_path(
     let working_directory = granted_root(ctx, ctx.working_directory())?;
     let allowed_roots = context_roots(ctx, access)?;
 
-    let candidate = named_path(&working_directory, requested);
+    let candidate = named_path(&working_directory, requested)?;
     let private = private_places(ctx);
     let mut last_error = None;
     for root in allowed_roots {
@@ -548,7 +566,7 @@ pub fn resolve_new_context_path(
     let working_directory = granted_root(ctx, ctx.working_directory())?;
     let allowed_roots = context_roots(ctx, access)?;
 
-    let candidate = named_path(&working_directory, requested);
+    let candidate = named_path(&working_directory, requested)?;
     let private = private_places(ctx);
     let mut last_error = None;
     for root in allowed_roots {
@@ -882,12 +900,18 @@ async fn native_file_write_access(
             return Err(ToolError::ExecutionFailed {
                 name: tool_name.to_owned(),
                 message: format!(
-                    "Nothing was written: give the whole path of {requested}, from `/`. `~/` is \
-                     not read for a file on another device"
+                    "Nothing was written: give the whole path of {requested}, from `/`, or \
+                     `./{requested}` for a file in a folder named `~` in the working directory. \
+                     `~/` is not read for a file on another device"
                 ),
             });
         }
-        let path = normalise_path(&named_path(ctx.working_directory(), requested));
+        let path = normalise_path(&named_path(ctx.working_directory(), requested).map_err(
+            |message| ToolError::ExecutionFailed {
+                name: tool_name.to_owned(),
+                message,
+            },
+        )?);
         if device_owned
             && !attachments.iter().any(|access| {
                 path.starts_with(&access.grant.path)
@@ -1698,12 +1722,47 @@ fn sanitise_path_segment(value: &str) -> String {
 /// The path `requested` names, before links are followed: as it stands where
 /// it is absolute, in the person's own folder where it starts with `~/`, as a
 /// folder named in `needs` is, and otherwise beneath `working_directory`.
-fn named_path(working_directory: &Path, requested: &str) -> PathBuf {
-    match (requested.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(rest.trim_start_matches('/')),
+///
+/// Refuses `~/` when the home folder is unknown (rather than falling back to
+/// a literal `~` folder) and when `working_directory` also holds a folder
+/// named `~` (naming both paths so the caller can choose `./~/…` or the
+/// absolute home path unambiguously).
+fn named_path(working_directory: &Path, requested: &str) -> Result<PathBuf, String> {
+    named_path_with_home(
+        working_directory,
+        requested,
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn named_path_with_home(
+    working_directory: &Path,
+    requested: &str,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    let Some(rest) = requested.strip_prefix("~/") else {
         // Joining an absolute path gives that path.
-        _ => working_directory.join(requested),
+        return Ok(working_directory.join(requested));
+    };
+    let Some(home) = home.filter(|value| !value.is_empty()) else {
+        return Err(format!(
+            "The home folder is not known here, so `{requested}` cannot be resolved. Give the \
+             path from `/`, or `./{requested}` for a folder named `~` in the working directory."
+        ));
+    };
+    let home_target = PathBuf::from(home).join(rest.trim_start_matches('/'));
+    if std::fs::symlink_metadata(working_directory.join("~")).is_ok() {
+        let local = working_directory.join(requested);
+        return Err(format!(
+            "Ambiguous path `{requested}`: the working directory contains a folder named `~` \
+             ({}) while `~/` also names the home folder ({}). Give `./{requested}` for the file \
+             in the working directory, or `{}` for the home folder.",
+            local.display(),
+            home_target.display(),
+            home_target.display(),
+        ));
     }
+    Ok(home_target)
 }
 
 /// The path a tool asked for, absolute and with every link followed.
@@ -1711,7 +1770,8 @@ fn resolve_request(ctx: &dyn ToolContext, requested: &str) -> Option<PathBuf> {
     let raw = named_path(
         &canonical_existing_root(ctx.working_directory()).ok()?,
         requested,
-    );
+    )
+    .ok()?;
     resolve_existing_prefix(&normalise_path(&raw), requested).ok()
 }
 
@@ -2348,6 +2408,36 @@ mod tests {
             std::fs::canonicalize(dir.path())
                 .unwrap()
                 .join("~/notes.md")
+        );
+    }
+
+    #[test]
+    fn tilde_path_fails_clearly_when_home_is_unknown_or_workspace_has_a_tilde_folder() {
+        let dir = tmp_workspace();
+        let home = tempfile::tempdir().unwrap();
+
+        for missing_home in [None, Some(std::ffi::OsStr::new(""))] {
+            let err = named_path_with_home(dir.path(), "~/notes.md", missing_home).unwrap_err();
+            assert!(err.contains("./~/notes.md"), "{err}");
+            assert_eq!(
+                named_path_with_home(dir.path(), "./~/notes.md", missing_home).unwrap(),
+                dir.path().join("./~/notes.md")
+            );
+        }
+
+        std::fs::create_dir(dir.path().join("~")).unwrap();
+        let err = named_path_with_home(dir.path(), "~/notes.md", Some(home.path().as_os_str()))
+            .unwrap_err();
+        assert!(err.contains("./~/notes.md"), "{err}");
+        assert!(
+            err.contains(&home.path().join("notes.md").display().to_string()),
+            "{err}"
+        );
+        // Unambiguous paths still resolve cleanly.
+        assert_eq!(
+            named_path_with_home(dir.path(), "./~/notes.md", Some(home.path().as_os_str()))
+                .unwrap(),
+            dir.path().join("./~/notes.md")
         );
     }
 
@@ -3158,6 +3248,10 @@ mod regression_tests {
                 is_left_to_the_device,
                 "{path}: {checked:?}"
             );
+            if !is_left_to_the_device {
+                let msg = checked.unwrap_err().to_string();
+                assert!(msg.contains(&format!("./{path}")), "{msg}");
+            }
         }
     }
 
