@@ -253,6 +253,7 @@ struct CompletionAccount {
     held_text: swage_core::ReportedHeldText,
     reasoning: String,
     tool_calls: std::collections::BTreeMap<u64, Value>,
+    pending_tool_positions: std::collections::BTreeSet<u64>,
     next_tool_call_index: u64,
     finish_reason: Option<FinishReason>,
     /// The provider's own words on why it stopped, when it gave any.
@@ -307,6 +308,7 @@ impl CompletionAccount {
             held_text: swage_core::ReportedHeldText::default(),
             reasoning: String::new(),
             tool_calls: std::collections::BTreeMap::new(),
+            pending_tool_positions: std::collections::BTreeSet::new(),
             next_tool_call_index: 0,
             finish_reason: None,
             provider_stop_reason: None,
@@ -342,6 +344,7 @@ impl CompletionAccount {
             held_text: swage_core::ReportedHeldText::default(),
             reasoning: String::new(),
             tool_calls: std::collections::BTreeMap::new(),
+            pending_tool_positions: std::collections::BTreeSet::new(),
             next_tool_call_index: 0,
             finish_reason: None,
             provider_stop_reason: None,
@@ -546,7 +549,20 @@ impl CompletionAccount {
             StreamChunk::ProviderAnomaly { message } => {
                 self.error = Some(format!("provider response anomaly: {message}"));
             }
-            StreamChunk::ToolUseAt { index, call, .. } => {
+            StreamChunk::ToolUseAt {
+                index,
+                earlier,
+                call,
+            } => {
+                for (earlier_index, _) in earlier {
+                    self.next_tool_call_index = self
+                        .next_tool_call_index
+                        .max(earlier_index.saturating_add(1));
+                    if !self.tool_calls.contains_key(earlier_index) {
+                        self.pending_tool_positions.insert(*earlier_index);
+                    }
+                }
+                self.pending_tool_positions.remove(index);
                 self.next_tool_call_index = self.next_tool_call_index.max(index.saturating_add(1));
                 self.tool_calls.entry(*index).or_insert_with(|| json!(call));
             }
@@ -555,8 +571,13 @@ impl CompletionAccount {
                 name,
                 arguments,
             } => {
-                let index = self.next_tool_call_index;
-                self.next_tool_call_index = self.next_tool_call_index.saturating_add(1);
+                let index = if let Some(pending) = self.pending_tool_positions.pop_first() {
+                    pending
+                } else {
+                    let index = self.next_tool_call_index;
+                    self.next_tool_call_index = self.next_tool_call_index.saturating_add(1);
+                    index
+                };
                 self.tool_calls.insert(
                     index,
                     json!({ "call_id": call_id, "name": name, "arguments": arguments }),
@@ -2814,5 +2835,22 @@ mod tests {
             .map(|c| c["call_id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["at-0", "at-1", "at-2"]);
+
+        // Chat Completions emits ToolUseAt for call 1 while call 0 is still open,
+        // then unindexed ToolUse when call 0 finishes; the audit record must keep
+        // call 0 before call 1.
+        let mut mixed = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
+        mixed.take_chunk(&chunk(1, vec![(0, "search".into())], "call-1"));
+        mixed.take_chunk(&StreamChunk::ToolUse {
+            call_id: "call-0".into(),
+            name: "search".into(),
+            arguments: json!({ "index": 0 }),
+        });
+        let mixed_ids: Vec<_> = mixed
+            .tool_calls
+            .values()
+            .map(|c| c["call_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(mixed_ids, ["call-0", "call-1"]);
     }
 }
