@@ -209,7 +209,7 @@ it("says beside the menu, before it is opened, that a limit is not in force", as
   button.click();
   await settle();
   expect(button.getAttribute("aria-expanded")).toBe("true");
-  expect(document.getElementById(button.getAttribute("aria-controls")!)!.textContent).toContain("The sandbox is off here");
+  expect(document.getElementById(button.getAttribute("aria-controls")!)!.textContent).toContain("The sandbox is off,");
   button.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await settle();
   expect(button.getAttribute("aria-expanded")).toBe("false");

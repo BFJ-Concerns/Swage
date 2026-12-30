@@ -56,9 +56,9 @@ describe("the words for an answer", () => {
     const schedules = (id: string) => (id === "s1" ? "Back up the photos" : undefined);
     const words = (rememberedFor: Parameters<typeof rememberedForWords>[0]) =>
       rememberedForWords(rememberedFor, undefined, undefined, schedules);
-    expect(words({ scope: "schedule", schedule_id: "s1" })).toBe("every time the schedule “Back up the photos” runs");
-    expect(words({ scope: "schedule", schedule_id: "s2" })).toBe("in the runs of one schedule");
-    expect(words({ scope: "agent", agent_id: "steward" })).toBe("for the agent steward");
+    expect(words({ scope: "schedule", schedule_id: "s1" })).toBe("every time schedule “Back up the photos” runs");
+    expect(words({ scope: "schedule", schedule_id: "s2" })).toBe("for a schedule");
+    expect(words({ scope: "agent", agent_id: "steward" })).toBe("for agent steward");
     expect(words({ scope: "everywhere" })).toBe("everywhere");
   });
 

@@ -1233,7 +1233,7 @@ fn relaxations(
         relaxed.push(RelaxedCheck {
             check: SecurityCheck::Sandbox,
             relaxed_by: relaxed_by(|overrides| overrides.sandbox_enabled.is_some()),
-            detail: "The per-turn sandbox is off: shell, Python and file tools run without it."
+            detail: "The sandbox is off: shell, Python, and file tools run without isolation."
                 .into(),
         });
     }
@@ -1258,7 +1258,7 @@ fn relaxations(
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: scope,
             detail:
-                "This scope skips approval, location and site questions. Tools you denied stay denied."
+                "Approval, folder, and site prompts are skipped in this scope. Denied tools stay denied."
                     .into(),
         });
     } else if !missing.is_empty() {
@@ -1266,7 +1266,7 @@ fn relaxations(
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: relaxed_by(|overrides| overrides.require_approval.is_some()),
             detail: format!(
-                "The approval policy does not ask before these tools: {}.",
+                "Approval prompts are disabled for: {}.",
                 missing.join(", ")
             ),
         });
@@ -1291,7 +1291,7 @@ fn relaxations(
             check: SecurityCheck::WaitsForYes,
             relaxed_by: relaxed_by(|overrides| overrides.waits_for_yes.is_some()),
             detail: format!(
-                "Agents that take what they need have these without your yes: {}.",
+                "Agents using Gets what it needs can access these without asking: {}.",
                 no_longer_waits.join(", ")
             ),
         });
@@ -1306,8 +1306,8 @@ fn relaxations(
             check: SecurityCheck::LocalSockets,
             relaxed_by: relaxed_by(|overrides| overrides.local_sockets.is_some()),
             detail: format!(
-                "Sandboxed commands may connect to these local sockets, and what listens on \
-                 one runs outside the sandbox: {}.",
+                "Sandboxed commands can connect to these local sockets (services listening on \
+                 them run outside the sandbox): {}.",
                 effective.local_sockets.join(", ")
             ),
         });
@@ -1318,8 +1318,7 @@ fn relaxations(
             // The install's alone, set in its configuration file.
             relaxed_by: SettingsScope::Install,
             detail: format!(
-                "Every command started for an agent is given these variables of the gateway's \
-                 environment: {}.",
+                "Commands started for agents receive these gateway environment variables: {}.",
                 effective.environment_passthrough.join(", ")
             ),
         });
@@ -1333,10 +1332,10 @@ fn relaxations(
             relaxed_by: SettingsScope::Install,
             detail: match effective.access_gate {
                 AccessGateMode::Warn => {
-                    "A request from beyond loopback without the token is admitted and logged."
+                    "Non-local requests without a token are allowed and logged."
                         .into()
                 }
-                _ => "Requests from beyond loopback are admitted without a token.".into(),
+                _ => "Non-local requests are allowed without a token.".into(),
             },
         });
     }
@@ -1716,7 +1715,7 @@ fn security_edits(
                     // A reset removes the override the person saw. The
                     // running list can legitimately differ from that one.
                     return Err(ApiError::conflict(
-                        "The list changed elsewhere. Check it before returning to inherited settings.".into(),
+                        "The list changed elsewhere. Reload and review it before resetting to inherited settings.".into(),
                     ));
                 }
             }
@@ -1763,7 +1762,7 @@ fn edited_list<T: Clone + PartialEq, K: PartialEq + std::fmt::Display + ?Sized>(
             (None, None) => {}
             _ => {
                 return Err(ApiError::conflict(format!(
-                    "The rule for '{}' changed elsewhere. Check the list before saving.",
+                    "The rule for '{}' changed elsewhere. Reload and review the list before saving.",
                     key(old)
                 )));
             }
@@ -1777,7 +1776,7 @@ fn edited_list<T: Clone + PartialEq, K: PartialEq + std::fmt::Display + ?Sized>(
                     continue;
                 }
                 return Err(ApiError::conflict(format!(
-                    "A different rule for '{}' was added elsewhere.",
+                    "A different rule for '{}' was added elsewhere. Reload before saving.",
                     key(added)
                 )));
             }
@@ -1901,12 +1900,12 @@ fn validate_overrides(
 ) -> Result<(), ApiError> {
     if let SettingsScope::Agent { .. } = scope {
         return Err(ApiError::validation(
-            "an agent's security settings are written in its own configuration file; settings save the install's and a topic's".into(),
+            "Agent security settings must be edited in the agent's config file; Settings only saves installation and topic settings.".into(),
         ));
     }
     if overrides.access_gate.is_some() && *scope != SettingsScope::Install {
         return Err(ApiError::validation(
-            "the access gate admits a client before any topic is chosen, so it is relaxed for the whole install only".into(),
+            "The access gate applies to the whole installation and cannot be changed per topic.".into(),
         ));
     }
     if let Some(Some(entries)) = &overrides.require_approval
@@ -1915,7 +1914,7 @@ fn validate_overrides(
             .find(|entry| entry.tool_name().trim().is_empty())
     {
         return Err(ApiError::validation(format!(
-            "an approval entry names no tool: {blank:?}"
+            "An approval entry is missing a tool name: {blank:?}"
         )));
     }
     for socket in overrides.local_sockets.iter().flatten().flatten() {
@@ -1935,7 +1934,7 @@ fn validate_overrides(
 fn check_local_socket(entry: &str) -> Result<(), ApiError> {
     if entry.trim() != entry || !(entry.starts_with('/') || entry.starts_with("~/")) {
         return Err(ApiError::validation(format!(
-            "a local socket is named by its absolute path, or from ~/, not {entry:?}"
+            "Local socket paths must be absolute or start with ~/: {entry:?}"
         )));
     }
     Ok(())
@@ -1950,7 +1949,7 @@ fn check_egress_host(entry: &str) -> Result<(), ApiError> {
         || (!address && name.contains(|c: char| c.is_whitespace() || "/:*@".contains(c)))
     {
         return Err(ApiError::validation(format!(
-            "a reachable host is a host name such as github.com, or *.github.com for it and every name beneath it, with no scheme, port or path, not {entry:?}"
+            "Enter a hostname such as github.com or *.github.com without a scheme, port, or path: {entry:?}"
         )));
     }
     Ok(())
@@ -1964,7 +1963,7 @@ fn check_browser_host(entry: &str) -> Result<(), ApiError> {
         || !as_an_address_holds_it.is_ok_and(|host| host.eq_ignore_ascii_case(entry))
     {
         return Err(ApiError::validation(format!(
-            "a site the browser opens is one whole host, such as wiki.example.com or 192.168.1.20, with no scheme, port, path or *, not {entry:?}"
+            "Enter a full hostname such as wiki.example.com or 192.168.1.20 without a scheme, port, path, or *: {entry:?}"
         )));
     }
     Ok(())

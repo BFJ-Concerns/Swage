@@ -16,12 +16,11 @@
   }
 </script>
 
-<section class="settings-group" aria-label="Signing in yourself">
-  <div class="settings-group-head"><h2>Signing in yourself</h2></div>
+<section class="settings-group" aria-label="Manual website sign-in">
+  <div class="settings-group-head"><h2>Manual website sign-in</h2></div>
   <p class="settings-group-lead">
-    Some websites want more than a password, such as a code sent to your phone.
-    Sign in to one of those yourself in the browser your agents use, and it
-    stays signed in for them.
+    For websites that need interactive sign-in (such as passkeys or phone prompts),
+    sign in yourself in the agents' browser. The session stays signed in for them.
   </p>
   <a class="btn" href={path} onclick={follow}>Open a website</a>
 </section>

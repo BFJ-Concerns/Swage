@@ -46,7 +46,7 @@
   );
   const firstWayOut = $derived(
     finding?.problem === "cannot_start"
-      ? "Let bubblewrap start a sandbox on this machine and restart the gateway"
+      ? "Allow bubblewrap to start a sandbox on this machine and restart the gateway"
       : "Install bubblewrap and restart the gateway",
   );
 
@@ -151,26 +151,23 @@
       {finding.detail}
     </p>
     <p>
-      {firstWayOut}, or run this install without the sandbox.
+      {firstWayOut}, or run this installation without the sandbox.
       {#if finding.allow_degraded_execution}
-        Until then, turns whose sandbox is on fall back to running without
-        isolation without asking, unless a topic or agent sets otherwise;
-        sessions with No limits skip the sandbox altogether.
+        Until then, sandboxed turns fall back to running without isolation
+        without asking (unless a topic or agent overrides this). Sessions using
+        No limits skip the sandbox.
       {:else}
-        Until then, unless a topic or agent sets otherwise, attended turns in a
-        session with Only what you gave it ask before falling back to running
-        without isolation (allowing once lets later attended turns in that
-        session do the same), and turns in the other sessions that use the
-        sandbox, unattended and delegated turns fail without asking; sessions
-        with No limits skip the sandbox altogether.
+        Until then, unless a topic or agent overrides this, attended turns in
+        "Only what you gave it" sessions ask before running without isolation
+        (allowing once covers later attended turns in that session). Other
+        sandboxed, unattended, and delegated turns fail without asking. Sessions
+        using No limits skip the sandbox.
       {/if}
-      For turns using that fallback, Landlock still restricts shell and Python
-      writes to the turn's writable folders and blocks them from this gateway
-      and from most of your local sockets, as far as this machine's kernel
-      supports it; a kernel without Landlock enforces neither. The sockets left
-      open to them are your SSH agent's, those in the folders the turn was
-      given, the system's lookups of names, and any you have listed under
-      Settings → Security.
+      During fallback, Landlock still restricts shell and Python writes to the
+      turn's writable folders and blocks access to this gateway and most local
+      sockets where the kernel supports it; kernels without Landlock enforce
+      neither. Remaining open sockets: your SSH agent, sockets inside the turn's
+      folders, system name resolution, and any listed in Settings → Security.
     </p>
     {#if limits}<p>{limits.finding} {limits.way_out}</p>{/if}
     <div class="actions">
@@ -185,7 +182,7 @@
 {:else if limitsShown && limits}
   <div class="host-sandbox" role="status" aria-label="Sandbox limited by this machine's kernel">
     <p class="finding">
-      <strong>This machine's kernel cannot fully keep sandboxed commands from acting as you.</strong>
+      <strong>This machine's kernel cannot fully isolate sandboxed commands.</strong>
       {limits.finding}
     </p>
     <p>{limits.way_out}</p>

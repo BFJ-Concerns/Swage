@@ -14,7 +14,7 @@ export const CHECK_LABELS: Record<SecurityCheck, string> = {
 export function relaxedBy(entry: Pick<RelaxedCheck, "relaxed_by">): string {
   switch (entry.relaxed_by.kind) {
     case "install":
-      return "relaxed by the install";
+      return "relaxed by this installation";
     case "topic":
       return "relaxed by this topic";
     case "agent":

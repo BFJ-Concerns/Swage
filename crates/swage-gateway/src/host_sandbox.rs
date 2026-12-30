@@ -61,13 +61,13 @@ impl HostSandbox {
                 problem: HostSandboxProblem::Missing,
                 ..
             } => Some(
-                "Install bubblewrap and restart the gateway, or turn the sandbox off for this install in Settings → Security.",
+                "Install bubblewrap and restart the gateway, or turn the sandbox off for this installation in Settings → Security.",
             ),
             Self::Unavailable {
                 problem: HostSandboxProblem::CannotStart,
                 ..
             } => Some(
-                "Let bubblewrap start a sandbox on this machine and restart the gateway, or turn the sandbox off for this install in Settings → Security.",
+                "Allow bubblewrap to start a sandbox on this machine and restart the gateway, or turn the sandbox off for this installation in Settings → Security.",
             ),
         }
     }
@@ -114,7 +114,7 @@ struct TurnSandbox {
 async fn turn_sandboxes(state: &AppState) -> Vec<TurnSandbox> {
     let running = state.active_config();
     let mut found = vec![TurnSandbox {
-        place: "this install".to_owned(),
+        place: "this installation".to_owned(),
         settings: running.sandbox.clone(),
     }];
     for layers in crate::settings::scope_files::scope_layers(&state.config_root) {
@@ -189,12 +189,12 @@ fn limits_under(
     let finding: Vec<&str> = gaps
         .iter()
         .map(|gap| match (gap, isolates) {
-            (HostSandboxGap::GatewayApi, true) => "Where the sandbox's network is open, a command an agent runs can call this gateway as you do: read stored secrets, answer approvals and change settings.",
-            (HostSandboxGap::GatewayApi, false) => "Run without isolation, a command can call this gateway as you do: read stored secrets, answer approvals and change settings.",
-            (HostSandboxGap::AbstractSockets, true) => "Where the network is open, it can reach programs of yours that listen on a local socket with no file, such as an X display.",
-            (HostSandboxGap::AbstractSockets, false) => "It can reach programs of yours that listen on a local socket with no file, such as an X display.",
-            (HostSandboxGap::LocalSockets, true) => "Whatever the network setting, the sandbox hides the local sockets it finds as it starts. A command can still reach one made later, such as Docker's when Docker restarts during a turn, and some made outside /run.",
-            (HostSandboxGap::LocalSockets, false) => "Run without isolation, a command can reach your local sockets, your session bus's and Docker's among them, and start programs through them.",
+            (HostSandboxGap::GatewayApi, true) => "With an open sandbox network, a command can call this gateway as you: read stored secrets, approve requests, and change settings.",
+            (HostSandboxGap::GatewayApi, false) => "Without isolation, a command can call this gateway as you: read stored secrets, approve requests, and change settings.",
+            (HostSandboxGap::AbstractSockets, true) => "With an open network, a command can reach programs listening on abstract sockets (such as an X display).",
+            (HostSandboxGap::AbstractSockets, false) => "A command can reach programs listening on abstract sockets (such as an X display).",
+            (HostSandboxGap::LocalSockets, true) => "The sandbox hides local sockets present at startup, but a command can still reach sockets created later (such as Docker after a restart) and some outside /run.",
+            (HostSandboxGap::LocalSockets, false) => "Without isolation, a command can reach your local sockets (including D-Bus and Docker) and launch programs through them.",
         })
         .collect();
     let mut way_out = format!(
@@ -202,7 +202,7 @@ fn limits_under(
     );
     if isolates && gaps.iter().any(|gap| *gap != HostSandboxGap::LocalSockets) {
         way_out.push_str(&format!(
-            " Setting the sandbox's network to none closes what an open network leaves. It is open for {}; change it in Settings → Security, or in the topic's or agent's own config.toml.",
+            " Setting the sandbox network to None closes the open-network gaps (currently open for {}; change it in Settings → Security or in the topic's or agent's config.toml).",
             named(&open)
         ));
     }
@@ -479,10 +479,10 @@ mod tests {
             .unwrap();
             assert_eq!(limits.gaps, [HostSandboxGap::LocalSockets]);
             let told = limits_notice(&limits);
-            assert!(told.contains("when Docker restarts"), "{told}");
+            assert!(told.contains("Docker after a restart"), "{told}");
             assert!(told.contains("Linux 7.1 or later"), "{told}");
-            assert!(!told.contains("this gateway as you do"), "{told}");
-            assert!(!told.contains("network to none"), "{told}");
+            assert!(!told.contains("this gateway as you:"), "{told}");
+            assert!(!told.contains("network to None"), "{told}");
         }
     }
 
@@ -501,10 +501,10 @@ mod tests {
             assert_eq!(limits.gaps, kernel(false, false));
             let told = limits_notice(&limits);
             for said in [
-                "call this gateway as you do",
+                "call this gateway as you:",
                 "an X display",
                 "Settings → Security",
-                "It is open for the topic Orchard;",
+                "currently open for the topic Orchard;",
             ] {
                 assert!(told.contains(said), "{said}: {told}");
             }
@@ -525,8 +525,8 @@ mod tests {
         let turns = [turn("this install", true, SandboxNetwork::None)];
         let limits = limits_under(kernel(false, false), false, &turns).unwrap();
         assert_eq!(limits.gaps, kernel(false, false));
-        assert!(limits.finding.contains("your session bus's and Docker's"));
-        assert!(!limits.way_out.contains("network to none"));
+        assert!(limits.finding.contains("D-Bus and Docker"));
+        assert!(!limits.way_out.contains("network to None"));
     }
 
     #[test]
@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(
             found,
             [
-                ("this install".to_owned(), SandboxNetwork::None),
+                ("this installation".to_owned(), SandboxNetwork::None),
                 (
                     "agent clerk in the topic General".to_owned(),
                     SandboxNetwork::Open
@@ -662,7 +662,7 @@ mod tests {
     fn each_problem_names_its_own_first_way_out_and_the_relaxation() {
         for (problem, first) in [
             (HostSandboxProblem::Missing, "Install bubblewrap"),
-            (HostSandboxProblem::CannotStart, "Let bubblewrap start"),
+            (HostSandboxProblem::CannotStart, "Allow bubblewrap to start"),
         ] {
             let ways_out = HostSandbox::Unavailable {
                 problem,

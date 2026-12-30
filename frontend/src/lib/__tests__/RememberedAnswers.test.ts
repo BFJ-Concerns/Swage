@@ -27,12 +27,12 @@ it("lists what is allowed without asking, where, and forgets one", async () => {
   vi.mocked(generated.forgetRememberedAnswer).mockResolvedValue();
   component = mount(RememberedAnswers, { target: document.body, props: {} });
   await settle();
-  expect(lines()).toEqual(["Run shell everywhere", "Read /srv/notes in the topic Research"]);
+  expect(lines()).toEqual(["Run shell everywhere", "Read /srv/notes in topic Research"]);
 
   (document.querySelector("li button") as HTMLButtonElement).click();
   await settle();
   expect(generated.forgetRememberedAnswer).toHaveBeenCalledWith("a");
-  expect(lines()).toEqual(["Read /srv/notes in the topic Research"]);
+  expect(lines()).toEqual(["Read /srv/notes in topic Research"]);
 });
 
 it("distinguishes an unchanged local script from any command with a remote login", async () => {
@@ -86,7 +86,7 @@ it("names the session an answer is kept for, in the install's list and the topic
   component = mount(RememberedAnswers, { target: document.body, props: {} });
   await settle();
   expect(lines()).toEqual([
-    "Run commands without the sandbox in the session “Tidy the release notes”",
+    "Run commands without the sandbox in session “Tidy the release notes”",
     "Run commands without the sandbox in session s2",
   ]);
   unmount(component);
@@ -94,7 +94,7 @@ it("names the session an answer is kept for, in the install's list and the topic
   vi.mocked(generated.listTopicRememberedAnswers).mockResolvedValue({ answers: [answers.answers[0]] } as never);
   component = mount(RememberedAnswers, { target: document.body, props: { topicId: "t1" } });
   await settle();
-  expect(lines()).toEqual(["Run commands without the sandbox in the session “Tidy the release notes”"]);
+  expect(lines()).toEqual(["Run commands without the sandbox in session “Tidy the release notes”"]);
 });
 
 it("identifies each grant before its session name loads", async () => {
@@ -132,7 +132,7 @@ it("says whose work an agent's answer leaves out", async () => {
   component = mount(RememberedAnswers, { target: document.body, props: {} });
   await settle();
   expect(lines()).toEqual([
-    "Run shell everywhere, except in the work of the agent that answered (the session “Review the queue” and every other session in the same work tree)",
-    "Run shell everywhere, except in the work of the agent that answered (session s2 and every other session in the same work tree)",
+    "Run shell everywhere, except for the agent that answered (session “Review the queue” and its related sessions)",
+    "Run shell everywhere, except for the agent that answered (session s2 and its related sessions)",
   ]);
 });

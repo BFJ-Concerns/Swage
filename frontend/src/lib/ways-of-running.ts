@@ -16,7 +16,7 @@ export interface PermissionChoice {
 /** The checkbox that stands beside the ways, and what it does. */
 export const ASK_BEFORE_CHANGES = "Ask me before it changes anything";
 export const ASK_BEFORE_CHANGES_MEANING =
-  "Each command, file change or other act waits for your yes to that one. With nobody there to say it, it is left undone and the question waits for you.";
+  "Swage asks before each command, file edit, or other action. If you are not there to answer, the action waits for you.";
 
 export interface WayOfRunning {
   name: string;
@@ -33,34 +33,34 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
   workspace: {
     name: "Only what you gave it",
     meaning:
-      "It asks before it uses a file outside the folders you gave it; a command can write only in those folders, and can read the rest of this machine except private places: keys, stored logins and Swage's own data.",
+      "Asks before using files outside the folders you gave it. Commands can write only in those folders, and can read the rest of this machine except private keys, stored logins, and Swage's data.",
     asksAboutTheShortList: false,
   },
   takes_what_it_needs: {
     name: "Gets what it needs",
     meaning:
-      "It has its own folders and can read this machine except its private places; any other folder, local service or site it gets by naming it, for that run only, without asking you. It asks only about what is on the short list.",
+      "Can read this machine except private keys, stored logins, and Swage's data, and can claim other folders, local services, or sites for the current run without asking. Asks only about items on the short list.",
     meaningWhereChangesWait:
-      "It has its own folders and can read this machine except its private places; any other folder, local service or site it gets by naming it, for that run only. Each change waits for your yes, and so does what is on the short list.",
+      "Can read this machine except private keys, stored logins, and Swage's data, and can claim other folders, local services, or sites for the current run. Asks before each change and before items on the short list.",
     asksAboutTheShortList: true,
   },
   unrestricted_but_asks: {
     name: "No limits, but asks about the short list",
-    meaning: "It can do anything you can do on this machine, and asks you only about what is on the short list.",
+    meaning: "Can do anything you can do on this machine. Asks only about items on the short list.",
     meaningWhereChangesWait:
-      "It can do anything you can do on this machine, once you say yes to each change. It asks you about what is on the short list too.",
+      "Can do anything you can do on this machine, asking before each change and before items on the short list.",
     asksAboutTheShortList: true,
   },
   unrestricted: {
     name: "No limits",
-    meaning: "It runs as you and can change anything you can, including Swage's own files, without asking. Swage tells you when it uses Swage's own tools to change how freely agents run or what waits for your yes, but not when it edits a file such as config.toml to do it.",
-    meaningWhereChangesWait: "It runs as you and can change anything you can, Swage's own files included, once you say yes to that change.",
+    meaning: "Runs as you and can change anything on this machine, including Swage's own files, without asking. Swage notifies you if it changes permission settings through Swage's tools, but not if it edits config.toml directly.",
+    meaningWhereChangesWait: "Runs as you and can change anything on this machine, including Swage's own files, asking before each change.",
     asksAboutTheShortList: false,
   },
 };
 
 export const THE_SHORT_LIST =
-  "The short list is what you have wait for your yes, in Settings under Security, and the tools you marked to ask first. It starts as administrator rights, running anything outside Swage's limits, and private keys, stored logins and Swage's own data.";
+  "The short list is the \"What waits for your yes\" list in Settings → Security, plus any tools set to require approval. By default it includes administrator commands, unconfined runs, private keys, stored logins, and Swage's data.";
 
 /** The ways a control offers, narrowest first. */
 export const OFFERED_WAYS: PermissionPreset[] = ["workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted"];
@@ -108,15 +108,15 @@ export function limitWarning(
   // It says a command is held to nothing.
   if (way === "unrestricted") return null;
   if (!sandboxEnabled) {
-    return "The sandbox is off here, so Swage does not hold commands to this: they run as you. Turn it on in Settings, under Security.";
+    return "The sandbox is off, so commands run as you without these limits. Turn it on in Settings → Security.";
   }
   if (host?.problem) {
     return host.allow_degraded_execution
-      ? "This machine cannot run the sandbox, so Swage cannot fully hold commands to this. They run without it, and you are not asked."
-      : "This machine cannot run the sandbox, so Swage cannot fully hold commands to this. You are asked before anything runs without it, and work done while you are away stops.";
+      ? "This machine cannot run the sandbox, so commands run without isolation and without asking."
+      : "This machine cannot run the sandbox. Swage asks before running commands without isolation, and unattended runs stop.";
   }
   if (host?.limits) {
-    return `This machine cannot fully hold commands to this. ${host.limits.finding}`;
+    return `This machine's kernel cannot enforce all of these limits. ${host.limits.finding}`;
   }
   return null;
 }

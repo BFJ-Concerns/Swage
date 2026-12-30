@@ -54,7 +54,7 @@ it("shows a save that completes after a reading the gateway answered before it",
   await saving;
   await settle();
   expect(document.body.textContent).toContain("Sandbox: Off");
-  expect(document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!.value).toBe("off");
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for this installation"]')!.value).toBe("off");
 });
 
 it("reads the install again when two saves were on their way at once", async () => {

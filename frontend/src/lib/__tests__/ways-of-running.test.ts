@@ -29,7 +29,7 @@ it("explains when No limits asks and when it tells you afterwards", () => {
 it("says a limit is not held where the sandbox is off or the machine cannot hold it", () => {
   expect(limitWarning("workspace", true, holds)).toBeNull();
   expect(limitWarning("workspace", true, null)).toBeNull();
-  expect(limitWarning("workspace", false, holds)).toContain("The sandbox is off here");
+  expect(limitWarning("workspace", false, holds)).toContain("The sandbox is off,");
   const cannot: HostSandboxResponse = { ...holds, problem: "missing", detail: "bwrap is not on PATH" };
   expect(limitWarning("takes_what_it_needs", true, cannot)).toContain("You are asked before anything runs without it");
   expect(limitWarning("takes_what_it_needs", true, { ...cannot, allow_degraded_execution: true })).toContain("you are not asked");
