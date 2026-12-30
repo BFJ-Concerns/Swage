@@ -203,7 +203,7 @@ async fn send_one(
         let sent =
             deliver_to_target(state, delivery.session_id, &attribution, &target, &part).await;
         (delivery.status, delivery.error) = match sent {
-            Ok(DeliveryOutcome::Sent) => {
+            Ok(DeliveryOutcome::Sent { .. }) => {
                 delivery.received_bytes += part.len();
                 if delivery.received_bytes < delivery.content.len() {
                     delivery.error = None;

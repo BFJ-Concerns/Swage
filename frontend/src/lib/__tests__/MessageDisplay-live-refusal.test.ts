@@ -65,6 +65,8 @@ it("shows a live socket refusal and lets the user resend the original request wi
   expect(retry, "the live account offers to resend the request before any reload").toBeDefined();
   expect(retry!.disabled).toBe(false);
   retry!.click();
-  expect(socket.sentMessages.map((frame) => JSON.parse(frame))).toContainEqual({ type: "send_message", client_id: expect.any(String), content: "Read a harmless file." });
+  expect(socket.sentMessages.map((frame) => JSON.parse(frame))).toContainEqual({
+    type: "send_message", client_id: expect.any(String), content: "Read a harmless file.", no_question_shown: true,
+  });
   expect(getConversation).toHaveBeenCalledTimes(1);
 });

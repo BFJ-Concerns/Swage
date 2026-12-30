@@ -1923,6 +1923,7 @@ mod tests {
                     external_id: "update-1".into(),
                     sender: "ben".into(),
                     content: "Delegate the survey.".into(),
+                    ..Default::default()
                 }],
                 "telegram",
                 "ops",
@@ -2038,6 +2039,7 @@ mod tests {
                         external_id: external_id.into(),
                         sender: "ben".into(),
                         content: "Delegate the survey.".into(),
+                        ..Default::default()
                     })
                     .collect(),
                 "telegram",

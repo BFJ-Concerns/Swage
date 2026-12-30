@@ -61,10 +61,22 @@ pub async fn upsert_task_definition(
     source: &str,
     session_id: Option<uuid::Uuid>,
 ) -> Result<TaskDefinitionChange, GatewayError> {
+    // A save that renames a bundle takes the rules here with it.
+    let guard = state.config_updates.lock().await;
+    upsert_task_definition_locked(state, guard, definition, source, session_id).await
+}
+
+/// Upsert a task definition while holding the configuration lock so a
+/// concurrent bundle rename cannot slip between review verification and write.
+pub(crate) async fn upsert_task_definition_locked(
+    state: &AppState,
+    _guard: tokio::sync::MutexGuard<'_, ()>,
+    definition: NewTaskDefinition,
+    source: &str,
+    session_id: Option<uuid::Uuid>,
+) -> Result<TaskDefinitionChange, GatewayError> {
     validate_task_definition(&definition)?;
     let id = definition.id.clone();
-    // A save that renames a bundle takes the rules here with it.
-    let _config_update = state.config_updates.lock().await;
     let prior = snapshot(state.storage.as_ref(), &id).await?;
     state
         .storage
@@ -124,12 +136,24 @@ pub async fn delete_task_definition(
     source: &str,
     session_id: Option<uuid::Uuid>,
 ) -> Result<TaskDefinitionChange, GatewayError> {
+    let guard = state.config_updates.lock().await;
+    delete_task_definition_locked(state, guard, id, source, session_id).await
+}
+
+/// Delete a task definition while holding the configuration lock so a
+/// concurrent bundle rename cannot slip between review verification and delete.
+pub(crate) async fn delete_task_definition_locked(
+    state: &AppState,
+    _guard: tokio::sync::MutexGuard<'_, ()>,
+    id: &str,
+    source: &str,
+    session_id: Option<uuid::Uuid>,
+) -> Result<TaskDefinitionChange, GatewayError> {
     if id.trim().is_empty() {
         return Err(GatewayError::ValidationError(
             "deleting a task definition needs its id".into(),
         ));
     }
-    let _config_update = state.config_updates.lock().await;
     let prior = snapshot(state.storage.as_ref(), id).await?;
     if !state
         .storage

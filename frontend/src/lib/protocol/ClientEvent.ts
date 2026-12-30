@@ -25,7 +25,13 @@ attachments?: Array<MessageAttachment>, thread_id?: string | null, selected_mode
  * When set, words read as an answer apply only to that question and
  * never fall through to another question waiting behind it.
  */
-answering_approval_id?: string | null, } | { "type": "approval_decision",
+answering_approval_id?: string | null,
+/**
+ * True when the view confirmed no question card was showing at send
+ * time, so a delayed, reloaded or retried message is never captured
+ * by a question that appeared afterwards.
+ */
+no_question_shown?: boolean, } | { "type": "approval_decision",
 /**
  * Identifies the approval request being resolved.
  */

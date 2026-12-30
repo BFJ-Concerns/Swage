@@ -1185,6 +1185,7 @@ mod approval_tests {
                 _subject: &QuestionSubject,
                 _call: Option<(String, serde_json::Value)>,
                 _also_opens: &[swage_protocol::client::question::AlsoOpens],
+                _expected_change_digest: Option<&str>,
                 _ctx: &dyn swage_tool::context::ToolContext,
             ) -> Option<TakenYes> {
                 Some(TakenYes {
@@ -5869,7 +5870,7 @@ impl Agent {
         tool_arguments: Option<serde_json::Value>,
         hook_name: Option<String>,
         mut prompt: String,
-        context: Option<serde_json::Value>,
+        mut context: Option<serde_json::Value>,
         mut clock: swage_tool::question::QuestionClock,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
@@ -5883,8 +5884,10 @@ impl Agent {
             let ctx = self.question_context(execution);
             let raised = tool_name.clone().zip(tool_arguments.clone());
             let also_opens = AlsoOpens::told_in(context.as_ref());
+            let change_digest =
+                swage_protocol::client::question::reviewed_change_digest(context.as_ref());
             if let Some(yes) = dispatcher
-                .use_answer(&subject, raised.clone(), &also_opens, &ctx)
+                .use_answer(&subject, raised.clone(), &also_opens, change_digest, &ctx)
                 .await
             {
                 approval_scope.taken.answers.push((yes.id, subject));
@@ -5895,7 +5898,7 @@ impl Agent {
             }
             if self.config.approval_prompts_enabled
                 && dispatcher
-                    .question_waits(&subject, raised.as_ref(), &ctx)
+                    .question_waits(&subject, raised.as_ref(), change_digest, &ctx)
                     .await
             {
                 return Ok(ApprovalGateOutcome::Waiting {
@@ -5905,7 +5908,7 @@ impl Agent {
             // A hook words its own question.
             if hook_name.is_none() {
                 prompt = dispatcher
-                    .question_in_words(&subject, raised.as_ref(), prompt, &ctx)
+                    .question_in_words(&subject, raised.as_ref(), prompt, &mut context, &ctx)
                     .await;
             }
             prompt = AlsoOpens::said_with(&also_opens, prompt);
@@ -6099,8 +6102,7 @@ impl Agent {
                     feedback: crate::approval::still_waiting_feedback(),
                 });
             }
-            if matches!(gate_result, GateResult::LetGo)
-                && record.state == ApprovalState::Expired
+            if record.state == ApprovalState::Expired
                 && record.decision_reason.as_deref() == Some(crate::approval::SUPERSEDED_BY_MESSAGE)
             {
                 self.storage

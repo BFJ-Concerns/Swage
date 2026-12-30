@@ -427,9 +427,49 @@ fn single_quoted_words_are_not_taken_as_an_answer() {
     assert!(read("don’t allow").is_some());
 }
 
+#[test]
+fn unspaced_question_marks_after_paths_urls_or_before_assignments_are_recognised() {
+    for question in [
+        "Continue?I can wait.",
+        "Continue?👍",
+        "続けますか？①",
+        "Continue?https://example.org",
+        "Continue?https://example.org/?q=1",
+        "Read /home/ben?I can wait.",
+        "Should I open https://example.org?I can wait.",
+        "Continue?A=1 is the default.",
+        "Should I open https://example.org/doc?a=1?",
+        "Should I open https://example.org/doc?a=1?I can wait.",
+    ] {
+        assert!(
+            asks_something(question),
+            "expected {question:?} to be recognised as asking a question"
+        );
+    }
+    for non_question in [
+        "See https://example.org/doc?a=1 and let me know.",
+        "Open /search?q=1 when ready.",
+        "Check index.html?x=2 next.",
+        "Visit www.example.org?a=1&b=2#top now.",
+        "See https://example.org/doc?a=1, okay.",
+    ] {
+        assert!(
+            !asks_something(non_question),
+            "expected URL/path query string {non_question:?} not to be treated as a question"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn non_latin_question_mark_in_agent_reply_claims_bare_yes() {
-    for reply in ["続けてもいいですか？", "هل أستمر؟", "¿Continuamos?"] {
+    for reply in [
+        "続けてもいいですか？",
+        "هل أستمر؟",
+        "¿Continuamos?",
+        "Read /home/ben?I can wait.",
+        "Should I open https://example.org?I can wait.",
+        "Continue?A=1 is the default.",
+    ] {
         let gateway = started().await;
         let (main, _) = gateway.branched().await;
         let question = left(&gateway, "example.org", None).await;
@@ -590,4 +630,121 @@ async fn retry_of_is_never_intercepted_as_a_spoken_answer() {
         "Try again must not answer an open question: {events:?}"
     );
     assert_eq!(state_of(&gateway, open).await, ApprovalState::Pending);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unspaced_mid_line_question_mark_claims_bare_yes_while_urls_do_not() {
+    for reply in [
+        "Continue?I can wait.",
+        "続けてもいいですか？次へ",
+        "Continue?👍",
+        "続けますか？①",
+        "Continue?https://example.org",
+        "Continue?https://example.org/?q=1",
+    ] {
+        let gateway = started().await;
+        let (main, _) = gateway.branched().await;
+        let question = left(&gateway, "example.org", None).await;
+        agent_says(&gateway, main, reply).await;
+        sent(&gateway, Some(main), "yes").await;
+        assert_eq!(
+            state_of(&gateway, question).await,
+            ApprovalState::Pending,
+            "bare yes should go to agent after unspaced question mark in {reply:?}"
+        );
+    }
+
+    for reply in [
+        "See https://example.org/doc?a=1 and let me know.",
+        "Open /search?q=1 when ready.",
+        "Check index.html?x=2 next.",
+    ] {
+        let gateway = started().await;
+        let (main, _) = gateway.branched().await;
+        let question = left(&gateway, "example.org", None).await;
+        agent_says(&gateway, main, reply).await;
+        sent(&gateway, Some(main), "yes").await;
+        assert_eq!(
+            state_of(&gateway, question).await,
+            ApprovalState::Approved,
+            "bare yes should still answer the open question when only a URL query string has '?' in {reply:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_question_shown_never_answers_a_question_that_arrived_meanwhile() {
+    let gateway = started().await;
+    let open = left(&gateway, "example.org", None).await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let frame = json!({
+        "type": "send_message",
+        "content": "allow",
+        "no_question_shown": true,
+    });
+    crate::websocket::dispatch_client_message(
+        &frame.to_string(),
+        &gateway.state,
+        gateway.session_id,
+        tx,
+        std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::subscription::SubscriptionState::new(false),
+        )),
+    )
+    .await;
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(serde_json::to_value(event).unwrap());
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["type"] == "message_answered"),
+        "a send recorded with no_question_shown must not answer a later question: {events:?}"
+    );
+    assert_eq!(state_of(&gateway, open).await, ApprovalState::Pending);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdrawn_shown_approval_id_refuses_and_leaves_later_question_pending() {
+    let gateway = started().await;
+    let withdrawn = left(&gateway, "example.org", None).await;
+    let second = left(&gateway, "example.net", None).await;
+    gateway
+        .state
+        .storage
+        .withdraw_session_question(gateway.session_id, withdrawn, "withdrawn")
+        .await
+        .unwrap();
+
+    for shown_id in [withdrawn, Uuid::new_v4()] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let frame = json!({
+            "type": "send_message",
+            "content": "allow",
+            "answering_approval_id": shown_id,
+        });
+        crate::websocket::dispatch_client_message(
+            &frame.to_string(),
+            &gateway.state,
+            gateway.session_id,
+            tx,
+            std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::subscription::SubscriptionState::new(false),
+            )),
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(serde_json::to_value(event).unwrap());
+        }
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "message_refused"),
+            "shown_id={shown_id}: {events:?}"
+        );
+        assert_eq!(state_of(&gateway, second).await, ApprovalState::Pending);
+    }
 }

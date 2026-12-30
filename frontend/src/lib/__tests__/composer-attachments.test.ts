@@ -6,6 +6,8 @@ import MessageInput from "../components/MessageInput.svelte";
 import MessageDisplay from "../components/MessageDisplay.svelte";
 import { createStreamingStore, withConversationAutoCreate, type ConversationCreation } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
+import { createConnectionStore } from "../stores/connection";
+import type { WebSocketClient } from "../api/websocket";
 import type { WorkSurfaceChannel } from "../api/work-surface";
 import { getConversationEffort } from "../api/conversations";
 import type { CreateMaterialRequest, ServerEvent } from "../types";
@@ -78,8 +80,31 @@ async function setup(fresh = false) {
   const server = materialServer();
   const conversations = createConversationStore();
   if (!fresh) await conversations.selectConversation("session-one");
-  const sendMessage = vi.fn();
-  const base = createStreamingStore({ conversationStore: conversations, connectionStore: { sendMessage } });
+  const sentFrames: Array<{ sessionId: string; frame: Record<string, unknown> }> = [];
+  const connection = createConnectionStore({
+    wsClientFactory: () => {
+      let connectedId = "";
+      const ws: WebSocketClient = {
+        connect: vi.fn((id: string) => { connectedId = id; }),
+        disconnect: vi.fn(),
+        send: vi.fn((event) => {
+          const frame = JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
+          if (frame.type === "send_message") {
+            sentFrames.push({ sessionId: connectedId, frame });
+          }
+          return true;
+        }),
+        onEvent: vi.fn(),
+        onStatusChange: vi.fn(),
+        hasWaitingFrames: vi.fn(() => false),
+        onWaitingOver: vi.fn(),
+        onMissing: vi.fn(),
+        takeBackMessages: vi.fn(),
+      };
+      return ws;
+    },
+  });
+  const base = createStreamingStore({ conversationStore: conversations, connectionStore: connection });
   let finishCreation: (() => void) | null = null;
   const createConversation = vi.fn(async (): Promise<ConversationCreation> => {
     // Creation completes when the test says so, as a gateway round trip would.
@@ -113,7 +138,7 @@ async function setup(fresh = false) {
     await vi.waitFor(() => expect(finishCreation).not.toBeNull());
     finishCreation!();
   };
-  return { input, stream, conversations, sendMessage, createConversation, finish, signal, ...server };
+  return { input, stream, conversations, sentFrames, createConversation, finish, signal, ...server };
 }
 
 function choose(files: File[], control = "Attach files") {
@@ -176,26 +201,37 @@ function remove(name: string) {
 
 describe("composer attachments", () => {
   it("sends a chosen image's bytes with the message and clears it once sent", async () => {
-    const { sendMessage } = await setup();
+    const { sentFrames } = await setup();
     choose([new File(["selected picture"], "chosen.png", { type: "image/png" })]);
     const [url] = await previews(1);
     expect(url).toBe(`data:image/png;base64,${btoa("selected picture")}`);
     send();
-    expect(sendMessage).toHaveBeenCalledWith("session-one", "", null, [{ kind: "image_url", url }], null, expect.any(String));
+    expect(sentFrames).toHaveLength(1);
+    expect(sentFrames[0]).toEqual({
+      sessionId: "session-one",
+      frame: expect.objectContaining({
+        type: "send_message",
+        content: "",
+        attachments: [{ kind: "image_url", url }],
+        client_id: expect.any(String),
+        no_question_shown: true,
+      }),
+    });
+    expect(sentFrames[0].frame.answering_approval_id).toBeUndefined();
     expect(previewImages()).toHaveLength(0);
   });
 
   it("takes a pasted image off again before sending", async () => {
-    const { sendMessage } = await setup();
+    const { sentFrames } = await setup();
     paste();
     await previews(1);
     remove("pasted.png");
     send("text only");
-    expect(sendMessage.mock.calls[0]?.[3]).toBeUndefined();
+    expect(sentFrames[0]?.frame.attachments).toBeUndefined();
   });
 
   it("queues an image without text using the Queue button while a turn runs", async () => {
-    const { sendMessage } = await setup();
+    const { sentFrames } = await setup();
     const queueButton = () => Array.from(document.querySelectorAll("button"))
       .find((button) => button.textContent?.trim() === "Queue");
     send("first request");
@@ -205,8 +241,18 @@ describe("composer attachments", () => {
     const queue = queueButton();
     expect(queue?.disabled).toBe(false);
     flushSync(() => queue!.click());
-    expect(sendMessage).toHaveBeenCalledTimes(2);
-    expect(sendMessage).toHaveBeenLastCalledWith("session-one", "", null, [{ kind: "image_url", url }], null, expect.any(String));
+    expect(sentFrames).toHaveLength(2);
+    expect(sentFrames[1]).toEqual({
+      sessionId: "session-one",
+      frame: expect.objectContaining({
+        type: "send_message",
+        content: "",
+        attachments: [{ kind: "image_url", url }],
+        client_id: expect.any(String),
+        no_question_shown: true,
+      }),
+    });
+    expect(sentFrames[1].frame.answering_approval_id).toBeUndefined();
     expect(previewImages()).toHaveLength(0);
     expect(queueButton()).toBeUndefined();
   });
@@ -241,7 +287,7 @@ describe("composer attachments", () => {
   });
 
   it("registers a text file as the session's material and takes it off again", async () => {
-    const { created, archived, sendMessage } = await setup();
+    const { created, archived, sentFrames } = await setup();
     choose([new File(["# Plan\nLaunch Tuesday"], "plan.md")]);
     await expectSessionReference("plan.md");
     expect(created).toEqual([expect.objectContaining({ scope_kind: "session", session_id: "session-one", title: "plan.md", mime_type: "text/markdown", content_text: "# Plan\nLaunch Tuesday" })]);
@@ -249,7 +295,7 @@ describe("composer attachments", () => {
     await vi.waitFor(() => expect(document.body.textContent).not.toContain("plan.md"));
     expect(archived).toEqual(["material-1"]);
     send("What does the plan say?");
-    expect(sendMessage.mock.calls[0]?.[3]).toBeUndefined();
+    expect(sentFrames[0]?.frame.attachments).toBeUndefined();
   });
 
   it("keeps a file registered for the previous session out of the next session's list", async () => {
@@ -299,7 +345,7 @@ describe("composer attachments", () => {
   });
 
   it("drops a reference removed by anyone else, and shows one they attached, when the gateway signals the session", async () => {
-    const { signal, attachElsewhere, removeElsewhere, sendMessage, listings } = await setup();
+    const { signal, attachElsewhere, removeElsewhere, sentFrames, listings } = await setup();
     choose([new File(["Budget first."], "agenda.txt")]);
     await expectSessionReference("agenda.txt");
     choose([inFolder("notes/note.txt", "A note.")], "Attach folder");
@@ -329,8 +375,12 @@ describe("composer attachments", () => {
 
     // No message carries the list: the gateway reads what is attached for each turn.
     send("What is left?");
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage.mock.calls[0].slice(0, 4)).toEqual(["session-one", "What is left?", null, undefined]);
+    expect(sentFrames).toHaveLength(1);
+    expect(sentFrames[0]).toEqual({
+      sessionId: "session-one",
+      frame: expect.objectContaining({ type: "send_message", content: "What is left?" }),
+    });
+    expect(sentFrames[0].frame.attachments).toBeUndefined();
   });
 
   it("drops a reference moved to a topic or to another session, so that Remove cannot reach it there", async () => {
@@ -433,20 +483,34 @@ describe("composer attachments", () => {
   });
 
   it("keeps a second unsent image across the creation of the session the first one starts", async () => {
-    const { sendMessage, createConversation, finish } = await setup(true);
+    const { sentFrames, createConversation, finish } = await setup(true);
     paste(new File(["first"], "first.png", { type: "image/png" }));
     const [first] = await previews(1);
     send("the first");
     paste(new File(["second"], "second.png", { type: "image/png" }));
     const [, second] = await previews(2);
     await finish();
-    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith("session-created", "the first", null, [{ kind: "image_url", url: first }], null, expect.any(String)));
+    await vi.waitFor(() =>
+      expect(sentFrames).toEqual([
+        {
+          sessionId: "session-created",
+          frame: expect.objectContaining({
+            type: "send_message",
+            content: "the first",
+            attachments: [{ kind: "image_url", url: first }],
+            client_id: expect.any(String),
+            no_question_shown: true,
+          }),
+        },
+      ]),
+    );
+    expect(sentFrames[0].frame.answering_approval_id).toBeUndefined();
     expect(await previews(1)).toEqual([second]);
     expect(createConversation).toHaveBeenCalledTimes(1);
   });
 
   it("creates a session for a file chosen before the first message and keeps a pending image", async () => {
-    const { created, finish, sendMessage } = await setup(true);
+    const { created, finish, sentFrames } = await setup(true);
     paste();
     const [url] = await previews(1);
     choose([new File(["hello"], "note.txt", { type: "text/plain" })]);
@@ -454,11 +518,19 @@ describe("composer attachments", () => {
     await expectSessionReference("note.txt");
     expect(created[0].session_id).toBe("session-created");
     send("read both");
-    expect(sendMessage.mock.calls[0]?.slice(0, 4)).toEqual(["session-created", "read both", null, [{ kind: "image_url", url }]]);
+    expect(sentFrames[0]).toEqual({
+      sessionId: "session-created",
+      frame: expect.objectContaining({
+        type: "send_message",
+        content: "read both",
+        attachments: [{ kind: "image_url", url }],
+        no_question_shown: true,
+      }),
+    });
   });
 
   it("drops the draft when another session is chosen while the composer creates one", async () => {
-    const { input, conversations, createConversation, sendMessage } = await setup(true);
+    const { input, conversations, createConversation, sentFrames } = await setup(true);
     let settle!: (result: ConversationCreation) => void;
     createConversation.mockImplementationOnce(() => new Promise<ConversationCreation>((resolve) => { settle = resolve; }));
     paste();
@@ -473,20 +545,20 @@ describe("composer attachments", () => {
     await vi.waitFor(() => expect(document.body.textContent).not.toContain("Attaching…"));
     expect(previewImages()).toHaveLength(0);
     send("for session two");
-    expect(sendMessage.mock.calls[0]?.slice(0, 1)).toEqual(["session-two"]);
-    expect(sendMessage.mock.calls[0]?.[3]).toBeUndefined();
+    expect(sentFrames[0]?.sessionId).toBe("session-two");
+    expect(sentFrames[0]?.frame.attachments).toBeUndefined();
   });
 
   it("clears pending images when the composer moves to another session", async () => {
-    const { input, sendMessage, conversations } = await setup();
+    const { input, sentFrames, conversations } = await setup();
     paste();
     await previews(1);
     await conversations.selectConversation("session-two");
     input.$set({ sessionId: "session-two" });
     flushSync();
     send("another session");
-    expect(sendMessage.mock.calls[0]?.slice(0, 1)).toEqual(["session-two"]);
-    expect(sendMessage.mock.calls[0]?.[3]).toBeUndefined();
+    expect(sentFrames[0]?.sessionId).toBe("session-two");
+    expect(sentFrames[0]?.frame.attachments).toBeUndefined();
   });
 });
 
@@ -516,7 +588,7 @@ describe("images in the conversation", () => {
   });
 
   it("resends a failed request's images on Try again", async () => {
-    const { conversations, stream, sendMessage } = await setup();
+    const { conversations, stream, sentFrames } = await setup();
     conversations.replaceActiveConversationIfCurrent!({ ...conversations.activeConversation!, messages: [{ role: "user", origin: "user", content: "", attachments: [image], timestamp: "2026-10-15T00:00:00Z", turn_id: "turn", turn_state: "failed" }] });
     const display = mount(MessageDisplay, { target: document.body, props: { store: conversations, streamingStore: stream } });
     mounted.push(() => { void unmount(display); });
@@ -524,7 +596,7 @@ describe("images in the conversation", () => {
     const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find((button) => button.textContent?.trim() === "Try again");
     expect(retry?.disabled).toBe(false);
     flushSync(() => retry!.click());
-    expect(sendMessage.mock.calls.at(-1)?.[3]).toEqual([image]);
+    expect(sentFrames.at(-1)?.frame.attachments).toEqual([image]);
   });
 });
 
@@ -540,11 +612,14 @@ it("registers a Markdown reference on a conversation whose model has gone", asyn
 });
 
 it("restores images from a refused send without overwriting a newer draft", async () => {
-  const { stream, sendMessage } = await setup();
+  const { stream, sentFrames } = await setup();
   paste();
   await vi.waitFor(() => expect(document.querySelector(".attached-image")).not.toBeNull());
   send("The first draft");
-  const [session, , , attachments, , clientId] = sendMessage.mock.lastCall!;
+  const last = sentFrames.at(-1)!;
+  const session = last.sessionId;
+  const attachments = last.frame.attachments as Array<{ kind: string; url: string }>;
+  const clientId = last.frame.client_id as string;
   const textarea = document.querySelector("textarea")!;
   function type(text: string) {
     flushSync(() => {
@@ -572,5 +647,5 @@ it("restores images from a refused send without overwriting a newer draft", asyn
   expect(textarea.value).toBe("My newer draft\n\nThe first draft");
   expect(document.querySelector(".attached-image img")?.getAttribute("src")).toBe(attachments[0].url);
   send(textarea.value);
-  expect(sendMessage.mock.lastCall?.[3]).toEqual(attachments);
+  expect(sentFrames.at(-1)?.frame.attachments).toEqual(attachments);
 });

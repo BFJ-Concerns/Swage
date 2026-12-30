@@ -325,6 +325,25 @@ describe("SchedulesPage", () => {
     expect(scheduleItem("Their edit")).toBeTruthy();
   });
 
+  it("keeps a paused draft for review when another tab resumes the schedule", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, status: "paused" }] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "My draft");
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [
+      { ...SCHEDULE, status: "active", updated_at: "2026-03-01T00:00:00Z" },
+    ] });
+    for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).not.toHaveBeenCalled();
+    expect(fieldLabelled("Instruction").value).toBe("My draft");
+    expect(document.querySelector("form [role=alert]")?.textContent).toMatch(/paused|resumed/i);
+  });
+
   it("does not replace someone else's change to the instructions while editing", async () => {
     render();
     await flushUi();

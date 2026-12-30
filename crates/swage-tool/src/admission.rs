@@ -183,6 +183,14 @@ impl Admission {
         });
     }
 
+    /// The change bound to this call's current review, whether or not the
+    /// person has said yes to it yet.
+    pub fn reviewed_change(&self) -> Option<Value> {
+        self.lock_change()
+            .as_ref()
+            .map(|reviewed| reviewed.change.clone())
+    }
+
     /// The change the person was asked about and said yes to. The tool that
     /// makes it checks that it is still the one the call comes to.
     pub fn allowed_change(&self) -> Option<Value> {
