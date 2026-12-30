@@ -4902,6 +4902,7 @@ mod tests {
         let own = save("topic", serde_json::json!(["192.168.1.20"]))
             .await
             .unwrap();
+        assert_eq!(own["browser_hosts_apply_from"], "next_message");
         assert_eq!(
             own["effective"]["browser_hosts"],
             serde_json::json!(["192.168.1.20"])

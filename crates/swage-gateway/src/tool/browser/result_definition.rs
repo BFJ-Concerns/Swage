@@ -1,8 +1,9 @@
 //! Notices and errors shared by the browser tools.
 
 /// Follow with the masked host and the reason the address was refused.
-pub(crate) const PRIVATE_ADDRESS: &str = "Site approval cannot grant private access. The operator can add the host to \
-     allow_hosts under [tools.browser] in config.toml and restart the gateway.";
+pub(crate) const PRIVATE_ADDRESS: &str = "Site approval cannot grant private access. The person can allow the host in \
+     Settings → Security, or an authorised agent can save it in `browser_hosts` with \
+     `security_settings`. Changes apply from the next message.";
 
 /// For a page that can no longer be pictured, even after a change of document.
 pub(crate) const SCREENSHOTS_WITHHELD: &str = "To protect private input, Swage withholds screenshots until this page closes, even if \

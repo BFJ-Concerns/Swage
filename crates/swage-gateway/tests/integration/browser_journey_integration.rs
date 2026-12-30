@@ -1278,7 +1278,7 @@ async fn a_site_refused_or_unanswered_leaves_the_page_as_it_was() {
         model_error.contains("this call was refused"),
         "{model_error}"
     );
-    assert!(!model_error.contains("allow_hosts"), "{model_error}");
+    assert!(!model_error.contains("browser_hosts"), "{model_error}");
     drop(hold);
 
     let unreadable = turn
@@ -1290,10 +1290,10 @@ async fn a_site_refused_or_unanswered_leaves_the_page_as_it_was() {
     assert_eq!(page.url, later_url);
     assert!(page.output.contains("Moving on soon"), "{}", page.output);
     assert!(page.output.contains("localhost"), "{}", page.output);
-    assert!(page.output.contains("allow_hosts"), "{}", page.output);
+    assert!(page.output.contains("browser_hosts"), "{}", page.output);
     assert!(!page.output.contains("browser_navigate"), "{}", page.output);
     let next = turn.snapshot().await.expect("read again");
-    assert!(!next.output.contains("allow_hosts"), "{}", next.output);
+    assert!(!next.output.contains("browser_hosts"), "{}", next.output);
     assert_eq!(fixture.landed(), 0, "nothing reached the refused site");
     host.shutdown().await;
 }
@@ -1335,7 +1335,7 @@ async fn a_window_moving_between_calls_offers_only_a_decision_that_can_help() {
         .await;
         assert_eq!(report.url, page.url);
         assert_eq!(
-            report.output.contains("allow_hosts"),
+            report.output.contains("browser_hosts"),
             !public,
             "{}",
             report.output
@@ -3094,7 +3094,7 @@ async fn browser_survives_settings_save_and_grant_update() {
     let (status, refused, question) = navigate(&state, session_id, cross_site.url("/away")).await;
     assert_eq!(status, "error", "{refused}");
     assert!(question.is_none(), "the redirect cannot be approved");
-    assert!(refused.to_string().contains("allow_hosts"), "{refused}");
+    assert!(refused.to_string().contains("browser_hosts"), "{refused}");
     assert!(refused.to_string().contains("localhost"), "{refused}");
     assert_eq!(cross_site.landed(), 0);
     let (status, timed_out, question_id) = tokio::time::timeout(

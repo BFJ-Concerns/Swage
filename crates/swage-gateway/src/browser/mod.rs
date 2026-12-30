@@ -4983,12 +4983,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap_err();
             let private = shown(super::cannot_answer(refusal));
-            for control in [
-                "browser_hand_over",
-                "allow_hosts",
-                "[tools.browser]",
-                "config.toml",
-            ] {
+            for control in ["browser_hand_over", "security_settings", "browser_hosts"] {
                 assert!(private.contains(control), "{private}");
             }
         }

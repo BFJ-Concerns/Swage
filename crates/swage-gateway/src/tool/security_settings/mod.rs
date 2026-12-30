@@ -110,6 +110,7 @@ impl super::Tool for SecuritySettingsTool {
             }
         };
         let action = fields.remove("action");
+        let saving_browser_hosts = fields.contains_key("browser_hosts");
         let result = match action.as_ref().and_then(Value::as_str) {
             Some("read") if fields.is_empty() => read_security_settings(state, scope).await,
             Some("save") if !fields.is_empty() => {
@@ -150,7 +151,13 @@ impl super::Tool for SecuritySettingsTool {
             }
         };
         result
-            .map(|settings| json!(settings))
+            .map(|settings| {
+                let mut response = json!(settings);
+                if saving_browser_hosts {
+                    response["browser_hosts_apply_from"] = json!("next_message");
+                }
+                response
+            })
             .map_err(|error| super::configuration_call_error(NAME, error))
     }
 }
