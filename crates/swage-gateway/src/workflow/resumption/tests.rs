@@ -583,6 +583,15 @@ async fn a_run_that_could_be_resumed_after_all_no_longer_reads_as_ended() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parked_run_without_source_stops_taking_answers_before_its_wake() {
+    missing_source_refuses_answers("parked").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_run_without_source_refuses_even_a_known_hold_id() {
+    missing_source_refuses_answers("interrupted").await;
+}
+
+async fn missing_source_refuses_answers(status: &str) {
     use swage_storage::{NewWorkflowRunEvent, NewWorkflowRunHold, WorkflowRunHoldAnswer};
 
     let (state, storage) = workflow_test_state();
@@ -616,17 +625,49 @@ async fn a_parked_run_without_source_stops_taking_answers_before_its_wake() {
         })
         .await
         .unwrap();
-    storage
-        .set_workflow_run_parked(run.id, chrono::Utc::now() + chrono::Duration::days(1))
-        .await
-        .unwrap();
+    if status == "parked" {
+        storage
+            .set_workflow_run_parked(run.id, chrono::Utc::now() + chrono::Duration::days(1))
+            .await
+            .unwrap();
+    } else {
+        storage
+            .update_workflow_run_state(run.id, status, None, None, None)
+            .await
+            .unwrap();
+    }
     assert_eq!(
         storage.open_workflow_questions(run.id).await.unwrap().len(),
         1
     );
     assert_eq!(resume_owed_workflow_runs(&state).await, 0);
     let ended = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, status);
     assert!(crate::tool::workflow_run_status::never_goes_on(&ended));
+    assert!(
+        crate::operator::operator_overview(&state)
+            .await
+            .unwrap()
+            .workflow_runs
+            .iter()
+            .all(|r| r.id != run.id)
+    );
+    let refused = Box::pin(crate::workflow::answer_run_hold(
+        &state,
+        swage_protocol::client::workflow::AnswerWorkflowRunHoldRequest {
+            hold_id: hold.id,
+            verdict: "yes".into(),
+            note: None,
+        },
+        Some(topic.id),
+        crate::workflow::RunEventSource::of(&Default::default()),
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(
+        refused.code(),
+        swage_protocol::client::error::ErrorCode::Conflict
+    );
     assert!(
         storage
             .open_workflow_questions(run.id)
@@ -653,16 +694,19 @@ async fn a_parked_run_without_source_stops_taking_answers_before_its_wake() {
     );
     assert!(
         storage
-            .post_external_workflow_run_event(NewWorkflowRunEvent {
-                run_id: run.id,
-                journal_entry_id: Uuid::new_v4(),
-                kind: "operator.decision".into(),
-                source_surface: "operator".into(),
-                payload: Value::Null,
-                source_agent_id: None,
-                source_session_id: None,
-                source_turn_id: None,
-            })
+            .post_external_workflow_run_event(
+                NewWorkflowRunEvent {
+                    run_id: run.id,
+                    journal_entry_id: Uuid::new_v4(),
+                    kind: "operator.decision".into(),
+                    source_surface: "operator".into(),
+                    payload: Value::Null,
+                    source_agent_id: None,
+                    source_session_id: None,
+                    source_turn_id: None,
+                },
+                None
+            )
             .await
             .unwrap()
             .is_none()
