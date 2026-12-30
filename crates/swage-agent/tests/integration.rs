@@ -494,6 +494,91 @@ async fn streaming_turn_continues_past_ten_tool_rounds() {
     assert_eq!(turns[0].state, TurnState::Completed);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reserved_continuation_shows_text_only_when_it_leads_to_work() {
+    use swage_agent::continuation::{CompletedReply, Continuation, ContinueTurn, ReplyText};
+
+    struct FollowUp;
+
+    #[async_trait]
+    impl ContinueTurn for FollowUp {
+        async fn after_reply(
+            &self,
+            reply: CompletedReply<'_>,
+        ) -> Result<Option<Continuation>, AgentError> {
+            assert_eq!(reply.text, "Finished.");
+            Ok(Some(Continuation {
+                prompt: "follow-up".into(),
+                text: ReplyText::OnlyWithCalls,
+            }))
+        }
+    }
+
+    let delta = |text: &str| StreamChunk::Delta {
+        content: text.into(),
+    };
+    for calls in [false, true] {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let mut rounds = vec![vec![delta("Finished.")], vec![delta(" More.")]];
+        let expected = if calls {
+            rounds[1].push(StreamChunk::ToolUse {
+                call_id: "extra".into(),
+                name: "counting".into(),
+                arguments: json!({}),
+            });
+            rounds.push(vec![delta(" Done.")]);
+            "Finished. More. Done."
+        } else {
+            "Finished."
+        };
+        let provider = Arc::new(StreamingProvider::new(rounds));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .continuation(Arc::new(FollowUp))
+            .build()
+            .unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let reply = agent
+            .process_turn_streaming(
+                test_request(topic.id, session.id, thread.id, "Begin", None),
+                tx,
+            )
+            .await
+            .unwrap();
+        let shown: String = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::Token { content } => Some(content),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, expected);
+        assert_eq!(reply.response, expected);
+        assert_eq!(
+            storage
+                .get_turn(reply.turn_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .assistant_response
+                .as_deref(),
+            Some(expected)
+        );
+        let requests = provider.requests();
+        let [.., answer, follow_up] = requests[1].messages.as_slice() else {
+            panic!()
+        };
+        assert_eq!(answer.role(), Role::Assistant);
+        assert_eq!(answer.text_content(), "Finished.");
+        assert!(follow_up.is_delivered());
+        assert_eq!(follow_up.text_content(), "follow-up");
+    }
+}
+
 /// A final round that returns no text after tool rounds is answered with the
 /// closing-account request, once, with the tools still offered: the reply is
 /// the account that round gives, never the interim narration alone.

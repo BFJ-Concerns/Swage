@@ -24,6 +24,7 @@ pub struct AgentBuilder {
     approval_registrar: Option<ApprovalChannelRegistrar>,
     request_judge: Option<crate::judge::SharedRequestJudge>,
     request_inputs: Vec<Arc<dyn crate::request_input::RequestInputs>>,
+    continuation: Option<Arc<dyn crate::continuation::ContinueTurn>>,
     model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
     required_step_failure: Option<Arc<std::sync::OnceLock<String>>>,
     interruption: Option<Arc<std::sync::OnceLock<String>>>,
@@ -47,6 +48,7 @@ impl AgentBuilder {
             approval_registrar: None,
             request_judge: None,
             request_inputs: Vec::new(),
+            continuation: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -107,6 +109,12 @@ impl AgentBuilder {
     /// in registration order, independently of any model-call steps.
     pub fn request_inputs(mut self, inputs: Arc<dyn crate::request_input::RequestInputs>) -> Self {
         self.request_inputs.push(inputs);
+        self
+    }
+
+    /// Offer a follow-up when a provider or hosted program finishes its reply.
+    pub fn continuation(mut self, source: Arc<dyn crate::continuation::ContinueTurn>) -> Self {
+        self.continuation = Some(source);
         self
     }
 
@@ -215,6 +223,7 @@ impl AgentBuilder {
             approval_registrar: self.approval_registrar,
             request_judge: self.request_judge,
             request_inputs: self.request_inputs,
+            continuation: self.continuation,
             model_call_steps: self.model_call_steps,
             required_step_failure: self.required_step_failure,
             interruption: self.interruption,

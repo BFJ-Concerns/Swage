@@ -38,6 +38,7 @@ use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 use swage_agent::context::TurnExecutionContext;
+use swage_agent::continuation::ReplyText;
 use swage_agent::event::SchemaValidationError;
 use swage_agent::extraction::extract_json_values;
 use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
@@ -310,6 +311,9 @@ struct ReplySoFar<'a> {
     refused: String,
     /// The current attempt's text as the program sent it.
     current: String,
+    /// Earlier rounds are already settled, even while this one is held.
+    round_start: usize,
+    policy: ReplyText,
     /// The program's message `current` ends in.
     message: String,
     /// Whether steps have yet to rewrite `current`, which until then is not
@@ -334,16 +338,20 @@ impl ReplySoFar<'_> {
 
     fn add(&mut self, text: &str) {
         self.current.push_str(text);
-        if !self.awaits_steps {
+        if !self.awaits_steps && self.policy == ReplyText::Stream {
             self.turn.show(text);
         }
     }
 
-    /// Take `text` for the current attempt's, as the steps after it left it.
-    fn settle(&mut self, text: String) {
-        self.current = text;
+    /// Publish just this round, once both the steps and the calls are known.
+    fn settle(&mut self, calls: u32) {
+        if self.policy == ReplyText::OnlyWithCalls && calls == 0 {
+            self.current.truncate(self.round_start);
+        } else if self.awaits_steps || self.policy == ReplyText::OnlyWithCalls {
+            self.turn.show(&self.current[self.round_start..]);
+        }
         self.awaits_steps = false;
-        self.turn.show(&self.current);
+        self.policy = ReplyText::Stream;
     }
 
     /// Give up on the current attempt, keeping its text.
@@ -359,9 +367,12 @@ impl ReplySoFar<'_> {
             return None;
         }
         let mut kept = self.refused.clone();
-        if !self.awaits_steps {
-            kept.push_str(&self.turn.safe_reply(&self.current));
-        }
+        let visible = if self.awaits_steps || self.policy == ReplyText::OnlyWithCalls {
+            &self.current[..self.round_start]
+        } else {
+            &self.current
+        };
+        kept.push_str(&self.turn.safe_reply(visible));
         Some(kept)
     }
 }
@@ -379,6 +390,8 @@ pub(crate) async fn run_turn(
         round: 0,
         refused: String::new(),
         current: String::new(),
+        round_start: 0,
+        policy: ReplyText::Stream,
         message: String::new(),
         awaits_steps: request.serves_after(),
         recorded: false,
@@ -593,14 +606,17 @@ async fn run_model<'a>(
         cached: CachedInput::default(),
     };
     let mut attempt = 0;
+    let mut continuations = turn.continuations();
     let structured_output = loop {
+        reply.round_start = reply.current.len();
         reply.awaits_steps = request.serves_after();
         reply.round += 1;
         let round = reply.round;
-        let kept = conversation.is_some() && attempt == 0;
+        // Only the opening prompt may start over in a fresh conversation.
+        let kept = conversation.is_some() && round == 1;
         let ended = work.round(round, &handed, &mut conversation, reply).await;
-        match ended {
-            Ok(()) => {}
+        let calls = match ended {
+            Ok(calls) => calls,
             // The program may have lost or cleared the conversation it
             // kept. Nothing came of asking for it, so the turn starts over
             // with a new one.
@@ -619,7 +635,7 @@ async fn run_model<'a>(
                 return Err(error);
             }
             Err(Ended::Turn(error)) => return Err(error),
-        }
+        };
         request.required_step_error()?;
         if let Some(steps) = request
             .model_call_steps
@@ -629,7 +645,7 @@ async fn run_model<'a>(
             // The round's calls ran inside it, so the reply reaches the steps
             // closed; the program's own conversation keeps the model's words.
             let whole = ModelReply {
-                text: std::mem::take(&mut reply.current),
+                text: reply.current.split_off(reply.round_start),
                 tool_calls: Vec::new(),
                 finish_reason: FinishReason::Stop,
             };
@@ -640,8 +656,29 @@ async fn run_model<'a>(
                     // A reply that a required step did not get to is not the
                     // person's to see.
                     request.required_step_error()?;
-                    reply.settle(settled.text);
+                    reply.current.push_str(&settled.text);
                 }
+            }
+        }
+
+        reply.settle(calls);
+        if attempt == 0 {
+            let decide = continuations.after_reply(
+                turn.execution(),
+                round,
+                &reply.current[reply.round_start..],
+                &reply.current,
+            );
+            let next = tokio::select! {
+                biased;
+                () = turn.stopped() => return Err(AgentError::Cancelled),
+                next = decide => next?,
+            };
+            if let Some(next) = next {
+                handed.prompt = next.prompt;
+                reply.policy = next.text;
+                reply.message.clear();
+                continue;
             }
         }
 
@@ -920,14 +957,15 @@ impl Work<'_> {
 
     /// Have the program work on one prompt to its end, serving what it asks
     /// for. `conversation` is the program's own to go on with, and becomes
-    /// the one it says the work is part of.
+    /// the one it says the work is part of. Return the number of calls
+    /// in this round alone, including the program's own.
     async fn round(
         &mut self,
         round: usize,
         handed: &Handed,
         conversation: &mut Option<String>,
         reply: &mut ReplySoFar<'_>,
-    ) -> Result<(), Ended> {
+    ) -> Result<u32, Ended> {
         let request = self.request;
         let turn = &request.turn;
         let turn_id = request.turn_id();
@@ -1121,13 +1159,13 @@ impl Work<'_> {
         }
         // A round that failed or was stopped took its tokens all the same.
         match self.record_usage().await {
-            Err(error) if outcome.is_ok() => Err(Ended::Turn(error)),
+            Err(error) if outcome.is_ok() => return Err(Ended::Turn(error)),
             Err(error) => {
                 tracing::warn!(%error, "failed to record the tokens a program took");
-                outcome
             }
-            Ok(()) => outcome,
+            Ok(()) => {}
         }
+        outcome.map(|()| calls)
     }
 
     /// Keep the tokens the turn has taken, where its rounds reported them.

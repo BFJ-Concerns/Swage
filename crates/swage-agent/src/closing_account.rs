@@ -23,10 +23,8 @@ turn's final message.";
 pub const ENDED_WITHOUT_ACCOUNT: &str =
     "The turn ended without a closing account of what was done and what remains.";
 
-/// Whether a round that returned no tool calls calls for the closing
-/// request: its text is empty, at least one round came before it (which,
-/// for the loop to have continued, was a tool round), and the request has
-/// not already been made this turn.
+/// For a turn that ran tools, ask once if a later round returns neither
+/// text nor calls. The loop tracks tool work separately from follow-ups.
 pub fn closing_account_due(round_text: &str, round: usize, already_requested: bool) -> bool {
     round_text.trim().is_empty() && round > 1 && !already_requested
 }

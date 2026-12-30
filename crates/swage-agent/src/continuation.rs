@@ -1,0 +1,135 @@
+//! A completed reply can lead to one more request. The agent owns the
+//! conversation for a provider. A hosted program already has the reply in
+//! its conversation and needs only the next prompt.
+
+use async_trait::async_trait;
+use swage_core::{ChatMessage, NativeReasoning, ReasoningReplay, Role};
+
+use crate::{Agent, AgentConfig, AgentError, closing_account, context::TurnExecutionContext};
+
+pub struct CompletedReply<'a> {
+    pub execution: &'a TurnExecutionContext,
+    pub round: usize,
+    /// This round, after any steps that can change it.
+    pub text: &'a str,
+    /// The turn's reply so far, including this round.
+    pub accumulated: &'a str,
+    pub closing_account_due: bool,
+    pub closing_account_requested: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplyText {
+    #[default]
+    Stream,
+    /// Keep the existing ending unless this request leads to tool work.
+    OnlyWithCalls,
+}
+
+pub struct Continuation {
+    pub prompt: String,
+    pub text: ReplyText,
+}
+
+impl Continuation {
+    pub(crate) fn append_to(
+        self,
+        messages: &mut Vec<ChatMessage>,
+        reply: String,
+        reasoning: Vec<NativeReasoning>,
+        replay: ReasoningReplay,
+    ) {
+        if !reply.trim().is_empty() {
+            let mut previous = ChatMessage::new(Role::Assistant, reply);
+            if replay != ReasoningReplay::Off {
+                previous = previous.with_reasoning(reasoning);
+            }
+            messages.push(previous);
+        }
+        messages.push(ChatMessage::new(Role::User, self.prompt).with_delivered(true));
+    }
+}
+
+#[async_trait]
+pub trait ContinueTurn: Send + Sync {
+    /// Called before schema validation, never on its retries. Returning
+    /// None leaves the ordinary closing decision in place. A Stop can
+    /// drop this future. Supplying a request does not prove it was sent.
+    async fn after_reply(
+        &self,
+        reply: CompletedReply<'_>,
+    ) -> Result<Option<Continuation>, AgentError>;
+}
+
+/// One per running turn, even when the agent serves several. Each source
+/// can supply at most one request, including when its request leads to
+/// another run of tool rounds.
+pub struct Continuations<'a> {
+    source: Option<&'a dyn ContinueTurn>,
+    account_request: Option<&'a str>,
+    account_requested: bool,
+}
+
+impl<'a> Continuations<'a> {
+    pub(crate) fn new(agent: &'a Agent) -> Self {
+        Self {
+            source: agent.continuation.as_deref(),
+            account_request: None,
+            account_requested: false,
+        }
+    }
+
+    /// Only the loop running tool rounds can need a closing account.
+    /// A second request alone no longer implies that a tool ran.
+    pub(crate) fn after_tool_round(&mut self, config: &'a AgentConfig) {
+        self.account_request = Some(&config.closing_account_request);
+    }
+
+    pub async fn after_reply(
+        &mut self,
+        execution: &TurnExecutionContext,
+        round: usize,
+        text: &str,
+        accumulated: &str,
+    ) -> Result<Option<Continuation>, AgentError> {
+        let account = self
+            .account_request
+            .filter(|_| closing_account::closing_account_due(text, round, self.account_requested));
+        if let Some(source) = self.source
+            && let Some(next) = source
+                .after_reply(CompletedReply {
+                    execution,
+                    round,
+                    text,
+                    accumulated,
+                    closing_account_due: account.is_some(),
+                    closing_account_requested: self.account_requested,
+                })
+                .await?
+        {
+            self.source = None;
+            return Ok(Some(next));
+        }
+        Ok(account.map(|prompt| {
+            self.account_requested = true;
+            Continuation {
+                prompt: prompt.to_owned(),
+                text: ReplyText::Stream,
+            }
+        }))
+    }
+
+    /// Kept separate until schema validation and the final hook settle
+    /// what can be shown.
+    pub(crate) fn closing_notice(&self, text: &str, accumulated: &str) -> Option<String> {
+        if !self.account_requested || !text.trim().is_empty() {
+            return None;
+        }
+        let notice = closing_account::ENDED_WITHOUT_ACCOUNT;
+        Some(if accumulated.trim().is_empty() {
+            notice.to_owned()
+        } else {
+            format!("\n\n{notice}")
+        })
+    }
+}

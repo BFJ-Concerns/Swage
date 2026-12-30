@@ -249,6 +249,7 @@ struct Session {
     /// Where the person has moved Claude Code's own folder to.
     moved_to: Option<PathBuf>,
     steps: Option<Arc<Steps>>,
+    continuation: Option<Arc<dyn swage_agent::continuation::ContinueTurn>>,
     /// Whether the session's files are on this machine.
     here: bool,
     schema: Option<(Value, u32)>,
@@ -392,6 +393,7 @@ impl Session {
             on_own_setup: false,
             moved_to: None,
             steps: None,
+            continuation: None,
             here: true,
             schema: None,
             answers: Vec::new(),
@@ -523,9 +525,13 @@ impl Session {
             .approval_registrar(crate::turn::build_approval_registrar(
                 self.state.approval_channels.clone(),
             ))
-            .interruption(Arc::clone(&self.state.turn_interruption))
-            .build()
-            .unwrap();
+            .interruption(Arc::clone(&self.state.turn_interruption));
+        let agent = match &self.continuation {
+            Some(source) => agent.continuation(source.clone()),
+            None => agent,
+        }
+        .build()
+        .unwrap();
         let (event_tx, mut events) = mpsc::unbounded_channel();
         let cancellation = CancellationToken::new();
         let request = ProgramTurn {
@@ -1999,6 +2005,53 @@ async fn a_stopped_turn_counts_the_call_in_hand() {
     assert_eq!(
         (turn.input_tokens, turn.output_tokens),
         (Some(540), Some(6))
+    );
+}
+
+#[tokio::test]
+async fn a_reserved_continuation_resumes_the_program_without_a_second_ending() {
+    use swage_agent::continuation::{CompletedReply, Continuation, ContinueTurn};
+
+    struct FollowUp;
+
+    #[async_trait::async_trait]
+    impl ContinueTurn for FollowUp {
+        async fn after_reply(
+            &self,
+            reply: CompletedReply<'_>,
+        ) -> Result<Option<Continuation>, AgentError> {
+            assert_eq!(reply.text, "Finished.");
+            Ok(Some(Continuation {
+                prompt: "follow-up".into(),
+                text: ReplyText::OnlyWithCalls,
+            }))
+        }
+    }
+
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.continuation = Some(Arc::new(FollowUp));
+    let ran = session
+        .run(
+            vec![user("Begin")],
+            "Begin",
+            [
+                claude_replies("kept", "Finished.", |_, _| {}),
+                claude_replies("kept", "Again.", |stage, prompt| {
+                    assert_eq!(stage.argument("--resume").unwrap(), "kept");
+                    assert_eq!(prompt.trim(), "follow-up");
+                }),
+            ],
+        )
+        .await;
+    assert_eq!(ran.shown(), "Finished.");
+    assert_eq!(ran.reply(), "Finished.");
+    assert_eq!(
+        session
+            .turn(ran.turn_id)
+            .await
+            .assistant_response
+            .as_deref(),
+        Some("Finished.")
     );
 }
 

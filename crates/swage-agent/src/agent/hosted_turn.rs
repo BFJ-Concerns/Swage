@@ -230,6 +230,12 @@ impl HostedTurn {
         &self.agent.config
     }
 
+    /// A program owns its internal tool rounds and their closing account.
+    /// Start this once, outside the loop that sends it prompts.
+    pub fn continuations(&self) -> crate::continuation::Continuations<'_> {
+        crate::continuation::Continuations::new(&self.agent)
+    }
+
     /// The same sources the agent loop consults before each model request.
     pub fn request_inputs(&self) -> impl Iterator<Item = &dyn crate::request_input::RequestInputs> {
         self.agent.request_inputs.iter().map(AsRef::as_ref)
@@ -1183,6 +1189,7 @@ mod tests {
             approval_registrar: Some(registrar),
             request_judge: None,
             request_inputs: Vec::new(),
+            continuation: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -1823,6 +1830,7 @@ mod tests {
             approval_registrar: Some(registrar),
             request_judge: None,
             request_inputs: Vec::new(),
+            continuation: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
