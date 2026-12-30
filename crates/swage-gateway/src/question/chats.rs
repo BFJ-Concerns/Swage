@@ -761,6 +761,17 @@ pub(crate) async fn answer_with_origin_meta(
             &chat.conversation,
         )
         .await?;
+    // A reply to an ordinary message belongs to the agent, whatever
+    // words it uses. Check the actual message before filtering for timing
+    // and eligibility: a question that no longer fits is still a question.
+    if let Some(id) = reply_to_message_id
+        && reference.is_none()
+        && !deliveries
+            .iter()
+            .any(|d| d.external_message_ids.contains(&id))
+    {
+        return Ok(None);
+    }
     // Keep every question that had started arriving in this chat before this
     // message was sent, recording both whether it is still meant for this chat
     // and whether it had completely finished arriving before the message.
@@ -775,7 +786,9 @@ pub(crate) async fn answer_with_origin_meta(
         if reply_to_message_id.is_some_and(|id| !delivery.external_message_ids.contains(&id)) {
             continue;
         }
-        if !reply_may_have_seen_delivery(&delivery, received_at, sent_at, external_message_id) {
+        if reply_to_message_id.is_none()
+            && !reply_may_have_seen_delivery(&delivery, received_at, sent_at, external_message_id)
+        {
             continue;
         }
         if delivered
@@ -817,11 +830,6 @@ pub(crate) async fn answer_with_origin_meta(
     let effective_time = sent_at.unwrap_or(received_at);
 
     if reference.is_some() || reply_to_message_id.is_some() {
-        // A conversational yes or no to an ordinary message is still for
-        // the agent, even when there is a question elsewhere in the chat.
-        if delivered.is_empty() && reference.is_none() && said.is_bare() {
-            return Ok(None);
-        }
         let matching: Vec<_> = delivered
             .into_iter()
             .filter(|(d, still_for_chat, _)| {

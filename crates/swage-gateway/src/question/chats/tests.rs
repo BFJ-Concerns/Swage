@@ -1973,3 +1973,34 @@ async fn bare_allow_reaches_only_an_open_question_with_no_later_closure_elsewher
     assert_eq!(gateway.waiting().await.len(), 1, "{response}");
     assert!(response.contains("Which question"), "{response}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_telegram_replies_are_for_the_agent_even_beside_a_question() {
+    let gateway = started().await;
+    let chat = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let question = put(&gateway).await;
+    for words in [
+        "undo that",
+        "keep it",
+        "approved",
+        "allow it",
+        "reject it",
+        "yes",
+        "no",
+    ] {
+        let reply = answer_with_origin_meta(
+            &gateway.state,
+            &chat,
+            gateway.session_id,
+            words,
+            Utc::now(),
+            None,
+            Some(12),
+            Some(11),
+        )
+        .await
+        .unwrap();
+        assert!(reply.is_none(), "{words} should reach the agent");
+    }
+    assert_eq!(gateway.waiting().await[0].id, question.id);
+}
