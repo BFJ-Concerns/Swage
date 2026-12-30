@@ -67,7 +67,7 @@ pub(crate) struct RunEventSource {
 impl RunEventSource {
     /// The source of what `caller` sends through a route: the person, or the
     /// agent whose granted tool called it.
-    pub(super) fn of(caller: &RouteCaller) -> Self {
+    pub(crate) fn of(caller: &RouteCaller) -> Self {
         match caller.agent() {
             Some(agent) => Self {
                 surface: "agent",
@@ -85,6 +85,27 @@ impl RunEventSource {
     }
 }
 
+/// What a sender can tell about the queue before posting. A script
+/// may start or finish waiting between this reading and delivery.
+pub(crate) async fn awaits_event(
+    state: &AppState,
+    run_id: Uuid,
+    kind: &str,
+) -> Result<bool, swage_core::StorageError> {
+    Ok(state
+        .storage
+        .list_workflow_journal(run_id)
+        .await?
+        .iter()
+        .any(|entry| {
+            entry.kind == "await_event"
+                && entry.status == "started"
+                && entry.request["kinds"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|awaited| awaited == kind))
+        }))
+}
+
 /// The one external post service used by operator, agent, and future posters.
 pub(crate) async fn post_external_run_event(
     state: &AppState,
@@ -92,6 +113,7 @@ pub(crate) async fn post_external_run_event(
     request: PostWorkflowRunEventRequest,
     source: RunEventSource,
     topic_scope: Option<Uuid>,
+    question_seq: Option<u64>,
 ) -> Result<PostWorkflowRunEventResponse, ApiError> {
     let kind = normalise_run_event_kind(&request.kind).map_err(ApiError::validation)?;
     let run = state
@@ -109,19 +131,28 @@ pub(crate) async fn post_external_run_event(
     }
     let (record, wake_provisioned) = state
         .storage
-        .post_external_workflow_run_event(NewWorkflowRunEvent {
-            run_id,
-            journal_entry_id: Uuid::new_v4(),
-            kind,
-            payload: request.payload,
-            source_surface: source.surface.into(),
-            source_agent_id: source.agent_id,
-            source_session_id: source.session_id,
-            source_turn_id: source.turn_id,
-        })
+        .post_external_workflow_run_event(
+            NewWorkflowRunEvent {
+                run_id,
+                journal_entry_id: Uuid::new_v4(),
+                kind,
+                payload: request.payload,
+                source_surface: source.surface.into(),
+                source_agent_id: source.agent_id,
+                source_session_id: source.session_id,
+                source_turn_id: source.turn_id,
+            },
+            question_seq,
+        )
         .await
         .map_err(internal)?
-        .ok_or_else(|| ApiError::conflict(format!("workflow run {run_id} has ended")))?;
+        .ok_or_else(|| {
+            ApiError::conflict(if question_seq.is_some() {
+                "This question has already been answered or the run has ended.".to_owned()
+            } else {
+                format!("workflow run {run_id} has ended")
+            })
+        })?;
     let _ = state
         .broadcast
         .send(ServerEvent::WorkflowRunUpdated { run_id });
@@ -155,6 +186,16 @@ pub async fn post_run_event(
     Path(id): Path<Uuid>,
     Json(request): Json<PostWorkflowRunEventRequest>,
 ) -> Result<Json<PostWorkflowRunEventResponse>, ApiError> {
+    post_for_person(state, caller, id, request, None).await
+}
+
+pub(crate) async fn post_for_person(
+    state: AppState,
+    caller: RouteCaller,
+    id: Uuid,
+    request: PostWorkflowRunEventRequest,
+    question_seq: Option<u64>,
+) -> Result<Json<PostWorkflowRunEventResponse>, ApiError> {
     let run = state
         .storage
         .get_workflow_run(id)
@@ -164,8 +205,15 @@ pub async fn post_run_event(
     stand_in::refuse_own_run(&state, &caller, &run).await?;
     let dispatching = dispatching_session(&state, &run).await.map_err(internal)?;
     stand_in::to_its_end(async move {
-        let response =
-            post_external_run_event(&state, id, request, RunEventSource::of(&caller), None).await?;
+        let response = post_external_run_event(
+            &state,
+            id,
+            request,
+            RunEventSource::of(&caller),
+            None,
+            question_seq,
+        )
+        .await?;
         stand_in::record(
             &state,
             &caller,

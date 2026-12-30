@@ -66,12 +66,13 @@ pub(super) async fn describe(
     }
     let mut answer = whole();
     if operation::operations(name).is_some() {
-        let selected = view
-            .discover_operation(name, part)
-            .await
-            .ok_or_else(invalid)?;
-        answer["description"] = selected["description"].clone();
-        answer["arguments_schema"] = selected["parameters"].clone();
+        // Several public actions can share one internal operation (e.g.
+        // save and update). In that case the authorised schema above
+        // supplies the branch, without guessing the internal name.
+        if let Some(selected) = view.discover_operation(name, part).await {
+            answer["description"] = selected["description"].clone();
+            answer["arguments_schema"] = selected["parameters"].clone();
+        }
     } else if let Some((description, parameters)) =
         resource::operation_definition(name, part, &definition["description"])
     {

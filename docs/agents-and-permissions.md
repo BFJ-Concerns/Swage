@@ -191,9 +191,10 @@ outside `allow`; under **Gets what it needs**, **No limits, but asks about the
 short list**, **No limits** or [skipping questions](#skipping-questions), the
 agent gets any non-denied tool by name without asking (unless that tool is on
 **What waits for your yes**, which still waits under **Gets what it needs**
-and **No limits, but asks about the short list**). Once the agent has the
-tool, making the call still waits when the tool is on **What waits for your
-yes** or `require_approval` (in any session that reviews calls), or — for a
+and **No limits, but asks about the short list**). The `workflow` and
+`workflow_question` grants always need naming in the rules. Once the agent
+has the tool, making the call still waits when the tool is on **What waits for
+your yes** or `require_approval` (in any session that reviews calls), or — for a
 call that changes or acts, rather than a read-only observation such as
 `file_read` — whenever **Ask me before it changes anything** is on. **No
 limits** and skipping questions pass over **What waits for your yes** and
@@ -313,11 +314,12 @@ sessions that [the changes above](#configuration-in-conversation) are.
   questions with you](#a-question-that-waits) and goes on without the answers.
   It runs within the conversation's limits and [the agent's
   own](#work-an-agent-hands-on), whichever allow less.
-- `workflow_question` answers a question a workflow run is waiting on, in any
+- The `workflow_question` grant lets `workflow_control` answer a question a workflow run is waiting on, in any
   topic: a [decision hold](workflow-engine.md#decision-holds), with one of its
   verdicts, or an event the script is waiting for. An agent refused because
   the work it is doing came from that run can answer once that turn is over.
-  The agent reads what the run asks with `workflow`, so grant it both.
+  For reading those questions across topics with `workflow_inspect`, grant
+  `workflow` too.
 
 Neither changes anything in the agent's own work: the conversation it is
 running in, one that started it, one it started, one started by the same
@@ -339,18 +341,35 @@ run is kept even when the conversation it came from is deleted.
 them, so an agent can tell you what is waiting. It can refuse one where you
 tell it to. No agent can allow one: only you can.
 
-`surface` lists and reads any conversation's surfaces and the surface library,
-and makes the changes the surface panel and the library make: create and
-rename a surface, write, move and remove its modules, leave, edit, resolve and
-delete notes, put a removed module or note back, save a surface to the
-library, change a library entry's name, description or tags, and delete a
-library entry. A note it leaves or edits is recorded as that agent's.
+`surface_read` lists this conversation's surfaces and opens one by title or
+id. `surface_write` creates and changes them, adds and resolves notes and
+saves a fresh copy to the Library. `surface_library` lists saved surfaces
+and adds a copy to this conversation. The `surfaces-read` bundle includes
+that last ability as well as `surface_read`.
 
-`workflow` lists a topic's saved workflows and reads one with its script, so
-that an agent asked to change a workflow can start from what is saved; it
-saves changes with `workflow_save`. It also lists and reads workflow runs as
-Activity shows them, stops a run, and resumes an interrupted one. A Stop an
-agent asks for is recorded as that agent's, in its conversation.
+The separate `surface` permission extends all three tools to other
+conversations. It also lets the agent read resolved notes, edit or remove
+notes, restore a removed module or note, read the content of a saved entry
+and change or delete the entry. Changes are recorded as the agent's.
+Questions about this wider permission still cover one operation at a time.
+
+The workflow tools keep the permissions of each part. You can give
+`workflow_run` to start runs and any of these separately.
+
+| Tool | What a rule gives |
+|---|---|
+| `workflow_scripts` | `workflow_list` lists available workflows and `workflow_save` saves and updates scripts in this topic. |
+| `workflow_inspect` | `workflow_run_status` shows runs and questions in this topic and acknowledges endings. `workflow_run_account` shows how a run ended. |
+| `workflow_control` | `workflow_hold` lists and answers holds and `run_event_post` sends events and answers questions asked by event. Both act as the agent in this topic. |
+
+A rule naming a tool in the left column gives both parts in its row. The
+list of holds appears in `workflow_inspect` for an agent with `workflow_hold`.
+Giving inspection alone lets the agent look without answering.
+
+Two grants must be named separately. `workflow` lets an agent list and
+read scripts and runs across topics, stop a run or resume an interrupted
+one. A Stop is recorded as that agent's, in its conversation.
+`workflow_question` lets it answer in your place as described above.
 
 A graph proposed with `turn_graph` that passes its checks serves at once,
 for every session; one that fails is recorded with the reason, and the
@@ -948,13 +967,18 @@ it on. Settings has no control for it, but **Settings → Security** says
 **Questions: skipped** where it is on.
 
 What you ruled out still holds: a tool you deny stays denied. An agent can
-have any other tool by calling it, on its allow list or not. A session that
+have other tools by calling them. The `workflow` and `workflow_question`
+grants still need naming and acting in your place on a workflow run
+still waits for your yes each time. A session that
 asks before changes still asks. A change an agent makes to a model or a voice
 then stays without your saying so.
 
 ### Default grants
 
-A fresh configuration allows all tools (`allow: ["*"]`). The deny list
+A fresh configuration uses `allow: ["*"]`. This includes the workflow tools
+with their ordinary permissions. Access across topics, reading a script’s
+source, stopping and resuming runs, and answering in your place are
+[granted separately](#tools-outside-the-bundle). The deny list
 and the list of tools to ask about start empty. The session's other
 checks still apply. A tool on the `require_approval` list waits for your yes,
 even if the agent gets it by naming it during the run. **No limits** and
@@ -1058,7 +1082,8 @@ through the matches and Enter takes the one marked.
 A list also takes what no tool is called. Type it and choose the entry that
 adds it as typed, or leave the field. Both lists take bundle names.
 In **Tool allow rules**, `*` includes every tool, even those that change
-settings or act on your behalf. **Tool deny rules** take patterns such as
+settings or act on your behalf. Two workflow permissions still need naming,
+`workflow` and `workflow_question`. **Tool deny rules** take patterns such as
 `browser_*` and take precedence over `*`. An entry that names no
 tool the installation has, such as a tool of a plugin since removed, stays in
 its list and says so until you remove it.
@@ -1155,9 +1180,10 @@ outside `allow`. Under **Gets what it needs**, **No limits, but asks about the
 short list**, **No limits** or [skipping questions](#skipping-questions), the
 agent gets any non-denied tool by name without asking (unless that tool is on
 **What waits for your yes**, which still waits under **Gets what it needs**
-and **No limits, but asks about the short list**). Once the agent has the
-tool, making the call still waits if the tool is on **What waits for your
-yes** or `require_approval` and the session reviews calls, or — for a call
+and **No limits, but asks about the short list**). The `workflow` and
+`workflow_question` grants always need naming in the rules. Once the agent
+has the tool, making the call still waits if the tool is on **What waits for your
+your yes** or `require_approval` and the session reviews calls, or — for a call
 that changes or acts, rather than a read-only observation such as `file_read`
 — whenever **Ask me before it changes anything** is on. **No limits** and
 skipping questions pass over **What waits for your yes** and
@@ -1689,6 +1715,8 @@ in the branch you are writing in and you have not answered it: then it goes to
 the agent. In a linked chat, if your reply could answer more than one
 question, Swage leaves them all open and asks which one you mean. Add the
 number shown beside that question to your answer, as in “allow #3” or “allow 3”.
+In Telegram you can also use **Reply** on the question itself. Only that
+question can take the answer. If you include a number, it must match.
 A message with other words, or one that starts with a slash, goes to the agent. If a question runs out just as you answer it,
 or cannot be allowed for whom you say, Swage says that your answer changed
 nothing. Asked to use a page yourself, you open it with **Open the page**, since
@@ -1821,7 +1849,9 @@ An agent that makes a schedule for you says what its runs will need, and Swage
 asks you for what of that waits for your yes, once, as the schedule is made. The
 question shows the script the runs start with, where there is one. If the
 schedule changes before you answer, the question changes with it, and it goes
-when the schedule is deleted.
+when the schedule is deleted. If each run opens a fresh conversation, allowing
+something for the conversation that made the schedule leaves the schedule’s
+question open.
 
 For [administrator commands](guides/run-administrator-commands.md), the
 agent can declare several commands and computers together. The question

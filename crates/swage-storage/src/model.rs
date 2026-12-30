@@ -634,6 +634,9 @@ pub struct ChannelInboundMessage {
     /// `message_id`), when available.
     #[serde(default)]
     pub external_message_id: Option<i64>,
+    /// The message this one replies to, in the same chat.
+    #[serde(default)]
+    pub reply_to_message_id: Option<i64>,
 }
 
 /// A pending channel origin that has messages ready to drain.
@@ -655,6 +658,7 @@ pub struct NewChannelInboundMessage {
     pub content: String,
     pub sent_at: Option<DateTime<Utc>>,
     pub external_message_id: Option<i64>,
+    pub reply_to_message_id: Option<i64>,
 }
 
 /// Whether delivery of a question to a linked chat was confirmed or left
@@ -693,10 +697,9 @@ pub struct ChatQuestionDelivery {
     /// When delivery finished (or started, for an in-flight/uncertain send).
     pub sent_at: DateTime<Utc>,
     pub status: ChatDeliveryStatus,
-    /// Platform message ID of the first delivered chunk (for multipart sends).
-    pub first_external_message_id: Option<i64>,
-    /// Platform message ID of the final delivered chunk.
-    pub external_message_id: Option<i64>,
+    /// Every confirmed part in send order. Other messages in the chat can
+    /// fall between the first and last parts.
+    pub external_message_ids: Vec<i64>,
     /// Whether this question was answered from this linked chat.
     pub answered_here: bool,
 }
@@ -4343,6 +4346,8 @@ pub struct WorkflowRunHoldRecord {
 /// script asked it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenWorkflowQuestion {
+    /// The event's sequence within its run, stable even when it leaves the queue.
+    pub event_seq: Option<u64>,
     /// The hold to answer, where the question is one.
     pub hold_id: Option<Uuid>,
     /// The nonce an answer repeats, where the question was posted as an event.

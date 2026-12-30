@@ -327,7 +327,7 @@ impl TelegramClient {
         &self,
         chat_id: &str,
         content: &str,
-    ) -> Result<Option<(i64, i64)>, TelegramError> {
+    ) -> Result<Vec<i64>, TelegramError> {
         let (_, token) = self.current_bot(Wanted::Message).await?;
         self.send(&token, chat_id, content).await
     }
@@ -337,7 +337,7 @@ impl TelegramClient {
         account: &str,
         chat_id: &str,
         content: &str,
-    ) -> Result<Option<(i64, i64)>, TelegramError> {
+    ) -> Result<Vec<i64>, TelegramError> {
         let (id, token) = self.current_bot(Wanted::Message).await?;
         if id != account {
             return Err(TelegramError {
@@ -354,9 +354,8 @@ impl TelegramClient {
         token: &BotToken,
         chat_id: &str,
         content: &str,
-    ) -> Result<Option<(i64, i64)>, TelegramError> {
-        let mut first_message_id = None;
-        let mut last_message_id = None;
+    ) -> Result<Vec<i64>, TelegramError> {
+        let mut message_ids = Vec::new();
         for (confirmed_parts, chunk) in split_telegram_message(content).into_iter().enumerate() {
             let request = SendMessageRequest {
                 chat_id,
@@ -419,8 +418,7 @@ impl TelegramClient {
                         }
                         return Err(err);
                     };
-                    first_message_id.get_or_insert(message_id);
-                    last_message_id = Some(message_id);
+                    message_ids.push(message_id);
                 }
                 Err(mut error) => {
                     error.confirmed_parts = confirmed_parts;
@@ -434,7 +432,7 @@ impl TelegramClient {
                 }
             }
         }
-        Ok(first_message_id.zip(last_message_id))
+        Ok(message_ids)
     }
 
     async fn poll(
@@ -696,9 +694,15 @@ struct TelegramMessage {
     message_id: Option<i64>,
     #[serde(default)]
     date: Option<i64>,
+    reply_to_message: Option<ReplyToMessage>,
     chat: TelegramChat,
     from: Option<TelegramUser>,
     text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReplyToMessage {
+    message_id: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -841,6 +845,7 @@ async fn ingest_updates(
                 .date
                 .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0)),
             external_message_id: message.message_id,
+            reply_to_message_id: message.reply_to_message.map(|reply| reply.message_id),
         });
     }
 
@@ -1306,6 +1311,7 @@ mod tests {
                 update_id,
                 message: Some(TelegramMessage {
                     message_id: Some(update_id),
+                    reply_to_message: None,
                     date: Some(chrono::Utc::now().timestamp()),
                     chat: TelegramChat {
                         id: chat_id,
@@ -1322,6 +1328,7 @@ mod tests {
                 update_id,
                 message: Some(TelegramMessage {
                     message_id: Some(update_id),
+                    reply_to_message: None,
                     date: Some(chrono::Utc::now().timestamp()),
                     chat: TelegramChat {
                         id: chat_id,
@@ -1338,6 +1345,7 @@ mod tests {
                 update_id,
                 message: Some(TelegramMessage {
                     message_id: Some(update_id),
+                    reply_to_message: None,
                     date: Some(chrono::Utc::now().timestamp()),
                     chat: TelegramChat {
                         id: chat_id,
@@ -1394,14 +1402,19 @@ mod tests {
                 )
                     .into_response();
             }
-            state.sent.lock().unwrap().push(body);
+            // Leave gaps for messages sent by someone else between parts.
+            let message_id = {
+                let mut sent = state.sent.lock().unwrap();
+                sent.push(body);
+                2 * sent.len()
+            };
             state.sent_changed.notify_one();
             if state.lose_answer.load(Ordering::SeqCst) {
                 return StatusCode::GATEWAY_TIMEOUT.into_response();
             }
             Json(json!({
                 "ok": true,
-                "result": { "message_id": 1 }
+                "result": { "message_id": message_id }
             }))
             .into_response()
         }
@@ -1980,6 +1993,81 @@ mod tests {
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].status, "sent");
         assert_eq!(deliveries[0].content, "telegram reply");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_telegram_reply_reaches_only_the_question_in_the_message_it_names() {
+        use swage_storage::ApprovalState;
+
+        let (base_url, telegram) = start_mock_telegram().await;
+        let client = connect_mock_client(base_url).await;
+        let mut gateway = crate::question::fixture::started().await;
+        gateway.state.telegram = Some(client.clone());
+        let state = &gateway.state;
+        state
+            .storage
+            .upsert_channel_link(swage_storage::NewChannelLink {
+                integration: "telegram".into(),
+                account: "12345".into(),
+                conversation: "777".into(),
+                topic_id: state.topic_store.general_scope().await.unwrap().id,
+                agent_id: gateway.agent_id.clone(),
+                session_id: Some(gateway.session_id),
+                home_target: None,
+            })
+            .await
+            .unwrap();
+
+        let ask = async |prompt| {
+            gateway
+                .ask_for_administrator(gateway.session_id, prompt)
+                .await
+        };
+        let old = ask("First question".into()).await;
+        state
+            .storage
+            .withdraw_session_question(gateway.session_id, old.id, "withdrawn")
+            .await
+            .unwrap();
+        let open = ask("x".repeat(9000)).await;
+        // Message 2 carried the withdrawn question. Messages 4, 6 and 8
+        // carry the open question. Message 5 was unrelated.
+        assert_eq!(telegram.sent.lock().unwrap().len(), 4);
+        let reply = async |id: i64, target: i64, words: &str| {
+            let update = serde_json::from_value(json!({
+                "update_id": id,
+                "message": {
+                    "message_id": id,
+                    "date": chrono::Utc::now().timestamp() + 60,
+                    "chat": {"id": 777, "type": "private"},
+                    "reply_to_message": {"message_id": target, "chat": {"id": 777, "type": "private"}},
+                    "text": words
+                }
+            })).unwrap();
+            Box::pin(ingest_updates(state, &client, "12345", vec![update]))
+                .await
+                .unwrap();
+            state
+                .storage
+                .get_approval(open.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+        };
+        // Even a direct reply must follow the final part.
+        assert_eq!(reply(7, 4, "allow").await, ApprovalState::Pending);
+        assert_eq!(reply(100, 2, "allow").await, ApprovalState::Pending);
+        assert_eq!(reply(101, 5, "allow").await, ApprovalState::Pending);
+        let other = ask("Another question".into()).await;
+        let other_code = state.storage.chat_code_of(other.id).await.unwrap().unwrap();
+        assert_eq!(
+            reply(102, 6, &format!("allow #{other_code}")).await,
+            ApprovalState::Pending
+        );
+        assert_eq!(reply(103, 6, "allow").await, ApprovalState::Approved);
+        let [remaining] = gateway.waiting().await.try_into().unwrap();
+        assert_eq!(remaining.id, other.id);
     }
 
     #[tokio::test(flavor = "multi_thread")]

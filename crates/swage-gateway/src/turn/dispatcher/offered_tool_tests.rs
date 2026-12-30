@@ -485,7 +485,7 @@ async fn a_session_can_still_ask_for_the_full_list() {
     );
     let (tools, _) = opening(config, &[("workflow-authoring", false)]).await;
     let present = |name: &str| tools.iter().any(|tool| tool["name"] == name);
-    assert!(present("schedule") && present("workflow_list"));
+    assert!(present("schedule") && present("workflow_scripts"));
     assert!(!present("tool_call") && !present("tool_help") && !present("tool_search"));
 }
 
@@ -613,29 +613,45 @@ async fn a_tool_whose_program_may_not_be_run_is_not_offered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn workflow_tools_remain_available_without_the_authoring_skill() {
-    let writing = [
-        "workflow",
-        "workflow_list",
-        "workflow_save",
-        "workflow_hold",
-        "workflow_question",
-        "workflow_run_account",
-        "run_event_post",
-    ];
-    let switched_off = &[("workflow-authoring", false)];
-    let told = told_of(allowing(&["*"]), &[]).await;
-    let without = told_of(allowing(&["*"]), switched_off).await;
-    let named = told_of(allowing(&writing), switched_off).await;
-    let has = |told: &[String], tool: &str| told.iter().any(|name| name == tool);
-    for tool in writing {
-        assert!(has(&told, tool), "{tool}");
-        assert!(has(&without, tool), "{tool}");
-        assert!(has(&named, tool), "{tool}");
+async fn workflow_tools_follow_grants_with_or_without_the_guide() {
+    for on in [false, true] {
+        let tools = told_of(allowing(&["*"]), &[("workflow-authoring", on)]).await;
+        let names = tools
+            .iter()
+            .map(String::as_str)
+            .filter(|n| n.starts_with("workflow") || *n == "run_event_post")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "workflow_control",
+                "workflow_inspect",
+                "workflow_run",
+                "workflow_scripts"
+            ]
+        );
     }
-    for tool in ["workflow_run", "workflow_run_status"] {
-        assert!(has(&without, tool), "{tool}");
-    }
+    let (tools, _) = opening(
+        allowing(&["workflow_list", "workflow_hold"]),
+        &[("workflow-authoring", false)],
+    )
+    .await;
+    let schema =
+        |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["parameters"]["properties"];
+    assert_eq!(
+        schema("workflow_scripts")["action"]["enum"],
+        serde_json::json!(["list"])
+    );
+    assert_eq!(
+        schema("workflow_control")["action"]["enum"],
+        serde_json::json!(["answer"])
+    );
+    assert_eq!(
+        schema("workflow_inspect")["view"]["enum"],
+        serde_json::json!(["questions"])
+    );
+    assert!(schema("workflow_control").get("for_person").is_none());
+    assert!(schema("workflow_scripts").get("source").is_none());
 }
 
 /// What a call may name as its needs is long, and the same for every tool that
@@ -1152,7 +1168,7 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
             "tool_call",
             json!({"tool":"mcp__session__schedule","arguments":"{\"action\":\"list\"}"}),
         ),
-        ("tool_search", json!({"query":"workflow_list"})),
+        ("tool_search", json!({"query":"workflow_scripts"})),
         ("tool_search", json!({"query":"research","kind":"skill"})),
         ("tool_search", json!({"query":"file_edit","kind":"tool"})),
         ("tool_help", json!({"tool":"file_edit"})),
@@ -1268,7 +1284,7 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
     assert!(fields.get("cron").is_none());
     assert!(results[3].0 && results[4].0);
     assert!(!results[5].0, "{:?}", results[5]);
-    assert_eq!(results[6].1["matches"][0]["name"], "workflow_list");
+    assert_eq!(results[6].1["matches"][0]["name"], "workflow_scripts");
     assert_eq!(results[7].1["matches"][0]["kind"], "skill");
     assert_eq!(results[7].1["matches"][0]["name"], "research");
     let matches = results[8].1["matches"].as_array().unwrap();
@@ -1283,6 +1299,73 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
             .get("cron")
             .is_some()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_uses_current_workflow_and_surface_names_throughout() {
+    use serde_json::json;
+
+    let request = first_request(&allowing(&["*"]), &[("workflow-authoring", false)]).await;
+    let opening = crate::test_support::system_text(&request);
+    let (registry, ctx, _root) = discovery_session().await;
+    let search = registry.called("tool_search").unwrap();
+    let help = registry.called("tool_help").unwrap();
+    for name in [
+        "workflow_control",
+        "workflow_scripts",
+        "workflow_inspect",
+        "workflow_run",
+        "surface_write",
+        "surface_read",
+        "surface_library",
+    ] {
+        assert!(opening.contains(name), "{name}: {opening}");
+        let found = search
+            .execute(json!({"query":name,"kind":"tool"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(found["matches"][0]["name"], name);
+        let definition = help
+            .execute(json!({"tool":name,"whole":true}), &ctx)
+            .await
+            .unwrap();
+        if let Some(actions) =
+            definition["arguments_schema"]["properties"]["action"]["enum"].as_array()
+        {
+            for action in actions {
+                let answer = help
+                    .execute(json!({"tool":name,"operation":action}), &ctx)
+                    .await
+                    .unwrap();
+                let schema = &answer["arguments_schema"];
+                assert_eq!(schema["properties"]["action"]["enum"], json!([action]));
+                jsonschema::validator_for(schema).unwrap();
+            }
+        }
+    }
+    let request = serde_json::to_string(&request).unwrap();
+    for old in [
+        "workflow_list",
+        "workflow_save",
+        "workflow_hold",
+        "workflow_run_status",
+        "workflow_run_account",
+        "workflow_question",
+        "run_event_post",
+    ] {
+        assert!(!request.contains(old), "{old}");
+        let found = search
+            .execute(json!({"query":old,"kind":"tool"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            found["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|hit| hit["name"] != old)
+        );
+    }
 }
 
 async fn discovery_session() -> (
@@ -1425,23 +1508,48 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
             "action name value",
         ),
         (
-            "workflow_save",
+            "workflow_scripts",
             "save",
             "action name source description",
             "action name source",
         ),
         (
-            "workflow_save",
+            "workflow_scripts",
             "update",
             "action name source description",
             "action name",
         ),
-        ("workflow_hold", "list", "action", "action"),
         (
-            "workflow_hold",
+            "surface_write",
+            "create",
+            "action title session_id",
+            "action title",
+        ),
+        (
+            "surface_write",
+            "edit",
+            "action surface_id surface_name session_id module_id expected_revision old_text new_text",
+            "action module_id expected_revision old_text new_text",
+        ),
+        ("surface_library", "list", "action tag", "action"),
+        (
+            "surface_library",
+            "add",
+            "action entry_id title session_id",
+            "action entry_id",
+        ),
+        (
+            "workflow_control",
+            "post_event",
+            "action run_id kind payload",
+            "action run_id kind payload",
+        ),
+        ("workflow_scripts", "list", "action", "action"),
+        (
+            "workflow_control",
             "answer",
-            "action hold_id verdict note",
-            "action hold_id verdict",
+            "action question_id verdict note fields",
+            "action question_id verdict",
         ),
         (
             "knowledge_curate_orientation",
@@ -1535,9 +1643,9 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
             json!({"action":"ask","name":"Account","purpose":"Test","site":"https://example.org"}),
         ),
         (
-            "workflow_hold",
+            "workflow_control",
             "answer",
-            json!({"action":"answer","hold_id":"abc","verdict":"confirmed","note":"yes"}),
+            json!({"action":"answer","question_id":"hold:abc","verdict":"confirmed","note":"yes"}),
         ),
         (
             "schedule",
@@ -1565,7 +1673,7 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
             json!({"action":"upsert","id":"a","instructions":"Work","output_max_retries":1}),
         ),
         (
-            "workflow_save",
+            "workflow_scripts",
             "update",
             json!({"action":"update","name":"plan","description":"Plan"}),
         ),
@@ -1600,9 +1708,9 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
             let validator = jsonschema::validator_for(schema).unwrap();
             assert!(validator.is_valid(&call), "{tool} {operation}");
             let incomplete = match tool {
-                "workflow_save" => json!({"action":"update","name":"plan"}),
+                "workflow_scripts" => json!({"action":"update","name":"plan"}),
                 "login" => json!({"action":"ask","name":"Account"}),
-                "workflow_hold" => json!({"action":"answer","hold_id":"abc"}),
+                "workflow_control" => json!({"action":"answer","question_id":"hold:abc"}),
                 "task_definition" => json!({"action":"upsert","id":"a"}),
                 "schedule" if operation == "create" => {
                     json!({"action":"create","timing":"every","message":"Work"})
@@ -1611,5 +1719,106 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
             };
             assert!(!validator.is_valid(&incomplete), "{tool} {operation}");
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surface_tools_sent_to_the_provider_cover_only_the_granted_work() {
+    let surface_offer = async |allowed: &[&str]| {
+        let (tools, _) = opening(allowing(allowed), &[]).await;
+        tools
+            .into_iter()
+            .filter(|tool| tool["name"].as_str().unwrap().starts_with("surface"))
+            .map(|tool| {
+                (
+                    tool["name"].as_str().unwrap().to_string(),
+                    tool["parameters"]["properties"].clone(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let read = surface_offer(&["surfaces-read"]).await;
+    assert_eq!(read.len(), 2);
+    assert!(read["surface_read"].get("resolved_notes").is_none());
+    assert!(
+        read.values()
+            .all(|fields| fields.get("session_id").is_none())
+    );
+    assert_eq!(
+        read["surface_library"]["action"]["enum"],
+        serde_json::json!(["list", "add"])
+    );
+    let write = surface_offer(&["surfaces-write"]).await;
+    assert_eq!(write.len(), 1);
+    assert!(write["surface_write"].get("session_id").is_none());
+    let actions = write["surface_write"]["action"]["enum"].as_array().unwrap();
+    assert!(actions.iter().any(|a| a == "edit"));
+    assert!(!actions.iter().any(|a| a == "restore" || a == "edit_note"));
+    let full = surface_offer(&["surface"]).await;
+    assert_eq!(full.len(), 3);
+    assert!(!full.contains_key("surface"));
+    assert!(
+        full.values()
+            .all(|fields| fields.get("session_id").is_some() && fields.get("operation").is_none())
+    );
+    assert!(full["surface_read"].get("resolved_notes").is_some());
+    for (tool, action) in [
+        ("surface_write", "restore_note"),
+        ("surface_library", "open"),
+        ("surface_library", "update"),
+    ] {
+        assert!(
+            full[tool]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == action)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn denying_workflow_names_still_offers_the_event_grant() {
+    let mut config = allowing(&["run_event_post", "workflow_hold"]);
+    config.runtime.tools.permissions.deny = vec!["workflow_*".into()];
+    let (tools, _) = opening(config, &[]).await;
+    let control = tools
+        .iter()
+        .find(|t| t["name"] == "workflow_control")
+        .unwrap();
+    let properties = &control["parameters"]["properties"];
+    assert!(
+        properties["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("post_event"))
+    );
+    assert!(properties.get("for_person").is_none());
+    assert!(!tools.iter().any(|t| t["name"] == "workflow_inspect"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_separately_reviewed_read_keeps_the_questions_view_in_the_opening() {
+    for reader in ["workflow_run_status", "workflow"] {
+        let mut config = allowing(&["workflow_hold", reader]);
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple(reader.into())];
+        let (tools, _) = Box::pin(opening(config, &[])).await;
+        let inspect = tools
+            .iter()
+            .find(|t| t["name"] == "workflow_inspect")
+            .unwrap();
+        swage_tool::validation::validate_tool_schema(
+            "workflow_inspect",
+            &inspect["parameters"],
+            &serde_json::json!({"view":"questions"}),
+        )
+        .unwrap();
+        assert!(
+            inspect["parameters"]["properties"]["view"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("questions"))
+        );
     }
 }

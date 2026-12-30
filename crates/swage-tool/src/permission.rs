@@ -181,10 +181,15 @@ fn old_names_of(tool: &str) -> impl Iterator<Item = &str> {
         .map(|(old, _)| *old)
 }
 
-/// The names that stand for `tool` in a rule: its own, and those of the tools
-/// it replaced.
+/// Joining tools must not give an existing denial pattern new reach.
+/// Only whole-tool replacements carry patterns across names.
+fn pattern_names(tool: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(tool).chain(old_names_of(tool))
+}
+
+/// Exact rules and literal bundle members can also name a joined tool.
 fn names_of(tool: &str) -> impl Iterator<Item = &str> {
-    std::iter::once(tool).chain(old_names_of(tool)).chain(
+    pattern_names(tool).chain(
         operation::grant(tool)
             .into_iter()
             .flat_map(|grant| grant.aliases.iter().copied()),
@@ -252,17 +257,11 @@ pub fn denies_name(
     bundle_contains: impl Fn(&str, &str) -> bool,
 ) -> bool {
     deny.iter().any(|entry| {
-        let pattern = entry
-            .contains(['*', '?', '['])
-            .then(|| glob::Pattern::new(entry).ok())
-            .flatten();
-        names_of(tool_name).any(|name| {
-            entry == name
-                || bundle_contains(entry, name)
-                || pattern
-                    .as_ref()
-                    .is_some_and(|pattern| pattern.matches(name))
-        })
+        names_of(tool_name).any(|name| entry == name || bundle_contains(entry, name))
+            || (entry.contains(['*', '?', '['])
+                && glob::Pattern::new(entry).is_ok_and(|pattern| {
+                    pattern_names(tool_name).any(|name| pattern.matches(name))
+                }))
     })
 }
 
@@ -462,13 +461,18 @@ mod tests {
     }
 
     #[test]
-    fn a_wildcard_reaches_every_tool_and_a_denial_still_withholds_one() {
+    fn a_wildcard_omits_cross_topic_workflow_access_and_respects_denials() {
         let mut permissions = PermissionConfig {
             allow: vec!["*".into()],
             ..Default::default()
         };
         for resource in crate::configuration::RESOURCES {
-            assert!(check_permission(&permissions, resource.kind()).is_ok());
+            let name = resource.kind();
+            assert_eq!(
+                check_permission(&permissions, name).is_ok(),
+                !matches!(name, "workflow" | "workflow_question"),
+                "{name}"
+            );
         }
         permissions.deny.push("security_settings".into());
         assert!(check_permission(&permissions, "security_settings").is_err());

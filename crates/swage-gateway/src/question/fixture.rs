@@ -71,6 +71,42 @@ pub(crate) async fn started() -> Fixture {
 }
 
 impl Fixture {
+    pub(crate) async fn ask_for_administrator(
+        &self,
+        session_id: Uuid,
+        prompt: String,
+    ) -> ApprovalRequest {
+        use swage_protocol::client::question::{QuestionOwner, QuestionSubject};
+        use swage_protocol::client::resource::{Resource, ResourceItem};
+        use swage_storage::NewApprovalRequest;
+        let subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator));
+        let place = crate::question::question_place(&self.state, session_id)
+            .await
+            .unwrap();
+        let question = self
+            .state
+            .storage
+            .create_approval(NewApprovalRequest {
+                alternatives: Vec::new(),
+                owner: QuestionOwner::Session(session_id),
+                agent_id: self.agent_id.clone(),
+                offered: subject.offered_scopes(&place),
+                subject,
+                tool_name: Some("shell".into()),
+                tool_arguments: Some(json!({"command": "id"})),
+                hook_name: None,
+                prompt,
+                context: None,
+                timeout_at: None,
+                timeout_policy: Default::default(),
+                place: Some(place),
+            })
+            .await
+            .unwrap();
+        crate::question::waiting::put(&self.state, &question).await;
+        question
+    }
+
     /// The conversation's agent, calling a route through `tool`.
     pub(crate) fn agent(&self, tool: &'static str) -> RouteCaller {
         AgentCaller {
