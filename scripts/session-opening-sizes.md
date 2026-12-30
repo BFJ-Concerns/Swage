@@ -12,15 +12,16 @@ measurement, with no search service set up:
   and `[tools]` with `allow = ["*", "workflow", "workflow_question"]` and
   `deny = []` (`--settings`). Those two named grants add operations to the
   workflow tools. With just the wildcard and email on, tool definitions
-  cost 41,685 tokens and the request costs 43,738.
+  cost 41,853 tokens and the request costs 43,901.
 
 The four workflow tools together cost 3,086 tokens on a fresh install
 and 3,897 with both named grants. The nine tools they replace cost
 4,709. Switching off Workflow Authoring leaves the tools available.
 
-The knowledge search and reference reader together cost 1,013 tokens.
-The five tools they replace cost 1,144. The guidance for continuing a
-long shell or Python result adds 195 tokens across those two tools.
+The knowledge search and reference reader together cost 1,187 tokens.
+The five tools they replace cost 1,144. The shell and Python definitions
+together cost 189 more tokens with the guidance for reading on and
+the applicable shell time limit.
 
 A provider counts its own way, so what it charges for differs from these. The
 orientation gives the path of the data root, so its size moves by a few tokens from
@@ -29,14 +30,14 @@ which each count the start of a request.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,303 | 1,368 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,299 | 1,368 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 53 tools, each below | 41,685 | 42,496 |
-| **everything** |  | 43,667 | 44,543 |
+| tool definitions | 53 tools, each below | 41,853 | 42,664 |
+| **everything** |  | 43,831 | 44,711 |
 
 ## The tools
 
@@ -50,8 +51,8 @@ which each count the start of a request.
 | `agent_definition` | 1,375 | 1,375 |
 | `surface_write` | 1,324 | 1,324 |
 | `plugin_package` | 1,155 | 1,155 |
-| `shell` | 1,149 | 1,149 |
 | `pending_question` | 1,147 | 1,147 |
+| `shell` | 1,143 | 1,143 |
 | `workflow_inspect` | 1,122 | 1,376 |
 | `secret` | 1,074 | 1,074 |
 | `login` | 1,022 | 1,022 |
@@ -67,6 +68,7 @@ which each count the start of a request.
 | `workflow_run` | 736 | 731 |
 | `plugin_settings` | 735 | 735 |
 | `python_execute` | 703 | 703 |
+| `knowledge_search` | 681 | 681 |
 | `workflow_scripts` | 627 | 782 |
 | `remembered_answer` | 625 | 625 |
 | `workflow_control` | 601 | 1,008 |
@@ -75,7 +77,6 @@ which each count the start of a request.
 | `skill` | 578 | 578 |
 | `browser_hand_over` | 545 | 545 |
 | `session_effort` | 520 | 520 |
-| `knowledge_search` | 507 | 507 |
 | `reference_read` | 506 | 506 |
 | `url_fetch` | 476 | 476 |
 | `file_write` | 468 | 468 |

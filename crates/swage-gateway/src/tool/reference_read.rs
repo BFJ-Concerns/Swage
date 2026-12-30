@@ -157,6 +157,79 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn evidence_matches_the_kept_text_and_returns_a_literal_excerpt() {
+        use crate::tool::knowledge::KnowledgeRecordTool;
+
+        let root = tempfile::tempdir().unwrap();
+        let (mut state, session) = sqlite_state_with_session().await;
+        state.config_root = root.path().to_owned();
+        let base = MockToolContext::new("gateway", session.to_string());
+        let ctx = GatewayToolContext::new(
+            &base,
+            tokio::sync::mpsc::unbounded_channel().0,
+            state.storage.clone(),
+        )
+        .with_app_state(Some(state));
+        let long = format!("rain {}sun", "cloud ".repeat(50));
+        for (source, text) in [("weather", long.as_str()), ("rainfall", "rain")] {
+            KnowledgeRecordTool
+                .execute(
+                    json!({
+                        "url": format!("https://example.test/{source}"),
+                        "content": format!("{source} report: {text} and hail"),
+                        "extracted_text": text,
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+        }
+
+        for grants in [
+            &["knowledge_search"][..],
+            &["knowledge_search", "knowledge_orient"],
+        ] {
+            let d = dispatcher(grants, &[]);
+            let context = ctx.clone().with_session_dispatcher(Some(d.clone()));
+            let search = async |query: &str| {
+                d.dispatch(
+                    "knowledge_search",
+                    json!({"query": query}),
+                    &context,
+                    "gateway",
+                )
+                .await
+                .unwrap()
+                .result
+            };
+            let found = search("rain sun").await;
+            let hits = found["results"].as_array().unwrap();
+            assert_eq!(hits.len(), 1);
+            let hit = &hits[0];
+            assert_eq!(hit["source"], "https://example.test/weather");
+            let excerpt = hit["passage"].as_str().unwrap();
+            assert!(long.contains(excerpt));
+            assert!(excerpt.contains("rain") || excerpt.contains("sun"));
+            assert!(excerpt.len() < long.len());
+            assert_eq!(hit["citable"], false);
+            assert!(
+                search("sun").await["results"][0]["passage"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sun")
+            );
+            assert_eq!(
+                search("rain fog").await["results"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert_eq!(search("hail").await["results"], json!([]));
+        }
+    }
+
     #[tokio::test]
     async fn old_documents_continue_by_reference_without_enabling_other_reads() {
         let ctx = MockToolContext::new("gateway", "session");
