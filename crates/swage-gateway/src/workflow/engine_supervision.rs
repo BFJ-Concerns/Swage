@@ -812,13 +812,10 @@ async fn supervise_generation(
     let mut stopped = generation
         .take_result(&state, !halted && !park.is_cancelled())
         .await;
-    // A terminated isolate cannot release its outstanding calls. Halt
-    // those before joining them, without turning the failure into Stop.
-    // A script that returned normally may still have work to finish.
-    if matches!(
-        &engine_result,
-        Err(_) | Ok(Err(swage_workflow::WorkflowEngineError::Terminated(_)))
-    ) {
+    // A failed script can leave a sibling waiting indefinitely for
+    // permission. Halt outstanding work before joining it. The engine's
+    // error still decides the ending. A normal return lets work finish.
+    if !matches!(&engine_result, Ok(Ok(_))) {
         generation.halt.cancel();
     }
     // The engine drops its host sender before producing the result. Drain the

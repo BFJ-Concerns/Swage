@@ -401,22 +401,25 @@ async fn a_run_that_failed_before_the_gateway_stopped_keeps_its_failure() {
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    let Json(started) = start_inline_run(
-        State(stopping.clone()),
-        Path(topic.id),
-        Json(StartInlineWorkflowRunRequest {
-            source: "await Promise.all([agent('work'), Promise.reject(new Error('deliberate workflow failure'))]);".into(),
-            args: Value::Null,
-            budget: None,
-        }),
-    )
+    use crate::workflow::staged_pauses::{PAUSE_AFTER_ENGINE_RESULT, workflow_pause_test_hook};
+
+    // Hold the failure until the worker is in flight. Otherwise the
+    // supervisor can stop the call before it reaches the provider.
+    let source = "await Promise.all([agent('work'), Promise.reject(new Error('deliberate workflow failure'))]);";
+    let started = inline_run(&storage, topic.id, source).await;
+    let pause = workflow_pause_test_hook::install(PAUSE_AFTER_ENGINE_RESULT, started.id);
+    launch_existing_run(stopping.clone(), started.clone(), source.into(), None)
+        .await
+        .expect("launch");
+    tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        round_opened.notified().await;
+        pause.entered.acquire().await.unwrap().forget();
+    })
     .await
-    .expect("launch");
-    round_opened.notified().await;
-    // The script has thrown; its worker's call is still outstanding.
-    wait_for_workflow_thread_exit(started.id).await;
+    .expect("the engine failed beside an open provider round");
 
     crate::shutdown::shutdown_active_turns(&stopping).await;
+    pause.release.add_permits(1);
     let run = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         wait_for_run_state_in(&storage, started.id, &["failed"]),

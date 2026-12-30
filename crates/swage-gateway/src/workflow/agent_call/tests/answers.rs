@@ -344,3 +344,87 @@ async fn two_questions_survive_restart_and_leave_room_for_other_work() {
     assert_eq!(provider.requests.lock().unwrap().len(), 2);
     assert!(storage.list_all_pending().await.unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_script_withdraws_a_sibling_workers_question_without_an_answer() {
+    use super::{Json, launch_existing_run, wait_for_terminal};
+    use crate::workflow::run_event::post_run_event;
+    use swage_protocol::client::workflow::PostWorkflowRunEventRequest;
+    use swage_storage::ApprovalState;
+
+    workflow_journey(async {
+        for (failure, reason, rounds) in [
+            (
+                "throw new Error('report abandoned');",
+                "report abandoned",
+                2,
+            ),
+            (
+                r#"await agent("Other work", {agent:"gateway", maxAttempts:1});"#,
+                "other worker failed",
+                3,
+            ),
+        ] {
+            let (state, run, provider) = asking_worker().await;
+            let source = format!(
+                r#"
+                await Promise.all([
+                    agent("Use echo", {{agent:"gateway"}}),
+                    (async () => {{
+                        await awaitEvent({{kinds:["operator.decision"]}});
+                        {failure}
+                    }})()
+                ]);
+            "#
+            );
+            launch_existing_run(state.clone(), run.clone(), source, None)
+                .await
+                .unwrap();
+            let question = open_question(&state, run.id).await;
+            provider
+                .outputs
+                .lock()
+                .unwrap()
+                .push_front(vec![swage_core::StreamChunk::Error {
+                    message: "other worker failed".into(),
+                }]);
+            post_run_event(
+                State(state.clone()),
+                crate::config_change::RouteCaller::default(),
+                Path(run.id),
+                Json(PostWorkflowRunEventRequest {
+                    kind: "operator.decision".into(),
+                    payload: serde_json::Value::Null,
+                }),
+            )
+            .await
+            .unwrap();
+            wait_for_terminal(&state, run.id).await;
+            let ended = state
+                .storage
+                .get_workflow_run(run.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ended.state, "failed");
+            assert!(
+                ended
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|e| e.contains(reason)),
+                "{:?}",
+                ended.error_message
+            );
+            let closed = state
+                .storage
+                .get_approval(question.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(closed.state, ApprovalState::Expired);
+            assert!(closed.offered.is_empty());
+            assert_eq!(provider.requests.lock().unwrap().len(), rounds);
+        }
+    })
+    .await;
+}
