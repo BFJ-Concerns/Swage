@@ -713,7 +713,7 @@ async fn a_failed_board_call_keeps_its_inputs_private_even_without_a_directory()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
-    use crate::workflow::{BoardAccess, BoardCaller, with_board_posts};
+    use crate::workflow::{BoardAccess, BoardCaller, board_posts};
     use swage_protocol::client::workflow::board::{
         BoardDeliveryState, BoardDestination, BoardPostRequest,
     };
@@ -750,11 +750,12 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
     let operator = BoardAccess::resolve(store, run, BoardCaller::Operator)
         .await
         .unwrap();
-    let config = swage_config::ResolvedConfig::default();
     let prompt = async || {
-        with_board_posts(&state, &session, &config, "Continue".into())
+        board_posts(&state, writer, Some(&d))
             .await
             .unwrap()
+            .waiting
+            .unwrap_or_default()
     };
     for (outcome, contributed) in [
         ("succeeded", false),
@@ -818,6 +819,12 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
             ("outstanding", provider.clone()),
             ("failed", provider.clone()),
             ("succeeded", json!({"body":{"messages":["Continue"]}})),
+            (
+                "succeeded",
+                json!({"body":{"messages":[format!(
+                    "Run {run}, discussion {discussion_id}, in reply to post_id {post}"
+                )]}}),
+            ),
         ] {
             assert!(matches!(
                 record(status, false, request).await,
@@ -828,10 +835,214 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
         let request = if contributed { provider } else { program };
         assert!(matches!(record(outcome,contributed,request).await,
             BoardDeliveryState::Sent{turn_id,notice_only:false} if turn_id==turn.id));
-        assert_eq!(prompt().await, "Continue");
+        assert!(prompt().await.is_empty());
         store
             .update_turn_state(turn.id, TurnState::Completed)
             .await
             .unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn board_read_during_a_busy_turn_counts_only_the_posts_sent_to_the_model() {
+    use crate::workflow::{BoardAccess, BoardCaller, board_posts};
+    use swage_protocol::client::workflow::board::{
+        BoardDeliveryState, BoardDestination, BoardPostRequest,
+    };
+    use swage_storage::{NewThread, NewTurn, ThreadStore, TurnState};
+
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, writer) = team(&state, topic).await;
+    let session = store.get_session(writer).await.unwrap().unwrap();
+    let thread = ThreadStore::create(
+        store,
+        NewThread {
+            session_id: writer,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let d = Arc::new(ToolDispatcher::allow_all(vec![
+        Arc::new(CONTROL.for_board_member()) as Arc<dyn Tool>,
+        Arc::new(INSPECT.for_board_member()),
+    ]));
+    let ctx = context(&state, writer, &d);
+    let opening = d
+        .dispatch(WORKFLOW_CONTROL, open(), &ctx, "gateway")
+        .await
+        .unwrap()
+        .result;
+    let discussion_id = serde_json::from_value(opening["discussion_id"].clone()).unwrap();
+    let operator = BoardAccess::resolve(store, run, BoardCaller::Operator)
+        .await
+        .unwrap();
+    let turn = store
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: Some("Draft".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let send = async |body: &str, reply_to| {
+        operator
+            .send(
+                &state,
+                BoardPostRequest {
+                    request_id: Uuid::new_v4(),
+                    destination: BoardDestination::Discussion { discussion_id },
+                    body: body.into(),
+                    addressed: vec![],
+                    answers: None,
+                    reply_to,
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .post
+            .id
+    };
+    let first = send("Do not trim.", None).await;
+    let second = send("On page \"two\".\nTry indigo.", Some(first)).await;
+    let inspect = async |args| {
+        d.dispatch(WORKFLOW_INSPECT, args, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    let post = inspect(json!({"view":"discussions","post_id":second})).await;
+    let page = inspect(json!({"view":"discussions","discussion_id":discussion_id})).await;
+    let send_result = async |result: Value| {
+        let request = json!({"body":{"messages":[{"role":"tool","content":result.to_string()}]}});
+        let report =
+            json!({"provider_attempts":[{"round":1,"outcome":"succeeded","request":request}]});
+        store
+            .store_snapshot(turn.id, &report.to_string())
+            .await
+            .unwrap();
+    };
+    let prompt = async || {
+        board_posts(&state, writer, Some(&d))
+            .await
+            .unwrap()
+            .waiting
+            .unwrap_or_default()
+    };
+    assert!(prompt().await.contains("Try indigo."));
+    send_result(post).await;
+    let next = prompt().await;
+    assert!(next.contains("Do not trim."));
+    assert!(!next.contains("Try indigo."));
+    send_result(page).await;
+    assert!(prompt().await.is_empty());
+    // Those reads already have a place in the worker's tool history.
+    assert!(
+        board_posts(&state, writer, Some(&d))
+            .await
+            .unwrap()
+            .earlier
+            .is_empty()
+    );
+    let board = store.board_snapshot(run).await.unwrap();
+    assert_eq!(board.deliveries.len(), 2);
+    for item in board.deliveries {
+        assert!(
+            matches!(item.delivery,BoardDeliveryState::Sent{turn_id,notice_only:false} if turn_id==turn.id)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_starting_conversation_can_speak_for_the_person_on_the_board_only() {
+    let (state, session) = sqlite_state_with_session().await;
+    let d = dispatcher(&[
+        "workflow_run",
+        "workflow_run_status",
+        "workflow_question",
+        BoardUse::ReadForPerson.name(),
+        BoardUse::TakePartForPerson.name(),
+    ]);
+    let ctx = context(&state, session, &d);
+    let source = r#"
+        await openBoard({workers:[]});
+        await openDiscussion({title:"Edition",body:"Print on linen"});
+        return await hold({content:"Publish?",verdicts:["yes","no"]});
+    "#;
+    let run = d
+        .dispatch(
+            WORKFLOW_RUN,
+            json!({"source":source,"wait":true}),
+            &ctx,
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    let id = &run["id"];
+    let read = json!({"view":"discussions","run_id":id,"for_person":true});
+    let listing = d
+        .dispatch(WORKFLOW_INSPECT, read, &ctx, "gateway")
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(listing["reading_as"], "operator");
+    let discussion = &listing["discussions"][0]["discussion_id"];
+    let snapshot = async || {
+        state
+            .storage
+            .board_snapshot(serde_json::from_value(id.clone()).unwrap())
+            .await
+            .unwrap()
+    };
+    for action in ["discussion_follow", "discussion_reply", "discussion_leave"] {
+        let mut args =
+            json!({"for_person":true,"run_id":id,"action":action,"discussion_id":discussion});
+        if action == "discussion_reply" {
+            args["body"] = json!("Use cotton.");
+            args["send_id"] = json!("cotton");
+        }
+        let ToolError::RequiresApproval { call } = d
+            .dispatch(WORKFLOW_CONTROL, args, &ctx, "gateway")
+            .await
+            .unwrap_err()
+        else {
+            panic!("each board change must ask")
+        };
+        assert!(d.asks_each_time(&call.subject, &call.name, &call.arguments));
+        if action == "discussion_reply" {
+            assert_eq!(snapshot().await.posts.len(), 1);
+        }
+        let result = d
+            .dispatch_approved(&call.name, call.arguments, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(result["following"], action != "discussion_leave");
+    }
+    let board = snapshot().await;
+    assert_eq!(board.posts[1].source.session_id, Some(session));
+    assert_eq!(board.posts[1].post.body, "Use cotton.");
+    let question = &run["questions"][0];
+    assert_eq!(question["asks"], "Publish?");
+    let answer = json!({"action":"answer","question_id":question["question_id"],"verdict":"yes","for_person":true});
+    assert!(
+        d.dispatch_approved(WORKFLOW_CONTROL, answer, &ctx, "gateway")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        state
+            .storage
+            .open_workflow_questions(board.directory.run_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
