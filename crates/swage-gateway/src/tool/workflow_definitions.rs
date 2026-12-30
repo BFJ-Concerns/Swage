@@ -90,6 +90,17 @@
 //! - **The `ending` view**: `run_id`, `state`, `ended`, `ending`, `workers`
 //!   and `partial_results`, and `final_output` where the call has
 //!   `any_topic` true.
+//! - **The `journal` view**: `run`, with `args` and, for a run started from
+//!   source, `source`; `journal`, each entry with `kind`, `request`, `result`
+//!   and `error_message`; and `has_board` true for a run that has a board.
+//!   The view goes by `workflow`, which reads runs and no board, so for a run
+//!   whose script made any board call the agent is given less: an entry of
+//!   `kind` `board` has only its action in `request` and neither `result` nor
+//!   `error_message`, and `run` has `source` and `args` null, since a script
+//!   and its arguments can hold the addresses and words it posted. The text
+//!   promises no more than that: a worker's request and its answer stay in
+//!   the journal, whatever of a discussion they repeat. A board's contents
+//!   are read only by `view` `discussions`, with a use of the board.
 //! - **`workflow_run`**: what it returns today, and for a run that comes
 //!   back `parked`, `questions`, by which reads would go ahead for the
 //!   caller with no approval of their own. Where a read of the run would
@@ -932,8 +943,24 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
         if anywhere {
             views.push("journal");
             about.push(
-                "`journal`, with `run_id` and `any_topic` true: the whole run and its journal.",
+                "`journal`, with `run_id` and `any_topic` true: the run's record in `run`, \
+                 with its `args` and the `source` of a run started from source, and in \
+                 `journal` every step its script has taken, each with its `kind`, `request`, \
+                 `result` and any `error_message`. A run whose script used a board gives \
+                 less, because this view does not read a board: a step of `kind` `board` \
+                 has only its action in `request`, and no `result` or `error_message`, and \
+                 `run` has `source` and `args` null, since either can carry what was \
+                 posted. `has_board` true says the run has a board.",
             );
+            // Reading a run never reads its board, so an agent is pointed at
+            // the board's own view only where it is offered that view.
+            about.push(if board {
+                "A board is read with `view` `discussions`, which is permitted separately \
+                 from reading runs."
+            } else {
+                "Reading a board is permitted separately from reading runs, and is not \
+                 among your tools."
+            });
         }
         if hold {
             views.push("questions");
@@ -941,7 +968,13 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
         }
         if board {
             views.push("discussions");
-            about.push("`discussions`: a run's board. By itself it lists the discussions, and `discussion_id` or `post_id` reads one.");
+            // A call in the person's place has to name its run, so only an
+            // agent with a board of its own is told the view works alone.
+            about.push(if board_own {
+                "`discussions`: a run's board. By itself it lists the discussions, and `discussion_id` or `post_id` reads one."
+            } else {
+                "`discussions`, with `run_id` and `for_person` true: a run's board. It lists the discussions, and `discussion_id` or `post_id` reads one."
+            });
         }
         if reads {
             about.push("Left out, the run or the listing is read as it stands.");
@@ -1661,6 +1694,31 @@ mod tests {
                 }
                 if !takes_part {
                     assert_eq!(control, definition(WORKFLOW_CONTROL, &held));
+                }
+            }
+        }
+    }
+
+    /// The `view` argument describes a view only to an agent offered it, so
+    /// that the journal of a run points nobody without a use of a board at
+    /// the board's own view.
+    #[test]
+    fn a_view_is_described_only_where_it_is_offered() {
+        for held in every_set_of_grants() {
+            for board in every_set_of_board_uses() {
+                let inspect = definition_on_board(WORKFLOW_INSPECT, &held, &board);
+                let views = offered(&inspect, "view");
+                let Some((_, parameters)) = &inspect else {
+                    continue;
+                };
+                let about = parameters["properties"]["view"]["description"]
+                    .as_str()
+                    .unwrap_or_default();
+                for view in ["ending", "journal", "questions", "discussions"] {
+                    assert!(
+                        views.iter().any(|v| v == view) || !about.contains(&format!("`{view}`")),
+                        "{view} {held:?} {board:?}"
+                    );
                 }
             }
         }

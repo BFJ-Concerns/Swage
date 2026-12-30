@@ -241,23 +241,44 @@ mod tests {
         assert!(text.contains("The last field may be missing."));
     }
 
-    /// A post that is not whole says so, with the size of the whole, and a
-    /// withheld one shows none of its words.
+    /// A post that is not whole gives the size of the whole and how much of
+    /// it is here or missing, in figures a whole post never carries, so that
+    /// a worker neither takes a part for the post nor has to count what it
+    /// was given. A post kept back altogether gives its size and the id to
+    /// read it by.
     #[test]
     fn a_post_that_is_not_whole_says_how_much_is_missing() {
+        fn numbers(text: &str) -> Vec<usize> {
+            text.split(|c: char| !c.is_ascii_digit())
+                .filter_map(|digits| digits.parse().ok())
+                .collect()
+        }
+        // Sizes that nothing else in the delivery supplies.
+        let shown = "The last";
+        let (here, length) = (shown.chars().count(), 417);
+        let missing = length - here;
+        let whole = numbers(&delivery(true, true, PostBody::Whole(shown)).text());
+        for size in [here, missing, length] {
+            assert!(!whole.contains(&size), "{size} {whole:?}");
+        }
+
         let part = delivery(
             true,
             true,
             PostBody::Beginning {
-                shown: "The last",
-                of_chars: 30,
+                shown,
+                of_chars: length,
             },
         )
         .text();
-        assert!(part.contains("8 of its 30 characters"), "{part}");
-        let none = delivery(true, true, PostBody::Withheld { chars: 30 }).text();
-        assert!(none.contains("30 characters"), "{none}");
-        assert!(!none.contains("<post "), "{none}");
+        assert!(part.contains(shown), "{part}");
+        let sizes = numbers(&part);
+        assert!(sizes.contains(&length), "{part}");
+        assert!(sizes.contains(&here) || sizes.contains(&missing), "{part}");
+
+        let none = delivery(true, true, PostBody::Withheld { chars: length }).text();
+        assert!(numbers(&none).contains(&length), "{none}");
+        assert!(none.contains(&Uuid::from_u128(3).to_string()), "{none}");
     }
 
     /// A worker is pointed only at the tools it has.
