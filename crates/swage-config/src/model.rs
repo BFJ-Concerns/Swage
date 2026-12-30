@@ -3243,6 +3243,7 @@ mod tests {
             compaction_threshold: Some(
                 swage_protocol::client::settings::CompactionThresholdConfig::Messages(12),
             ),
+            diagnose_failures: true,
             diagnosis_reader_model: Some("reader".to_string()),
             diagnosis_synthesis_model: Some("synthesis".to_string()),
         };

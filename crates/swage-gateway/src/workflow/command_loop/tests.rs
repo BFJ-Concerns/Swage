@@ -2902,3 +2902,155 @@ async fn an_interrupted_board_write_keeps_its_result_when_the_run_owes_an_ending
 async fn an_interrupted_board_write_replays_the_original_post_without_enrolling_again() {
     interrupted_board_write(false).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_before_a_board_opening_leaves_its_position_free_on_restart() {
+    check_shutdown_queue(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_before_a_checkout_leaves_no_gap_before_a_sibling_directory() {
+    check_shutdown_queue(true).await;
+}
+
+async fn check_shutdown_queue(checkout: bool) {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap().id;
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic))
+        .await
+        .unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    seed_git_repo(&repo);
+    grant_workspace(&storage, topic, &repo).await;
+    let cwd = repo.to_string_lossy().to_string();
+    let first = async |host: &ChannelWorkflowHost, halt| {
+        if checkout {
+            let request = serde_json::from_value(serde_json::json!({
+                "prompt":"work", "max_attempts":1, "cwd":cwd, "isolation":"worktree"
+            }))
+            .unwrap();
+            host.dispatch_agent_call(request, halt)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        } else {
+            host.open_board(
+                serde_json::from_value(serde_json::json!({"workers":[]})).unwrap(),
+                halt,
+            )
+            .await
+            .map(|_| ())
+        }
+    };
+    let second = async |host: &ChannelWorkflowHost, halt| {
+        if checkout {
+            let request = serde_json::from_value(serde_json::json!({
+                "prompt":"work", "max_attempts":1, "cwd":cwd
+            }))
+            .unwrap();
+            host.dispatch_agent_call(request, halt)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        } else {
+            host.post_run_event(
+                RunEventPost {
+                    kind: "script.ready".into(),
+                    payload: Value::Null,
+                },
+                halt,
+            )
+            .await
+            .map(|_| ())
+        }
+    };
+    let (tx, commands) = queued_event_loop(state.clone(), run.id, topic, vec![]);
+    let host = ChannelWorkflowHost {
+        tx,
+        admission: Default::default(),
+        live_budget: Default::default(),
+    };
+    let halt = state.workflow_shutdown.child_token();
+    {
+        let opening = first(&host, halt.clone());
+        let sibling = second(&host, halt);
+        tokio::pin!(opening, sibling);
+        assert!(futures::poll!(opening.as_mut()).is_pending());
+        assert!(futures::poll!(sibling.as_mut()).is_pending());
+        state.workflow_shutdown.cancel();
+    }
+    drop(host);
+    commands.await;
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    let (restarted, _) = scripted_state(
+        &storage,
+        vec![
+            scripted_text_output("first"),
+            scripted_text_output("second"),
+        ],
+    );
+    let restarted = restarted.with_worktree_root(fixture.path().join("workers"));
+    let (tx, task) = spawn_event_loop(restarted.clone(), run.id, topic, journal.clone());
+    let host = ChannelWorkflowHost {
+        tx,
+        admission: Default::default(),
+        live_budget: Default::default(),
+    };
+    first(&host, CancellationToken::new()).await.unwrap();
+    second(&host, CancellationToken::new()).await.unwrap();
+    drop(host);
+    task.await.unwrap();
+    assert!(
+        journal.is_empty(),
+        "a command ran past shutdown: {journal:?}"
+    );
+    assert_eq!(
+        storage.list_workflow_journal(run.id).await.unwrap().len(),
+        if checkout { 4 } else { 2 }
+    );
+    restarted.worktree_host.cleanup_owner(run.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_before_a_queued_post_prevents_publication() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap().id;
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic))
+        .await
+        .unwrap();
+    let (tx, commands) = queued_event_loop(state, run.id, topic, vec![]);
+    let host = ChannelWorkflowHost {
+        tx,
+        admission: Default::default(),
+        live_budget: Default::default(),
+    };
+    let stop = CancellationToken::new();
+    let task = {
+        let post = host.post_run_event(
+            RunEventPost {
+                kind: "script.ready".into(),
+                payload: Value::Null,
+            },
+            stop.clone(),
+        );
+        tokio::pin!(post);
+        assert!(futures::poll!(post.as_mut()).is_pending());
+        stop.cancel();
+        let task = tokio::spawn(commands);
+        let result = post.await;
+        assert!(
+            storage
+                .list_workflow_run_events(run.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(result.is_err());
+        task
+    };
+    drop(host);
+    task.await.unwrap();
+}

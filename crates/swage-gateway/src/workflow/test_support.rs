@@ -430,6 +430,7 @@ pub(super) async fn send_post_event(
 ) -> Result<Value, String> {
     let (reply, receive) = oneshot::channel();
     tx.send(HostCommand::PostEvent {
+        cancellation: CancellationToken::new(),
         event: RunEventPost {
             kind: kind.into(),
             payload,

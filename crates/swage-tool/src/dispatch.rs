@@ -672,7 +672,7 @@ impl ToolDispatcher {
         match self.registry.get(target) {
             Some(tool) => {
                 let params = self.canonical_call(tool.as_ref(), params, ctx.session_id());
-                operation::permission_name(target, &params)?;
+                operation::grant_for_call(tool_name, target, &params)?;
                 self.bound_subject(tool.as_ref(), &params, ctx).await
             }
             None => Ok(self.approval_subject(tool_name, arguments)),
@@ -1338,10 +1338,7 @@ impl ToolDispatcher {
         // every gate below checks it, an approval is asked of it, and it is
         // what is handed to execution (`crate::normalisation`).
         let params = self.canonical_call(tool.as_ref(), params, ctx.session_id());
-        let key = operation::permission_name(tool_name, &params)?;
-        if raised != tool_name && !operation::matches(raised, key) {
-            return Err(operation::invalid(raised));
-        }
+        let key = operation::grant_for_call(raised, tool_name, &params)?;
 
         // Step 2: Permission check — before rate limiting so denied calls
         // never consume a rate-limit slot.

@@ -36,7 +36,9 @@
 //! summary and a session that never summarises holds no selection.
 
 use crate::state::AppState;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use swage_agent::repeated_failures::{CallProgress, FailureRun};
+use swage_protocol::client::conversation::ToolOutcome;
 
 use swage_core::{CompletionRequest, Role, UnusableSummary};
 use swage_protocol::client::context::{
@@ -747,50 +749,20 @@ pub(super) const REPEATED_FAILING_CALL_THRESHOLD: usize = 3;
 /// failed turns together — are a wall.
 pub(super) const WALL_THRESHOLD: usize = 5;
 
-/// The tool-call status counted as a failure: the tool ran and its
-/// execution failed. A call the user rejected at approval (`rejected`) is
-/// the user's decision, and a call cut off by the gateway stopping
-/// (`interrupted`) is the host's; neither is the agent stuck, and neither
-/// counts.
-pub(super) const FAILED_TOOL_CALL_STATUS: &str = "error";
-
-/// What one finished turn contributes to the wall signal, read from its
-/// records alone — never from what the conversation said.
-#[derive(Debug, Clone, Default)]
-pub(super) struct TurnWalls {
-    pub turn_id: Uuid,
-    /// The turn ended failed for a reason other than its provider, as
-    /// `ended_on_its_own` reads its last provider round.
-    pub agent_failed: bool,
-    /// The turn's tool calls whose recorded status is
-    /// `FAILED_TOOL_CALL_STATUS`.
-    pub failed_calls: Vec<FailedCall>,
+/// Recorded outcomes in provider round and call order.
+#[derive(Clone, Default)]
+struct TurnWalls {
+    turn_id: Uuid,
+    agent_failed: bool,
+    calls: Vec<RecordedCall>,
 }
 
-/// A tool call recorded as failed, by its record id.
-#[derive(Debug, Clone)]
-pub(super) struct FailedCall {
-    pub id: Uuid,
-    pub tool: String,
-    pub arguments: serde_json::Value,
-}
-
-/// Every wall in `turns`, by the record it was read from: `tool_call:<id>`
-/// for a failed call, `turn:<id>` for a turn that failed on its own. Sorted,
-/// so equal sets compare equal.
-pub(super) fn wall_set(turns: &[TurnWalls]) -> Vec<String> {
-    let mut walls: Vec<String> = turns
-        .iter()
-        .flat_map(|turn| {
-            let calls = turn
-                .failed_calls
-                .iter()
-                .map(|call| format!("tool_call:{}", call.id));
-            calls.chain(turn.agent_failed.then(|| format!("turn:{}", turn.turn_id)))
-        })
-        .collect();
-    walls.sort();
-    walls
+#[derive(Clone)]
+struct RecordedCall {
+    id: Uuid,
+    tool: String,
+    arguments: serde_json::Value,
+    outcome: ToolOutcome,
 }
 
 /// Which wall the recent turns ran into.
@@ -822,41 +794,56 @@ impl WallSignal {
     }
 }
 
-/// The wall the given turns — the thread's recent finished turns, oldest
-/// first — ran into, if any. Only tool calls recorded with status `error`
-/// (`FAILED_TOOL_CALL_STATUS`) count as failed calls; `rejected` (the user's
-/// decision at approval) and `interrupted` (cut off by the gateway stopping)
-/// never do. An identical failing call repeated
-/// `REPEATED_FAILING_CALL_THRESHOLD` times is reported in preference to the
-/// total reaching `WALL_THRESHOLD`.
-pub(super) fn detect_walls(turns: &[TurnWalls]) -> Option<WallSignal> {
-    let mut repeats: HashMap<(&str, Vec<u8>), usize> = HashMap::new();
-    for call in turns.iter().flat_map(|turn| &turn.failed_calls) {
-        // Keys sorted at every depth: serde_json keeps an object's keys in
-        // the order they arrived, so equal arguments can print differently.
-        *repeats
-            .entry((
-                call.tool.as_str(),
-                swage_core::canonical_json_bytes(&call.arguments),
-            ))
-            .or_default() += 1;
+/// Keep the evidence and the counts together. An earlier diagnosis
+/// can only be reused if it answered exactly these failures.
+#[derive(Default)]
+struct Walls {
+    repeats: FailureRun,
+    ids: Vec<String>,
+    failed_turns: usize,
+}
+
+impl Walls {
+    fn signal(&self) -> Option<WallSignal> {
+        if let Some((tool, failures)) = self.repeats.most_repeated()
+            && failures >= REPEATED_FAILING_CALL_THRESHOLD
+        {
+            return Some(WallSignal::RepeatedFailingCall {
+                tool: tool.to_owned(),
+                failures,
+            });
+        }
+        (self.ids.len() >= WALL_THRESHOLD).then_some(WallSignal::RepeatedFailures {
+            failed_calls: self.ids.len() - self.failed_turns,
+            failed_turns: self.failed_turns,
+        })
     }
-    if let Some(((tool, _), failures)) = repeats
-        .into_iter()
-        .filter(|(_, failures)| *failures >= REPEATED_FAILING_CALL_THRESHOLD)
-        .max_by(|(a_key, a), (b_key, b)| a.cmp(b).then_with(|| b_key.cmp(a_key)))
-    {
-        return Some(WallSignal::RepeatedFailingCall {
-            tool: tool.to_string(),
-            failures,
-        });
+}
+
+/// Replay oldest first. A turn's own failure comes after its calls.
+fn detect_walls(turns: &[TurnWalls]) -> Walls {
+    let mut walls = Walls::default();
+    for turn in turns {
+        for call in &turn.calls {
+            match walls
+                .repeats
+                .observe(&call.tool, &call.arguments, call.outcome)
+            {
+                CallProgress::Success => {
+                    walls.ids.clear();
+                    walls.failed_turns = 0;
+                }
+                CallProgress::Failure { .. } => walls.ids.push(format!("tool_call:{}", call.id)),
+                CallProgress::Ignored => {}
+            }
+        }
+        if turn.agent_failed {
+            walls.failed_turns += 1;
+            walls.ids.push(format!("turn:{}", turn.turn_id));
+        }
     }
-    let failed_calls: usize = turns.iter().map(|turn| turn.failed_calls.len()).sum();
-    let failed_turns = turns.iter().filter(|turn| turn.agent_failed).count();
-    (failed_calls + failed_turns >= WALL_THRESHOLD).then_some(WallSignal::RepeatedFailures {
-        failed_calls,
-        failed_turns,
-    })
+    walls.ids.sort();
+    walls
 }
 
 /// A wall the thread's recent turns ran into, with what the pass needs to
@@ -864,7 +851,7 @@ pub(super) fn detect_walls(turns: &[TurnWalls]) -> Option<WallSignal> {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Degradation {
     pub signal: WallSignal,
-    /// Every wall in the window the signal was read over (`wall_set`).
+    /// Every failure since the last successful call in the window.
     pub walls: Vec<String>,
     /// The diagnosis the thread's newest finished turn ran on, when it ran
     /// on one.
@@ -928,14 +915,15 @@ where
     for turn in window {
         walls.push(turn_walls(storage, turn.id, turn.state == TurnState::Failed).await?);
     }
-    let signal = detect_walls(&walls)?;
+    let walls = detect_walls(&walls);
+    let signal = walls.signal()?;
     let previous = match window.last() {
         Some(turn) => prior_diagnosis(storage, turn.id).await,
         None => None,
     };
     Some(Degradation {
         signal,
-        walls: wall_set(&walls),
+        walls: walls.ids,
         previous,
     })
 }
@@ -1001,24 +989,36 @@ where
             .ok()?;
         ended_on_its_own(&rounds)
     };
-    let failed_calls = storage
+    let calls = storage
         .list_tool_calls_by_turn(turn_id)
         .await
         .inspect_err(|error| tracing::warn!(%error, "wall signal: tool calls unreadable"))
         .ok()?
         .into_iter()
-        .filter(|call| call.status.as_deref() == Some(FAILED_TOOL_CALL_STATUS))
-        .map(|call| FailedCall {
-            id: call.id,
-            tool: call.tool,
-            arguments: serde_json::from_str(&call.arguments)
-                .unwrap_or(serde_json::Value::String(call.arguments)),
+        .filter_map(|call| {
+            // Only the outer call is handed to the agent. A nested tool
+            // succeeding does not make its caller a success.
+            if call.parent_call_id.is_some() {
+                return None;
+            }
+            let outcome = match call.status.as_deref()? {
+                "success" => ToolOutcome::Succeeded,
+                "error" => ToolOutcome::Failed,
+                _ => return None,
+            };
+            Some(RecordedCall {
+                id: call.id,
+                tool: call.tool,
+                arguments: serde_json::from_str(&call.arguments)
+                    .unwrap_or(serde_json::Value::String(call.arguments)),
+                outcome,
+            })
         })
         .collect();
     Some(TurnWalls {
         turn_id,
         agent_failed,
-        failed_calls,
+        calls,
     })
 }
 
@@ -1815,19 +1815,20 @@ mod tests {
         }));
     }
 
-    fn failing(tool: &str, arguments: serde_json::Value) -> FailedCall {
-        FailedCall {
+    fn failing(tool: &str, arguments: serde_json::Value) -> RecordedCall {
+        RecordedCall {
+            outcome: ToolOutcome::Failed,
             id: Uuid::new_v4(),
             tool: tool.to_string(),
             arguments,
         }
     }
 
-    fn turn(failed_calls: Vec<FailedCall>) -> TurnWalls {
+    fn turn(calls: Vec<RecordedCall>) -> TurnWalls {
         TurnWalls {
             turn_id: Uuid::new_v4(),
             agent_failed: false,
-            failed_calls,
+            calls,
         }
     }
 
@@ -1836,7 +1837,7 @@ mod tests {
         let call = || failing("file_read", json!({"path": "a.md"}));
         let turns = vec![turn(vec![call()]), turn(vec![call()]), turn(vec![call()])];
         assert_eq!(
-            detect_walls(&turns),
+            detect_walls(&turns).signal(),
             Some(WallSignal::RepeatedFailingCall {
                 tool: "file_read".to_string(),
                 failures: 3,
@@ -1863,7 +1864,7 @@ mod tests {
             )]),
         ];
         assert_eq!(
-            detect_walls(&turns),
+            detect_walls(&turns).signal(),
             Some(WallSignal::RepeatedFailingCall {
                 tool: "file_read".to_string(),
                 failures: 3,
@@ -1878,7 +1879,7 @@ mod tests {
             turn(vec![failing("file_read", json!({"path": "b.md"}))]),
             turn(vec![failing("file_read", json!({"path": "c.md"}))]),
         ];
-        assert_eq!(detect_walls(&turns), None);
+        assert_eq!(detect_walls(&turns).signal(), None);
     }
 
     #[test]
@@ -1892,13 +1893,17 @@ mod tests {
             agent_failed: true,
             ..turn(vec![])
         });
-        assert_eq!(detect_walls(&turns), None, "four is under the threshold");
+        assert_eq!(
+            detect_walls(&turns).signal(),
+            None,
+            "four is under the threshold"
+        );
         turns.push(TurnWalls {
             agent_failed: true,
             ..turn(vec![])
         });
         assert_eq!(
-            detect_walls(&turns),
+            detect_walls(&turns).signal(),
             Some(WallSignal::RepeatedFailures {
                 failed_calls: 3,
                 failed_turns: 2,
@@ -3062,11 +3067,11 @@ mod tests {
             walls
         };
         assert_eq!(
-            wall_set(&[failed_turn.clone(), calling_turn.clone(), turn(vec![])]),
+            detect_walls(&[failed_turn.clone(), calling_turn.clone(), turn(vec![])]).ids,
             expected
         );
         assert_eq!(
-            wall_set(&[calling_turn, failed_turn]),
+            detect_walls(&[calling_turn, failed_turn]).ids,
             expected,
             "the set, not the order it was read in"
         );

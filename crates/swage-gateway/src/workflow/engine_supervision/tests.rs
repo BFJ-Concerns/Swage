@@ -1565,6 +1565,29 @@ async fn an_unwritable_child_ending_does_not_block_other_wakes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_isolate_limit_stops_a_parked_child_and_keeps_the_limit_as_the_reason() {
+    Box::pin(check_isolate_limit_during_child_call(None)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_isolate_limit_prevents_a_pending_child_launch() {
+    Box::pin(check_isolate_limit_during_child_call(Some(
+        crate::workflow::staged_pauses::PAUSE_BEFORE_CHILD_CREATION,
+    )))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_isolate_limit_during_child_setup_prevents_the_script_from_running() {
+    Box::pin(check_isolate_limit_during_child_call(Some(
+        crate::workflow::staged_pauses::PAUSE_BEFORE_CHILD_SCRIPT,
+    )))
+    .await;
+}
+
+async fn check_isolate_limit_during_child_call(pause_at: Option<&'static str>) {
+    use crate::workflow::staged_pauses::{
+        PAUSE_BEFORE_CHILD_CREATION, PAUSE_BEFORE_HOST_DRAIN, workflow_pause_test_hook,
+    };
     let (state, storage) = workflow_test_state();
     let topic = storage.general_scope().await.unwrap();
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
@@ -1573,7 +1596,7 @@ async fn an_isolate_limit_stops_a_parked_child_and_keeps_the_limit_as_the_reason
             topic_id: topic.id,
             name: "child".into(),
             description: String::new(),
-            source: "return await wait({ timerMs: 120_000 });".into(),
+            source: "log('started'); return await wait({ timerMs: 120_000 });".into(),
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
@@ -1591,25 +1614,37 @@ async fn an_isolate_limit_stops_a_parked_child_and_keeps_the_limit_as_the_reason
     "#
     );
     let run = inline_run(&storage, topic.id, &source).await;
+    let draining = workflow_pause_test_hook::install(PAUSE_BEFORE_HOST_DRAIN, run.id);
+    let launching = pause_at.map(|point| workflow_pause_test_hook::install(point, run.id));
     launch_existing_run(state.clone(), run.clone(), source, None)
         .await
         .unwrap();
-    let child = tokio::time::timeout(crate::test_support::HANG_BOUND, async {
-        loop {
-            if let Some(child) = storage
-                .list_workflow_runs(topic.id)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|child| child.parent_run_id == Some(run.id) && child.state == "parked")
-            {
-                break child;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("child parked before the limit");
+    let child = if let Some(pause) = &launching {
+        tokio::time::timeout(crate::test_support::HANG_BOUND, pause.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        storage
+            .list_workflow_runs(topic.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|child| child.parent_run_id == Some(run.id))
+    } else {
+        Some(
+            crate::test_support::observe_until(async || {
+                storage
+                    .list_workflow_runs(topic.id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|child| child.parent_run_id == Some(run.id) && child.state == "parked")
+            })
+            .await
+            .expect("child parked before the limit"),
+        )
+    };
     post_run_event(
         State(state.clone()),
         crate::config_change::RouteCaller::default(),
@@ -1621,25 +1656,49 @@ async fn an_isolate_limit_stops_a_parked_child_and_keeps_the_limit_as_the_reason
     )
     .await
     .unwrap();
+    tokio::time::timeout(crate::test_support::HANG_BOUND, draining.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    if let Some(pause) = launching {
+        pause.release.add_permits(1);
+    }
+    let expected =
+        swage_workflow::WorkflowEngineError::Terminated(swage_workflow::Termination::BufferLimit)
+            .to_string();
+    if pause_at != Some(PAUSE_BEFORE_CHILD_CREATION) {
+        let child = child.expect("the child already had a record");
+        wait_for_run_state(&storage, child.id, "cancelled").await;
+        let journal = storage.list_workflow_journal(child.id).await.unwrap();
+        assert_eq!(
+            journal.iter().any(|row| row.kind == "log"),
+            pause_at.is_none()
+        );
+        let owed = crate::workflow::resumption::owed_ending(&state, &run)
+            .await
+            .unwrap();
+        let Some(crate::workflow::resumption::OwedEnding::Reached(reached)) = owed else {
+            panic!("a restart after cancelling the child must keep the parent's failure");
+        };
+        let outcome = reached.into_outcome(run.id, "interrupted").unwrap();
+        assert_eq!(outcome.state, "failed");
+        assert_eq!(outcome.error.as_deref(), Some(expected.as_str()));
+    }
+    draining.release.add_permits(1);
     wait_for_terminal(&state, run.id).await;
     let ended = storage.get_workflow_run(run.id).await.unwrap().unwrap();
     assert_eq!(ended.state, "failed");
-    assert_eq!(
-        ended.error_message,
-        Some(
-            swage_workflow::WorkflowEngineError::Terminated(
-                swage_workflow::Termination::BufferLimit
-            )
-            .to_string()
-        )
-    );
-    assert_eq!(
-        storage
-            .get_workflow_run(child.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        "cancelled"
-    );
+    assert_eq!(ended.error_message, Some(expected));
+    if pause_at == Some(PAUSE_BEFORE_CHILD_CREATION) {
+        assert!(
+            !storage
+                .list_workflow_runs(topic.id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|child| child.parent_run_id == Some(run.id)),
+            "a halted parent started a child"
+        );
+    }
 }
