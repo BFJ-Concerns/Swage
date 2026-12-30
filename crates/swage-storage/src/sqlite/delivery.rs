@@ -65,8 +65,8 @@ pub(super) fn insert_delivery_record(
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
 
     conn.execute(
-        "INSERT INTO delivery_records (id, session_id, run_id, turn_id, target_json, content, status, error, delivered_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO delivery_records (id, session_id, run_id, turn_id, target_json, content, status, error, delivered_at, scheduled)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?3 IS NOT NULL)",
         params![
             id.to_string(),
             delivery.session_id.map(|id| id.to_string()),
@@ -324,7 +324,7 @@ impl DeliveryStore for SqliteStorage {
                         MAX(delivered_at), json_extract(target_json, '$.conversation')
                  FROM delivery_records
                  WHERE json_extract(target_json, '$.kind') = 'channel'
-                   AND (status = 'sent' OR (status = 'uncertain' AND run_id IS NULL))
+                   AND (status = 'sent' OR (status = 'uncertain' AND NOT scheduled))
                  GROUP BY 1, 2",
             )?;
             let rows = stmt.query_map([], |row| {

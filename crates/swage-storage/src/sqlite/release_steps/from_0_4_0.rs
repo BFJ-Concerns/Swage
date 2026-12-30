@@ -118,6 +118,11 @@ pub(super) const STEP: Step = Step {
     from_data_root: Some(share_records),
     values: &[
         ColumnValue {
+            table: "delivery_records",
+            column: "scheduled",
+            value: "run_id IS NOT NULL",
+        },
+        ColumnValue {
             table: "audit_events",
             column: "metadata_json",
             value: concat!(

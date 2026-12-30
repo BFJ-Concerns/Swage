@@ -531,3 +531,24 @@ async fn a_turn_whose_work_goes_on_after_a_restart_is_not_said_to_have_failed() 
     };
     assert_eq!(reply::Reply::of(&state, &turn).await, None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_allows_a_telegram_request_its_configured_time_to_finish() {
+    let mut state = gateway(vec![]);
+    state.telegram = Some(Arc::new(
+        crate::telegram::TelegramClient::new(crate::telegram::TelegramClientConfig {
+            base_url: "http://localhost".into(),
+            token: "test-token".into(),
+            request_timeout: Duration::from_secs(45),
+        })
+        .unwrap(),
+    ));
+    let sending = state.sends.token();
+    let waiting = state.drain_sends();
+    tokio::pin!(waiting);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    tokio::time::advance(Duration::from_secs(44)).await;
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(sending);
+    waiting.await;
+}

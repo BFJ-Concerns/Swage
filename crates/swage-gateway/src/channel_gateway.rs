@@ -31,7 +31,7 @@ use crate::thread_selection::resolve_thread_for_session;
 
 pub(crate) mod reply;
 
-const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Webhook delivery is a frequent path, so retain its connection pool instead
 /// of constructing a fresh client for every POST. A machine whose certificate
@@ -1133,42 +1133,51 @@ async fn send_to_targets(
     let mut recording_failure = None;
     for target in targets {
         let mut unconfirmed = None;
-        let (status, delivery_error) =
-            match deliver_to_target(state, session_id, &attribution, target, content).await {
-                Ok(outcome) => {
-                    deliveries.delivered.push(target.clone());
-                    match outcome {
-                        DeliveryOutcome::Sent {
-                            first_external_message_id,
-                            external_message_id,
-                        } => {
-                            deliveries.any_sent = true;
-                            if first_external_message_id.is_some() {
-                                deliveries.first_external_message_id = first_external_message_id;
-                            }
-                            if external_message_id.is_some() {
-                                deliveries.last_external_message_id = external_message_id;
-                            }
-                            ("sent", None)
+        let (status, delivery_error) = match deliver_to_target(
+            state,
+            session_id,
+            &attribution,
+            target,
+            content,
+            || true,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                deliveries.delivered.push(target.clone());
+                match outcome {
+                    DeliveryOutcome::Sent {
+                        first_external_message_id,
+                        external_message_id,
+                    } => {
+                        deliveries.any_sent = true;
+                        if first_external_message_id.is_some() {
+                            deliveries.first_external_message_id = first_external_message_id;
                         }
-                        DeliveryOutcome::NotSent(why) => ("not_sent", Some(why.to_owned())),
+                        if external_message_id.is_some() {
+                            deliveries.last_external_message_id = external_message_id;
+                        }
+                        ("sent", None)
                     }
+                    DeliveryOutcome::Stopped => unreachable!("this sender always continues"),
+                    DeliveryOutcome::NotSent(why) => ("not_sent", Some(why.to_owned())),
                 }
-                Err(failure) if failure.unanswered || failure.confirmed_parts > 0 => {
-                    // A retry sends the whole reply, including any parts
-                    // already received before a later request was refused.
-                    deliveries.uncertain.push(target.clone());
-                    let reason = reason_words(&failure.error);
-                    unconfirmed = Some(failure);
-                    ("uncertain", Some(reason))
-                }
-                Err(failure) => {
-                    deliveries.failed.push(target.clone());
-                    let error_text = reason_words(&failure.error);
-                    deliveries.error.get_or_insert(failure.error);
-                    ("failed", Some(error_text))
-                }
-            };
+            }
+            Err(failure) if failure.unanswered || failure.confirmed_parts > 0 => {
+                // A retry sends the whole reply, including any parts
+                // already received before a later request was refused.
+                deliveries.uncertain.push(target.clone());
+                let reason = reason_words(&failure.error);
+                unconfirmed = Some(failure);
+                ("uncertain", Some(reason))
+            }
+            Err(failure) => {
+                deliveries.failed.push(target.clone());
+                let error_text = reason_words(&failure.error);
+                deliveries.error.get_or_insert(failure.error);
+                ("failed", Some(error_text))
+            }
+        };
 
         if let Err(record_error) = record_delivery(
             state,
@@ -1323,6 +1332,8 @@ impl<E: Into<GatewayError>> From<E> for DeliveryFailure {
 }
 
 pub(crate) enum DeliveryOutcome {
+    /// Stopped while preparing the request. No part went out.
+    Stopped,
     Sent {
         first_external_message_id: Option<i64>,
         external_message_id: Option<i64>,
@@ -1350,7 +1361,11 @@ pub(crate) async fn deliver_to_target(
     attribution: &DeliveryAttribution,
     target: &DeliveryTarget,
     content: &str,
+    continue_sending: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome, DeliveryFailure> {
+    if !continue_sending() {
+        return Ok(DeliveryOutcome::Stopped);
+    }
     match target {
         DeliveryTarget::Channel {
             integration: ExternalChannelIntegration::DevDm | ExternalChannelIntegration::DevThread,
@@ -1381,6 +1396,9 @@ pub(crate) async fn deliver_to_target(
                     "surface delivery target {surface_id} does not belong to the session"
                 ))
                 .into());
+            }
+            if !continue_sending() {
+                return Ok(DeliveryOutcome::Stopped);
             }
             crate::surface::write_surface_module(
                 state,
@@ -1417,21 +1435,23 @@ pub(crate) async fn deliver_to_target(
             // A schedule or a home address written by hand can name the bot
             // any way its writer liked. Only a chat of a bot Swage has met is
             // known to be out of another's reach.
-            let sent = if names_a_known_bot(state, account).await? {
-                telegram
-                    .send_message_for_bot(account, conversation, &text)
-                    .await
-            } else {
-                telegram.send_message(conversation, &text).await
-            };
+            let bot = names_a_known_bot(state, account)
+                .await?
+                .then_some(account.as_str());
+            let sent = telegram
+                .send_while(bot, conversation, &text, continue_sending)
+                .await;
             let range = sent.map_err(|error| DeliveryFailure {
                 unanswered: error.unanswered,
                 confirmed_parts: error.confirmed_parts,
                 error: error.into(),
             })?;
+            let Some((first, last)) = range else {
+                return Ok(DeliveryOutcome::Stopped);
+            };
             Ok(DeliveryOutcome::Sent {
-                first_external_message_id: range.map(|(first, _)| first),
-                external_message_id: range.map(|(_, last)| last),
+                first_external_message_id: Some(first),
+                external_message_id: Some(last),
             })
         }
         DeliveryTarget::Webhook { url } => {
@@ -1448,6 +1468,8 @@ pub(crate) async fn deliver_to_target(
                     "nothing could be sent to a web address from here ({reason})"
                 ))
             })?;
+            let mut content = content.to_owned();
+            state.storage.registered_secret_values().mask(&mut content);
             let request = client.post(parsed).json(&serde_json::json!({
                 "session_id": session_id,
                 "content": content,

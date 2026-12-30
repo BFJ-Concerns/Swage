@@ -200,9 +200,28 @@ async fn send_one(
             _ => &delivery.content,
         }
         .to_owned();
-        let sent =
-            deliver_to_target(state, delivery.session_id, &attribution, &target, &part).await;
+        let sent = deliver_to_target(
+            state,
+            delivery.session_id,
+            &attribution,
+            &target,
+            &part,
+            || !until.reached(state),
+        )
+        .await;
         (delivery.status, delivery.error) = match sent {
+            Ok(DeliveryOutcome::Stopped) => {
+                // Stop arrived during storage or token lookup. Undo the
+                // provisional sending mark, keeping earlier receipts.
+                if delivery.received_bytes > received_before {
+                    delivery.status = RunDeliveryStatus::Waiting;
+                }
+                state
+                    .storage
+                    .record_schedule_progress(delivery, false)
+                    .await?;
+                return Ok(false);
+            }
             Ok(DeliveryOutcome::Sent { .. }) => {
                 delivery.received_bytes += part.len();
                 if delivery.received_bytes < delivery.content.len() {
@@ -213,7 +232,10 @@ async fn send_one(
             }
             Ok(DeliveryOutcome::NotSent(why)) => (RunDeliveryStatus::NotSent, Some(why.into())),
             Err(failure) => (
-                if failure.unanswered {
+                if failure.unanswered
+                    || (delivery.status == RunDeliveryStatus::Uncertain
+                        && delivery.received_bytes == received_before)
+                {
                     RunDeliveryStatus::Uncertain
                 } else {
                     RunDeliveryStatus::Failed

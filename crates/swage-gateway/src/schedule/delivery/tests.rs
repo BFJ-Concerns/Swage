@@ -809,3 +809,87 @@ async fn a_refusal_that_became_uncertain_needs_another_look_even_at_the_same_add
     assert!(retry().await.is_err());
     assert_eq!(address.received().len(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_retry_cannot_rule_out_an_earlier_delivery() {
+    let fixture = fixture(0, |_| {}).await;
+    let destination = Destination::new([Status(504), Status(403)]).await;
+    let state = &fixture.state;
+    let id = schedule(state, "echo report", to(&[&destination])).await;
+    let run = fixture.run(id).await;
+    assert_eq!(statuses(&run), [Uncertain]);
+    let error = send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("may have arrived"));
+    assert_eq!(statuses(&latest_run(state, id).await), [Uncertain]);
+    assert_eq!(destination.received(), ["report", "report"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_masks_a_secret_registered_since_the_first_request() {
+    let fixture = fixture(0, |_| {}).await;
+    let destination = Destination::new([Status(403)]).await;
+    let state = &fixture.state;
+    let id = schedule(state, "echo report swordfish-4711", to(&[&destination])).await;
+    let run = fixture.run(id).await;
+    assert_eq!(destination.received(), ["report swordfish-4711"]);
+    state
+        .storage
+        .registered_secret_values()
+        .replace(vec!["swordfish-4711".into()]);
+    send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
+        .await
+        .unwrap();
+    let received = destination.received();
+    assert_eq!(received.len(), 2);
+    assert!(received[1].starts_with("report"));
+    assert!(!received[1].contains("swordfish-4711"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_while_recording_a_send_leaves_the_destination_waiting() {
+    use std::sync::atomic::Ordering;
+
+    let fixture = fixture(0, |_| {}).await;
+    let destination = Destination::new([Status(403)]).await;
+    let state = &fixture.state;
+    let id = schedule(state, "echo report", to(&[&destination])).await;
+    let run = fixture.run(id).await;
+    let deliveries = state.storage.list_run_deliveries(run.id).await.unwrap();
+    let stop = CancellationToken::new();
+    // Hold the same connection the sender needs to record its attempt.
+    let sending = send(state, id, deliveries, Some(problem), Until::Stopped(&stop));
+    tokio::pin!(sending);
+    fixture
+        .storage
+        .with_conn(|_| {
+            use futures::FutureExt;
+            assert!(sending.as_mut().now_or_never().is_none());
+            state.turn_shutdown_started.store(true, Ordering::Release);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    sending.await;
+    assert_eq!(destination.received(), ["report"]);
+    assert_eq!(statuses(&latest_run(state, id).await), [Failed]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_schedule_does_not_turn_its_uncertain_delivery_into_a_chat_reply() {
+    let mut fixture = fixture(0, |_| {}).await;
+    let telegram = Destination::new([Status(504)]).await;
+    let (id, _) = with_telegram(&mut fixture, &telegram).await;
+    assert_eq!(statuses(&fixture.run(id).await), [Uncertain]);
+    assert!(fixture.state.storage.delete_schedule(id).await.unwrap());
+    let statuses = crate::channel_gateway::list_channel_statuses(&fixture.state)
+        .await
+        .unwrap();
+    assert!(
+        statuses
+            .channels
+            .iter()
+            .all(|channel| channel.uncertain_replies.is_none())
+    );
+}

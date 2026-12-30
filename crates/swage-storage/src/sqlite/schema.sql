@@ -348,6 +348,8 @@ CREATE TABLE delivery_records (
     id           TEXT NOT NULL PRIMARY KEY,
     session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
     run_id       TEXT REFERENCES schedule_runs(id) ON DELETE SET NULL,
+    -- A schedule's receipts can outlive its run.
+    scheduled    INTEGER NOT NULL DEFAULT 0 CHECK (scheduled IN (0, 1)),
     turn_id      TEXT REFERENCES turns(id) ON DELETE SET NULL,
     target_json  TEXT NOT NULL,
     content      TEXT NOT NULL,

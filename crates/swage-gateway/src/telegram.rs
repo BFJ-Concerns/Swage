@@ -25,6 +25,7 @@ const TELEGRAM_MESSAGE_LIMIT_UTF16: usize = 4096;
 
 pub struct TelegramClient {
     http: reqwest::Client,
+    pub(crate) request_timeout: Duration,
     base_url: String,
     token: TokenSource,
     // A replacement token can belong to a different bot with its own
@@ -270,6 +271,7 @@ impl TelegramClient {
         })?;
         Ok(Self {
             http,
+            request_timeout: timeout,
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
             identity: Mutex::default(),
@@ -328,8 +330,7 @@ impl TelegramClient {
         chat_id: &str,
         content: &str,
     ) -> Result<Option<(i64, i64)>, TelegramError> {
-        let (_, token) = self.current_bot(Wanted::Message).await?;
-        self.send(&token, chat_id, content).await
+        self.send_while(None, chat_id, content, || true).await
     }
 
     pub async fn send_message_for_bot(
@@ -338,23 +339,27 @@ impl TelegramClient {
         chat_id: &str,
         content: &str,
     ) -> Result<Option<(i64, i64)>, TelegramError> {
+        self.send_while(Some(account), chat_id, content, || true)
+            .await
+    }
+
+    /// None means the caller stopped before the first part went out.
+    pub(crate) async fn send_while(
+        &self,
+        account: Option<&str>,
+        chat_id: &str,
+        content: &str,
+        continue_sending: impl Fn() -> bool,
+    ) -> Result<Option<(i64, i64)>, TelegramError> {
         let (id, token) = self.current_bot(Wanted::Message).await?;
-        if id != account {
+        if account.is_some_and(|account| id != account) {
             return Err(TelegramError {
                 words: "This Telegram chat belongs to another bot.".into(),
                 unanswered: false,
                 confirmed_parts: 0,
             });
         }
-        self.send(&token, chat_id, content).await
-    }
-
-    async fn send(
-        &self,
-        token: &BotToken,
-        chat_id: &str,
-        content: &str,
-    ) -> Result<Option<(i64, i64)>, TelegramError> {
+        let token = &token;
         let mut first_message_id = None;
         let mut last_message_id = None;
         for (confirmed_parts, chunk) in split_telegram_message(content).into_iter().enumerate() {
@@ -362,11 +367,20 @@ impl TelegramClient {
                 chat_id,
                 text: chunk,
             };
-            let sent = async {
-                self.token.check(token).await?;
-                self.answered(token, "sendMessage", Some(&request)).await
-            }
-            .await;
+            let sent = match self.token.check(token).await {
+                Err(error) => Err(error.into()),
+                Ok(()) if !continue_sending() => {
+                    if confirmed_parts == 0 {
+                        return Ok(None);
+                    }
+                    return Err(TelegramError {
+                        words: "Sending stopped before the next part.".into(),
+                        unanswered: false,
+                        confirmed_parts,
+                    });
+                }
+                Ok(()) => self.answered(token, "sendMessage", Some(&request)).await,
+            };
             match sent {
                 Ok(response) => {
                     let body = response
