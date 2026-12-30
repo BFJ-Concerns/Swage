@@ -120,6 +120,12 @@ impl RoundCallsHandle {
         let _ = self.cmd_tx.send(CallCommand::CloseQueue);
     }
 
+    /// Close the queue in FIFO order after any earlier received calls have
+    /// been admitted (e.g. on an output limit or content filter cut-off).
+    pub fn close_queue_after_pending(&self) {
+        let _ = self.cmd_tx.send(CallCommand::CloseQueue);
+    }
+
     /// Resolves when any running call produces an interrupting error while
     /// the stream loop is still active.
     pub async fn error_occurred(&self) {
@@ -352,9 +358,6 @@ impl RoundCallsRunner<'_> {
         loop {
             tokio::select! {
                 biased;
-                Some(done) = self.running.next(), if !self.running.is_empty() => {
-                    self.handle_finished(done);
-                }
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         Some(cmd) => self.handle_command(cmd),
@@ -369,6 +372,9 @@ impl RoundCallsRunner<'_> {
                             break;
                         }
                     }
+                }
+                Some(done) = self.running.next(), if !self.running.is_empty() => {
+                    self.handle_finished(done);
                 }
             }
         }

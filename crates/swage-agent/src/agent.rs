@@ -3173,6 +3173,7 @@ impl Agent {
                         let settled_attempt = active_attempt.take()
                             .map(|record| settle_attempt_on_stop(&mut stream, record, attempt_departure.take()));
                         drop(stream);
+                        calls.close_queue();
                         flush_reasoning(&mut pending_reasoning);
                         record_witness(&mut latest_witness);
                         if tokens_dirty {
@@ -3282,7 +3283,10 @@ impl Agent {
                                 let _ = event_tx.send(AgentEvent::ProviderRefused { turn_id: execution.turn_id });
                                 return Err(AgentError::ProviderRefused);
                             }
-                            None => break,
+                            None => {
+                                calls.close_queue_after_pending();
+                                break;
+                            }
                             Some(StreamChunk::Done { finish_reason: reported }) => {
                                 incomplete_reason = match reported {
                                     Some(swage_core::FinishReason::Length) => Some("length".to_owned()),
@@ -3291,6 +3295,9 @@ impl Agent {
                                     }
                                     _ => None,
                                 };
+                                if incomplete_reason.is_some() {
+                                    calls.close_queue_after_pending();
+                                }
                                 finish_reason = reported.unwrap_or(finish_reason);
                                 break;
                             }

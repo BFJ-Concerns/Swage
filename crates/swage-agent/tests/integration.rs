@@ -5799,6 +5799,149 @@ mod concurrent_calls {
         }
     }
 
+    /// Releasing a running fetch in the exact poll that delivers a terminal
+    /// error, refusal, anomaly or cut-off must still never launch an
+    /// authorised queued change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_change_never_starts_when_fetch_finishes_in_same_poll_as_terminal_frame() {
+        struct SamePollReleaseStream {
+            rx: mpsc::UnboundedReceiver<(StreamChunk, Option<tokio::sync::oneshot::Sender<()>>)>,
+        }
+        impl futures::Stream for SamePollReleaseStream {
+            type Item = StreamChunk;
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                match self.rx.poll_recv(cx) {
+                    std::task::Poll::Ready(Some((chunk, release))) => {
+                        if let Some(release) = release {
+                            let _ = release.send(());
+                        }
+                        std::task::Poll::Ready(Some(chunk))
+                    }
+                    std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            }
+        }
+        struct SamePollProvider(
+            Mutex<
+                Option<
+                    mpsc::UnboundedReceiver<(
+                        StreamChunk,
+                        Option<tokio::sync::oneshot::Sender<()>>,
+                    )>,
+                >,
+            >,
+        );
+        #[async_trait]
+        impl LlmProvider for SamePollProvider {
+            fn model_id(&self) -> &str {
+                "test-model"
+            }
+            async fn complete(
+                &self,
+                _: swage_core::CompletionRequest,
+            ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+                unreachable!()
+            }
+            async fn complete_with_tools(
+                &self,
+                _: swage_core::ToolCompletionRequest,
+            ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+                unreachable!()
+            }
+            fn stream(
+                &self,
+                _: swage_core::CompletionRequest,
+            ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+                let rx = self
+                    .0
+                    .lock()
+                    .expect("same-poll provider")
+                    .take()
+                    .expect("single round receiver");
+                Box::pin(SamePollReleaseStream { rx })
+            }
+        }
+
+        for settled_before_terminal in [false, true] {
+            for terminal in [
+                StreamChunk::Error {
+                    message: "stream dropped".into(),
+                },
+                StreamChunk::ProviderAnomaly {
+                    message: "cut off".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Refusal),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Length),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ContentFilter),
+                },
+            ] {
+                let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+                let (r1_tx, r1_rx) = mpsc::unbounded_channel();
+                let (opened, mut pages) = mpsc::unbounded_channel();
+                let changes = Arc::new(CountingTool::new());
+                let dispatcher = ToolDispatcher::allow_all([
+                    Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                    changes.clone() as Arc<dyn Tool>,
+                ]);
+                let agent = AgentBuilder::new()
+                    .config(resolved_config("agent-a"))
+                    .provider(Arc::new(SamePollProvider(Mutex::new(Some(r1_rx)))))
+                    .storage(storage.clone())
+                    .tool_dispatcher(dispatcher)
+                    .build()
+                    .unwrap();
+                let (tx, _events) = mpsc::unbounded_channel();
+                let request =
+                    test_request(topic.id, session.id, thread.id, "Search then change", None);
+                let turn =
+                    tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+
+                r1_tx.send((fetch(1), None)).unwrap();
+                let page = next_page(&mut pages).await;
+                // Queue an authorised change behind the running fetch, then release
+                // the fetch inside the very poll that delivers the terminal frame.
+                r1_tx.send((change(), None)).unwrap();
+                if settled_before_terminal {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                r1_tx.send((terminal.clone(), Some(page.release))).unwrap();
+
+                let outcome = tokio::time::timeout(Duration::from_secs(3), turn)
+                    .await
+                    .expect("turn must settle")
+                    .unwrap();
+                match &terminal {
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::Length | FinishReason::ContentFilter),
+                    } => assert!(outcome.unwrap().incomplete_reason.is_some(), "{terminal:?}"),
+                    _ => assert!(outcome.is_err(), "{terminal:?} -> {outcome:?}"),
+                }
+                assert_eq!(
+                    changes.call_count(),
+                    0,
+                    "queued authorised change ran after {terminal:?} (settled={settled_before_terminal})"
+                );
+                let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+                let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+                assert_eq!(
+                    calls.len(),
+                    1,
+                    "only the started fetch should be recorded for {terminal:?}: {calls:?}"
+                );
+                assert_eq!(calls[0].call_id, "page-1");
+            }
+        }
+    }
+
     /// Item 3a repro: with 0 unfinished, calls arriving at 2 then 1 must both
     /// run and keep their distinct provider positions in record and replay.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
