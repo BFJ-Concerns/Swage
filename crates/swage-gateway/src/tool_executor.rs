@@ -817,7 +817,14 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             });
         }
         if let Some(state) = &self.app_state {
-            crate::tool::resource::refuse_own_work(state, tool.name(), params, ctx).await?;
+            if tool.name() == "workflow_control" {
+                if let Some(call) = crate::tool::workflows::stand_in_call(state, params).await? {
+                    crate::tool::resource::refuse_own_work(state, "workflow_question", &call, ctx)
+                        .await?;
+                }
+            } else {
+                crate::tool::resource::refuse_own_work(state, tool.name(), params, ctx).await?;
+            }
             let changed =
                 tools_question::changed_by(state, ctx.session_id(), tool.name(), params).await?;
             if let Some(admission) = ctx.call_admission() {

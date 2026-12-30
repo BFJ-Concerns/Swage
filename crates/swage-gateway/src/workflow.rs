@@ -112,7 +112,9 @@ pub(crate) use journal::{
     has_workflow_worker, journal_with_live_workers, resolve_agent_call_attempt,
 };
 pub(crate) use resumption::spawn_workflow_wake_loop;
-pub(crate) use run_event::{RunEventSource, post_external_run_event};
+pub(crate) use run_event::{
+    RunEventSource, awaits_event, post_external_run_event, post_for_person,
+};
 pub(crate) use run_naming::{ListedNames, RunName, question_line};
 pub(crate) use run_projection::{dispatching_session, ending_notice, originating_run};
 pub(crate) use scripts::list_scripts_for_session;

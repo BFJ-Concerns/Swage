@@ -1784,25 +1784,9 @@ impl TurnAccess {
             .filter_map(|path| folder(path, LocationAccess::Write))
             .chain(worktree)
             .collect();
-        // A denied bundle refuses each tool in it.
-        let refused_by = |rules: &swage_config::ToolPermissionConfig| {
-            rules
-                .deny
-                .iter()
-                .chain(
-                    rules
-                        .deny
-                        .iter()
-                        .filter_map(|entry| rules.bundles.get(entry))
-                        .flatten(),
-                )
-                .map(|name| tool_named(name))
-                .collect::<Vec<_>>()
-        };
-        let mut refused = refused_by(&self.config.runtime.tools.permissions);
-        refused.extend(refused_by(
-            &self.state.active_config().runtime.tools.permissions,
-        ));
+        // Dispatch has already combined both scopes and escaped literal
+        // bundle members. Keep those same rules when handing work on.
+        let mut refused: Vec<_> = rules.deny.iter().map(|name| tool_named(name)).collect();
         // One that no denial names is withheld with a tool whose work it does.
         refused.extend(
             keys.into_iter()

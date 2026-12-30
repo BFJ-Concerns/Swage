@@ -883,9 +883,8 @@ and cites them, and `workflow-authoring`, for writing workflows of your own,
 start switched on. `email`, described below, starts switched off. Switch one on
 or off there, or ask an agent granted `skill` to.
 
-A skill can bring tools with it. Agents are told of the tools for writing
-workflows, answering their questions and reading their accounts while a skill
-that uses them is on. See [Workflow tools](#gateway-tools).
+Workflow Authoring is a guide. Switching it off leaves the
+[workflow tools](#gateway-tools) available under the same rules.
 
 ### Email
 
@@ -2694,7 +2693,7 @@ modules in order; each module holds one piece of content, a document
 (`document` is the only module kind). A surface belongs to the session that
 created it and stays with that session's record: another session's surfaces
 pane does not list it, and an agent working there reaches it only if it is
-granted the `surface` tool, which covers every session's surfaces. An agent or
+given the `surface` permission, which covers every session's surfaces. An agent or
 workflow can write to a surface's modules, and users can annotate individual
 modules with notes. A module a run delivers records what delivered it — the
 schedule and its run, the workflow run, or the turn whose response was routed
@@ -2748,8 +2747,9 @@ The audit trail keeps what a deleted module held and the text an edit
 replaced. To find it, open **Activity → Record → Events**, set **Entity type**
 to `surface` and **Entity ID** to the last part of the surface's address, and
 open an event's **Full record**. These events go when the session is deleted.
-Until then an agent that has the `surface` tool can put a deleted module or a
-removed note back for you.
+Until then an agent with the `surface` permission can put a deleted module or a
+removed note back with `surface_write`. It needs the removed item's id, which
+you can find in the event.
 
 ### The shared library
 
@@ -2823,7 +2823,7 @@ more at a time. **Save** adds a tag still in the box to the list and clears
 the box for the next tag. To undo that addition while saving, remove the
 tag from the list. The entry keeps its content and the day it was saved, and
 surfaces already made from it are not changed. An agent makes the same change
-through the `surface` tool when asked to.
+through `surface_library` if it has the `surface` permission.
 
 Several entries can be open for change at once. What you have typed stays
 until you save or cancel it, or reload the page. A change that is refused says
@@ -3830,28 +3830,29 @@ the secret and the page (see
 **Knowledge base** — `knowledge_search`, `knowledge_record`, `knowledge_curate`,
 `knowledge_cite`, `knowledge_orient`, and `knowledge_curate_orientation`.
 
-**Workflow** — `workflow_run` (start a workflow), `workflow_list` (list the
-workflows the session can start by name), `workflow_hold` (list and answer
-decisions runs wait on), and `workflow_save` (save a script).
-`workflow_run_status` lists open runs and what they are waiting for, or
-reads one run in any state. Each worker has a short activity record. Giving
-its `id` as `worker_id` alongside `run_id` retrieves that worker's
-instructions and result. `workflow_run_account` reads the
-[terminal account](workflow-engine.md#terminal-account).
-Agents are told of `workflow_run` and `workflow_run_status` from the start.
-They are told of the others, and of `run_event_post`, `workflow` and
-`workflow_question`, while a skill that uses them is on, as
-`workflow-authoring` is unless you switch it off. An agent whose allow list
-names one always has it.
-`workflow_run_status` and `workflow_run_account` are scoped to the caller's
-session topic: a run in another topic reads as absent rather than forbidden.
+**Workflow** — Agents have the parts their rules allow, whether or not
+Workflow Authoring is on.
+
+- `workflow_run` starts a saved workflow by name or runs a script once.
+- `workflow_scripts` lists workflows, reads a script and saves or updates it.
+- `workflow_inspect` lists runs, reads one run and its questions and shows
+  its [terminal account](workflow-engine.md#terminal-account) with
+  `view: "ending"`. A worker's `worker_id` alongside the `run_id` retrieves
+  its instructions and result.
+- `workflow_control` answers by `question_id`, posts an event, stops a run
+  or resumes an interrupted one. Answering in your place needs your yes
+  each time.
+
+See [workflow permissions](agents-and-permissions.md#tools-outside-the-bundle)
+for access across topics.
+
 `model_list` lists the models the catalogue serves to the session — each id,
 its aliases, the provider's name for it, its vendor family where the name
 shows one, and the effort levels it serves as asked — for a workflow call's
 `model` and `minEffort` or an agent definition's model. It also says which
 model the conversation is on, which work naming no model runs on.
 
-**Surfaces and delivery** — `surface_read`, `surface_write`, `surface_library`, and `run_event_post`.
+**Surfaces and delivery** — `surface_read`, `surface_write` and `surface_library`.
 
 **Scheduling** — `schedule` and `wake_me_later`.
 
@@ -3865,10 +3866,9 @@ the conversational route and its grant.
 
 **Configuration** — `model_provider`, `topic`, `security_settings`,
 `plugin_settings`, `settings`, `skill`, `channel` and `turn_graph` read and
-change the install's settings from a conversation. `conversation`, `surface`
-and `workflow` work on conversations, surfaces and workflow runs, and
-`conversation_turn`, `pending_question` and `workflow_question` act in your
-place in another conversation or a workflow run that is waiting. `secret`,
+change the install's settings from a conversation. `conversation` works on
+conversations. `conversation_turn` and `pending_question`
+act in your place in another conversation. `secret`,
 `remembered_answer` and `recovery_export` manage the stored secrets, the
 remembered answers and the recovery exports; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).

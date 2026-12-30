@@ -125,7 +125,7 @@ impl Gateway {
             Arc::new(swage_tool::delegate::DelegateTool),
             Arc::new(crate::tool::schedule::ScheduleTool),
             Arc::new(crate::tool::workflow_run::WorkflowRunTool),
-            Arc::new(crate::tool::workflow_save::WorkflowSaveTool),
+            Arc::new(crate::tool::workflows::SCRIPTS),
         ]
         .into_iter()
         .chain(

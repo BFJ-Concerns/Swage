@@ -31,8 +31,10 @@ pub(crate) fn workflow_catalogue_error_summary(
         .collect::<Vec<_>>();
     let count = names.len();
     let noun = if count == 1 { "workflow" } else { "workflows" };
-    let guidance =
-        format!("{count} {noun} are available. Use `{WORKFLOW_LIST_TOOL}` to see all workflows.");
+    let guidance = format!(
+        "{count} {noun} are available. {}",
+        super::workflow_definitions::NAME_NOT_FOUND_CAN_LIST
+    );
     let named_not_found = format!("workflow script {missing_name:?} was not found.");
     let shortest_preview = format!(" Showing 0 of {count} names.");
     let introduction = if named_not_found.chars().count()
@@ -267,11 +269,22 @@ mod tests {
             "summary exceeds the model error-detail budget: {summary}"
         );
         assert!(summary.contains("13 workflows are available"));
-        assert!(summary.contains("`workflow_list`"));
-        assert!(summary.contains("Showing 5 of 13 names"));
-        assert!(summary.contains("workflow-01-for-catalogue-preview"));
-        assert!(summary.contains("workflow-05-for-catalogue-preview"));
-        assert!(!summary.contains("workflow-06-for-catalogue-preview"));
+        let preview: Vec<_> = catalogue["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["name"].as_str())
+            .filter(|name| summary.contains(name))
+            .collect();
+        assert!((1..13).contains(&preview.len()), "{summary}");
+        assert!(
+            summary.contains(&format!("{} of 13", preview.len())),
+            "{summary}"
+        );
+        let expected = (1..=preview.len())
+            .map(|i| format!("workflow-{i:02}-for-catalogue-preview"))
+            .collect::<Vec<_>>();
+        assert_eq!(preview, expected);
     }
 
     #[test]
@@ -294,7 +307,6 @@ mod tests {
             );
             assert!(summary.contains("with the supplied name was not found"));
             assert!(summary.contains("13 workflows are available"));
-            assert!(summary.contains("`workflow_list`"));
             assert!(summary.contains("Showing "));
             assert!(summary.contains(" of 13 names"));
         }
@@ -545,6 +557,13 @@ mod tests {
         assert!(second_names.iter().any(|name| name == "only-agent-two"));
         assert!(!second_names.iter().any(|name| name == "only-agent-one"));
 
+        // A missing name may reveal this catalogue only to a session
+        // with permission to list workflows.
+        let first_context = first_context.with_session_dispatcher(Some(Arc::new(
+            crate::tool::ToolDispatcher::allow_all([
+                Arc::new(crate::tool::workflows::SCRIPTS) as Arc<dyn Tool>
+            ]),
+        )));
         let error = crate::tool::workflow_run::WorkflowRunTool
             .execute(json!({"name": "missing-workflow"}), &first_context)
             .await
