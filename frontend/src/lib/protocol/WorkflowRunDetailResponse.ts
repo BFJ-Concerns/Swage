@@ -5,7 +5,7 @@ import type { WorkflowRun } from "./WorkflowRun";
 import type { WorkflowRunHold } from "./WorkflowRunHold";
 import type { WorkflowWakeMetrics } from "./WorkflowWakeMetrics";
 
-export type WorkflowRunDetailResponse = { run: WorkflowRun,
+export type WorkflowRunDetailResponse = { has_board?: boolean, run: WorkflowRun,
 /**
  * The recorded timer deadline when a timer can wake this parked run.
  */

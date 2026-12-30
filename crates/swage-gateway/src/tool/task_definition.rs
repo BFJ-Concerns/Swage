@@ -325,6 +325,17 @@ impl Tool for TaskDefinitionTool {
                     "description":"How many times a reply failing `output_schema` is retried before the delegation fails. Omit or null for the configured default."
                 }
             },
+            "oneOf":[
+                {"properties":{"action":{"const":"list"}}},
+                {"properties":{"action":{"const":"delete"}},"required":["id"]},
+                {
+                    "properties":{
+                        "action":{"const":"upsert"}, "model_id":true, "tool_permissions":true,
+                        "output_schema":true, "output_max_retries":true
+                    },
+                    "required":["id","instructions"]
+                }
+            ],
             "required":["action"],
             "additionalProperties":false
         })

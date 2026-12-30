@@ -195,6 +195,18 @@ async fn a_bundle_can_give_just_the_old_read_and_a_hook_cannot_turn_it_into_a_wr
         ..Default::default()
     });
     let ctx = MockToolContext::new("a", "s");
+    let found = dispatch.discoverable_definitions().await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0]["parameters"]["properties"]["action"]["enum"],
+        json!(["look"])
+    );
+    assert!(
+        dispatch
+            .discover_operation("cupboard", "put")
+            .await
+            .is_none()
+    );
     let definition = &dispatch.tool_definitions()[0];
     assert_eq!(
         definition["parameters"]["properties"]["action"]["enum"],
@@ -290,4 +302,51 @@ async fn standing_in_requires_a_fresh_yes_even_when_questions_are_switched_off()
         panic!("{error}")
     };
     assert!(dispatch.asks_each_time(&call.subject, "cupboard", &args));
+}
+
+#[tokio::test]
+async fn discovery_includes_a_requestable_operation_but_not_a_refused_or_named_only_one() {
+    use crate::dispatch::ToolExecutionStrategy;
+    use crate::run_access::RunAccess;
+    use swage_protocol::client::resource::{Resource, ResourceItem};
+
+    struct Access;
+
+    #[async_trait]
+    impl ToolExecutionStrategy for Access {
+        async fn discovery_access(&self) -> Option<RunAccess> {
+            Some(RunAccess {
+                refused: vec![Resource::here(ResourceItem::Tool {
+                    name: "cupboard_list".into(),
+                })],
+                ..Default::default()
+            })
+        }
+
+        async fn execute(
+            &self,
+            _: &dyn Tool,
+            _: &str,
+            _: &Value,
+            _: &dyn ToolContext,
+        ) -> Result<Value, ToolError> {
+            panic!("reading help must not run a tool")
+        }
+    }
+
+    let view = dispatcher(PermissionConfig {
+        allow: vec!["cupboard_list".into()],
+        ..Default::default()
+    })
+    .with_execution_strategy(Arc::new(Access));
+    let found = view.discoverable_definitions().await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0]["parameters"]["properties"]["action"]["enum"],
+        json!(["put"])
+    );
+    assert!(view.discover_operation("cupboard", "put").await.is_some());
+    for other in ["look", "lend"] {
+        assert!(view.discover_operation("cupboard", other).await.is_none());
+    }
 }

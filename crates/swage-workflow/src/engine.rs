@@ -15,7 +15,7 @@ use crate::host_calls::WorkflowHostCalls;
 use crate::{ModelRole, RoleModels, WorkflowHost};
 
 pub(crate) fn named_host_error(error: &str, fallback: &str) -> (String, String) {
-    const NAMES: [(&str, &str); 20] = [
+    const NAMES: [(&str, &str); 21] = [
         ("AgentCallError", "AgentCallError"),
         ("EffortFloorError", "EffortFloorError"),
         ("AgentCallTimeoutError", "AgentCallTimeoutError"),
@@ -28,6 +28,7 @@ pub(crate) fn named_host_error(error: &str, fallback: &str) -> (String, String) 
         ("EmptyAgentOutputError", "EmptyAgentOutputError"),
         ("WorkflowCompositionError", "WorkflowCompositionError"),
         ("WaitTimerError", "WaitTimerError"),
+        ("BoardError", "BoardError"),
         ("RunEventError", "RunEventError"),
         ("BudgetSnapshotError", "BudgetSnapshotError"),
         ("InvalidAgentOptionError", "InvalidAgentOptionError"),
@@ -1424,6 +1425,16 @@ const HOST_SHIM: &str = r#"
                                 }))
                             );
                         }
+                        const boardCall = name => async options => {
+                            if (!options || typeof options !== "object" || Array.isArray(options) || !isJsonValue(options)) {
+                                const error = new TypeError(`${name}() needs an object with JSON values`);
+                                error.name = "BoardError";
+                                throw error;
+                            }
+                            return unwrapHostResponse(await __call(name, JSON.stringify(options)));
+                        };
+                        globalThis.openBoard = boardCall("openBoard");
+                        globalThis.openDiscussion = boardCall("openDiscussion");
                         // The run's durable pending-event queue: completions,
                         // failures, and escalations accumulate as data
                         // between lead wakes. postEvent appends (journalled,

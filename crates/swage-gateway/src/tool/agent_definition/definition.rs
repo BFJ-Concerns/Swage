@@ -323,12 +323,38 @@ pub(super) fn parameters(offered: Offered) -> Value {
     if offered.any_topic {
         properties.insert("topic".into(), topic());
     }
+    let mut actions = vec![
+        json!({ "properties": { "action": { "const": "list" } } }),
+        json!({ "properties": { "action": { "const": "clear_default" } } }),
+        json!({ "properties": { "action": { "const": "set_default" } }, "required": ["id"] }),
+    ];
     if offered.definitions {
         properties.extend(definition_fields());
+        actions.extend([
+            json!({ "properties": { "action": { "const": "delete" } }, "required": ["id"] }),
+            json!({
+                "properties": {
+                    "action": { "const": "create" },
+                    "model_id": true, "light_work": true, "tool_permissions": true,
+                    "skills": true, "output_schema": true, "output_max_retries": true
+                },
+                "required": ["id", "display_name", "description", "instructions"]
+            }),
+            json!({
+                "properties": {
+                    "action": { "const": "update" },
+                    "display_name": true, "description": true, "instructions": true,
+                    "model_id": true, "light_work": true, "tool_permissions": true,
+                    "skills": true, "output_schema": true, "output_max_retries": true
+                },
+                "required": ["id"]
+            }),
+        ]);
     }
     json!({
         "type": "object",
         "properties": properties,
+        "oneOf": actions,
         "required": ["action"],
         "additionalProperties": false
     })

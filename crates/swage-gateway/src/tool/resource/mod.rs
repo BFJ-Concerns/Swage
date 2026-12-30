@@ -225,6 +225,31 @@ impl ResourceTool {
     }
 }
 
+/// Use the same resource and route as the full definition, retaining
+/// only the references to other tools the caller was allowed to see.
+pub(crate) fn operation_definition(
+    tool: &str,
+    operation: &str,
+    visible: &Value,
+) -> Option<(String, Value)> {
+    let resource = catalogue::RESOURCES.iter().find(|resource| {
+        resource.resource.kind() == tool && resource.operations.contains(&operation)
+    })?;
+    let route = routes()
+        .into_iter()
+        .find(|route| route.operation_id == operation)?;
+    let mut about = resource.about.to_owned();
+    for stretch in resource.about_other_tools {
+        if !visible.as_str()?.contains(stretch.text) {
+            about = about.replacen(stretch.text, "", 1);
+        }
+    }
+    Some((
+        definition::description(&about, std::slice::from_ref(&route)),
+        definition::operation_parameters(&route),
+    ))
+}
+
 /// The line the manifest has for `operation` of the resource tool `tool`.
 pub(crate) fn operation_summary(tool: &str, operation: &str) -> Option<&'static str> {
     catalogue::RESOURCES
@@ -321,11 +346,6 @@ impl Tool for ResourceTool {
 
     fn requires_device_execution(&self) -> bool {
         true
-    }
-
-    fn comes_with_a_skill(&self) -> bool {
-        self.kind == workflow::WORKFLOW.resource.kind()
-            || self.kind == workflow_question::WORKFLOW_QUESTION.resource.kind()
     }
 
     fn effect(&self, params: &Value) -> CallEffect {

@@ -745,25 +745,25 @@ impl Tool for AgentDefinitionTool {
         {
             fields.remove("scope");
         }
-        without_ignored_arguments(
-            params,
-            "action",
-            &[IgnoredArguments {
-                action: "list",
-                arguments: &[
-                    "id",
-                    "display_name",
-                    "description",
-                    "instructions",
-                    "model_id",
-                    "light_work",
-                    "tool_permissions",
-                    "skills",
-                    "output_schema",
-                    "output_max_retries",
-                ],
-            }],
-        )
+        without_ignored_arguments(params, "action", self.ignored_arguments())
+    }
+
+    fn ignored_arguments(&self) -> &[IgnoredArguments] {
+        &[IgnoredArguments {
+            action: "list",
+            arguments: &[
+                "id",
+                "display_name",
+                "description",
+                "instructions",
+                "model_id",
+                "light_work",
+                "tool_permissions",
+                "skills",
+                "output_schema",
+                "output_max_retries",
+            ],
+        }]
     }
 
     fn requires_device_execution(&self) -> bool {

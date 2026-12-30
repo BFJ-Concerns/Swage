@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use swage_core::GatewayError;
 use swage_outbound_tls::ConnectFailure;
-use swage_storage::{NewAuditEvent, NewChannelInboundMessage, Storage};
+use swage_storage::{NewAuditEvent, NewChannelInboundMessage, PendingChannelOrigin, Storage};
 
 use crate::{
     channel_gateway::{DeliveryTarget, ExternalChannelIntegration},
@@ -22,6 +22,13 @@ use crate::{
 };
 
 const TELEGRAM_MESSAGE_LIMIT_UTF16: usize = 4096;
+
+struct QuestionDelivery<'a> {
+    storage: &'a dyn Storage,
+    chat: PendingChannelOrigin,
+    id: Uuid,
+    label: &'a str,
+}
 
 pub struct TelegramClient {
     http: reqwest::Client,
@@ -329,7 +336,7 @@ impl TelegramClient {
         content: &str,
     ) -> Result<Vec<i64>, TelegramError> {
         let (_, token) = self.current_bot(Wanted::Message).await?;
-        self.send(&token, chat_id, content).await
+        self.send(&token, chat_id, content, None).await
     }
 
     pub async fn send_message_for_bot(
@@ -337,6 +344,35 @@ impl TelegramClient {
         account: &str,
         chat_id: &str,
         content: &str,
+    ) -> Result<Vec<i64>, TelegramError> {
+        self.send_for_bot(account, chat_id, content, None).await
+    }
+
+    pub(crate) async fn send_question(
+        &self,
+        storage: &dyn Storage,
+        account: &str,
+        chat_id: &str,
+        content: &str,
+        id: Uuid,
+        label: &str,
+    ) -> Result<Vec<i64>, TelegramError> {
+        let delivery = QuestionDelivery {
+            storage,
+            chat: telegram_chat(account, chat_id),
+            id,
+            label,
+        };
+        self.send_for_bot(account, chat_id, content, Some(delivery))
+            .await
+    }
+
+    async fn send_for_bot(
+        &self,
+        account: &str,
+        chat_id: &str,
+        content: &str,
+        question: Option<QuestionDelivery<'_>>,
     ) -> Result<Vec<i64>, TelegramError> {
         let (id, token) = self.current_bot(Wanted::Message).await?;
         if id != account {
@@ -346,7 +382,7 @@ impl TelegramClient {
                 confirmed_parts: 0,
             });
         }
-        self.send(&token, chat_id, content).await
+        self.send(&token, chat_id, content, question).await
     }
 
     async fn send(
@@ -354,13 +390,49 @@ impl TelegramClient {
         token: &BotToken,
         chat_id: &str,
         content: &str,
+        question: Option<QuestionDelivery<'_>>,
     ) -> Result<Vec<i64>, TelegramError> {
         let mut message_ids = Vec::new();
-        for (confirmed_parts, chunk) in split_telegram_message(content).into_iter().enumerate() {
-            let request = SendMessageRequest {
+        // Number continuations so even repeated text has a distinct receipt.
+        let heading = |part: usize| match &question {
+            Some(q) if part > 1 => format!("Part {part} · #{}\n", q.label),
+            _ => String::new(),
+        };
+        let parts = split_parts(content, |part| heading(part).encode_utf16().count());
+        for (confirmed_parts, chunk) in parts.iter().enumerate() {
+            let text = heading(confirmed_parts + 1) + chunk;
+            let mut request = SendMessageRequest {
                 chat_id,
-                text: chunk,
+                text: &text,
+                entities: Vec::new(),
             };
+            if let Some(q) = &question {
+                // Only questions start with bold text. Ordinary
+                // agent text can repeat the exact words of a question.
+                request.entities.push(MessageEntity {
+                    kind: "bold".into(),
+                    offset: 0,
+                    length: text
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .encode_utf16()
+                        .count(),
+                });
+                q.storage
+                    .expect_question_part(
+                        q.id,
+                        &q.chat,
+                        part_digest(&text),
+                        confirmed_parts + 1 == parts.len(),
+                    )
+                    .await
+                    .map_err(|error| TelegramError {
+                        words: format!("Could not record the outgoing question: {error}"),
+                        unanswered: false,
+                        confirmed_parts,
+                    })?;
+            }
             let sent = async {
                 self.token.check(token).await?;
                 self.answered(token, "sendMessage", Some(&request)).await
@@ -419,6 +491,16 @@ impl TelegramClient {
                         return Err(err);
                     };
                     message_ids.push(message_id);
+                    if let Some(q) = &question {
+                        q.storage
+                            .confirm_question_part(&q.chat, part_digest(&text), message_id)
+                            .await
+                            .map_err(|error| TelegramError {
+                                words: format!("Could not record Telegram’s receipt: {error}"),
+                                unanswered: true,
+                                confirmed_parts: message_ids.len(),
+                            })?;
+                    }
                 }
                 Err(mut error) => {
                     error.confirmed_parts = confirmed_parts;
@@ -662,6 +744,29 @@ struct GetUpdatesRequest<'a> {
 struct SendMessageRequest<'a> {
     chat_id: &'a str,
     text: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    entities: Vec<MessageEntity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessageEntity {
+    #[serde(rename = "type")]
+    kind: String,
+    offset: usize,
+    length: usize,
+}
+
+fn telegram_chat(account: &str, conversation: &str) -> PendingChannelOrigin {
+    PendingChannelOrigin {
+        integration: "telegram".into(),
+        account: account.into(),
+        conversation: conversation.into(),
+    }
+}
+
+// Telegram strips surrounding whitespace. Keep no second copy of the prompt.
+fn part_digest(text: &str) -> [u8; 48] {
+    Sha384::digest(text.trim().as_bytes()).into()
 }
 
 #[derive(Debug, Deserialize)]
@@ -703,6 +808,10 @@ struct TelegramMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReplyToMessage {
     message_id: i64,
+    from: Option<TelegramUser>,
+    chat: Option<TelegramChat>,
+    text: Option<String>,
+    entities: Option<Vec<MessageEntity>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -830,6 +939,35 @@ async fn ingest_updates(
                 code,
             });
             continue;
+        }
+        // Telegram supplies the original message, independently of the
+        // person's reply text. It can stand in for a lost send response,
+        // but only for the exact part still awaiting it in this bot's chat.
+        if let Some(original) = &message.reply_to_message
+            && original.message_id > 0
+            && original
+                .from
+                .as_ref()
+                .is_some_and(|user| user.id.to_string() == bot_id)
+            && original
+                .chat
+                .as_ref()
+                .is_some_and(|chat| chat.id == message.chat.id)
+            && let Some(body) = &original.text
+            && original.entities.as_ref().is_some_and(|entities| {
+                entities
+                    .iter()
+                    .any(|entity| entity.kind == "bold" && entity.offset == 0)
+            })
+        {
+            state
+                .storage
+                .confirm_question_part(
+                    &telegram_chat(bot_id, &message.chat.id.to_string()),
+                    part_digest(body),
+                    original.message_id,
+                )
+                .await?;
         }
         messages.push(NewChannelInboundMessage {
             integration: "telegram".into(),
@@ -1009,10 +1147,17 @@ async fn record_telegram_audit(
 }
 
 pub fn split_telegram_message(content: &str) -> Vec<&str> {
+    split_parts(content, |_| 0)
+}
+
+fn split_parts(content: &str, reserved: impl Fn(usize) -> usize) -> Vec<&str> {
     let mut chunks = vec![first_part(content)];
     let mut rest = &content[chunks[0].len()..];
     while !rest.is_empty() {
-        let chunk = first_part(rest);
+        let chunk = fitting_part(
+            rest,
+            TELEGRAM_MESSAGE_LIMIT_UTF16 - reserved(chunks.len() + 1),
+        );
         chunks.push(chunk);
         rest = &rest[chunk.len()..];
     }
@@ -1021,10 +1166,14 @@ pub fn split_telegram_message(content: &str) -> Vec<&str> {
 
 /// As much of the start of `content` as Telegram takes in one message.
 pub(crate) fn first_part(content: &str) -> &str {
+    fitting_part(content, TELEGRAM_MESSAGE_LIMIT_UTF16)
+}
+
+fn fitting_part(content: &str, limit: usize) -> &str {
     let mut units = 0;
     let end = content.char_indices().find_map(|(at, character)| {
         units += character.len_utf16();
-        (units > TELEGRAM_MESSAGE_LIMIT_UTF16).then_some(at)
+        (units > limit).then_some(at)
     });
     &content[..end.unwrap_or(content.len())]
 }
@@ -1273,6 +1422,8 @@ mod tests {
     struct MockTelegramState {
         requests: Arc<Mutex<Vec<String>>>,
         pause_poll: Arc<AtomicBool>,
+        pause_second: Arc<AtomicBool>,
+        hold_receipt: Arc<AtomicBool>,
         polling: Arc<Notify>,
         resume: Arc<Notify>,
         updates: Arc<Mutex<Vec<TelegramUpdate>>>,
@@ -1360,6 +1511,8 @@ mod tests {
 
     #[derive(Debug, Clone, Deserialize)]
     struct SentTelegramMessage {
+        #[serde(default)]
+        entities: serde_json::Value,
         chat_id: String,
         text: String,
     }
@@ -1392,6 +1545,12 @@ mod tests {
             Json(body): Json<SentTelegramMessage>,
         ) -> axum::response::Response {
             state.requests.lock().unwrap().push(uri.path().into());
+            if state.sent.lock().unwrap().len() == 1
+                && state.pause_second.swap(false, Ordering::SeqCst)
+            {
+                state.polling.notify_one();
+                state.resume.notified().await;
+            }
             if state.fail_send.load(Ordering::SeqCst) {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1409,6 +1568,10 @@ mod tests {
                 2 * sent.len()
             };
             state.sent_changed.notify_one();
+            if state.hold_receipt.swap(false, Ordering::SeqCst) {
+                state.polling.notify_one();
+                state.resume.notified().await;
+            }
             if state.lose_answer.load(Ordering::SeqCst) {
                 return StatusCode::GATEWAY_TIMEOUT.into_response();
             }
@@ -1995,10 +2158,11 @@ mod tests {
         assert_eq!(deliveries[0].content, "telegram reply");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_telegram_reply_reaches_only_the_question_in_the_message_it_names() {
-        use swage_storage::ApprovalState;
-
+    async fn linked_questions() -> (
+        crate::question::fixture::Fixture,
+        Arc<TelegramClient>,
+        MockTelegramState,
+    ) {
         let (base_url, telegram) = start_mock_telegram().await;
         let client = connect_mock_client(base_url).await;
         let mut gateway = crate::question::fixture::started().await;
@@ -2018,6 +2182,112 @@ mod tests {
             .await
             .unwrap();
 
+        (gateway, client, telegram)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn telegram_question_part_is_known_during_send_and_after_failure() {
+        let (gateway, _, telegram) = linked_questions().await;
+        telegram.pause_second.store(true, Ordering::SeqCst);
+        let mut ask = Box::pin(gateway.ask_for_administrator(gateway.session_id, "x".repeat(9000)));
+        tokio::select! {
+            _ = &mut ask => panic!("second part should still be sending"),
+            _ = telegram.polling.notified() => {}
+        }
+        let check_reply = async || {
+            use crate::question::chats::{Reply, answer_with_origin_meta};
+            let origin = crate::channel_gateway::origin_of_link(
+                &gateway.state.storage.list_channel_links().await.unwrap()[0],
+            )
+            .unwrap();
+            let reply = answer_with_origin_meta(
+                &gateway.state,
+                &origin,
+                gateway.session_id,
+                "yes",
+                chrono::Utc::now(),
+                None,
+                Some(3),
+                Some(2),
+            )
+            .await
+            .unwrap();
+            let Some(Reply::Notice(notice)) = reply else {
+                panic!("partial question must give a notice");
+            };
+            assert!(notice.contains("Answer it in Swage"), "{notice}");
+        };
+        check_reply().await;
+        telegram.fail_send.store(true, Ordering::SeqCst);
+        telegram.resume.notify_one();
+        ask.await;
+        check_reply().await;
+        assert_eq!(gateway.waiting().await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn telegram_question_can_be_answered_after_stopping_before_the_send_receipt() {
+        let (gateway, client, telegram) = linked_questions().await;
+        telegram.hold_receipt.store(true, Ordering::SeqCst);
+        // Drop the sender once the message has arrived but before the
+        // gateway has received its message number.
+        tokio::select! {
+            _ = Box::pin(gateway.ask_for_administrator(gateway.session_id, "Allow the command?".into())) => panic!("receipt should be held"),
+            _ = telegram.polling.notified() => {}
+        }
+        telegram.resume.notify_one();
+        let [question] = gateway.waiting().await.try_into().unwrap();
+        gateway.started_again().await;
+        let sent = telegram.sent.lock().unwrap()[0].clone();
+        let reply = async |id: i64, sender: i64, entities: serde_json::Value, words: &str| {
+            let update = serde_json::from_value(json!({
+                "update_id": id, "message": {
+                    "message_id": id, "chat": {"id": 777, "type": "private"},
+                    "reply_to_message": {"message_id": 2, "from": {"id": sender},
+                        "chat": {"id": 777, "type": "private"}, "text": sent.text, "entities": entities},
+                    "text": words
+                }
+            })).unwrap();
+            Box::pin(ingest_updates(
+                &gateway.state,
+                &client,
+                "12345",
+                vec![update],
+            ))
+            .await
+            .unwrap();
+        };
+        // A copy from the person or an ordinary echo from the agent is
+        // not a delivery receipt, even with the same text.
+        reply(6, 777, sent.entities.clone(), "allow #999").await;
+        reply(7, 12345, json!([]), "allow #999").await;
+        let records = gateway
+            .state
+            .storage
+            .chat_delivery_records_for("telegram", "12345", "777")
+            .await
+            .unwrap();
+        assert!(records[0].external_message_ids.is_empty());
+        reply(8, 12345, sent.entities.clone(), "allow").await;
+        assert_eq!(
+            gateway
+                .state
+                .storage
+                .get_approval(question.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            swage_storage::ApprovalState::Approved
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_telegram_reply_reaches_only_the_question_in_the_message_it_names() {
+        use swage_storage::ApprovalState;
+
+        let (gateway, client, telegram) = linked_questions().await;
+        let state = &gateway.state;
         let ask = async |prompt| {
             gateway
                 .ask_for_administrator(gateway.session_id, prompt)

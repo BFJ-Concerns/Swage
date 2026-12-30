@@ -21,6 +21,7 @@ pub mod report;
 pub mod skills;
 pub mod succession;
 pub mod tokeniser;
+pub mod tool_discovery;
 pub mod tools_without_effect;
 pub mod turn_time;
 pub mod working_norms;
