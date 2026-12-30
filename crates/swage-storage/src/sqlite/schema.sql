@@ -383,6 +383,7 @@ CREATE TABLE pending_chat_deliveries (
     id TEXT PRIMARY KEY NOT NULL,
     session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
     turn_id TEXT REFERENCES turns(id) ON DELETE CASCADE,
+    schedule_id TEXT,
     target_json TEXT NOT NULL,
     content TEXT NOT NULL,
     sending INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1))
@@ -1292,6 +1293,9 @@ CREATE TABLE login_requests (
     -- The schedules whose run asked, as a JSON list of ids, so that the reply
     -- still goes where theirs do once their history is cleared.
     schedule_ids_json TEXT NOT NULL DEFAULT '[]',
+    -- The authorised delivery routing captured for each schedule when the
+    -- request was made. NULL only for rows carried from an earlier release.
+    schedule_routing_json TEXT,
     state         TEXT NOT NULL CHECK (state IN ('waiting', 'stored', 'declined')),
     secret_id     TEXT REFERENCES secrets(id) ON DELETE SET NULL,
     created_at    TEXT NOT NULL,

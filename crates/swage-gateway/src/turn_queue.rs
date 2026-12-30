@@ -652,8 +652,15 @@ pub(crate) async fn settle_inputs(
         for target in targets.replied {
             crate::channel_gateway::push_unique_target(&mut told.replied, target);
         }
-        for target in targets.output {
-            crate::channel_gateway::push_unique_target(&mut told.output, target);
+        for (schedule_id, target) in targets.output {
+            if !told.output.iter().any(|(_, existing)| existing == &target) {
+                told.output.push((schedule_id, target));
+            }
+        }
+        for reason in targets.withheld_output {
+            if !told.withheld_output.contains(&reason) {
+                told.withheld_output.push(reason);
+            }
         }
         if destinations.is_none() {
             // Schedule startup recovery owns those runs.

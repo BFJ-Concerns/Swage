@@ -163,6 +163,7 @@ impl ChannelLinkStore for SqliteStorage {
         command_id: Uuid,
         code: &str,
         link: NewChannelLink,
+        audit: crate::model::NewAuditEvent,
     ) -> Result<Option<ChannelLink>, StorageError> {
         let code = code.to_owned();
         self.with_conn(move |conn| {
@@ -184,6 +185,7 @@ impl ChannelLinkStore for SqliteStorage {
                 return Ok(None);
             }
             let saved = write_channel_link(&tx, link)?;
+            super::audit::insert_audit_event(&tx, audit)?;
             tx.commit()?;
             Ok(Some(saved))
         })

@@ -1054,7 +1054,7 @@ async fn ingest_updates(
     if commands_inserted > 0 {
         drain_pending_link_commands_with(state, client).await;
     }
-    if inserted > 0 {
+    if inserted > 0 || commands_inserted > 0 {
         crate::channel_gateway::drain_channel_queue_checked(state).await?;
     }
     Ok(())
@@ -1118,8 +1118,7 @@ pub(crate) async fn recover_interrupted_link_commands(
             .outcome
             .unwrap_or(PendingLinkCommandOutcome::Invalid);
         let reason = "Swage stopped before Telegram confirmed the link reply.";
-        if let Err(error) = record_telegram_audit(
-            state,
+        let audit = telegram_audit_event(
             "link_reply_uncertain",
             "telegram link reply interrupted by shutdown",
             serde_json::json!({
@@ -1129,16 +1128,14 @@ pub(crate) async fn recover_interrupted_link_commands(
                 "outcome": outcome,
                 "error": reason,
             }),
-        )
-        .await
-        {
-            warn!("failed to audit interrupted telegram link reply: {error}");
-        }
-        state
+        );
+        if state
             .storage
-            .finish_pending_link_command(command.id)
-            .await?;
-        recovered += 1;
+            .finish_pending_link_command(command.id, audit)
+            .await?
+        {
+            recovered += 1;
+        }
     }
     Ok(recovered)
 }
@@ -1220,8 +1217,7 @@ async fn process_pending_link_command(
             state.storage.reset_pending_link_reply(command.id).await?;
         }
         Ok(Some(_)) => {
-            let _ = record_telegram_audit(
-                state,
+            let audit = telegram_audit_event(
                 "link_reply_sent",
                 "telegram link reply sent",
                 serde_json::json!({
@@ -1230,17 +1226,15 @@ async fn process_pending_link_command(
                     "update_id": command.external_id,
                     "outcome": outcome,
                 }),
-            )
-            .await;
+            );
             state
                 .storage
-                .finish_pending_link_command(command.id)
+                .finish_pending_link_command(command.id, audit)
                 .await?;
         }
         Err(error) if error.unanswered || error.confirmed_parts > 0 => {
             let reason = error.to_string();
-            let _ = record_telegram_audit(
-                state,
+            let audit = telegram_audit_event(
                 "link_reply_uncertain",
                 "telegram link reply outcome uncertain",
                 serde_json::json!({
@@ -1250,17 +1244,15 @@ async fn process_pending_link_command(
                     "outcome": outcome,
                     "error": reason,
                 }),
-            )
-            .await;
+            );
             state
                 .storage
-                .finish_pending_link_command(command.id)
+                .finish_pending_link_command(command.id, audit)
                 .await?;
         }
         Err(error) => {
             let reason = error.to_string();
-            let _ = record_telegram_audit(
-                state,
+            let audit = telegram_audit_event(
                 "link_reply_failed",
                 "telegram link reply failed",
                 serde_json::json!({
@@ -1270,11 +1262,10 @@ async fn process_pending_link_command(
                     "outcome": outcome,
                     "error": reason,
                 }),
-            )
-            .await;
+            );
             state
                 .storage
-                .finish_pending_link_command(command.id)
+                .finish_pending_link_command(command.id, audit)
                 .await?;
         }
     }
@@ -1311,6 +1302,9 @@ async fn decide_pending_link_command(
                 account: command.account.clone(),
                 conversation: command.conversation.clone(),
             }));
+        let bot_id = command.account.clone();
+        let chat_id = command.conversation.clone();
+        let update_id = command.external_id.clone();
         match crate::onboarding::create_channel_link_for_pending_command(
             state,
             CreateChannelLinkRequest {
@@ -1323,22 +1317,22 @@ async fn decide_pending_link_command(
             },
             &record.code,
             command.id,
-        )
-        .await
-        {
-            Ok(response) => {
-                record_telegram_audit(
-                    state,
+            move |session_id| {
+                telegram_audit_event(
                     "link_redeemed",
                     "telegram link code redeemed",
                     serde_json::json!({
-                        "bot_id": command.account,
-                        "chat_id": command.conversation,
-                        "update_id": command.external_id,
-                        "session_id": response.session_id,
+                        "bot_id": bot_id,
+                        "chat_id": chat_id,
+                        "update_id": update_id,
+                        "session_id": session_id,
                     }),
                 )
-                .await?;
+            },
+        )
+        .await
+        {
+            Ok(_) => {
                 return Ok(PendingLinkCommandOutcome::Linked);
             }
             Err(GatewayError::ValidationError(message))
@@ -1347,23 +1341,19 @@ async fn decide_pending_link_command(
         }
     }
 
-    if state
+    let audit = telegram_audit_event(
+        "link_rejected",
+        "telegram link code invalid or expired",
+        serde_json::json!({
+            "bot_id": command.account,
+            "chat_id": command.conversation,
+            "update_id": command.external_id,
+        }),
+    );
+    state
         .storage
-        .mark_pending_link_command_invalid(command.id)
-        .await?
-    {
-        record_telegram_audit(
-            state,
-            "link_rejected",
-            "telegram link code invalid or expired",
-            serde_json::json!({
-                "bot_id": command.account,
-                "chat_id": command.conversation,
-                "update_id": command.external_id,
-            }),
-        )
+        .mark_pending_link_command_invalid(command.id, audit)
         .await?;
-    }
     Ok(PendingLinkCommandOutcome::Invalid)
 }
 
@@ -1386,6 +1376,22 @@ async fn record_unsupported_update(
     .await
 }
 
+fn telegram_audit_event(
+    event_kind: &str,
+    summary: &str,
+    metadata: serde_json::Value,
+) -> NewAuditEvent {
+    NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id: None,
+        entity_kind: "telegram_channel".into(),
+        entity_id: "telegram".into(),
+        event_kind: event_kind.into(),
+        summary: summary.into(),
+        metadata,
+    }
+}
+
 async fn record_telegram_audit(
     state: &AppState,
     event_kind: &str,
@@ -1394,15 +1400,7 @@ async fn record_telegram_audit(
 ) -> Result<(), GatewayError> {
     state
         .storage
-        .create_audit_event(NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id: None,
-            entity_kind: "telegram_channel".into(),
-            entity_id: "telegram".into(),
-            event_kind: event_kind.into(),
-            summary: summary.into(),
-            metadata,
-        })
+        .create_audit_event(telegram_audit_event(event_kind, summary, metadata))
         .await?;
     Ok(())
 }
@@ -3957,5 +3955,86 @@ mod tests {
                 .any(|event| event.event_kind == "link_reply_sent"
                     && event.metadata["chat_id"] == "701")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_periodic_drain_cannot_discard_a_message_behind_an_undecided_link_command() {
+        let (base_url, telegram) = start_mock_telegram().await;
+        let client = connect_mock_client(base_url).await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = test_state(
+            storage.clone(),
+            MockProvider::new(vec![MockProvider::text_round("after link")]),
+            client.clone(),
+        );
+        let code = issue_link_code(&state).await;
+        let bot_id = client.bot_id().unwrap();
+
+        // Commit a mixed batch (/link + message) atomically, simulating
+        // ingestion committing right after a periodic drain saw no pending
+        // link commands and right before it reads pending messages.
+        let (msgs, cmds) = storage
+            .ingest_channel_inbound_with_link_commands(
+                vec![swage_storage::NewChannelInboundMessage {
+                    integration: "telegram".into(),
+                    account: bot_id.clone(),
+                    conversation: "777".into(),
+                    external_id: "101".into(),
+                    sender: "777".into(),
+                    content: "hello right after link".into(),
+                    sent_at: None,
+                    external_message_id: Some(101),
+                    reply_to_message_id: None,
+                }],
+                vec![NewPendingChannelLinkCommand {
+                    integration: "telegram".into(),
+                    account: bot_id.clone(),
+                    conversation: "777".into(),
+                    external_id: "100".into(),
+                    code_digest: link_code_digest(&code),
+                }],
+                "telegram",
+                &bot_id,
+                "101",
+            )
+            .await
+            .unwrap();
+        assert_eq!((msgs, cmds), (1, 1));
+
+        // Simulate a periodic drain running without having drained the link
+        // command yet (e.g. its telegram link check already returned empty).
+        let mut racing_state = state.clone();
+        racing_state.telegram = None;
+        crate::channel_gateway::drain_channel_queue_checked(&racing_state)
+            .await
+            .unwrap();
+
+        // The message must still be pending (never discarded as unlinked).
+        assert!(
+            storage
+                .list_pending_channel_messages()
+                .await
+                .unwrap()
+                .is_empty(),
+            "message behind undecided link command stays hidden from message drains"
+        );
+        assert!(
+            storage
+                .get_channel_link("telegram", &bot_id, "777")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Once the link command drains, the held-back message routes to the
+        // new link and receives its reply.
+        crate::channel_gateway::drain_channel_queue_checked(&state)
+            .await
+            .unwrap();
+        telegram.wait_for_reply("777", "after link").await;
+        let sent = telegram.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].text, "Telegram is linked to Swage.");
+        assert_eq!(sent[1].text, "after link");
     }
 }

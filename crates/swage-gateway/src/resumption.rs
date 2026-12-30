@@ -17,8 +17,8 @@ use swage_core::{GatewayError, StorageError};
 use swage_storage::turn_input_account::QueuedInputSource;
 use swage_storage::{
     AuditEventFilter, MessageOrigin, NewAuditEvent, NewQueuedTurnInput, PendingChannelOrigin,
-    QueuedTurnOptions, SessionOrigin, Storage, TURN_STOP_REQUESTED, Thread, ThreadState,
-    ThreadStore, Turn,
+    QueuedTurnOptions, ResumedScheduleRouting, SessionOrigin, Storage, TURN_STOP_REQUESTED, Thread,
+    ThreadState, ThreadStore, Turn,
 };
 use uuid::Uuid;
 
@@ -65,6 +65,7 @@ pub(crate) async fn carried_by(
         if without.iter().any(|work| options.goes_on_from(*work)) {
             carried.add_work(&QueuedTurnOptions {
                 resume_schedules: options.resume_schedules.clone(),
+                resume_schedule_routing: options.resume_schedule_routing.clone(),
                 ..Default::default()
             });
         } else {
@@ -119,6 +120,25 @@ pub(crate) async fn schedules_of(
     }
 }
 
+/// The authorised schedule delivery routing for `asked_in`, captured from its
+/// runs and any resumed schedule work carried on that turn.
+pub(crate) async fn schedule_routing_of(
+    state: &AppState,
+    conversation: Uuid,
+    asked_in: Option<Uuid>,
+) -> Result<Vec<ResumedScheduleRouting>, GatewayError> {
+    if asked_in.is_none() {
+        return Ok(Vec::new());
+    }
+    let Some(place) = asking_place(state, conversation, asked_in).await? else {
+        return Ok(Vec::new());
+    };
+    match place.turn {
+        Some(turn) => schedule_routing_of_turn(state, turn.id).await,
+        None => Ok(Vec::new()),
+    }
+}
+
 // A drained batch names every run on the batch turn until settlement moves
 // refused runs away. Only the admitted inputs can have asked for a login.
 async fn schedules_of_turn(state: &AppState, turn_id: Uuid) -> Result<Vec<Uuid>, GatewayError> {
@@ -143,6 +163,39 @@ async fn schedules_of_turn(state: &AppState, turn_id: Uuid) -> Result<Vec<Uuid>,
     Ok(schedules)
 }
 
+async fn schedule_routing_of_turn(
+    state: &AppState,
+    turn_id: Uuid,
+) -> Result<Vec<ResumedScheduleRouting>, GatewayError> {
+    let sources = state.storage.admitted_queued_sources(turn_id).await?;
+    let mut routing = Vec::new();
+    for run in state.storage.schedule_runs_of_turn(turn_id).await? {
+        if sources.as_ref().is_none_or(|sources| {
+            sources
+                .iter()
+                .any(|input| input.schedule_run_id == Some(run.id))
+        }) {
+            let entry = ResumedScheduleRouting {
+                schedule_id: run.schedule_id,
+                delivery_routing: run.delivery_routing,
+            };
+            if !routing.contains(&entry) {
+                routing.push(entry);
+            }
+        }
+    }
+    for source in sources.into_iter().flatten() {
+        if let Some(options) = source.queue.and_then(|queue| queue.turn_options) {
+            for entry in options.resume_schedule_routing {
+                if !routing.contains(&entry) {
+                    routing.push(entry);
+                }
+            }
+        }
+    }
+    Ok(routing)
+}
+
 pub(crate) async fn stopped(
     state: &AppState,
     conversation: Uuid,
@@ -162,6 +215,9 @@ pub(crate) struct Answered<'a> {
     pub(crate) asked_in: Option<Uuid>,
     /// The schedules the work was done for.
     pub(crate) schedules: &'a [Uuid],
+    /// Authorised delivery routing captured when the scheduled work began.
+    /// `None` only when carried from a release that did not snapshot routing.
+    pub(crate) schedule_routing: Option<&'a [ResumedScheduleRouting]>,
     /// The chats the question was put in. They hear the reply too, unless the
     /// work was a schedule's, whose own destinations have it.
     pub(crate) asked_at: Vec<PendingChannelOrigin>,
@@ -180,6 +236,7 @@ pub(crate) async fn take_up(
         id,
         asked_in,
         schedules,
+        schedule_routing,
         asked_at,
         word,
     } = answered;
@@ -192,12 +249,24 @@ pub(crate) async fn take_up(
         return Ok(());
     };
     options.resume_schedules.extend_from_slice(schedules);
+    if let Some(entries) = schedule_routing {
+        for entry in entries {
+            if !options.resume_schedule_routing.contains(entry) {
+                options.resume_schedule_routing.push(entry.clone());
+            }
+        }
+    }
     let limits = limits_of(state, turn.as_ref(), schedules).await?;
     let (attended, mut delivery_targets) = match turn {
         Some(turn) => {
             options
                 .resume_schedules
                 .extend(schedules_of_turn(state, turn.id).await?);
+            for entry in schedule_routing_of_turn(state, turn.id).await? {
+                if !options.resume_schedule_routing.contains(&entry) {
+                    options.resume_schedule_routing.push(entry);
+                }
+            }
             asked_from(state, &turn).await?
         }
         None => (

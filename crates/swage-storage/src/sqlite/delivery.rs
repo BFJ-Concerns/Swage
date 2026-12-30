@@ -279,10 +279,11 @@ impl DeliveryStore for SqliteStorage {
             }
             for delivery in deliveries {
                 tx.execute(
-                    "INSERT INTO pending_chat_deliveries (id, session_id, turn_id, target_json, content)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO pending_chat_deliveries (id, session_id, turn_id, schedule_id, target_json, content)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![delivery.id.to_string(), delivery.session_id.map(|id| id.to_string()),
                         delivery.turn_id.map(|id| id.to_string()),
+                        delivery.schedule_id.map(|id| id.to_string()),
                         serde_json::to_string(&delivery.target).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
                         delivery.content],
                 )?;
@@ -295,7 +296,7 @@ impl DeliveryStore for SqliteStorage {
     async fn pending_chat_deliveries(&self) -> Result<Vec<ChatDelivery>, StorageError> {
         self.with_conn(|conn| {
             conn.prepare(
-                "SELECT id, session_id, turn_id, target_json, content, sending
+                "SELECT id, session_id, turn_id, schedule_id, target_json, content, sending
                           FROM pending_chat_deliveries ORDER BY rowid",
             )?
             .query_map([], |row| {
@@ -311,9 +312,14 @@ impl DeliveryStore for SqliteStorage {
                         .as_deref()
                         .map(parse_uuid)
                         .transpose()?,
-                    target: serde_json::from_str(&row.get::<_, String>(3)?).ok(),
-                    content: row.get(4)?,
-                    sending: row.get(5)?,
+                    schedule_id: row
+                        .get::<_, Option<String>>(3)?
+                        .as_deref()
+                        .map(parse_uuid)
+                        .transpose()?,
+                    target: serde_json::from_str(&row.get::<_, String>(4)?).ok(),
+                    content: row.get(5)?,
+                    sending: row.get(6)?,
                 })
             })?
             .collect()
@@ -341,8 +347,8 @@ impl DeliveryStore for SqliteStorage {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             tx.execute(
-                "INSERT INTO delivery_records (id, session_id, turn_id, target_json, content, status, error, delivered_at)
-                 SELECT id, session_id, turn_id,
+                "INSERT INTO delivery_records (id, session_id, scheduled, turn_id, target_json, content, status, error, delivered_at)
+                 SELECT id, session_id, schedule_id IS NOT NULL, turn_id,
                         CASE WHEN json_valid(target_json) THEN target_json ELSE 'null' END,
                         content, ?2, ?3, ?4
                  FROM pending_chat_deliveries WHERE id = ?1 AND sending = 1",

@@ -107,10 +107,14 @@ pub(super) async fn send_all(
     sends: Sends,
 ) -> Result<Option<String>, GatewayError> {
     let run = state.storage.get_schedule_run(run_id).await?;
-    let authorised_routing = run
-        .as_ref()
-        .and_then(|run| run.delivery_routing.as_ref())
-        .unwrap_or(&schedule.delivery_routing);
+    let Some(authorised_routing) = run.as_ref().and_then(|run| run.delivery_routing.as_ref())
+    else {
+        let reason = "This run started before Swage recorded its authorised destinations, so nothing was sent automatically.";
+        if sends == Sends::Output {
+            let _ = crate::channel_gateway::record_no_delivery(state, run_id, reason).await;
+        }
+        return Ok(Some(reason.into()));
+    };
     let authorised = super::routing_targets(authorised_routing)?;
     let current = match state.storage.get_schedule(schedule.id).await? {
         Some(live) => super::schedule_targets(&live)?,
@@ -202,6 +206,17 @@ async fn send_one(
     let mut advanced = false;
     let mut checked = None;
     loop {
+        if matches!(until, Until::RunEnds) {
+            let still_configured = match state.storage.get_schedule(schedule_id).await? {
+                Some(live) => super::schedule_targets(&live)?.contains(&target),
+                None => false,
+            };
+            if !still_configured {
+                delivery.status = RunDeliveryStatus::Failed;
+                delivery.error = Some(WITHDRAWN_DESTINATION_REASON.into());
+                return Ok(true);
+            }
+        }
         if matches!(
             target,
             DeliveryTarget::Channel {

@@ -216,7 +216,13 @@ pub(crate) async fn create_channel_link_with_code(
     request: CreateChannelLinkRequest,
     code: Option<&str>,
 ) -> Result<ChannelLinkResponse, GatewayError> {
-    create_channel_link_inner(state, request, code, None).await
+    create_channel_link_inner(
+        state,
+        request,
+        code,
+        None::<(Uuid, fn(Option<Uuid>) -> swage_storage::NewAuditEvent)>,
+    )
+    .await
 }
 
 pub(crate) async fn create_channel_link_for_pending_command(
@@ -224,16 +230,20 @@ pub(crate) async fn create_channel_link_for_pending_command(
     request: CreateChannelLinkRequest,
     code: &str,
     command_id: Uuid,
+    make_audit: impl FnOnce(Option<Uuid>) -> swage_storage::NewAuditEvent,
 ) -> Result<ChannelLinkResponse, GatewayError> {
-    create_channel_link_inner(state, request, Some(code), Some(command_id)).await
+    create_channel_link_inner(state, request, Some(code), Some((command_id, make_audit))).await
 }
 
-async fn create_channel_link_inner(
+async fn create_channel_link_inner<F>(
     state: &AppState,
     request: CreateChannelLinkRequest,
     code: Option<&str>,
-    command_id: Option<Uuid>,
-) -> Result<ChannelLinkResponse, GatewayError> {
+    command: Option<(Uuid, F)>,
+) -> Result<ChannelLinkResponse, GatewayError>
+where
+    F: FnOnce(Option<Uuid>) -> swage_storage::NewAuditEvent,
+{
     let integration: ExternalChannelIntegration = request
         .integration
         .trim()
@@ -295,11 +305,12 @@ async fn create_channel_link_inner(
                 ))
             })?,
     };
-    let saved = match (code, command_id) {
-        (Some(code), Some(command_id)) => {
+    let saved = match (code, command) {
+        (Some(code), Some((command_id, make_audit))) => {
+            let audit = make_audit(Some(session.id));
             state
                 .storage
-                .redeem_channel_link_code_for_command(command_id, code, input)
+                .redeem_channel_link_code_for_command(command_id, code, input, audit)
                 .await
         }
         (Some(code), None) => state.storage.redeem_channel_link_code(code, input).await,

@@ -737,6 +737,8 @@ pub(crate) struct InMemoryDb {
     pub(crate) login_requests: Vec<swage_storage::LoginRequest>,
     pub(crate) pending_login_answers: HashMap<Uuid, String>,
     pub(crate) login_request_schedules: HashMap<Uuid, Vec<Uuid>>,
+    pub(crate) login_request_schedule_routing:
+        HashMap<Uuid, Vec<swage_storage::ResumedScheduleRouting>>,
     pub(crate) provider_rounds: Vec<swage_storage::ProviderRoundRecord>,
     pub(crate) provider_round_reasoning: Vec<(Uuid, swage_storage::ProviderRoundReasoning)>,
     pub(crate) provider_round_text: Vec<(Uuid, swage_storage::ProviderRoundText)>,
@@ -2187,6 +2189,7 @@ impl ChannelLinkStore for MockStorage {
         _: Uuid,
         _: &str,
         _: NewChannelLink,
+        _: swage_storage::NewAuditEvent,
     ) -> Result<Option<ChannelLink>, StorageError> {
         unimplemented!()
     }
@@ -5568,7 +5571,11 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
         Ok(Vec::new())
     }
 
-    async fn mark_pending_link_command_invalid(&self, _: Uuid) -> Result<bool, StorageError> {
+    async fn mark_pending_link_command_invalid(
+        &self,
+        _: Uuid,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<bool, StorageError> {
         Ok(false)
     }
 
@@ -5580,8 +5587,12 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
         Ok(())
     }
 
-    async fn finish_pending_link_command(&self, _: Uuid) -> Result<(), StorageError> {
-        Ok(())
+    async fn finish_pending_link_command(
+        &self,
+        _: Uuid,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
     }
 
     async fn get_channel_cursor(
@@ -6941,6 +6952,7 @@ impl swage_storage::store::SecretStore for MockStorage {
                 old.id != previous || old.state != swage_storage::LoginRequestState::Waiting
             });
             db.login_request_schedules.remove(&previous);
+            db.login_request_schedule_routing.remove(&previous);
         }
         let mut request = request;
         let put_right = db.login_requests.iter().position(|waiting| {
@@ -6953,9 +6965,11 @@ impl swage_storage::store::SecretStore for MockStorage {
         if let Some(at) = put_right {
             let earlier = db.login_requests.remove(at);
             db.login_request_schedules.remove(&earlier.id);
+            db.login_request_schedule_routing.remove(&earlier.id);
             request.username = request.username.or(earlier.username);
         }
         let schedule_ids = request.schedule_ids;
+        let schedule_routing = request.schedule_routing;
         let request = swage_storage::LoginRequest {
             id: Uuid::new_v4(),
             session_id: request.session_id,
@@ -6980,9 +6994,13 @@ impl swage_storage::store::SecretStore for MockStorage {
             waiting.turn_id = request.turn_id;
             let waiting = waiting.clone();
             db.login_request_schedules.insert(waiting.id, schedule_ids);
+            db.login_request_schedule_routing
+                .insert(waiting.id, schedule_routing);
             return Ok((waiting, false));
         }
         db.login_request_schedules.insert(request.id, schedule_ids);
+        db.login_request_schedule_routing
+            .insert(request.id, schedule_routing);
         db.login_requests.push(request.clone());
         Ok((request, true))
     }
@@ -7008,6 +7026,19 @@ impl swage_storage::store::SecretStore for MockStorage {
             .get(&id)
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn login_request_schedule_routing(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<Vec<swage_storage::ResumedScheduleRouting>>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .login_request_schedule_routing
+            .get(&id)
+            .cloned())
     }
 
     async fn waiting_login_requests(

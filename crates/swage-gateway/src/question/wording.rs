@@ -1624,15 +1624,29 @@ async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
         "send_again" => "send the output again for",
         action => action,
     };
-    let label = run
-        .as_ref()
-        .and_then(|run| run.instructions.as_deref())
-        .unwrap_or(&schedule.message);
-    let mut text = format!(
-        "{act} the schedule {} ({})",
-        quoted(label),
-        short_uuid(schedule.id)
-    );
+    let mut text = if matches!(action, "stop_script" | "send_again") {
+        match run.as_ref().and_then(|run| run.instructions.as_deref()) {
+            Some(instructions) => format!(
+                "{act} the schedule {} ({})",
+                quoted(instructions),
+                short_uuid(schedule.id)
+            ),
+            None => match &run {
+                Some(run) => format!(
+                    "{act} run {} of schedule {}",
+                    short_uuid(run.id),
+                    short_uuid(schedule.id)
+                ),
+                None => format!("{act} the schedule ({})", short_uuid(schedule.id)),
+            },
+        }
+    } else {
+        format!(
+            "{act} the schedule {} ({})",
+            quoted(&schedule.message),
+            short_uuid(schedule.id)
+        )
+    };
     if action == "update" {
         if let Some(message) = arguments["message"].as_str()
             && message != schedule.message

@@ -226,14 +226,24 @@ impl ChannelQueueStore for SqliteStorage {
         .await
     }
 
-    async fn mark_pending_link_command_invalid(&self, id: Uuid) -> Result<bool, StorageError> {
+    async fn mark_pending_link_command_invalid(
+        &self,
+        id: Uuid,
+        audit: crate::model::NewAuditEvent,
+    ) -> Result<bool, StorageError> {
         self.with_conn(move |conn| {
-            Ok(conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            let updated = tx.execute(
                 "UPDATE pending_channel_link_commands
                  SET outcome = 'invalid', code_digest = NULL
                  WHERE id = ?1 AND outcome IS NULL",
                 params![id.to_string()],
-            )? > 0)
+            )?;
+            if updated > 0 {
+                super::audit::insert_audit_event(&tx, audit)?;
+            }
+            tx.commit()?;
+            Ok(updated > 0)
         })
         .await
     }
@@ -263,13 +273,22 @@ impl ChannelQueueStore for SqliteStorage {
         .await
     }
 
-    async fn finish_pending_link_command(&self, id: Uuid) -> Result<(), StorageError> {
+    async fn finish_pending_link_command(
+        &self,
+        id: Uuid,
+        audit: crate::model::NewAuditEvent,
+    ) -> Result<bool, StorageError> {
         self.with_conn(move |conn| {
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            let deleted = tx.execute(
                 "DELETE FROM pending_channel_link_commands WHERE id = ?1",
                 params![id.to_string()],
             )?;
-            Ok(())
+            if deleted > 0 {
+                super::audit::insert_audit_event(&tx, audit)?;
+            }
+            tx.commit()?;
+            Ok(deleted > 0)
         })
         .await
     }
@@ -302,6 +321,13 @@ impl ChannelQueueStore for SqliteStorage {
                  FROM channel_inbound_messages
                  WHERE state = 'pending'
                    AND NOT EXISTS (SELECT 1 FROM turn_queue_channel_messages q WHERE q.message_id = channel_inbound_messages.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pending_channel_link_commands c
+                       WHERE c.integration = channel_inbound_messages.integration
+                         AND c.account = channel_inbound_messages.account
+                         AND c.conversation = channel_inbound_messages.conversation
+                         AND c.outcome IS NULL
+                   )
                  ORDER BY received_at ASC, rowid ASC"
             ))?;
             stmt.query_map([], row_to_channel_message)?.collect()
@@ -317,6 +343,13 @@ impl ChannelQueueStore for SqliteStorage {
                  FROM channel_inbound_messages
                  WHERE state = 'pending'
                    AND NOT EXISTS (SELECT 1 FROM turn_queue_channel_messages q WHERE q.message_id = channel_inbound_messages.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pending_channel_link_commands c
+                       WHERE c.integration = channel_inbound_messages.integration
+                         AND c.account = channel_inbound_messages.account
+                         AND c.conversation = channel_inbound_messages.conversation
+                         AND c.outcome IS NULL
+                   )
                  GROUP BY integration, account, conversation
                  ORDER BY MIN(received_at) ASC",
             )?;
@@ -342,6 +375,13 @@ impl ChannelQueueStore for SqliteStorage {
                  FROM channel_inbound_messages
                  WHERE state = 'pending'
                    AND NOT EXISTS (SELECT 1 FROM turn_queue_channel_messages q WHERE q.message_id = channel_inbound_messages.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pending_channel_link_commands c
+                       WHERE c.integration = channel_inbound_messages.integration
+                         AND c.account = channel_inbound_messages.account
+                         AND c.conversation = channel_inbound_messages.conversation
+                         AND c.outcome IS NULL
+                   )
                    AND integration = ?1
                    AND account = ?2
                    AND conversation = ?3
@@ -743,5 +783,205 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn messages_behind_an_undecided_link_command_wait_until_the_command_is_decided() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let command = crate::model::NewPendingChannelLinkCommand {
+            integration: "telegram".into(),
+            account: "bot-1".into(),
+            conversation: "chat-1".into(),
+            external_id: "10".into(),
+            code_digest: "deadbeef".into(),
+        };
+        let (msgs, cmds) = storage
+            .ingest_channel_inbound_with_link_commands(
+                vec![inbound("11", "follow-up")],
+                vec![command],
+                "telegram",
+                "bot-1",
+                "11",
+            )
+            .await
+            .unwrap();
+        assert_eq!((msgs, cmds), (1, 1));
+
+        // While the link command is undecided, neither global nor per-origin
+        // pending queries may expose the message to a racing periodic drain.
+        assert!(
+            storage
+                .list_pending_channel_messages()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage
+                .list_pending_channel_origins()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage
+                .list_pending_by_origin(PendingChannelOrigin {
+                    integration: "telegram".into(),
+                    account: "bot-1".into(),
+                    conversation: "chat-1".into(),
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Deciding the command releases the message immediately.
+        let pending = storage
+            .list_pending_link_commands("telegram")
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        let audit = crate::model::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: None,
+            entity_kind: "telegram_channel".into(),
+            entity_id: "telegram".into(),
+            event_kind: "link_rejected".into(),
+            summary: "rejected".into(),
+            metadata: serde_json::json!({}),
+        };
+        assert!(
+            storage
+                .mark_pending_link_command_invalid(pending[0].id, audit)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            storage.list_pending_channel_messages().await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn link_command_finish_and_rejection_commit_atomically_with_their_audit_event() {
+        use crate::store::AuditStore;
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let make_audit = |id: &str, kind: &str| crate::model::NewAuditEvent {
+            id: id.into(),
+            session_id: None,
+            entity_kind: "telegram_channel".into(),
+            entity_id: "telegram".into(),
+            event_kind: kind.into(),
+            summary: kind.into(),
+            metadata: serde_json::json!({}),
+        };
+
+        // Pre-insert an audit row whose id will trigger a PRIMARY KEY collision.
+        storage
+            .create_audit_event(make_audit("existing-audit", "other"))
+            .await
+            .unwrap();
+        storage
+            .ingest_channel_inbound_with_link_commands(
+                Vec::new(),
+                vec![crate::model::NewPendingChannelLinkCommand {
+                    integration: "telegram".into(),
+                    account: "bot-1".into(),
+                    conversation: "chat-1".into(),
+                    external_id: "20".into(),
+                    code_digest: "abcd".into(),
+                }],
+                "telegram",
+                "bot-1",
+                "20",
+            )
+            .await
+            .unwrap();
+        let cmd = storage
+            .list_pending_link_commands("telegram")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        // Failing audit write on rejection must roll back the outcome update.
+        assert!(
+            storage
+                .mark_pending_link_command_invalid(
+                    cmd.id,
+                    make_audit("existing-audit", "link_rejected")
+                )
+                .await
+                .is_err()
+        );
+        let still_undecided = storage
+            .list_pending_link_commands("telegram")
+            .await
+            .unwrap();
+        assert_eq!(still_undecided.len(), 1);
+        assert!(still_undecided[0].outcome.is_none());
+
+        // Succeeding rejection writes outcome and audit together.
+        assert!(
+            storage
+                .mark_pending_link_command_invalid(cmd.id, make_audit("reject-1", "link_rejected"))
+                .await
+                .unwrap()
+        );
+        assert!(storage.begin_pending_link_reply(cmd.id).await.unwrap());
+
+        // Failing audit write on finish must roll back the deletion so the row
+        // is never removed without a durable outcome.
+        assert!(
+            storage
+                .finish_pending_link_command(
+                    cmd.id,
+                    make_audit("existing-audit", "link_reply_sent")
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            storage
+                .list_pending_link_commands("telegram")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Succeeding finish deletes the row and commits the audit atomically;
+        // a second finish writes no duplicate audit event.
+        assert!(
+            storage
+                .finish_pending_link_command(cmd.id, make_audit("sent-1", "link_reply_sent"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .finish_pending_link_command(
+                    cmd.id,
+                    make_audit("uncertain-dup", "link_reply_uncertain")
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .list_pending_link_commands("telegram")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let kinds: Vec<String> = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.event_kind)
+            .collect();
+        assert_eq!(kinds, vec!["link_reply_sent", "link_rejected", "other"]);
     }
 }

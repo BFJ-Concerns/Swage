@@ -32,11 +32,11 @@ use crate::model::{
     PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSecretDeclaration,
     PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord, ProviderRoundReasoning,
     ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission, QueuedMessageRefusal,
-    RemovedSurfaceModule, Schedule, ScheduleDelivery, ScheduleRun, ScheduleRunUpdate,
-    ScheduleTrouble, ScriptRun, SecretChangeMaker, SecretRecord, SecretRotation, Session,
-    SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable,
-    SkillSwitchRecord, SourceCapture, SourceObservation, StoredRememberedAnswer, Surface,
-    SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
+    RemovedSurfaceModule, ResumedScheduleRouting, Schedule, ScheduleDelivery, ScheduleRun,
+    ScheduleRunUpdate, ScheduleTrouble, ScriptRun, SecretChangeMaker, SecretRecord, SecretRotation,
+    Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime,
+    SessionVariable, SkillSwitchRecord, SourceCapture, SourceObservation, StoredRememberedAnswer,
+    Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
     ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnCost, TurnGraphRevisionRecord,
     TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule, UpdateWorkflowScript,
     VetoedMessage, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
@@ -408,13 +408,15 @@ pub trait ChannelLinkStore: Send + Sync {
         link: NewChannelLink,
     ) -> Result<Option<ChannelLink>, StorageError>;
 
-    /// Atomically redeem a still-valid code, save its validated link, and mark
-    /// the pending link command `command_id` as linked while clearing its digest.
+    /// Atomically redeem a still-valid code, save its validated link, mark the
+    /// pending link command `command_id` as linked while clearing its digest,
+    /// and record the redemption audit event.
     async fn redeem_channel_link_code_for_command(
         &self,
         command_id: Uuid,
         code: &str,
         link: NewChannelLink,
+        audit: NewAuditEvent,
     ) -> Result<Option<ChannelLink>, StorageError>;
 
     async fn upsert_channel_link(&self, link: NewChannelLink) -> Result<ChannelLink, StorageError>;
@@ -474,6 +476,9 @@ pub struct ChatDelivery {
     pub id: Uuid,
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
+    /// Present when this delivery carries resumed schedule output, so mid-send
+    /// or across-restart destination withdrawals are respected.
+    pub schedule_id: Option<Uuid>,
     /// A stored address that can no longer be read must not prevent
     /// startup or silence the other destinations.
     pub target: Option<swage_protocol::client::delivery::DeliveryTarget>,
@@ -1066,6 +1071,13 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn get_login_request(&self, id: Uuid) -> Result<Option<LoginRequest>, StorageError>;
     /// The schedules whose run made the request.
     async fn login_request_schedules(&self, id: Uuid) -> Result<Vec<Uuid>, StorageError>;
+    /// The authorised schedule delivery routing captured when the request was
+    /// recorded. `None` only for requests carried from a release that did not
+    /// snapshot routing.
+    async fn login_request_schedule_routing(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<Vec<ResumedScheduleRouting>>, StorageError>;
     /// The logins `session_id` is waiting for, or with none every session,
     /// oldest first.
     async fn waiting_login_requests(
@@ -2831,13 +2843,21 @@ pub trait ChannelQueueStore: Send + Sync {
         integration: &str,
     ) -> Result<Vec<PendingChannelLinkCommand>, StorageError>;
 
-    async fn mark_pending_link_command_invalid(&self, id: Uuid) -> Result<bool, StorageError>;
+    async fn mark_pending_link_command_invalid(
+        &self,
+        id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<bool, StorageError>;
 
     async fn begin_pending_link_reply(&self, id: Uuid) -> Result<bool, StorageError>;
 
     async fn reset_pending_link_reply(&self, id: Uuid) -> Result<(), StorageError>;
 
-    async fn finish_pending_link_command(&self, id: Uuid) -> Result<(), StorageError>;
+    async fn finish_pending_link_command(
+        &self,
+        id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<bool, StorageError>;
 
     async fn get_channel_cursor(
         &self,
@@ -3867,6 +3887,7 @@ mod tests {
             _: Uuid,
             _: &str,
             _: NewChannelLink,
+            _: NewAuditEvent,
         ) -> Result<Option<ChannelLink>, StorageError> {
             unimplemented!()
         }
@@ -4017,7 +4038,11 @@ mod tests {
             unimplemented!()
         }
 
-        async fn mark_pending_link_command_invalid(&self, _: Uuid) -> Result<bool, StorageError> {
+        async fn mark_pending_link_command_invalid(
+            &self,
+            _: Uuid,
+            _: NewAuditEvent,
+        ) -> Result<bool, StorageError> {
             unimplemented!()
         }
 
@@ -4029,7 +4054,11 @@ mod tests {
             unimplemented!()
         }
 
-        async fn finish_pending_link_command(&self, _: Uuid) -> Result<(), StorageError> {
+        async fn finish_pending_link_command(
+            &self,
+            _: Uuid,
+            _: NewAuditEvent,
+        ) -> Result<bool, StorageError> {
             unimplemented!()
         }
 
@@ -4519,6 +4548,12 @@ mod tests {
             unimplemented!()
         }
         async fn login_request_schedules(&self, _: Uuid) -> Result<Vec<Uuid>, StorageError> {
+            unimplemented!()
+        }
+        async fn login_request_schedule_routing(
+            &self,
+            _: Uuid,
+        ) -> Result<Option<Vec<ResumedScheduleRouting>>, StorageError> {
             unimplemented!()
         }
         async fn waiting_login_requests(

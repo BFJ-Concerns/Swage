@@ -2548,11 +2548,11 @@ async fn agent_outcome(
         from,
         &message,
         |secrets| {
-            let name = name_in_notice_for(
-                instructions.as_deref().unwrap_or(&schedule.message),
-                secrets,
-            );
-            let mut notice = format!("“{name}”\n\n{explanation} See the run in Swage for details.");
+            let name = match instructions.as_deref() {
+                Some(text) => format!("“{}”", name_in_notice_for(text, secrets)),
+                None => "A scheduled run".to_owned(),
+            };
+            let mut notice = format!("{name}\n\n{explanation} See the run in Swage for details.");
             if schedule.kind != ScheduleKind::OneShot {
                 notice.push_str(
                     "\n\nIt will be tried again at the schedule's next time. If it goes on failing \
@@ -2960,7 +2960,8 @@ fn schedule_targets(schedule: &Schedule) -> Result<Vec<DeliveryTarget>, GatewayE
     routing_targets(&schedule.delivery_routing)
 }
 
-fn routing_targets(
+/// Parse a stored delivery routing JSON value into its resolved targets.
+pub(crate) fn routing_targets(
     delivery_routing: &serde_json::Value,
 ) -> Result<Vec<DeliveryTarget>, GatewayError> {
     let routing: DeliveryRoutingRequest = serde_json::from_value(delivery_routing.clone())

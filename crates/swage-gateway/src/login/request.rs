@@ -156,6 +156,8 @@ pub(crate) async fn ask(
     }
     wanted.schedule_ids =
         crate::resumption::schedules_of(state, wanted.session_id, wanted.turn_id).await?;
+    wanted.schedule_routing =
+        crate::resumption::schedule_routing_of(state, wanted.session_id, wanted.turn_id).await?;
     let (request, new) = state.storage.create_login_request(wanted, replaces).await?;
     state
         .storage
@@ -381,6 +383,10 @@ async fn tell(state: &AppState, request: &LoginRequest, name: &str) -> Result<()
         ),
     };
     let schedules = state.storage.login_request_schedules(request.id).await?;
+    let schedule_routing = state
+        .storage
+        .login_request_schedule_routing(request.id)
+        .await?;
     crate::resumption::take_up(
         state,
         request.session_id,
@@ -389,6 +395,7 @@ async fn tell(state: &AppState, request: &LoginRequest, name: &str) -> Result<()
             id: request.id,
             asked_in: request.turn_id,
             schedules: &schedules,
+            schedule_routing: schedule_routing.as_deref(),
             asked_at: Vec::new(),
             word: &told,
         },

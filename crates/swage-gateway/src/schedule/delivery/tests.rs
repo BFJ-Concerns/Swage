@@ -1312,3 +1312,295 @@ async fn repeated_agent_failures_tell_destinations_once_until_a_run_works_and_st
     assert_eq!(destination.received().len(), 3);
     assert!(destination.received()[2].contains("turn failed"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_without_snapshotted_routing_never_sends_to_a_destination_added_before_upgrade() {
+    use swage_core::{FinishReason, StreamChunk};
+    use swage_storage::{DeliveryStore, NewTurn, ScheduleStore, TurnState, TurnStore};
+    use swage_tool::admission::Admission;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("swage.db");
+    let storage = Arc::new(swage_storage::SqliteStorage::open(&db_path).unwrap());
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::test_support::MultiRoundMockProvider::new(vec![
+            vec![
+                StreamChunk::Delta {
+                    content: "Pre-upgrade report".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ])),
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let destination_b = Destination::new([]).await;
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = swage_storage::ThreadStore::create(
+        storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut create = request("true", ScriptFollowUp::WakeAgent);
+    create.script = None;
+    create.message = "Edited instructions for B".into();
+    create.session = wire::SessionPolicy::Continuation {
+        session_id: session.id,
+    };
+    create.routing = Some(to(&[&destination_b]));
+    let schedule = crate::schedule::create_schedule(&state, create, ScheduleCreator::User)
+        .await
+        .unwrap();
+
+    // Simulate a run carried forward from 0.5.0 whose instructions and
+    // delivery_json columns are NULL while the schedule already points to B.
+    let run = storage
+        .create_schedule_run(swage_storage::NewScheduleRun::pending(
+            schedule.id,
+            swage_storage::ScheduleRunTrigger::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
+    storage
+        .update_schedule_run(
+            run.id,
+            swage_storage::ScheduleRunUpdate {
+                session_id: Some(session.id),
+                state: Some(ScheduleRunState::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "UPDATE schedule_runs SET instructions = NULL, delivery_json = NULL WHERE id = ?1",
+        [run.id.to_string()],
+    )
+    .unwrap();
+    drop(raw);
+
+    let mut completed_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Completed,
+            user_input: Some("Old brief for A".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    completed_turn.assistant_response = Some("Pre-upgrade report".into());
+
+    crate::schedule::settle_queued_run(&state, run.id, &completed_turn)
+        .await
+        .unwrap();
+
+    assert!(
+        destination_b.received().is_empty(),
+        "destination B added before upgrade must never receive a pre-upgrade run's report"
+    );
+    let settled = storage.get_schedule_run(run.id).await.unwrap().unwrap();
+    assert_eq!(settled.state, ScheduleRunState::Failed);
+    assert_eq!(settled.output_text.as_deref(), Some("Pre-upgrade report"));
+    let reason = settled
+        .error_message
+        .as_deref()
+        .expect("run should explain why nothing was sent");
+    assert!(
+        reason.contains("before Swage recorded its authorised destinations"),
+        "{reason}"
+    );
+
+    // Asking to send a pre-upgrade run again must never display the edited
+    // schedule instructions as if they were the run's own instructions.
+    let retry_run = storage
+        .create_schedule_run(swage_storage::NewScheduleRun::pending(
+            schedule.id,
+            swage_storage::ScheduleRunTrigger::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
+    storage
+        .begin_schedule_deliveries(NewScheduleDeliveries {
+            run_id: retry_run.id,
+            session_id: Some(session.id),
+            turn_id: None,
+            targets: vec![
+                serde_json::to_value(DeliveryTarget::Webhook {
+                    url: destination_b.url.clone(),
+                })
+                .unwrap(),
+            ],
+            withdrawn: vec![(0, WITHDRAWN_DESTINATION_REASON.into())],
+            content: "Old output from 0.5.0".into(),
+            is_output: true,
+        })
+        .await
+        .unwrap();
+    storage
+        .update_schedule_run(
+            retry_run.id,
+            swage_storage::ScheduleRunUpdate {
+                state: Some(ScheduleRunState::Failed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "UPDATE schedule_runs SET instructions = NULL, delivery_json = NULL WHERE id = ?1",
+        [retry_run.id.to_string()],
+    )
+    .unwrap();
+    drop(raw);
+
+    let mut reg = swage_tool::registry::ToolRegistry::new();
+    reg.register_builtin(Arc::new(crate::tool::schedule::ScheduleTool))
+        .unwrap();
+    let dispatcher = crate::tool::ToolDispatcher::new(
+        Arc::new(reg),
+        swage_tool::permission::PermissionConfig {
+            allow: vec!["*".into()],
+            require_approval: vec![swage_tool::permission::RequireApprovalEntry {
+                tool_name: "schedule".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+        swage_tool::rate_limit::RateLimitConfig::default(),
+        Arc::new(swage_safety::LeakDetector::default()),
+        false,
+    );
+    let params = serde_json::json!({
+        "action": "send_again",
+        "schedule_id": schedule.id.to_string(),
+        "run_id": retry_run.id.to_string(),
+    });
+    let base = swage_tool::context::MockToolContext {
+        agent_id: session.agent_id.clone(),
+        session_id: session.id.to_string(),
+        working_directory: std::env::temp_dir(),
+        allowed_paths: vec![],
+        user_info: None,
+        call_id: None,
+        turn_id: None,
+    };
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = crate::tool_executor::GatewayToolContext::new(
+        &base,
+        events,
+        Arc::clone(&storage) as Arc<dyn Storage>,
+    )
+    .with_app_state(Some(state.clone()))
+    .of_turn(crate::turn::TurnAccess::for_tests(
+        &state,
+        session.id,
+        state.active_config().permission_choice(),
+    ))
+    .with_call_admission(Admission::default());
+    let paused = dispatcher
+        .dispatch("schedule", params.clone(), &ctx, &session.agent_id)
+        .await
+        .unwrap_err();
+    let swage_core::ToolError::RequiresApproval { call } = paused else {
+        panic!("expected RequiresApproval for send_again");
+    };
+    let asked = dispatcher
+        .approval_prompt("schedule", None, &params, &ctx)
+        .await;
+    let worded = crate::question::wording::in_words_for_schedule(
+        &state,
+        session.id,
+        &session.agent_id,
+        None,
+        &call.subject,
+        Some(&("schedule".into(), params)),
+        asked,
+    )
+    .await;
+    assert!(
+        worded.contains("Old output from 0.5.0")
+            && worded.contains("Not recorded for this run")
+            && !worded.contains("Edited instructions for B"),
+        "pre-upgrade send_again must not substitute edited schedule instructions: {worded}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_withdrawn_while_an_earlier_destination_is_receiving_is_not_sent_automatically()
+ {
+    let fixture = fixture(0, |_| {}).await;
+    let first = Destination::new([Hold]).await;
+    let second = Destination::new([]).await;
+    let id = schedule(&fixture.state, "echo report", to(&[&first, &second])).await;
+
+    let running = tokio::spawn({
+        let state = fixture.state.clone();
+        async move { crate::schedule::trigger_schedule(&state, id).await }
+    });
+    first.is_holding().await;
+
+    // Remove the second destination while the first request is still open.
+    crate::schedule::update_schedule(
+        &fixture.state,
+        id,
+        wire::UpdateScheduleRequest {
+            routing: Some(to(&[&first])),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    first.release.notify_one();
+
+    let settled = running.await.unwrap().unwrap().run;
+    assert_eq!(first.received(), ["report"]);
+    assert!(
+        second.received().is_empty(),
+        "a destination removed while an earlier one was receiving must not be sent automatically"
+    );
+    assert_eq!(settled.state, ScheduleRunState::Failed);
+    assert_eq!(settled.deliveries.len(), 2);
+    assert_eq!(settled.deliveries[0].status, Sent);
+    assert_eq!(settled.deliveries[1].status, Failed);
+    assert!(settled.deliveries[1].next_to_send);
+    let problem = settled.deliveries[1]
+        .problem
+        .as_deref()
+        .expect("withdrawn destination must explain why it was held back");
+    assert!(problem.contains("removed from the schedule"), "{problem}");
+
+    // Explicitly asking to send again still delivers to the withdrawn target.
+    let retried = send_run_again(
+        &fixture.state,
+        id,
+        settled.id,
+        wire::SendRunAgainRequest {
+            destination: Some(1),
+            ..Default::default()
+        },
+        RouteCaller::PERSON,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.received(), ["report"]);
+    assert_eq!(retried.state, ScheduleRunState::Completed);
+}

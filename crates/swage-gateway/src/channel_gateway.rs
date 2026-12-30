@@ -776,8 +776,12 @@ pub(crate) struct ReplyTargets {
     /// What is sent whatever came of the turn.
     pub(crate) replied: Vec<DeliveryTarget>,
     /// Where the schedules behind the input send their output, which only a
-    /// written reply is.
-    pub(crate) output: Vec<DeliveryTarget>,
+    /// written reply is. Paired with the schedule id so mid-send or
+    /// across-restart withdrawals are checked before sending.
+    pub(crate) output: Vec<(Uuid, DeliveryTarget)>,
+    /// Explanations of authorised schedule outputs held back (withdrawn or
+    /// predating routing snapshots) so the conversation sees them.
+    pub(crate) withheld_output: Vec<String>,
     pub(crate) unresolved: bool,
 }
 
@@ -801,10 +805,10 @@ pub(crate) async fn reply_targets(
     input: swage_storage::turn_input_account::QueuedInputSource,
 ) -> Result<ReplyTargets, GatewayError> {
     let goes_on = goes_on(&input);
-    let schedules = input
+    let (schedules, schedule_routing) = input
         .queue
         .and_then(|queue| queue.turn_options)
-        .map(|options| options.resume_schedules)
+        .map(|options| (options.resume_schedules, options.resume_schedule_routing))
         .unwrap_or_default();
     let mut targets = resolve_chats(
         state,
@@ -815,15 +819,58 @@ pub(crate) async fn reply_targets(
     )
     .await?;
     for schedule in schedules {
-        match crate::schedule::output_targets(state, schedule).await {
-            Ok(output) => {
-                for target in output {
-                    push_unique_target(&mut targets.output, target);
-                }
-            }
+        let live = match crate::schedule::output_targets(state, schedule).await {
+            Ok(output) => output,
             Err(error) => {
                 tracing::warn!(%schedule, %error, "could not read a schedule's reply destinations");
                 targets.unresolved = true;
+                continue;
+            }
+        };
+        let snapshots: Vec<&serde_json::Value> = schedule_routing
+            .iter()
+            .filter(|entry| entry.schedule_id == schedule)
+            .filter_map(|entry| entry.delivery_routing.as_ref())
+            .collect();
+        if snapshots.is_empty() {
+            let note = "This resumed schedule run began before Swage recorded its authorised destinations, so its answer was not sent automatically.".to_owned();
+            if !targets.withheld_output.contains(&note) {
+                targets.withheld_output.push(note);
+            }
+            continue;
+        }
+        let mut authorised = Vec::new();
+        for routing in snapshots {
+            match crate::schedule::routing_targets(routing) {
+                Ok(parsed) => {
+                    for target in parsed {
+                        push_unique_target(&mut authorised, target);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%schedule, %error, "could not read a schedule's snapshotted reply destinations");
+                    targets.unresolved = true;
+                }
+            }
+        }
+        let mut any_withdrawn = false;
+        for target in authorised {
+            if live.contains(&target) {
+                if !targets
+                    .output
+                    .iter()
+                    .any(|(_, existing)| existing == &target)
+                {
+                    targets.output.push((schedule, target));
+                }
+            } else {
+                any_withdrawn = true;
+            }
+        }
+        if any_withdrawn {
+            let note = "A destination was removed from the schedule before this resumed run finished, so its copy was not sent automatically.".to_owned();
+            if !targets.withheld_output.contains(&note) {
+                targets.withheld_output.push(note);
             }
         }
     }
@@ -917,6 +964,7 @@ async fn resolve_chats(
     Ok(ReplyTargets {
         replied: targets,
         output: Vec::new(),
+        withheld_output: Vec::new(),
         unresolved,
     })
 }
@@ -1226,6 +1274,17 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             }
         }
         let mut unconfirmed = None;
+        let withdrawn = if let Some(item) = pending
+            && !item.sending
+            && let Some(schedule_id) = item.schedule_id
+        {
+            match crate::schedule::output_targets(state, schedule_id).await {
+                Ok(live) => !live.contains(target),
+                Err(_) => true,
+            }
+        } else {
+            false
+        };
         let result = if pending.is_some_and(|item| item.sending)
             && *target != DeliveryTarget::LocalStorage
         {
@@ -1234,6 +1293,15 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                     "Swage stopped before the destination confirmed the reply.".into(),
                 ),
                 unanswered: true,
+                confirmed_parts: 0,
+            })
+        } else if withdrawn {
+            Err(DeliveryFailure {
+                error: GatewayError::DeliveryFailed(
+                    "This destination was removed from the schedule before this run finished."
+                        .into(),
+                ),
+                unanswered: false,
                 confirmed_parts: 0,
             })
         } else {

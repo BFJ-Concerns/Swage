@@ -62,5 +62,16 @@ mod tests {
                 ("sched-delivery".into(), true),
             ]
         );
+        // Pre-upgrade schedule runs have no recorded routing or instructions
+        // snapshot; carrying leaves them NULL so callers never confuse edited
+        // schedule settings for what the run was authorised with.
+        let run_snapshot: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT instructions, delivery_json FROM schedule_runs WHERE id = 'run-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(run_snapshot, (None, None));
     }
 }

@@ -899,6 +899,9 @@ pub struct NewLoginRequest {
     pub site: Option<String>,
     /// The schedules whose run is asking.
     pub schedule_ids: Vec<Uuid>,
+    /// The authorised delivery routing captured for each schedule when the
+    /// request was recorded, carried across waits, edits, and restarts.
+    pub schedule_routing: Vec<ResumedScheduleRouting>,
 }
 
 impl NewLoginRequest {
@@ -3211,6 +3214,11 @@ pub const TOOL_CALL_ID_KEY: &str = "tool_call_id";
 /// was put.
 pub const SCHEDULE_WORK_KEY: &str = "schedule_work";
 
+/// The key in [`ApprovalRequest::context`] holding the authorised delivery
+/// routing of the scheduled work that raised the question, carried across
+/// waits, schedule edits, restarts, and run-history pruning.
+pub const SCHEDULE_ROUTING_KEY: &str = "schedule_routing";
+
 /// Attach `call_id` to `context` under [`TOOL_CALL_ID_KEY`], preserving any
 /// other fields already present.
 pub fn with_tool_call_id(
@@ -3300,6 +3308,41 @@ pub fn with_schedule_work(
     };
     map.insert(SCHEDULE_WORK_KEY.into(), schedule_work_digest(schedule));
     Some(serde_json::Value::Object(map))
+}
+
+/// Attach the authorised delivery routing of scheduled work to `context` under
+/// [`SCHEDULE_ROUTING_KEY`], preserving any other fields already present.
+pub fn with_schedule_routing(
+    context: Option<serde_json::Value>,
+    routing: &[ResumedScheduleRouting],
+) -> Option<serde_json::Value> {
+    if routing.is_empty() {
+        return context;
+    }
+    let Ok(value) = serde_json::to_value(routing) else {
+        return context;
+    };
+    let mut map = match context {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(other) => {
+            let mut map = serde_json::Map::new();
+            map.insert("detail".into(), other);
+            map
+        }
+        None => serde_json::Map::new(),
+    };
+    map.insert(SCHEDULE_ROUTING_KEY.into(), value);
+    Some(serde_json::Value::Object(map))
+}
+
+/// Read the authorised schedule routing snapshot kept in
+/// [`ApprovalRequest::context`], if any. Returns `None` when the question was
+/// recorded without a snapshot (such as one carried from an earlier release).
+pub fn schedule_routing_of_context(
+    context: Option<&serde_json::Value>,
+) -> Option<Vec<ResumedScheduleRouting>> {
+    let value = context?.get(SCHEDULE_ROUTING_KEY)?;
+    serde_json::from_value(value.clone()).ok()
 }
 
 impl ApprovalRequest {
@@ -3877,6 +3920,17 @@ pub struct NewMessage {
 }
 
 /// Settings kept with an input through queueing, admission and recovery.
+/// Authorised delivery routing captured for one schedule when its work began,
+/// carried with resumed work across waits, schedule edits, restarts, and
+/// run-history pruning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResumedScheduleRouting {
+    pub schedule_id: Uuid,
+    /// `None` only when the underlying run predates routing snapshots; such
+    /// work never falls back to the schedule's current destinations.
+    pub delivery_routing: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTurnOptions {
     /// A retry must reach admission as its own request, even if it had to wait.
@@ -3893,6 +3947,10 @@ pub struct QueuedTurnOptions {
     /// Schedules whose output this continues, even after history is cleared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_schedules: Vec<Uuid>,
+    /// Authorised delivery routing captured when the resumed scheduled work
+    /// began.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_schedule_routing: Vec<ResumedScheduleRouting>,
 }
 
 impl QueuedTurnOptions {
@@ -3922,6 +3980,11 @@ impl QueuedTurnOptions {
                 }
             }
         }
+        for entry in &other.resume_schedule_routing {
+            if !self.resume_schedule_routing.contains(entry) {
+                self.resume_schedule_routing.push(entry.clone());
+            }
+        }
     }
 
     /// Whether this is the continuation of the turn or workflow run `work`.
@@ -3932,7 +3995,8 @@ impl QueuedTurnOptions {
     pub fn continues_work(&self) -> bool {
         !(self.resume_turns.is_empty()
             && self.resume_runs.is_empty()
-            && self.resume_schedules.is_empty())
+            && self.resume_schedules.is_empty()
+            && self.resume_schedule_routing.is_empty())
     }
 }
 

@@ -22,6 +22,7 @@ pub(super) fn for_targets(
             id: Uuid::new_v4(),
             session_id: from.map(|(session, _)| session),
             turn_id: from.map(|(_, turn)| turn),
+            schedule_id: None,
             target: Some(target.clone()),
             content: text.to_owned(),
             sending: false,
@@ -135,23 +136,42 @@ pub(crate) async fn answer_batch(
         {
             warning_error.get_or_insert(error);
         }
+        for reason in &targets.withheld_output {
+            if let Err(error) = warn_conversation(state, session_id, &turn, reason).await {
+                warning_error.get_or_insert(error);
+            }
+        }
         if targets.replied.is_empty() && targets.output.is_empty() {
             continue;
         }
         let Some(reply) = Reply::of(state, &turn).await else {
             continue;
         };
-        let mut sent_to = targets.replied;
+        let mut sent_to: Vec<(Option<Uuid>, DeliveryTarget)> = targets
+            .replied
+            .into_iter()
+            .map(|target| (None, target))
+            .collect();
         if reply.answered {
-            for target in targets.output {
-                super::push_unique_target(&mut sent_to, target);
+            for (schedule_id, target) in targets.output {
+                if !sent_to.iter().any(|(_, existing)| existing == &target) {
+                    sent_to.push((Some(schedule_id), target));
+                }
             }
         }
-        planned.extend(for_targets(
-            Some((session_id, turn.id)),
-            &sent_to,
-            &reply.text,
-        ));
+        planned.extend(
+            sent_to
+                .into_iter()
+                .map(|(schedule_id, target)| ChatDelivery {
+                    id: Uuid::new_v4(),
+                    session_id: Some(session_id),
+                    turn_id: Some(turn.id),
+                    schedule_id,
+                    target: Some(target),
+                    content: reply.text.clone(),
+                    sending: false,
+                }),
+        );
     }
     prepare_and_send(state, ReplySource::Turn(batch), planned)
         .await?

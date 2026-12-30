@@ -610,7 +610,7 @@ async fn resolve_stop_script_plan(
     params: &Value,
 ) -> Result<StopScriptPlan, ToolError> {
     let schedule_id = schedule_id(params)?;
-    let existing = state
+    let _existing = state
         .storage
         .get_schedule(schedule_id)
         .await
@@ -623,26 +623,24 @@ async fn resolve_stop_script_plan(
         )
     })?;
     let run = state.storage.get_schedule_run(run_id).await.ok().flatten();
-    let run_instructions = run
-        .as_ref()
-        .and_then(|run| run.instructions.as_deref())
-        .unwrap_or(&existing.message);
+    let run_instructions = run.as_ref().and_then(|run| run.instructions.as_deref());
     let run_script = run
         .as_ref()
         .and_then(|run| run.script.as_ref())
         .map(|script| &script.script);
-    let effective_script = run_script.or(existing.script.as_ref());
     let identity = json!({
         "action": "stop_script",
         "schedule_id": schedule_id,
         "run_id": run_id,
         "run_instructions": run_instructions,
-        "run_script": effective_script,
+        "run_script": run_script,
     });
+    let instructions_text = run_instructions
+        .unwrap_or("Not recorded for this run (the schedule's current instructions may differ).");
     let mut note = format!(
-        "Schedule: {schedule_id}\nRun: {run_id}\n\nRun instructions:\n\n{run_instructions}"
+        "Schedule: {schedule_id}\nRun: {run_id}\n\nRun instructions:\n\n{instructions_text}"
     );
-    append_resolved_work(&mut note, effective_script, false, None, false);
+    append_resolved_work(&mut note, run_script, false, None, false);
     Ok(StopScriptPlan {
         run_id,
         identity,
@@ -683,11 +681,11 @@ async fn resolve_send_again_plan(
     const PREVIEW_CHARS: usize = 2_000;
 
     let (schedule_id, run_id, destination) = parse_send_again_params(params)?;
-    let (schedule, run, again) =
+    let (_schedule, run, again) =
         crate::schedule::resolve_send_again_targets(state, schedule_id, run_id, destination)
             .await
             .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
-    let run_instructions = run.instructions.as_deref().unwrap_or(&schedule.message);
+    let run_instructions = run.instructions.as_deref();
     let expected: Vec<wire::ExpectedDelivery> = again
         .iter()
         .map(|delivery| wire::ExpectedDelivery {
@@ -804,8 +802,10 @@ async fn resolve_send_again_plan(
         }
         section
     };
+    let instructions_text = run_instructions
+        .unwrap_or("Not recorded for this run (the schedule's current instructions may differ).");
     let note = format!(
-        "Schedule: {schedule_id}\nRun: {run_id}\n\nRun instructions:\n\n{run_instructions}\n\nWill send again to:\n\n{}{content_section}",
+        "Schedule: {schedule_id}\nRun: {run_id}\n\nRun instructions:\n\n{instructions_text}\n\nWill send again to:\n\n{}{content_section}",
         lines.join("\n")
     );
     Ok(SendAgainPlan {
