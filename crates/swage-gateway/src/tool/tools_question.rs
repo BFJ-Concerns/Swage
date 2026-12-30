@@ -719,8 +719,8 @@ mod tests {
             panic!("expected RequiresApproval");
         };
         assert!(matches!(
-            call_a.subject,
-            QuestionSubject::ToolVersion { .. }
+            &call_a.subject,
+            QuestionSubject::ToolVersion { tool, .. } if tool == "workflow_save"
         ));
         assert!(
             !call_a.subject.covers(&call_b.subject),

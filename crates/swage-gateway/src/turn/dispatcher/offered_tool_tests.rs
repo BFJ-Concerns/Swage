@@ -994,3 +994,23 @@ async fn tool_context_working_directory_is_passed_during_tool_execution() {
         "working_directory should be an absolute path, got: {path_str}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn denying_workflow_names_still_offers_the_event_grant() {
+    let mut config = allowing(&["run_event_post", "workflow_hold"]);
+    config.runtime.tools.permissions.deny = vec!["workflow_*".into()];
+    let (tools, _) = opening(config, &[]).await;
+    let control = tools
+        .iter()
+        .find(|t| t["name"] == "workflow_control")
+        .unwrap();
+    let properties = &control["parameters"]["properties"];
+    assert!(
+        properties["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("post_event"))
+    );
+    assert!(properties.get("for_person").is_none());
+    assert!(!tools.iter().any(|t| t["name"] == "workflow_inspect"));
+}

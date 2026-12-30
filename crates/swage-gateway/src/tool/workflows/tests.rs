@@ -542,3 +542,61 @@ async fn a_topic_listing_reaches_every_ending_independently_of_session_notices()
     assert_eq!(ended.len(), 102);
     assert!(ended.iter().any(|e| e["run_id"] == docs));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_grant_survives_denials_of_other_workflow_tools() {
+    let (state, session) = sqlite_state_with_session().await;
+    let topic = state
+        .storage
+        .get_session(session)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let run = state
+        .storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic))
+        .await
+        .unwrap();
+    let with_denial = |pattern: &str| {
+        configured(PermissionConfig {
+            allow: vec!["run_event_post".into()],
+            deny: vec![pattern.into()],
+            ..Default::default()
+        })
+    };
+    let post = |action: &str| json!({"action":action,"run_id":run.id,"kind":"worker.report","payload":{"action":action}});
+    let d = with_denial("workflow_*");
+    let ctx = context(&state, session, &d);
+    for (name, args) in [
+        ("run_event_post", post("post")),
+        (WORKFLOW_CONTROL, post("post_event")),
+    ] {
+        d.dispatch(name, args.clone(), &ctx, "gateway")
+            .await
+            .unwrap();
+        for denial in ["run_event_*", "workflow_control"] {
+            let denied = with_denial(denial);
+            assert!(matches!(
+                denied
+                    .dispatch(
+                        name,
+                        args.clone(),
+                        &context(&state, session, &denied),
+                        "gateway"
+                    )
+                    .await,
+                Err(ToolError::PermissionDenied { .. })
+            ));
+        }
+    }
+    let events = state
+        .storage
+        .list_workflow_run_events(run.id)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].payload["action"], "post");
+    assert_eq!(events[1].payload["action"], "post_event");
+    assert!(events.iter().all(|e| e.source_session_id == Some(session)));
+}
