@@ -526,6 +526,56 @@ async fn naming_a_tool_the_agent_was_not_told_of_has_it_told() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_can_list_with_a_file_grant_but_cannot_read_after_a_denial() {
+    journey(async {
+        let files = Files::new();
+        let config = granted(&["delegate", "file_write"], &["file_read"]);
+        let mut tools = tools_of(&config, true);
+        tools.push(Arc::new(swage_tool::delegate::DelegateTool));
+        let rounds = vec![
+            call(
+                0,
+                "delegate",
+                json!({"target_agent":"gateway", "task":"Check the project"}),
+            ),
+            call(1, "shell_list_only", json!({"command":"ls src"})),
+            call(
+                2,
+                "shell_read_only",
+                json!({"command":"rg first_error src"}),
+            ),
+            text_round("Finished checking."),
+            text_round("Done."),
+        ];
+        let (provider, requests) = CapturingProvider::new("looks", rounds);
+        let requests = turn_of(
+            provider,
+            &requests,
+            4,
+            tools,
+            None,
+            config,
+            &files.project(),
+        )
+        .await;
+        // The helper sees both results before the parent hears its answer.
+        let helper = &requests[1..4];
+        let listed = returned(helper, 1);
+        assert_eq!(listed["success"], true, "{listed}");
+        assert!(
+            listed["output"].as_str().unwrap().contains("one.rs"),
+            "{listed}"
+        );
+        let read = returned(helper, 2);
+        assert_eq!(
+            read["refused"]["lacks"][0]["standing"], "cannot_have",
+            "{read}"
+        );
+    })
+    .await;
+}
+
 /// An agent that may list files and not read them finds them by name, and
 /// gets at nothing that is in them.
 #[tokio::test(flavor = "multi_thread")]

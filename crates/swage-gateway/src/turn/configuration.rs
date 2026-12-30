@@ -1189,15 +1189,11 @@ pub(crate) fn effective_tool_permissions_record(
             .then_some("*")
             .into_iter()
             .chain(named)
-            .chain(
-                swage_tool::permission::LOOKING_SHELLS
-                    .into_iter()
-                    .filter(|shell| {
-                        swage_tool::permission::withholds(&[], &permissions.deny, shell, |_, _| {
-                            false
-                        }) && swage_tool::permission::check_permission(permissions, shell).is_ok()
-                    }),
-            )
+            // Keep any exception where the wildcard alone would
+            // leave a tool withheld by a rule on another tool.
+            .chain(ordinary.into_iter().filter(|tool| {
+                swage_tool::permission::withholds(&[], &permissions.deny, tool, |_, _| false)
+            }))
             .map(str::to_owned)
             .collect()
     } else {
@@ -3513,6 +3509,30 @@ mod tests {
                 shown["require_approval"],
                 serde_json::json!(["shell_read_only"])
             );
+        }
+    }
+
+    #[test]
+    fn a_named_shell_exception_and_named_only_operations_survive_together() {
+        let names = tool_names(&["shell_read_only", "workflow_control"]);
+        let tools = ["shell_read_only", "workflow_control"].map(|name| {
+            std::sync::Arc::new(crate::test_support::NamedTool::new(name))
+                as std::sync::Arc<dyn swage_tool::tool::Tool>
+        });
+        let helper = ruled(
+            &["*", "file_search", "workflow", "workflow_question"],
+            &["file_read"],
+        );
+        let sender = allowing(&["*", "workflow"]);
+        for (left, right) in [(&helper, &sender), (&sender, &helper)] {
+            let narrowed = apply_dispatch_bound(left.clone(), right, &names);
+            let shown = record(&narrowed, None, &tools);
+            // Only one side named workflow_question. Neither wildcard supplies it.
+            let allowed = shown["allow"].as_array().unwrap();
+            assert!(allowed.contains(&serde_json::json!("*")));
+            assert!(allowed.contains(&serde_json::json!("workflow")));
+            assert!(allowed.contains(&serde_json::json!("shell_read_only")));
+            assert!(!allowed.contains(&serde_json::json!("workflow_question")));
         }
     }
 

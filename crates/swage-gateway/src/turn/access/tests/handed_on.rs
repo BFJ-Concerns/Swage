@@ -61,14 +61,12 @@ deny = []
     .await
     .unwrap();
     for turn in [sender, helper] {
-        std::fs::write(turn.own.join("note"), "inside").unwrap();
-        let listed = turn
-            .call("shell_list_only", json!({"command":"ls"}))
-            .await
-            .unwrap();
-        assert!(
-            listed["output"].as_str().unwrap().contains("note"),
-            "{listed}"
+        // The integration journey runs ls in the gateway binary. Here
+        // check what the sender and the restored account each permit.
+        let account = turn.reach.as_ref().unwrap().access().now().await;
+        assert_eq!(
+            account.standing(&tool_named("shell_list_only")),
+            Standing::Has
         );
         let read = turn
             .call("shell_read_only", json!({"command":"rg inside note"}))
