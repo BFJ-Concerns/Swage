@@ -461,22 +461,22 @@ pub fn location_approval_error(
     access: LocationAccess,
     directory_target: bool,
 ) -> ToolError {
-    if let Err(message) = named_path(ctx.working_directory(), requested) {
-        return ToolError::ExecutionFailed {
-            name: tool_name.to_owned(),
-            message,
+    let target = match resolve_request(ctx, requested) {
+        Ok(target) => target,
+        Err(message) => {
+            return ToolError::ExecutionFailed {
+                name: tool_name.to_owned(),
+                message,
+            }
+            .before_execution();
         }
-        .before_execution();
-    }
+    };
     let private = private_places(ctx);
-    let path = approval_root_for_request(ctx, requested, directory_target)
-        .unwrap_or_else(|| PathBuf::from(requested));
+    let root = approval_root_for_request(&target, directory_target);
     // A private place the directory asked about would not open — a masked
     // file such as `~/.netrc` beside it — is asked about itself, so that
     // allowing the question opens what was asked for.
-    let path = resolve_request(ctx, requested)
-        .and_then(|target| closed_place_holding(&target, &path, &private))
-        .unwrap_or(path);
+    let path = closed_place_holding(&target, root, &private).unwrap_or_else(|| root.to_owned());
     let holds = private_place_note(&path, &private);
     let within_private = private
         .iter()
@@ -812,7 +812,7 @@ fn is_open_for_writing(
     ctx: &dyn ToolContext,
 ) -> bool {
     use swage_protocol::client::resource::{Resource, Standing};
-    let Some(path) = resolve_request(ctx, requested) else {
+    let Ok(path) = resolve_request(ctx, requested) else {
         // The tool says itself what is wrong with the path.
         return true;
     };
@@ -1749,7 +1749,7 @@ fn named_path_with_home(
         ));
     };
     let home_target = PathBuf::from(home).join(rest.trim_start_matches('/'));
-    if std::fs::symlink_metadata(working_directory.join("~")).is_ok() {
+    if working_directory.join("~").is_dir() {
         let local = working_directory.join(requested);
         return Err(format!(
             "Ambiguous path `{requested}`: the working directory contains a folder named `~` \
@@ -1764,13 +1764,12 @@ fn named_path_with_home(
 }
 
 /// The path a tool asked for, absolute and with every link followed.
-fn resolve_request(ctx: &dyn ToolContext, requested: &str) -> Option<PathBuf> {
+fn resolve_request(ctx: &dyn ToolContext, requested: &str) -> Result<PathBuf, String> {
     let raw = named_path(
-        &canonical_existing_root(ctx.working_directory()).ok()?,
+        &canonical_existing_root(ctx.working_directory())?,
         requested,
-    )
-    .ok()?;
-    resolve_existing_prefix(&raw, requested).ok()
+    )?;
+    resolve_existing_prefix(&raw, requested)
 }
 
 /// The private place holding `target` that a grant of `root` would not
@@ -1782,18 +1781,13 @@ fn closed_place_holding(target: &Path, root: &Path, private: &[PrivatePlace]) ->
         .map(|place| place.path.clone())
 }
 
-fn approval_root_for_request(
-    ctx: &dyn ToolContext,
-    requested: &str,
-    directory_target: bool,
-) -> Option<PathBuf> {
-    let resolved = resolve_request(ctx, requested)?;
+fn approval_root_for_request(resolved: &Path, directory_target: bool) -> &Path {
     // Missing parents are part of the requested location, not a reason to
     // grant access to a broader existing ancestor.
     if resolved.is_dir() || (directory_target && !resolved.exists()) {
-        Some(resolved)
+        resolved
     } else {
-        resolved.parent().map(Path::to_path_buf)
+        resolved.parent().unwrap_or(resolved)
     }
 }
 
@@ -2276,6 +2270,42 @@ mod tests {
         let dir = tmp_workspace();
         let result = validate_path(dir.path(), ".");
         assert!(result.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parent_step_through_a_file_fails_without_asking_for_access() {
+        use crate::tool::{
+            Tool, file_edit::FileEditTool, file_read::FileReadTool, file_write::FileWriteTool,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = writable_test_context(dir.path(), vec![]);
+        std::fs::write(dir.path().join("file"), "text").unwrap();
+        std::fs::write(dir.path().join("note"), "original").unwrap();
+        let path = "file/../note";
+        let read = FileReadTool {
+            max_output_bytes: 1024,
+        };
+        let edit = json!({"changes": [{"path": path, "edits": [
+            {"type": "replace", "old_text": "original", "new_text": "changed"}
+        ]}]});
+        for (tool, params) in [
+            (&read as &dyn Tool, json!({"path": path})),
+            (&FileWriteTool, json!({"path": path, "content": "changed"})),
+            (&FileEditTool, edit),
+        ] {
+            let error = tool.execute(params.clone(), &ctx).await.unwrap_err();
+            assert!(
+                matches!(error, ToolError::BeforeExecution { .. }),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("not a directory"), "{error}");
+            assert!(places_shut_to(tool.name(), &params, None, &[], &ctx).is_empty());
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note")).unwrap(),
+            "original"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2934,7 +2964,7 @@ mod regression_tests {
             root.join("new/notes")
         );
         assert_eq!(
-            approval_root_for_request(&ctx, "new/notes", false).unwrap(),
+            approval_root_for_request(&resolve_request(&ctx, "new/notes").unwrap(), false),
             root.join("new")
         );
         let error = location_approval_error(

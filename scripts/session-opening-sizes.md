@@ -58,3 +58,11 @@ includes the short list. Search still covers entries that do not fit.
 | `tool_help` | 204 |
 | `tool_call` | 183 |
 | `browser_snapshot` | 108 |
+
+## Starting-agent choice with the full list
+
+A separate measurement on 30 December used the single starting-agent
+choice before the action help and shorter default list were integrated.
+The 56 definitions cost 41,873 tokens on a fresh install and 42,684 with
+everything on. Of those, `agent_definition` used 1,662 tokens and
+`topic` used 1,267 in both configurations.

@@ -7,20 +7,25 @@ use swage_tool::tool::AboutOtherTools;
 
 use super::ResourceRoutes;
 
+pub(super) const AGENT_ROUTES: &[&str] = &[
+    "list_general_agent_definitions",
+    "list_topic_agent_definitions",
+    "set_default_agent",
+];
+
 pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
     resource: configuration::TOPIC,
     about: "Read, create, change or delete this installation's topics. A topic is shared \
         context that sessions are started in: its own memory, files and configuration, the \
-        folders on this machine its sessions work in, the surfaces each new session opens \
-        with, and the agent new sessions start with. Sessions started in no topic are in \
-        the general scope, which cannot be deleted.\n\n\
+        folders on this machine its sessions work in, and the surfaces each new session \
+        opens with. Sessions started in no topic are in the general scope, which cannot be \
+        deleted.\n\n\
         Use it when the person asks about a topic, or for one to be created, renamed, \
         described, tagged or deleted, a folder to be attached to it, detached, trusted or \
-        pointed at the place it has moved to, a saved surface to open in its new sessions, \
-        or new sessions, in a topic or the whole installation, to start with another \
-        agent. A topic's security checks, and the preset its new sessions start under, are \
-        read and changed with `security_settings`. An agent is made, changed or deleted \
-        with `agent_definition`.\n\n\
+        pointed at the place it has moved to, or a saved surface to open in its new \
+        sessions. A topic's security checks, and the preset its new sessions start under, \
+        are read and changed with `security_settings`. The agent its new sessions start \
+        with is chosen with `agent_definition`, as the installation's is.\n\n\
         Deleting a topic deletes every session in it, with the folder Swage made for each \
         one's files unless something else uses it, and cannot be undone. The topic this \
         session is in cannot be deleted from here. Before you delete one, warn the person \
@@ -46,7 +51,8 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         },
         AboutOtherTools {
             tools: &["agent_definition"],
-            text: " An agent is made, changed or deleted with `agent_definition`.",
+            text: " The agent its new sessions start with is chosen with `agent_definition`, as \
+                the installation's is.",
         },
     ],
     operations: &[

@@ -281,6 +281,30 @@ impl super::Tool for ModelProviderTool {
         definition::DESCRIPTION
     }
 
+    fn about_other_tools(&self) -> &[swage_tool::tool::AboutOtherTools] {
+        definition::ABOUT_OTHER_TOOLS
+    }
+
+    fn describe_with_grants(
+        &self,
+        _: &[&swage_tool::operation::Operation],
+        held: &dyn Fn(&str) -> bool,
+    ) -> Option<(String, Value)> {
+        // The topic grant lists agent_definition but cannot edit an agent.
+        let grant = super::agent_definition::NAME;
+        if held(grant) {
+            return None;
+        }
+        let stretch = self
+            .about_other_tools()
+            .iter()
+            .find(|s| s.tools.contains(&grant))?;
+        Some((
+            self.description().replacen(stretch.text, "", 1),
+            self.parameters(),
+        ))
+    }
+
     fn parameters(&self) -> Value {
         definition::parameters()
     }

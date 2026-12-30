@@ -1664,15 +1664,15 @@ impl TurnAccess {
     /// What the turn's calls of tools are checked against, before a remembered
     /// answer or how freely the agent runs is counted.
     fn tool_rules(&self) -> swage_tool::permission::PermissionConfig {
-        super::expanded_permissions(
-            &self.config.runtime.tools.permissions,
+        super::turn_permissions(
+            &self.config,
             &self.state.active_config().runtime.tools.permissions,
             &self.state.tool_names(),
         )
     }
 
     fn before_answers(&self, policy: &TrustedWorkspacePolicy) -> RunAccess {
-        use swage_tool::permission::{denies_name, permits, withholds};
+        use swage_tool::permission::permits;
         let folder = |path: &Path, access| {
             path_text(&sandbox_path(path)).map(|path| Resource::folder(path, access))
         };
@@ -1787,14 +1787,13 @@ impl TurnAccess {
         // Dispatch has already combined both scopes and escaped literal
         // bundle members. Keep those same rules when handing work on.
         let mut refused: Vec<_> = rules.deny.iter().map(|name| tool_named(name)).collect();
-        // One that no denial names is withheld with a tool whose work it does.
+        // An operation that requires an explicit grant cannot be
+        // obtained later through a wildcard.
         refused.extend(
             keys.into_iter()
                 .filter(|name| {
-                    (withholds(&rules.allow, &rules.deny, name, |_, _| false)
-                        && !denies_name(&rules.deny, name, |_, _| false))
-                        || (operation::named_only(name)
-                            && !permits(&rules.allow, &rules.deny, name, |_, _| false))
+                    operation::named_only(name)
+                        && !permits(&rules.allow, &rules.deny, name, |_, _| false)
                 })
                 .map(tool_named),
         );

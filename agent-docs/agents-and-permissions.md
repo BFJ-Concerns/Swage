@@ -30,8 +30,7 @@ the choice that applies names an agent that is gone or not selectable, it
 starts on `gateway`. Read the one in force from `is_default` in `GET
 /api/agent-definitions` or a topic's list. To change it use
 `agent_definition`'s `set_default` and `clear_default` (see [Creating and
-editing definitions](#creating-and-editing-definitions)), `topic`'s
-`set_default_agent`, or `PUT /api/agent-definitions/default`. `agent_id` on
+editing definitions](#creating-and-editing-definitions)), or `PUT /api/agent-definitions/default`. `agent_id` on
 `POST /api/conversations` names another agent for that conversation alone.
 
 ### How the overlay works
@@ -88,10 +87,11 @@ delegation grants still apply; this tool cannot grant itself access.
 | `create` | Requires `id`, `display_name`, `description`, and `instructions`; refuses an existing id at the chosen scope |
 | `update` | Requires `id` at the chosen scope; changes only supplied fields and refuses a missing definition. Supplied text replaces the whole field. |
 | `delete` | Requires `id` at the chosen scope; permanently removes the definition and refuses a missing one. Schedules that run as it stop until it is restored at that scope, and the answer lists them in `schedules_that_no_longer_run` (`id`, `message`) |
-| `list` | Returns the session's effective definitions, built-ins included, each with `selectable` and with `is_default` on the one new conversations in this topic start with. Reads no other argument |
+| `list` | Returns the effective definitions for the selected place, built-ins included, with `selectable` and `is_default`. The response includes `default_agent` only where that place has a choice of its own. The global list excludes definitions local to General |
 | `set_default` | Requires `id`, as `list` shows it; makes that agent the one new conversations start with. `global` scope sets the installation's choice (a global definition or the built-in assistant), `topic` the calling session's topic's own (any selectable agent). Changes no definition |
-| `clear_default` | Reads `scope` alone; removes the choice there. A topic then follows the installation's, and the installation uses the built-in assistant |
-| `scope` | `global` by default; `topic` targets the calling session's topic (or the general scope when no topic is selected), never another topic. Topic definitions shadow global definitions with the same id. Update and delete address the specified scope. |
+| `clear_default` | Removes the choice at the selected place. A topic then follows the installation's, and the installation uses the built-in assistant |
+| `scope` | `topic` by default for `list`, `global` otherwise. `topic` targets the calling session’s topic (General when no topic is selected). Topic definitions shadow global definitions with the same id. Update and delete address the specified scope. |
+| `topic` | With the `topic` grant, a topic name or id for `list`, `set_default` and `clear_default` only. Incompatible with global scope. This grant alone offers those actions for any topic and the installation, with no editing rights. |
 | `model_id`, `tool_permissions`, `skills`, `output_schema`, `output_max_retries` | Optional on create. On update, omission preserves the field; `null` clears it (`skills` becomes empty). |
 | `light_work` | `true` or `false`; `false` when omitted on create. On update, omission keeps the mark, `false` removes it, and `null` is refused. |
 
@@ -215,7 +215,7 @@ parameters and body schema and runs nothing.
 | `settings` | Route-made (`tool/resource/settings.rs`): `get_settings`, `change_settings`, `discover_provider_models`, `check_provider_model`, `describe_provider_capabilities`, `get_provider_wrappers`, `save_provider_wrappers`, `get_restart_status`, `restart_gateway` | The install's [Settings document](#settings-from-an-agent) and [provider call wrappers](#editing-provider-call-wrappers) |
 | `skill` | Route-made (`tool/resource/skill.rs`): `list_skills`, with `topic_id` in `query` to include a topic's, `agent_id` one agent's own, and `every_agent` those only an agent's directory holds; `switch_skill` | Whether a skill is on for the install, at once, the calling turn's later calls included |
 | `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes, for Telegram alone, each used once and lasting 24 hours. A chat that redeems a new code moves to that code's topic and agent, in a new session. `list_channel_link_codes` gives an agent each code as `[REDACTED]`. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
-| `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
+| `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
 | `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `search_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort`, `get_permission_preset`, `switch_permission_preset` | Conversations as the sidebar and the conversation view change them. `search_conversations` (`service/conversation/search.rs`) looks in the text recorded for every thread, and builds and masks the view of only those that can match, so a search shows no more than `get_thread` does; `get_thread` with `around_message_id` reads the few messages about a match. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. See [Permission presets](#permission-presets) for switching an open session. |
 | `secret` (not in the bundle) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret`, `change_secret`, `remove_secret` | The secrets API. No answer to an agent carries a value. See [Secrets from an agent](#secrets-from-an-agent) |
 | `remembered_answer` (not in the bundle) | Route-made (`tool/resource/remembered_answer.rs`): `list_remembered_answers`, `list_topic_remembered_answers`, `forget_remembered_answer` | Settings → Security's remembered answers. `forget_answer` records `answer_forgotten` with `source` and the forgetting agent, its session and turn (`agent_id`, `agent_session_id`, `agent_turn_id`), beside the answer's own `session_id`. |
@@ -239,7 +239,7 @@ only reads too. `settings`' `discover_provider_models` is a `POST`, since it
 saves the listing it reads.
 
 After the call hook and before validation, `Tool::normalise_call` drops
-the declared arguments other than `action` for `agent_definition`'s `list`.
+the declared arguments other than `action`, `scope` and `topic` for `agent_definition`'s `list`.
 For `model_provider`, `session_effort`, `security_settings`, `plugin_settings`
 and `plugin_package`, it drops the arguments in the tool's `IGNORED` table
 for that action (`swage-tool/src/normalisation.rs`). Unknown arguments remain
@@ -557,7 +557,8 @@ dispatching one as `acted_on_session_id`.
   folder, and `set_default_agent`.
 - `list_topics` gives an agent no `security` or `security_error`. Read a topic's
   checks with `security_settings`.
-- `set_default_agent` (`PUT /api/agent-definitions/default`) sets the
+- Existing calls to the three starting-agent operations still work. Only `agent_definition` advertises the choice.
+  `set_default_agent` (`PUT /api/agent-definitions/default`) sets the
   installation's starting agent with no `topic_id`, and a topic's with one.
   `list_general_agent_definitions` and `list_topic_agent_definitions` give the
   agents it can choose, by id and display name, with the current one marked
