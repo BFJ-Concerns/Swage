@@ -305,9 +305,13 @@ async fn surface_in_session(
         .get_page(surface_id)
         .await
         .map_err(|error| failed(tool, error))?
-        .filter(|page| page.session_id == session.id || offered == Offered::SurfaceGrant)
         .ok_or_else(|| invalid(tool, format!("no surface with id {surface_id}")))?;
     if surface.session_id != session.id {
+        if offered == Offered::OwnGrant {
+            return Err(
+                failed(tool, "That surface belongs to another conversation.").before_execution(),
+            );
+        }
         return Err(invalid(
             tool,
             "That surface belongs to another conversation. A call for another conversation needs its session_id.",

@@ -828,6 +828,19 @@ async fn a_foreign_page_refusal_only_names_a_conversation_argument_the_agent_can
                 .dispatch(tool, args.clone(), &context, "gateway")
                 .await
                 .unwrap_err();
+            if !grants.contains(&ANY) {
+                assert_eq!(
+                    error.execution(),
+                    swage_protocol::client::conversation::ToolExecution::refused()
+                );
+                let message = swage_agent::agent::format_tool_error_for_model(&error);
+                assert!(!message.contains(&local.to_string()));
+                assert!(message.contains("another conversation"));
+                for private in ["session_id", "Private plans", &other.id.to_string()] {
+                    assert!(!message.contains(private));
+                }
+                continue;
+            }
             let ToolError::InvalidParameters { message, .. } = error else {
                 panic!("{error:?}");
             };
