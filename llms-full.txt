@@ -2204,6 +2204,7 @@ The `[context]` section of the configuration cascade (Global → Topic → Agent
 | `timeout` | positive integer | `5` | Assembly timeout in seconds |
 | `budget` | integer or absent | absent | Context token budget; must be positive when set |
 | `compaction_threshold` | `{ messages = N }` or `{ tokens = N }`, or absent | absent (100 messages) | Size past which a turn's context is compacted; `N` must be positive |
+| `diagnose_failures` | boolean | true | Whether repeated failures trigger diagnosis and replacement of older messages |
 | `diagnosis_reader_model` | string or absent | absent (session's own model) | Model entry or alias for the diagnosis readers during wall succession |
 | `diagnosis_synthesis_model` | string or absent | absent (session's own model) | Model entry or alias for the diagnosis synthesis during wall succession |
 
@@ -2588,11 +2589,12 @@ tool result and not marked `delivered`) wherever the history holds one:
 
 A wall is a repeated failure. Where a session meets one, whatever the
 context's size, a diagnosis of the older history written by models replaces
-it. Swage checks two triggers across the six most recent turns in
+it. With `context.diagnose_failures = false` only the usual compaction
+threshold applies. Otherwise Swage counts failures since the last
+successful tool call across the six most recent turns in
 `TurnState::Completed`, `Incomplete`, `Failed` or `Interrupted` state:
 
-- 3 failures of the identical tool call (same tool, same arguments) anywhere in
-  that window, or
+- 3 failures of the identical tool call (same tool, same arguments), or
 - at least 5 failed tool calls and failed turns combined.
 
 The first trigger is checked first; when both are present, the repeated-call
@@ -6391,7 +6393,8 @@ The partial text the model produced is retained on the assistant message.
 
 The agent loop ends a turn as `Failed` (`AgentError::RepeatedToolFailure`)
 once one call, the same tool with the same arguments, has failed
-`tools.max_identical_failures` times (default 3, from 1 to 100). A call
+`tools.max_identical_failures` times (default 3, from 1 to 100) since the
+last successful tool call or the start of the turn. A call
 refused without running (`ToolOutcome::Refused`) counts in every turn; a
 call that ran and failed counts only where approval prompts are off, an
 unattended turn. The failure message names the tool, how many times, and

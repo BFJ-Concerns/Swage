@@ -53,6 +53,7 @@ export function emptySettings(): SettingsResponse {
     },
     context: {
       assembly: "default",
+      diagnose_failures: true,
       alternatives: [],
       timeout: 5,
       budget: null,

@@ -3441,7 +3441,10 @@ three times by default, and its explanation names the tool and the last refusal.
 call that ran and failed counts the same way only in a turn nobody attends,
 such as a scheduled or delegated one: in a conversation you are in, a
 command that fails, a test run among them, can fairly be run again once the
-work it checks has changed, and you can stop the turn. Set
+work it checks has changed, and you can stop the turn. A successful tool
+call, including an edit or a passing test run, starts the count afresh.
+Alternating between failing commands still counts towards each command’s
+limit. Set
 `max_identical_failures` under `[tools]` to change the bound, from 1 to 100.
 
 ## Gateway lifecycle

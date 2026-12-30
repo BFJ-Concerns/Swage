@@ -122,7 +122,9 @@ async fn attributed_succession(
     let mut shadows = Vec::new();
     let mut degradation = None;
     if let Some(thread_id) = turn.diagnosis_thread {
-        degradation = recent_degradation(turn.state.storage.as_ref(), thread_id).await;
+        if turn.config.runtime.context.diagnose_failures {
+            degradation = recent_degradation(turn.state.storage.as_ref(), thread_id).await;
+        }
         shadows = Box::pin(crate::turn::succession_shadows(
             turn.state,
             &turn.graph.graph,
