@@ -7,7 +7,7 @@
 //! before it runs, meets the hooks and the dispatcher's gates, asks the
 //! person where one asks, and settles with its result masked.
 
-use std::collections::HashMap;
+use crate::repeated_failures::{CallProgress, FailureRun};
 
 use super::{
     Agent, AgentConfig, AgentError, AgentEvent, Arc, ChatMessage, NewToolCall, PreToolUseOutcome,
@@ -34,25 +34,12 @@ pub(super) struct SettledCall {
     pub(super) outcome: Option<swage_protocol::client::conversation::ToolOutcome>,
 }
 
-/// The calls of a turn that keep failing with the same arguments.
-///
-/// Keyed by the tool and its arguments with every object's keys sorted, so a
-/// call whose arguments differ only in key order is the same call. Each holds
-/// how many times it failed and whether every one of those was refused
-/// without running.
+/// Repeated refusals count in every turn. When a person is watching,
+/// leave it to them to stop a command that ran and failed.
 #[derive(Default)]
-pub(super) struct IdenticalFailures(HashMap<(String, Vec<u8>), (u32, bool)>);
+pub(super) struct IdenticalFailures(FailureRun);
 
 impl IdenticalFailures {
-    /// Count `call`, which settled as `settled`, where it failed.
-    ///
-    /// The same call failing again and again ends the turn at the bound,
-    /// saying what failed. A call refused before it ran counts in every
-    /// turn: nothing it changes can make the same arguments pass, and a
-    /// person watching cannot tell a model correcting itself from one that
-    /// will never stop. A call that ran and failed counts only in a turn
-    /// nobody attends, since a command that fails, a test run among them, can
-    /// fairly be run again once the work it checks has changed.
     pub(super) fn note(
         &mut self,
         call: &ToolCall,
@@ -60,27 +47,24 @@ impl IdenticalFailures {
         config: &AgentConfig,
     ) -> Result<(), AgentError> {
         use swage_protocol::client::conversation::ToolOutcome;
-        let Some(outcome) = settled.outcome.filter(|_| settled.is_error) else {
+        let Some(outcome) = settled.outcome else {
             return Ok(());
         };
-        let refused = outcome == ToolOutcome::Refused;
-        if !refused && config.approval_prompts_enabled {
+        if config.approval_prompts_enabled && outcome == ToolOutcome::Failed {
             return Ok(());
         }
-        let identity = (
-            call.name.clone(),
-            swage_core::canonical_json_bytes(&call.arguments),
-        );
-        let (failures, all_refused) = self.0.entry(identity).or_insert((0, true));
-        *failures += 1;
-        *all_refused &= refused;
-        if *failures < config.max_identical_tool_failures.clamp(1, 100) {
+        let CallProgress::Failure { count, all_refused } =
+            self.0.observe(&call.name, &call.arguments, outcome)
+        else {
+            return Ok(());
+        };
+        if count < config.max_identical_tool_failures.clamp(1, 100) as usize {
             return Ok(());
         }
         Err(AgentError::RepeatedToolFailure(reason_for_ending(
             &call.name,
-            *failures,
-            *all_refused,
+            count,
+            all_refused,
             &settled.content,
         )))
     }
@@ -89,7 +73,7 @@ impl IdenticalFailures {
 /// What a turn ended by the same call failing again and again tells the
 /// person: which tool, how many times, whether none of those times ran,
 /// and the last call's result.
-fn reason_for_ending(tool: &str, times: u32, all_refused: bool, last: &str) -> String {
+fn reason_for_ending(tool: &str, times: usize, all_refused: bool, last: &str) -> String {
     let times = match times {
         1 => "once".to_owned(),
         2 => "twice".to_owned(),

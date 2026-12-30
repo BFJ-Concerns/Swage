@@ -3511,7 +3511,8 @@ The partial text the model produced is retained on the assistant message.
 
 The agent loop ends a turn as `Failed` (`AgentError::RepeatedToolFailure`)
 once one call, the same tool with the same arguments, has failed
-`tools.max_identical_failures` times (default 3, from 1 to 100). A call
+`tools.max_identical_failures` times (default 3, from 1 to 100) since the
+last successful tool call or the start of the turn. A call
 refused without running (`ToolOutcome::Refused`) counts in every turn; a
 call that ran and failed counts only where approval prompts are off, an
 unattended turn. The failure message names the tool, how many times, and

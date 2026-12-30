@@ -31,6 +31,10 @@ budget?: number | null,
  */
 compaction_threshold?: CompactionThresholdConfig | null,
 /**
+ * When calls or turns keep failing, replace older messages with notes and a diagnosis. Switch off to keep the usual conversation history and size limits.
+ */
+diagnose_failures: boolean,
+/**
  * The model entry (a catalogue name or alias) that reads the history
  * for where things went wrong when a session keeps hitting walls.
  * Unset, the session's own model reads it.

@@ -266,6 +266,18 @@ export const settingsControls = [
         ],
         "description": "When a turn's context is too large and the turn continues on a\nsuccessor: a message count or a token count. Unset, a turn compacts\nonce its thread holds more than 100 messages."
       },
+      "diagnose_failures": {
+        "default": true,
+        "description": "When calls or turns keep failing, replace older messages with notes and a diagnosis. Switch off to keep the usual conversation history and size limits.",
+        "title": "Repeated failures",
+        "type": "boolean",
+        "x-input-label": "Diagnose repeated failures",
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ]
+      },
       "diagnosis_reader_model": {
         "description": "The model entry (a catalogue name or alias) that reads the history\nfor where things went wrong when a session keeps hitting walls.\nUnset, the session's own model reads it.",
         "type": [
@@ -1000,7 +1012,7 @@ export const settingsControls = [
         "type": "array"
       },
       "max_identical_failures": {
-        "description": "Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.",
+        "description": "End the turn after this many failures of the same tool with the same arguments since the last successful tool call. Refusals count in every turn. Calls that ran and failed count only in unattended turns.",
         "format": "uint32",
         "minimum": 0,
         "type": "integer"

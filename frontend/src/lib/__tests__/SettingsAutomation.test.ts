@@ -46,6 +46,19 @@ describe("SettingsPage: automation", () => {
     closeInstallation();
   });
 
+  it("lets the person switch off diagnosis without changing the failure limit", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    const diagnosis = document.querySelector<HTMLInputElement>('input[aria-label="Diagnose repeated failures"]')!;
+    expect(diagnosis.checked).toBe(true);
+    diagnosis.click();
+    await waitForSaveCall();
+    const body = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(body.context?.diagnose_failures).toBe(false);
+    expect(body.tools).toBeUndefined();
+  });
+
   it("saves a cleared approval timeout as no timer", async () => {
     const settings = configuredProvider();
     settings.hitl = { timeout: 1, timeout_policy: "reject" };

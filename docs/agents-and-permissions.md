@@ -2021,6 +2021,7 @@ the global setting, and an agent-level file can override the topic's.
 | `timeout` | `5` (seconds, at least 1) | How long assembly may take before timing out |
 | `budget` | unset | Token budget for the assembled context; must be positive when set |
 | `compaction_threshold` | unset (100 messages) | When to compact — `{ messages = N }` or `{ tokens = N }` |
+| `diagnose_failures` | true | Let Swage diagnose repeated failures and use its notes in place of older messages |
 | `diagnosis_reader_model` | unset (session's model) | Model for the diagnosis readers during wall succession |
 | `diagnosis_synthesis_model` | unset (session's model) | Model for the diagnosis synthesis during wall succession |
 
@@ -2392,13 +2393,18 @@ When a session's calls or turns keep failing, Swage has models work out what
 went wrong and carries the session on from their account in place of the older
 messages, however small the context still is. Such a repeated failure is
 called a wall. Swage finds one in the six most recent completed, incomplete,
-failed or interrupted turns when there are:
+failed or interrupted turns. A successful tool call, including an edit or
+a passing check, starts both counts afresh. Swage looks for either of
+these patterns since the last success:
 
 - three failures of the identical tool call (same tool, same arguments)
-  anywhere in that window, or
+  even with other failures in between, or
 - at least five failed tool calls and failed turns combined.
 
-Where both hold, the repeated call is the one reported.
+Where both hold, the repeated call is the one reported. Turn off **Diagnose
+repeated failures** in Settings or set `diagnose_failures = false` under
+`[context]` to keep the usual history and size limits even when calls
+keep failing. The limit on repeated calls in a turn still applies.
 
 The older history is then read once. Separate
 readers each report on part of it: what that part established and where the
