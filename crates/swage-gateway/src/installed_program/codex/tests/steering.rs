@@ -138,7 +138,7 @@ async fn run(
     (ran, source)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn only_the_message_in_the_answered_request_leaves_the_queue() {
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
@@ -194,7 +194,7 @@ async fn only_the_message_in_the_answered_request_leaves_the_queue() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn acceptance_or_an_unrelated_response_leaves_the_message_pending() {
     let id = Uuid::new_v4();
     let mut unrelated = response("other");
@@ -237,7 +237,7 @@ async fn acceptance_or_an_unrelated_response_leaves_the_message_pending() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_codex_that_drops_client_ids_is_not_offered_steering() {
     let mut start = user_item("opening", "scripted turn");
     start["params"]["item"]["clientId"] = Value::Null;
@@ -247,7 +247,7 @@ async fn a_codex_that_drops_client_ids_is_not_offered_steering() {
     assert!(!source.polled.load(Ordering::Relaxed));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn yes_during_an_approval_goes_only_to_the_agent() {
     let id = Uuid::new_v4();
     let (ran, _) = run(

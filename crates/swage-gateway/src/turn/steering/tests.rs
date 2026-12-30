@@ -124,7 +124,9 @@ async fn steering_during_a_tool_call_keeps_the_work_and_its_order_after_reopenin
         storage.clone(),
         Arc::new(provider),
         sandboxed_turn_config(),
-        crate::tool::ToolDispatcher::allow_all(vec![tool.clone()]),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            tool.clone() as Arc<dyn swage_tool::tool::Tool>
+        ]),
         None,
     )
     .with_test_sandbox();
