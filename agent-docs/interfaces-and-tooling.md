@@ -3195,8 +3195,10 @@ the provider attempt. To show arguments in an open preview, subscribe to
 `replace: true`. Replace the preview with that frame’s `content` and append
 subsequent fragments with `replace: false`. Unsubscribe when the preview
 closes, with `{"type":"unsubscribe","channels":["tool_arguments"]}`, which is
-not acknowledged. The text may be incomplete or truncated. Clear all previews
-on `tool_preparation_ended` or when the turn ends. A provider can abandon a
+not acknowledged. The text may be incomplete or truncated. When `tool_preparation_ended` carries
+an `index`, retire only the preview with that index so other calls still being
+prepared remain visible; when `index` is absent or the turn ends, clear all
+previews. A provider can abandon a
 call before execution. Only `tool_start` means the call is running and
 supplies its complete arguments. A `tool_progress` frame gives a running
 call's latest `message` on what it has done so far, in place of any before it.
