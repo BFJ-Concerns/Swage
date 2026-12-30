@@ -49,7 +49,9 @@ fn with_echo(
             swage_config::model::RequireApprovalEntry::Simple("echo".into()),
         ]),
         state.active_provider(),
-        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(crate::test_support::echo_tool())]),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(crate::test_support::echo_tool()) as Arc<dyn crate::tool::Tool>
+        ]),
     );
     (state, provider)
 }
