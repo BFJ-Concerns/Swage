@@ -947,3 +947,91 @@ async fn board_read_during_a_busy_turn_counts_only_the_posts_sent_to_the_model()
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_starting_conversation_can_speak_for_the_person_on_the_board_only() {
+    let (state, session) = sqlite_state_with_session().await;
+    let d = dispatcher(&[
+        "workflow_run",
+        "workflow_question",
+        BoardUse::ReadForPerson.name(),
+        BoardUse::TakePartForPerson.name(),
+    ]);
+    let ctx = context(&state, session, &d);
+    let source = r#"
+        await openBoard({workers:[]});
+        await openDiscussion({title:"Edition",body:"Print on linen"});
+        return await hold({content:"Publish?",verdicts:["yes","no"]});
+    "#;
+    let run = d
+        .dispatch(
+            WORKFLOW_RUN,
+            json!({"source":source,"wait":true}),
+            &ctx,
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    let id = &run["id"];
+    let read = json!({"view":"discussions","run_id":id,"for_person":true});
+    let listing = d
+        .dispatch(WORKFLOW_INSPECT, read, &ctx, "gateway")
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(listing["reading_as"], "operator");
+    let discussion = &listing["discussions"][0]["discussion_id"];
+    let snapshot = async || {
+        state
+            .storage
+            .board_snapshot(serde_json::from_value(id.clone()).unwrap())
+            .await
+            .unwrap()
+    };
+    for action in ["discussion_follow", "discussion_reply", "discussion_leave"] {
+        let mut args =
+            json!({"for_person":true,"run_id":id,"action":action,"discussion_id":discussion});
+        if action == "discussion_reply" {
+            args["body"] = json!("Use cotton.");
+            args["send_id"] = json!("cotton");
+        }
+        let ToolError::RequiresApproval { call } = d
+            .dispatch(WORKFLOW_CONTROL, args, &ctx, "gateway")
+            .await
+            .unwrap_err()
+        else {
+            panic!("each board change must ask")
+        };
+        assert!(d.asks_each_time(&call.subject, &call.name, &call.arguments));
+        if action == "discussion_reply" {
+            assert_eq!(snapshot().await.posts.len(), 1);
+        }
+        let result = d
+            .dispatch_approved(&call.name, call.arguments, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(result["following"], action != "discussion_leave");
+    }
+    let board = snapshot().await;
+    assert_eq!(board.posts[1].source.session_id, Some(session));
+    assert_eq!(board.posts[1].post.body, "Use cotton.");
+    let question = &run["questions"][0];
+    assert_eq!(question["asks"], "Publish?");
+    let answer = json!({"action":"answer","question_id":question["question_id"],"verdict":"yes","for_person":true});
+    assert!(
+        d.dispatch_approved(WORKFLOW_CONTROL, answer, &ctx, "gateway")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        state
+            .storage
+            .open_workflow_questions(board.directory.run_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

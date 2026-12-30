@@ -1097,14 +1097,8 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
 }
 
 /// What `workflow_control` says of taking part in a board's discussions.
-/// `answers` is whether the agent is offered `answer`, and `stands_in`
-/// whether it has already been told which runs take nothing in the person's
-/// place.
-fn board_taking_part(
-    on_board: &dyn Fn(BoardUse) -> bool,
-    answers: bool,
-    stands_in: bool,
-) -> String {
+/// `answers` is whether the agent is offered `answer`.
+fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> String {
     let (own, for_person) = (
         on_board(BoardUse::TakePart),
         on_board(BoardUse::TakePartForPerson),
@@ -1226,18 +1220,10 @@ fn board_taking_part(
              the same addresses, and a `discussion_id` is taken only on the board of the run \
              named with it, so a reply cannot land on another team's board. ",
         );
-        if stands_in {
-            text.push_str(
-                "A run that takes no answer in the person's place takes no `discussion_` \
-                 action in it either.",
-            );
-        } else {
-            text.push_str(
-                "A run that your own work started takes no `discussion_` action in their \
-                 place: ",
-            );
-            text.push_str(RUNS_OF_YOUR_OWN_WORK);
-        }
+        text.push_str(
+            "You can do this for a run this conversation started. A worker on that run \
+             takes part only as itself.",
+        );
     }
     text
 }
@@ -1334,8 +1320,8 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
              person asks you to answer a run, or has told you how to decide what runs ask. \
              Give only an answer they have told you to give. Where their instructions do \
              not cover the question, leave the run waiting and tell them what it asks. A \
-             run that your own work started takes nothing in their place, neither an \
-             answer nor an event: ",
+             run that your own work started takes neither an \
+             answer nor an event in their place: ",
         );
         text.push_str(RUNS_OF_YOUR_OWN_WORK);
         if as_itself {
@@ -1359,7 +1345,7 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
     }
     if board {
         text.push_str("\n\n");
-        text.push_str(&board_taking_part(on_board, answer, stands_in));
+        text.push_str(&board_taking_part(on_board, answer));
     }
 
     let mut actions = Vec::new();

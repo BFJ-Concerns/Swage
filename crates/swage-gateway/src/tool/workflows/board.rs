@@ -186,9 +186,14 @@ impl<'a> Call<'a> {
                     .await
                     .map_err(|e| failed(name, e))?
                     .ok_or_else(|| invalid(name, text::RUN_HAS_NO_BOARD))?;
-                crate::stand_in::refuse_own_run(state, &caller.into(), &record)
-                    .await
-                    .map_err(error)?;
+                // The starting conversation may discuss its own run. Its
+                // workers still use their own membership. Decisions and
+                // events go through the separate stand-in checks.
+                if record.dispatching_session_id != Some(session) {
+                    crate::stand_in::refuse_own_run(state, &caller.into(), &record)
+                        .await
+                        .map_err(error)?;
+                }
                 (run, BoardCaller::ForOperator(agent), text::RUN_HAS_NO_BOARD)
             }
             BoardUse::Read | BoardUse::TakePart => {
