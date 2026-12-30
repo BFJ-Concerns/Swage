@@ -51,6 +51,7 @@ impl Agent {
     pub(crate) async fn answer_tool_question(
         &self,
         pending: PendingQuestion,
+        stop: &swage_tool::call_stop::CallStop,
         execution: &TurnExecutionContext,
         event_tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &CancellationToken,
@@ -122,7 +123,10 @@ impl Agent {
                 // that outlives the call (the browser's held navigation)
                 // records the page's fate from it.
                 let _ = answer.send(Err(QuestionError::Expired));
-                return Err(AgentError::ToolQuestionTimedOut { account: None });
+                return Err(AgentError::ToolQuestionTimedOut {
+                    account: None,
+                    execution: stop.interrupted_execution(),
+                });
             }
             ApprovalGateOutcome::Interrupted => return Err(AgentError::Cancelled),
         };

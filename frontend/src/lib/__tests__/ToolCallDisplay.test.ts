@@ -245,6 +245,27 @@ describe("error state (status='error')", () => {
     expect(document.querySelector(".result-preview")?.textContent).toMatch(/^Command timed out after 90s\.\nbuilding/);
   });
 
+  it.each([true, false])("shows missing output and the files kept after Stop (live %s)", (isLive) => {
+    const result = {
+      stopped: true, partial: true, termination: "ending", output: "installing",
+      output_incomplete: "Output collection ended before both streams closed.",
+      stdout_artifact_path: "update/stdout.txt", stderr_artifact_path: "update/stderr.txt",
+    };
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: {
+        toolCall: makeErrorCall({ tool: "administrator_command", status: "cancelled", result: isLive ? result : JSON.stringify(result) }),
+        isLive,
+      },
+    });
+    flushSync(() => document.querySelector<HTMLButtonElement>(".tool-header[aria-expanded=false]")?.click());
+    const detail = document.querySelector(".tool-result .result-content")?.textContent;
+    expect(detail).toContain("installing");
+    expect(detail).toContain(result.output_incomplete);
+    expect(detail).toContain(result.stdout_artifact_path);
+    expect(detail).toContain(result.stderr_artifact_path);
+  });
+
   it("shows a reason when a shell command failed silently", () => {
     const diagnostic = "Command exited with code 1. No output was captured.";
     component = mount(ToolCallDisplay, {

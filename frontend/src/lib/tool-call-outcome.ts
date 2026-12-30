@@ -44,27 +44,36 @@ function stoppedWithItsTurn(call: ToolCallView): boolean {
 function stopOf(call: ToolCallView, didNotRun: boolean): string | null {
   // A stopped agent is said in its own words beside the call.
   if (childWasStopped(call) || !stoppedWithItsTurn(call)) return null;
-  if (didNotRun) return "Stopped before it ran.";
-  if (displayedTool(call) === "administrator_command") {
-    switch (termination(call)) {
-      case "ended": return "The administrator command ended.";
-      case "ending": return "The administrator command was still ending when Swage replied.";
-      default: return "Stop requested. The administrator command may still be running.";
-    }
-  }
-  return "Stopped part-way. It may not have finished.";
+  if (didNotRun) return displayedTool(call) === "administrator_command"
+    ? "Stopped before the administrator command ran."
+    : "Stopped before it ran.";
+  return administratorEnd(call) ?? "Stopped part-way. It may not have finished.";
 }
 
-function termination(call: ToolCallView): unknown {
+function administratorEnd(call: ToolCallView): string | null {
+  if (displayedTool(call) !== "administrator_command") return null;
   let result: unknown = call.result;
   if (typeof result === "string") {
     try {
       result = JSON.parse(result);
     } catch {
-      return null;
+      result = null;
     }
   }
-  return result && typeof result === "object" && "termination" in result ? result.termination : null;
+  const reply = result && typeof result === "object" ? result : {};
+  const termination = "termination" in reply ? reply.termination : null;
+  const timedOut = "timed_out" in reply && reply.timed_out === true;
+  if (call.status === "error" && !termination && !timedOut && call.execution?.completion !== "unknown") return null;
+  const prefix = timedOut ? "Time limit reached. " : call.status === "interrupted" ? "Interrupted. " : "";
+  if (call.execution?.completion === "confirmed" || termination === "ended") {
+    const code = "exit_code" in reply && typeof reply.exit_code === "number" ? ` with exit code ${reply.exit_code}` : "";
+    return `${prefix}The administrator command ended${code}.`;
+  }
+  if (termination === "ending") return `${prefix}The administrator command was still ending when Swage replied.`;
+  const uncertainty = call.execution?.stage === "unknown"
+    ? "Swage could not confirm whether the administrator command started."
+    : "The administrator command may still be running.";
+  return `${prefix || (stoppedWithItsTurn(call) ? "Stop requested. " : "Lost contact. ")}${uncertainty}`;
 }
 
 function problemOf(call: ToolCallView, didNotRun: boolean): string | null {
@@ -84,6 +93,10 @@ function problemOf(call: ToolCallView, didNotRun: boolean): string | null {
   }
   if (execution?.outcome === "rejected" && execution.completion === "confirmed") {
     return "The call ran and its result was rejected.";
+  }
+  if (call.status === "interrupted" || call.status === "error") {
+    const detail = administratorEnd(call);
+    if (detail) return detail;
   }
   if (call.status === "interrupted") return "Call interrupted. Completion unconfirmed.";
   if (execution?.completion === "unknown") return "Call completion unconfirmed.";

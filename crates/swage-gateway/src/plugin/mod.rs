@@ -25,6 +25,7 @@ pub(crate) mod function;
 mod graph_placement;
 pub mod installation;
 pub(crate) mod invocation;
+pub(crate) mod judge;
 pub mod process;
 pub mod provider;
 pub(crate) mod provider_wrapper;
@@ -144,6 +145,14 @@ struct ActivePlugin {
 }
 
 impl ActivePlugin {
+    fn provides_slot(&self, slot: &str) -> bool {
+        self.manifest
+            .provides
+            .slots
+            .iter()
+            .any(|declared| declared.name == slot)
+    }
+
     fn settings_section(&self, section: &str) -> Option<&PluginSettingsSection> {
         self.manifest
             .provides
@@ -155,6 +164,7 @@ impl ActivePlugin {
 
 /// Saved revisions, the active package if any, and where it is enabled.
 struct InstalledPlugin {
+    judges: judge::JudgeGrants,
     active: Option<ActivePlugin>,
     revisions: Vec<PluginRevisionRecord>,
     retired: Vec<RetiredExecution>,
@@ -639,6 +649,7 @@ impl PluginService {
                 None
             };
             let mut plugin = InstalledPlugin {
+                judges: Default::default(),
                 active,
                 revisions,
                 retired: Vec::new(),
@@ -911,6 +922,7 @@ impl PluginService {
             let plugin = installed
                 .entry(name.clone())
                 .or_insert_with(|| InstalledPlugin {
+                    judges: Default::default(),
                     active: None,
                     revisions: Vec::new(),
                     retired: Vec::new(),
@@ -931,6 +943,7 @@ impl PluginService {
                 earlier.active = false;
             }
             plugin.revisions.push(record.clone());
+            plugin.judges = Default::default();
             let superseded = plugin.active.replace(ActivePlugin {
                 record,
                 manifest: installed_package.manifest.clone(),
@@ -1034,7 +1047,12 @@ impl PluginService {
         self.storage
             .remove_plugin(name, revision, source, session_id)
             .await?;
-        let removed = self.write().remove(name).expect("the install lock is held");
+        let removed = {
+            let mut installed = self.write();
+            let removed = installed.remove(name).expect("the install lock is held");
+            removed.judges.retain(|_| false);
+            removed
+        };
         if let Some(Ok(execution)) = removed.active.map(|active| active.execution) {
             execution.stop_for_removal().await;
         }
@@ -1077,6 +1095,7 @@ impl PluginService {
                 .get_mut(name)
                 .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
             plugin.apply_enablement(topic_id, enabled);
+            plugin.judges.retain(|topic| plugin.enabled_for(topic));
             plugin.summary()
         };
         self.with_secret_grants(summary).await
@@ -1209,15 +1228,7 @@ impl PluginService {
         self.read()
             .get(plugin)
             .and_then(|installed| installed.active.as_ref())
-            .is_some_and(|active| {
-                active.execution.is_ok()
-                    && active
-                        .manifest
-                        .provides
-                        .slots
-                        .iter()
-                        .any(|declared| declared.name == slot)
-            })
+            .is_some_and(|active| active.execution.is_ok() && active.provides_slot(slot))
     }
 
     /// How `plugin` runs when installed, serving and enabled for the
