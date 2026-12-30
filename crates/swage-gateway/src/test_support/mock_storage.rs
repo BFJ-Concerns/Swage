@@ -379,7 +379,10 @@ impl swage_storage::WorkflowStore for MockStorage {
     async fn answered_workflow_questions(&self, _: Uuid) -> Result<Vec<u64>, StorageError> {
         Ok(Vec::new())
     }
-    async fn workflow_run_standing(&self, _: Uuid) -> Result<Option<(String, u32)>, StorageError> {
+    async fn workflow_run_standing(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<(String, u32, bool)>, StorageError> {
         Ok(None)
     }
     async fn open_workflow_questions(
@@ -5194,6 +5197,29 @@ impl ApprovalStore for MockStorage {
             }
         }
         Ok(())
+    }
+
+    async fn use_answer_for_resumption(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+        _turn_id: Uuid,
+    ) -> Result<Option<swage_protocol::client::resource::Resource>, StorageError> {
+        let mut db = self.db.lock().await;
+        let Some(answer) = db.approvals.get_mut(&id) else {
+            return Ok(None);
+        };
+        if answer.state != ApprovalState::Approved
+            || answer.used_at.is_some()
+            || answer.owner != swage_protocol::client::question::QuestionOwner::Session(session_id)
+        {
+            return Ok(None);
+        }
+        let resource = answer.resumed_resource();
+        if resource.is_some() {
+            answer.used_at = Some(chrono::Utc::now());
+        }
+        Ok(resource)
     }
 
     async fn use_answer_for_change(

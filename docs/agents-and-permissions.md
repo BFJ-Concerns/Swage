@@ -1708,8 +1708,13 @@ words that say what would change and name the folder, topic, secret or agent
 as you know it. The call itself is one step away, under **The call**. Swage
 writes the question and only you can allow it; no agent can answer for you.
 
-Answer with the buttons, or say it, typed or spoken, in the conversation or in
-a chat linked to it: "allow", "allow for this topic", "don't allow". A plain
+In the browser, use the buttons on the question. Anything you type in
+the message box goes to the agent, even “allow”. **Queue** leaves the
+turn waiting for your decision. **Steer** lets the agent go on without
+permission when it can.
+
+You can also speak your answer or send it in a linked chat. Examples
+include "allow", "allow for this topic" and "don't allow". A plain
 "yes" or "no" does as well, unless the agent has asked you something itself
 in the branch you are writing in and you have not answered it: then it goes to
 the agent. In a linked chat, if your reply could answer more than one
@@ -1720,7 +1725,7 @@ question can take the answer. If you include a number, it must match.
 A message with other words, or one that starts with a slash, goes to the agent. If a question runs out just as you answer it,
 or cannot be allowed for whom you say, Swage says that your answer changed
 nothing. Asked to use a page yourself, you open it with **Open the page**, since
-saying yes does not do it. You can say "not now" from anywhere.
+saying yes does not do it. You can say "not now" by voice or in a linked chat.
 
 Swage can ask about a call and the access it needs together. The question
 says which folder or login the call needs and for how long. If you refuse,
@@ -1837,9 +1842,15 @@ restarts. When you answer, the agent is told and takes the work up again, in
 the branch of the conversation it was doing it in. A question with a
 [timer](#timeout-behaviour) keeps it.
 
-A denial is not remembered. If you change your mind, open the call that was
-refused and choose **Allow after all**: the agent is told, as if you had
-allowed it then. It allows that call and not the same one refused another time.
+If you allow a folder **just this once** after the agent has stopped waiting,
+it opens for the turn your answer starts. The agent can use the folder
+throughout that turn, even if it starts with a different file. The permission
+ends with that turn, even if the agent never used it. A yes for one tool
+call, administrator command or login still covers only the call shown.
+
+A denial is not remembered. If you change your mind, open the refused call
+and choose **Allow after all**. Your answer applies to the question you
+chose. Other refusals stand.
 What a schedule was refused is also listed with the schedule on the
 **Schedules** page.
 
@@ -2021,6 +2032,7 @@ the global setting, and an agent-level file can override the topic's.
 | `timeout` | `5` (seconds, at least 1) | How long assembly may take before timing out |
 | `budget` | unset | Token budget for the assembled context; must be positive when set |
 | `compaction_threshold` | unset (100 messages) | When to compact — `{ messages = N }` or `{ tokens = N }` |
+| `diagnose_failures` | true | Let Swage diagnose repeated failures and use its notes in place of older messages |
 | `diagnosis_reader_model` | unset (session's model) | Model for the diagnosis readers during wall succession |
 | `diagnosis_synthesis_model` | unset (session's model) | Model for the diagnosis synthesis during wall succession |
 
@@ -2392,13 +2404,18 @@ When a session's calls or turns keep failing, Swage has models work out what
 went wrong and carries the session on from their account in place of the older
 messages, however small the context still is. Such a repeated failure is
 called a wall. Swage finds one in the six most recent completed, incomplete,
-failed or interrupted turns when there are:
+failed or interrupted turns. A successful tool call, including an edit or
+a passing check, starts both counts afresh. Swage looks for either of
+these patterns since the last success:
 
 - three failures of the identical tool call (same tool, same arguments)
-  anywhere in that window, or
+  even with other failures in between, or
 - at least five failed tool calls and failed turns combined.
 
-Where both hold, the repeated call is the one reported.
+Where both hold, the repeated call is the one reported. Turn off **Diagnose
+repeated failures** in Settings or set `diagnose_failures = false` under
+`[context]` to keep the usual history and size limits even when calls
+keep failing. The limit on repeated calls in a turn still applies.
 
 The older history is then read once. Separate
 readers each report on part of it: what that part established and where the

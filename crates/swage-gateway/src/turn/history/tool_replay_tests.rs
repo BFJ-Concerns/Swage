@@ -316,6 +316,7 @@ fn a_replay_withholds_images_a_secret_would_expose() {
             None,
             secret_values,
             &swage_core::DeliveredMaterialFrame::authored(),
+            Vec::new(),
             RoundReplies {
                 reasoning: &std::collections::BTreeMap::new(),
                 text: &std::collections::BTreeMap::new(),

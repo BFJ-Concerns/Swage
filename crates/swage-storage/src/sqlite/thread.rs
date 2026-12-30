@@ -73,6 +73,7 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
 }
 
 struct BranchMessage {
+    steered: bool,
     turn_id: Option<String>,
     role: String,
     content: String,
@@ -136,7 +137,7 @@ fn retained_input(
 ) -> rusqlite::Result<(Option<String>, Option<String>)> {
     let inputs: Vec<_> = messages
         .iter()
-        .filter(|message| message.role == "user" && !message.delivered)
+        .filter(|message| message.role == "user" && !message.delivered && !message.steered)
         .map(|message| (message.content.as_str(), message.origin == "user"))
         .collect();
     let to_sql =
@@ -151,6 +152,30 @@ fn retained_input(
         .transpose()
         .map_err(to_sql)?;
     Ok((input, audit))
+}
+
+/// A correction can be typed while a call is still running. Its receipt
+/// follows that call's result even though its submission time does not.
+fn activity_before_steer(
+    conn: &rusqlite::Connection,
+    message_id: Uuid,
+) -> rusqlite::Result<Option<DateTime<Utc>>> {
+    let latest = conn.query_row(
+        "WITH receipt AS (SELECT turn_id, round,
+                   json_extract(request, '$.Program.after_call_position') AS after_call
+             FROM steering_receipts WHERE message_id = ?1)
+         SELECT max(stamp) FROM (
+             SELECT t.recorded_at AS stamp FROM receipt r
+             JOIN provider_round_text t ON t.turn_id = r.turn_id AND t.round < r.round
+             UNION ALL
+             SELECT c.settled_at FROM receipt r JOIN tool_calls c ON c.turn_id = r.turn_id
+             WHERE c.provider_round < r.round OR (c.provider_round = r.round
+                   AND c.parent_call_id IS NULL AND c.position <= r.after_call)
+         )",
+        [message_id.to_string()],
+        |row| row.get::<_, Option<String>>(0),
+    )?;
+    latest.as_deref().map(parse_dt).transpose()
 }
 
 /// Copy the replay records whose round had returned by the cut. A missing
@@ -567,6 +592,8 @@ impl ThreadStore for SqliteStorage {
             } else {
                 anchor_time
             };
+            let preceding_work = activity_before_steer(&tx, branched_from_message_id)?;
+            let through = preceding_work.map_or(through, |latest| latest.max(through));
             let through_text = through.to_rfc3339();
             let last_position = source_position - i32::from(before);
             let child_thread_id = Uuid::new_v4();
@@ -590,9 +617,11 @@ impl ThreadStore for SqliteStorage {
             let mut stmt = tx.prepare(
                 "SELECT m.turn_id, m.role, m.content, m.position, m.agent_id, m.tool_call_id,
                         m.tool_name, m.created_at, m.attachments, m.origin, m.delivered,
-                        m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id), m.workflow_run_id
+                        m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id), m.workflow_run_id,
+                        r.message_id IS NOT NULL
                  FROM messages m
                  LEFT JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
+                 LEFT JOIN steering_receipts r ON r.message_id = m.id
                  WHERE m.thread_id = ?1 AND (
                      m.position <= ?2 OR m.turn_id = ?3
                  )
@@ -602,6 +631,7 @@ impl ThreadStore for SqliteStorage {
                 params![parent_thread_id.to_string(), last_position, source_turn_id.as_deref().filter(|_| !before)],
                 |row| {
                     Ok(BranchMessage {
+                        steered: row.get(15)?,
                         turn_id: row.get(0)?,
                         role: row.get(1)?,
                         content: row.get(2)?,
@@ -652,7 +682,9 @@ impl ThreadStore for SqliteStorage {
                                                  WHERE turn_id = turns.id AND position > ?2),
                                 EXISTS(SELECT 1 FROM messages
                                        WHERE turn_id = turns.id AND position > ?2
-                                         AND role = 'user' AND NOT delivered),
+                                         AND role = 'user' AND NOT delivered
+                                         AND NOT EXISTS (SELECT 1 FROM steering_receipts
+                                                         WHERE message_id = messages.id)),
                                 EXISTS(SELECT 1 FROM tool_calls WHERE turn_id = turns.id
                                        AND (created_at > ?3 OR (settled_at > ?3 AND NOT ?4)))
                                 OR EXISTS(SELECT 1 FROM provider_round_text
@@ -715,10 +747,12 @@ impl ThreadStore for SqliteStorage {
                             Box::new(StrError(error)),
                         )
                     })?;
-                    // A live request stays unbound on the branch. A reply
-                    // already in the transcript can carry its recorded work
-                    // without carrying the live turn's state.
-                    if !recorded_state.is_terminal() && retained_reply.is_none() {
+                    // Editing the first correction excludes the correction
+                    // itself, but keeps the work its receipt places before it.
+                    let has_activity = retained_reply.is_some()
+                        || retained.iter().any(|m| m.steered)
+                        || (preceding_work.is_some() && source_turn_id.as_deref() == Some(original_turn_id));
+                    if !recorded_state.is_terminal() && !has_activity {
                         continue;
                     }
                     let ended_at = completed_at.as_deref().map(parse_dt).transpose()?;
@@ -754,7 +788,7 @@ impl ThreadStore for SqliteStorage {
                     } else {
                         Some(through_text.as_str())
                     };
-                    let keeps_activity = keeps_turn_outcome || retained_reply.is_some();
+                    let keeps_activity = keeps_turn_outcome || has_activity;
                     let step_failure_notices = if keeps_turn_outcome {
                         step_failure_notices
                     } else if keeps_activity {
@@ -861,6 +895,7 @@ impl ThreadStore for SqliteStorage {
                     continue;
                 }
                 let BranchMessage {
+                    steered,
                     turn_id,
                     role,
                     content,
@@ -881,11 +916,12 @@ impl ThreadStore for SqliteStorage {
                     .as_ref()
                     .and_then(|turn_id| turn_id_map.get(turn_id))
                     .cloned();
+                let child_message_id = Uuid::new_v4().to_string();
                 tx.execute(
                     "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id, branch_input_source_id, workflow_run_id)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                     params![
-                        Uuid::new_v4().to_string(),
+                        child_message_id,
                         child_thread_id.to_string(),
                         child_turn_id,
                         role,
@@ -904,6 +940,15 @@ impl ThreadStore for SqliteStorage {
                         workflow_run_id,
                     ],
                 )?;
+                if steered {
+                    tx.execute(
+                        "INSERT INTO steering_receipts(message_id, turn_id, round, position, request)
+                         SELECT ?1, ?2, r.round, r.position, r.request
+                         FROM messages m JOIN steering_receipts r ON r.message_id = m.id
+                         WHERE m.thread_id = ?3 AND m.position = ?4",
+                        params![child_message_id, child_turn_id, parent_thread_id.to_string(), position],
+                    )?;
+                }
             }
 
             tx.execute(

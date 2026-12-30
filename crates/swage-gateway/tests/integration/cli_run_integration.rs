@@ -251,6 +251,8 @@ async fn stop_during_admission_announces_the_recorded_cancellation() {
             .await
             .unwrap();
         ws.send(ClientEvent::SendMessage {
+            steer_turn_id: None,
+            queue_only: false,
             client_id: None,
             retry_of: None,
             content: "Stop this prompt".into(),

@@ -738,6 +738,28 @@ This decides only where a conversation is shown. A message sent to a
 conversation without naming a thread, through the HTTP API or from a channel
 or a schedule, goes to the main thread as before.
 
+## Sending while the agent works
+
+**Steer** gives the agent your correction with its next model request.
+A search or other tool already running can finish first. The agent sees
+its result and then your message. If the agent finishes answering without
+another request, the message goes into the next turn instead. The
+conversation tells you which happened.
+
+Choose **Queue** for a separate job. It waits until this turn ends.
+Neither action answers an open question or gives permission. Use the
+question's controls to answer it. **Stop** remains available on its own.
+
+Choose which action **Enter** takes in **Settings → Messages**. Swage
+starts with **Steer**. Click the other button or press **Alt+Enter** to
+switch for one message. **Shift+Enter** starts a new line.
+
+The message box shows **Queue** alone when the current turn cannot take
+another message. This includes Claude Code, Antigravity, versions of
+Codex that cannot confirm receipt, and turns where a plugin admits
+messages at the start. Changing models, loading a skill with a slash
+command or sending to another thread also needs a new turn.
+
 ## A message until it is sent
 
 What you type in the message box is yours until you send it or clear it.
@@ -823,7 +845,7 @@ from any tab. It disappears from the others once you do.
 Where the browser has no room left to keep anything more, what it kept
 before is still shown, and what you write stays on the page until you close
 or reload it. If there is too little room to save a message when you
-press **Send** or **Queue**, the message stays in the box. Free some
+press **Send**, **Steer** or **Queue**, the message stays in the box. Free some
 space and try again. Swage does not send it automatically. If **Clear** or
 a move to a new draft fails, the original stays where it was. Free some
 space, then use **Clear** or **Retry move**.
@@ -3419,7 +3441,10 @@ three times by default, and its explanation names the tool and the last refusal.
 call that ran and failed counts the same way only in a turn nobody attends,
 such as a scheduled or delegated one: in a conversation you are in, a
 command that fails, a test run among them, can fairly be run again once the
-work it checks has changed, and you can stop the turn. Set
+work it checks has changed, and you can stop the turn. A successful tool
+call, including an edit or a passing test run, starts the count afresh.
+Alternating between failing commands still counts towards each command’s
+limit. Set
 `max_identical_failures` under `[tools]` to change the bound, from 1 to 100.
 
 ## Gateway lifecycle

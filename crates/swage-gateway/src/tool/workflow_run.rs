@@ -20,6 +20,36 @@ use crate::tool_executor::GatewayToolContext;
 
 pub struct WorkflowRunTool;
 
+/// A missing script can be found while preparing the review or while
+/// starting the run. Neither failure grants a separate catalogue read.
+async fn missing_workflow(
+    state: &crate::state::AppState,
+    session_id: Uuid,
+    ctx: &dyn ToolContext,
+    name: &str,
+) -> ToolError {
+    let missing = format!("workflow script {name:?} was not found");
+    let message = if super::workflows::may_read(ctx, super::workflow_definitions::Grant::List).await
+    {
+        match workflows_for_session(state, session_id).await {
+            Ok(catalogue) => workflow_catalogue_error_summary(
+                name,
+                &catalogue,
+                swage_agent::agent::MAX_MODEL_TOOL_ERROR_DETAIL_CHARS,
+            ),
+            Err(error) => {
+                format!("{missing}; additionally failed to list available workflows: {error}")
+            }
+        }
+    } else {
+        missing
+    };
+    ToolError::ExecutionFailed {
+        name: WorkflowRunTool.name().into(),
+        message,
+    }
+}
+
 fn append_workflow_inputs(note: &mut String, args: &Value, budget: Option<&WorkflowBudget>) {
     if !args.is_null() {
         let formatted = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
@@ -184,23 +214,7 @@ impl VersionReview for WorkflowRunTool {
             message: error.to_string(),
         })?;
         let Some(script) = script else {
-            let catalogue =
-                workflows_for_session(state, session_id)
-                    .await
-                    .map_err(|listing_error| ToolError::ExecutionFailed {
-                        name: self.name().into(),
-                        message: format!(
-                            "workflow script {name:?} was not found; additionally failed to list available workflows: {listing_error}"
-                        ),
-                    })?;
-            return Err(ToolError::ExecutionFailed {
-                name: self.name().into(),
-                message: workflow_catalogue_error_summary(
-                    name,
-                    &catalogue,
-                    swage_agent::agent::MAX_MODEL_TOOL_ERROR_DETAIL_CHARS,
-                ),
-            });
+            return Err(missing_workflow(state, session_id, ctx, name).await);
         };
         let identity = script.reviewed_run_identity(&args, budget.as_ref());
         let mut note = format!("Workflow “{name}”:\n\n{}", script.source);
@@ -383,23 +397,11 @@ impl Tool for WorkflowRunTool {
                 Ok(value)
             }
             Err(message)
-                if super::workflows::may_read(ctx, super::workflow_definitions::Grant::List)
-                    && name.is_some_and(|name| {
-                        message == format!("workflow script {name:?} was not found")
-                    }) =>
+                if name.is_some_and(|name| {
+                    message == format!("workflow script {name:?} was not found")
+                }) =>
             {
-                let catalogue = workflows_for_session(state, session_id).await.map_err(|listing_error| ToolError::ExecutionFailed {
-                    name: self.name().into(),
-                    message: format!("{message}; additionally failed to list available workflows: {listing_error}"),
-                })?;
-                Err(ToolError::ExecutionFailed {
-                    name: self.name().into(),
-                    message: workflow_catalogue_error_summary(
-                        name.expect("not-found enrichment requires a named workflow"),
-                        &catalogue,
-                        swage_agent::agent::MAX_MODEL_TOOL_ERROR_DETAIL_CHARS,
-                    ),
-                })
+                Err(missing_workflow(state, session_id, ctx, name.expect("named workflow")).await)
             }
             Err(message) => Err(ToolError::ExecutionFailed {
                 name: self.name().into(),
@@ -748,6 +750,12 @@ mod tests {
             })
             .await
             .expect("save workflow");
+        let error = WorkflowRunTool
+            .inspect(&json!({"name": "unknown"}), &context)
+            .await
+            .err()
+            .expect("a missing script cannot be reviewed");
+        assert!(!error.to_string().contains("created-later"), "{error}");
         let reviewed = WorkflowRunTool
             .inspect(&json!({"name": "created-later"}), &context)
             .await

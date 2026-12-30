@@ -227,6 +227,7 @@ impl SubscriptionState {
             | ServerEvent::MessageRefused { .. }
             | ServerEvent::MessageAnswered { .. }
             | ServerEvent::TurnFailed { .. }
+            | ServerEvent::SteeringAvailable { .. }
             | ServerEvent::TurnStarted { .. }
             | ServerEvent::TurnInterrupted { .. }
             | ServerEvent::Cancelled { .. }

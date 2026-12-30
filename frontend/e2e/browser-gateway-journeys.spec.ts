@@ -1437,6 +1437,91 @@ test("branches from a running request without inheriting its activity", async ({
   await expect(branchPage.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 });
 
+test("steers the running turn and queues another assignment with either saved default", async ({ page }) => {
+  for (const choice of ["Queue", "Steer"]) {
+    await page.goto("/settings/messages");
+    const setting = page.getByRole("region", { name: "Sending messages" })
+      .getByRole("button", { name: choice, exact: true });
+    await setting.click();
+    await expect(page.getByText(/^Saved\. Your choice/)).toBeVisible();
+    await page.reload();
+    await expect(setting).toHaveAttribute("aria-pressed", "true");
+
+    const id = randomUUID();
+    const opening = `Inspect the directory ${id}`;
+    const correction = `Include hidden files ${id}`;
+    const other = `Separate assignment ${id}`;
+    await send(page, opening);
+    const composer = page.getByRole("textbox", { name: "Message", exact: true });
+    const main = page.locator('button[aria-keyshortcuts="Enter"]');
+    await expect(main).toHaveText(choice);
+    await expect(page.locator('button[aria-keyshortcuts="Alt+Enter"]')).toHaveText(choice === "Steer" ? "Queue" : "Steer");
+    await composer.fill(other);
+    await composer.press(choice === "Queue" ? "Enter" : "Alt+Enter");
+    await expect(page.getByLabel("Queued message").filter({ hasText: other })).toBeVisible();
+    await page.reload();
+    await expect(main).toHaveText(choice);
+    await expect(page.locator('button[aria-keyshortcuts="Alt+Enter"]')).toHaveText(choice === "Steer" ? "Queue" : "Steer");
+    await composer.fill(correction);
+    await composer.press(choice === "Steer" ? "Enter" : "Alt+Enter");
+    await expect(page.getByLabel("Queued message").filter({ hasText: correction })).toBeVisible();
+    await writeFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, `inspect-${id}`), "");
+    await expect(page.getByText("Separate assignment complete.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+
+    const reads = (await providerRequests()).filter(r => JSON.stringify(r.messages).includes(id));
+    expect(reads).toHaveLength(3);
+    expect(JSON.stringify(reads[0].messages)).not.toContain(correction);
+    for (const request of reads.slice(1)) {
+      const sent = JSON.stringify(request.messages);
+      expect(sent).toContain("tool_result");
+      expect(sent.indexOf(correction)).toBeGreaterThan(sent.indexOf("tool_result"));
+      expect(sent.split(correction)).toHaveLength(2);
+    }
+    expect(JSON.stringify(reads[1].messages)).not.toContain(other);
+    expect(reads[2].prompt).toEqual(other);
+    await page.reload();
+    const inputs = page.getByLabel("Your message");
+    await expect(inputs).toHaveCount(3);
+    await expect(inputs.nth(0)).toContainText(opening);
+    await expect(inputs.nth(0).getByRole("button", { name: /^Tool calls\./ })).toBeVisible();
+    await expect(inputs.nth(1)).toContainText(correction);
+    await expect(inputs.nth(2)).toContainText(other);
+  }
+});
+
+test("steers the running turn past a question without giving permission", async ({ page }) => {
+  await send(page, "approve a tool");
+  await expect(page.getByRole("dialog", { name: "Your answer is needed" })).toBeVisible();
+  await page.getByRole("textbox", { name: "Message", exact: true }).fill("allow");
+  await page.getByRole("button", { name: "Steer", exact: true }).click();
+  await expect(page.getByText("Approval did not execute the tool.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  const sent = JSON.stringify((await providerRequests()).at(-1)?.messages);
+  expect(sent).toContain("tool_result");
+  expect(sent.lastIndexOf('"allow"')).toBeGreaterThan(sent.indexOf("tool_result"));
+  await page.reload();
+  const inputs = page.getByLabel("Your message");
+  await expect(inputs).toHaveCount(2);
+  await expect(inputs.last().getByText("allow", { exact: true })).toBeVisible();
+  await expect(page.getByText("Approval did not execute the tool.", { exact: true })).toBeVisible();
+});
+
+test("steers the running turn too late and gets one reply from the queue", async ({ page }) => {
+  const correction = `Late correction ${randomUUID()}`;
+  await send(page, "hold for the batch");
+  await expect(page.getByLabel("Assistant message")).toContainText("Holding the current request.");
+  await page.getByRole("textbox", { name: "Message", exact: true }).fill(correction);
+  await page.getByRole("button", { name: "Steer", exact: true }).click();
+  const message = page.getByLabel("Your message").filter({ hasText: correction });
+  await expect(message).toContainText("Sent from the queue");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  expect((await providerRequests()).filter(r => r.prompt === correction)).toHaveLength(1);
+  await page.reload();
+  await expect(message).toHaveCount(1);
+  await expect(page.getByLabel("Assistant message")).toHaveCount(2);
+});
+
 test("queues a message on a sibling thread and lets Stop reach the running turn", async ({ page }) => {
   await send(page, "Make an earlier branch point");
   await expect(page.getByLabel("Assistant message")).toContainText("Streamed response reached the browser.");

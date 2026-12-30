@@ -6,7 +6,7 @@ import type { WorkflowWorkerLiveness } from "./WorkflowWorkerLiveness";
 import type { WorkflowWorkerTermination } from "./WorkflowWorkerTermination";
 import type { WorkflowWorktreeCompletion } from "./WorkflowWorktreeCompletion";
 
-export type WorkflowAgentCallDetail = { agent_definition_id?: string | null, session_id?: string | null, thread_id?: string | null, turn_id?: string | null, liveness?: WorkflowWorkerLiveness | null,
+export type WorkflowAgentCallDetail = { waiting_for_permission?: boolean | null, agent_definition_id?: string | null, session_id?: string | null, thread_id?: string | null, turn_id?: string | null, liveness?: WorkflowWorkerLiveness | null,
 /**
  * The resolved state of the isolated worktree after the worker settled.
  */

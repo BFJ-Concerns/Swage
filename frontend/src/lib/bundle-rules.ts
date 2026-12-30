@@ -1,4 +1,4 @@
-import { choiceValues, type SettingsChoicesResponse } from "./settings-choices";
+import { toolRuleChoices, type SettingsChoicesResponse } from "./settings-choices";
 import type { SettingsResponse } from "./types";
 
 type Tools = SettingsResponse["tools"];
@@ -24,7 +24,7 @@ export function keepsOwnRule(name: string, toolNames: ReadonlySet<string>): bool
 
 // An unavailable plugin still owns its tool name in existing rules.
 export function bundleToolNames(choices: SettingsChoicesResponse | null): ReadonlySet<string> {
-  return new Set([...(choiceValues(choices, "tool") ?? []), ...(choices?.unavailable_tool_names ?? [])]);
+  return new Set([...(toolRuleChoices(choices)?.map(choice => choice.value) ?? []), ...(choices?.unavailable_tool_names ?? [])]);
 }
 
 function nameIn(names: Names, bundle: Bundle | undefined): string | undefined {

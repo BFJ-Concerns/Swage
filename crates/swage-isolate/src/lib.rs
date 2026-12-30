@@ -422,6 +422,18 @@ impl Watch {
         *self.busy_since.lock().expect("busy lock") = None;
     }
 
+    // A host call still awaiting a reply can leave the event loop pending
+    // even after this poll terminated JavaScript. No further poll is owed
+    // until that reply, and the host may need our result to stop the call.
+    fn after_poll<T>(&self, outcome: Poll<Result<T, CoreError>>) -> Poll<Result<T, CoreError>> {
+        self.idle();
+        if outcome.is_pending() && self.termination().is_some() {
+            Poll::Ready(Err(CoreErrorKind::ExecutionTerminated.into()))
+        } else {
+            outcome
+        }
+    }
+
     fn entry(&self) -> Option<CancellationToken> {
         self.entry.lock().expect("entry lock").clone()
     }
@@ -646,8 +658,7 @@ impl Program {
                     Poll::Pending => Poll::Pending,
                 },
             };
-            self.watch.idle();
-            outcome
+            self.watch.after_poll(outcome)
         })
         .await;
         // The final event-loop poll may settle the script before the
@@ -676,8 +687,7 @@ impl Program {
             }
             self.watch.busy();
             let outcome = self.runtime().poll_event_loop(cx, options);
-            self.watch.idle();
-            outcome
+            self.watch.after_poll(outcome)
         })
         .await;
         // As in `settle_to_string`: a stop that arrived during the final

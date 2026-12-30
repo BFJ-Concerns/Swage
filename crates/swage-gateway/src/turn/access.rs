@@ -59,6 +59,7 @@ use swage_protocol::client::resource::{
 use swage_storage::{DecidedFor, Decision, ResourceDecision};
 use swage_tool::context::ToolContext;
 use swage_tool::operation;
+use swage_tool::permission::PermissionCheckResult;
 use swage_tool::question::{QuestionError, ToolQuestion};
 use swage_tool::run_access::{
     ABOUT_REFUSED, NEEDS, REFUSED, RunAccess, about_refused, names_needs,
@@ -156,6 +157,14 @@ pub(crate) struct Taken {
 }
 
 impl Taken {
+    /// Count a withdrawal during turn setup, including a retry of sandbox setup.
+    pub(super) fn resumed(resource: Resource, at: Instant) -> Self {
+        Self {
+            at,
+            ..Self::new(resource, &Decision::Allowed(AnswerScope::Once), None)
+        }
+    }
+
     fn new(resource: Resource, decision: &Decision, times_marked: Option<u32>) -> Self {
         Self {
             resource,
@@ -949,7 +958,7 @@ impl TurnAccess {
         self.take(Taken::new(resource, decision, None)).await;
     }
 
-    async fn take(&self, mut had: Taken) {
+    pub(super) async fn take(&self, mut had: Taken) {
         had.by_an_answer = self.now().await.standing(&had.resource) == Standing::Has;
         if !had.by_an_answer || matches!(had.resource.item, ResourceItem::Tool { .. }) {
             // Two calls made at once may each have named it.
@@ -1017,6 +1026,40 @@ impl TurnAccess {
     /// The current standing of `name` under this turn's limits.
     pub(crate) async fn tool_standing(&self, name: &str) -> Standing {
         self.now().await.standing(&tool_named(name))
+    }
+
+    /// A late question about an action or a particular version must go
+    /// through the call review too. Asking for the named resource would
+    /// give the turn every action, or every version, on one yes.
+    pub(crate) async fn review_for_dispatch(
+        &self,
+        reviewed: bool,
+        call: NamingCall<'_>,
+    ) -> Result<PermissionCheckResult, ToolError> {
+        let key = call.grant()?;
+        if !reviewed
+            && !self.skips_questions()
+            && (matches!(
+                swage_tool::approval_subject::approval_subject(call.tool, call.arguments),
+                QuestionSubject::ToolCall {
+                    action: Some(_),
+                    ..
+                }
+            ) || (call.tool.version_review().is_some() && call.ctx.call_admission().is_some()))
+            && self.tool_standing(key).await == Standing::MustAsk
+        {
+            let timer = self
+                .tool_rules()
+                .require_approval
+                .into_iter()
+                .find(|entry| entry.tool_name == key);
+            return Ok(PermissionCheckResult::RequiresApproval {
+                timeout_secs: timer.as_ref().and_then(|entry| entry.timeout_secs),
+                timeout_policy: timer.and_then(|entry| entry.timeout_policy),
+            });
+        }
+        self.have_tool(reviewed, call).await?;
+        Ok(PermissionCheckResult::Allowed)
     }
 
     /// Have `tool`, which the turn's grants do not reach, for the call that
@@ -2134,14 +2177,13 @@ fn prompt(
         ResourceItem::Folder { path, access } => {
             let question =
                 crate::tool::workspace::location_question_in(state, Path::new(path), *access);
-            let until = if reply_action {
+            let scope = if reply_action {
                 "for this action"
             } else {
-                "until the agent finishes this turn"
+                "for one turn. If the agent has stopped waiting, that’s the turn your answer starts"
             };
             format!(
-                "{question}\n\nAllow once opens this location {until}, \
-                 even if this command never runs."
+                "{question}\n\nAllow once opens this location {scope}. The agent can use it even if this command never runs."
             )
         }
         ResourceItem::Login { name, .. } => format!(

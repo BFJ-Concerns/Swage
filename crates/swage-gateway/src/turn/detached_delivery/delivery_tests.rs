@@ -895,6 +895,8 @@ async fn a_run_ending_before_the_reply_is_reported_unless_its_launch_returned_th
         (Some("running"), "failed", true),
         (Some("parked"), "completed", true),
         (Some("interrupted"), "cancelled", true),
+        (Some("parked"), "parked", true),
+        (Some("interrupted"), "interrupted", true),
         (Some("failed"), "failed", false),
         (Some("completed"), "completed", false),
         (Some("cancelled"), "cancelled", false),
@@ -949,6 +951,14 @@ async fn a_run_ending_before_the_reply_is_reported_unless_its_launch_returned_th
             .update_workflow_run_state(run.id, ending, None, None, None)
             .await
             .unwrap();
+        // A launch showing the same waiting state did not tell the
+        // conversation that this run can never resume.
+        if matches!(ending, "parked" | "interrupted") {
+            storage.set_workflow_run_terminal_account(run.id, serde_json::json!({
+                "ending": {"ending":"interrupted_without_resume", "reason":"source missing"},
+                "settled_at": chrono::Utc::now(),
+            })).await.unwrap();
+        }
         deliver_workflow_arrivals(&state, Some(run.id)).await;
         if owes_notice {
             expected.push(run.id);

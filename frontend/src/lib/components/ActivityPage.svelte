@@ -56,7 +56,7 @@
   let activeActionKey = $state<string | null>(null);
   // Every run cancelled from here keeps a link to its account, newest first:
   // a cancelled run leaves the running work once it settles.
-  let cancelledRunIds = $state<string[]>([]);
+  let cancellationRequests = $state<{ id: string; name: string }[]>([]);
   // Why a Stop did not reach a session, by session. The session keeps
   // running, so the reason stays on its row until a later Stop is accepted.
   let stopErrors = $state<Record<string, string>>({});
@@ -67,6 +67,10 @@
   const runs = $derived([...(overview?.workflow_runs ?? [])]
     .sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at)));
   const activeRuns = $derived(runs.filter((run) => run.state === "running"));
+  const openRunIds = $derived(new Set([
+    ...runs.map((run) => run.id),
+    ...running.flatMap((session) => session.workflow_worker ? [session.workflow_worker.run_id] : []),
+  ]));
   const work = $derived(runningWork(running, activeRuns));
   // A run stopped on a question goes nowhere until somebody answers it, so it
   // waits on the person and not among those a time, an event or Swage taking
@@ -126,8 +130,11 @@
   }
 
   async function cancelRun(runId: string): Promise<void> {
+    const run = runs.find((run) => run.id === runId);
+    const worker = running.find((session) => session.workflow_worker?.run_id === runId)?.workflow_worker;
+    const name = run?.name ?? (worker ? workedRun(worker) : "Workflow run");
     await cancelWorkflowRun(runId);
-    cancelledRunIds = [runId, ...cancelledRunIds.filter((id) => id !== runId)];
+    cancellationRequests = [{ id: runId, name }, ...cancellationRequests.filter((item) => item.id !== runId)];
   }
 
   async function stopSession(sessionId: string): Promise<void> {
@@ -524,7 +531,7 @@
                   subject={approval.subject}
                   alternatives={approval.alternatives}
                   offered={approval.offered}
-                  forAction={"reply_action" in approval}
+                  onceDuration={approval.once_duration}
                   busy={actionBusy(`approve-${approval.id}`) ? "allow" : actionBusy(`reject-${approval.id}`) ? "deny" : null}
                   disabled={activeActionKey !== null}
                   onAllow={(...choice) => runAction(`approve-${approval.id}`, () => allow(approval, ...choice))}
@@ -541,7 +548,7 @@
 
       <section class="group" aria-labelledby="activity-running">
         <h2 id="activity-running">Running{#if runningCount > 0}<span class="tag">{runningCount}</span>{/if}</h2>
-        {#each cancelledRunIds as runId (runId)}
+        {#each cancellationRequests.filter((item) => openRunIds.has(item.id)) as { id: runId } (runId)}
           <p class="quiet">Cancellation requested. <a href={runPath(runId)} onclick={follow}>View run</a></p>
         {/each}
         {#if runningCount === 0}
@@ -585,6 +592,9 @@
 
       <section class="group" aria-labelledby="activity-recent">
         <h2 id="activity-recent">Last active</h2>
+        {#each cancellationRequests.filter((item) => !openRunIds.has(item.id)) as item (item.id)}
+          <p class="quiet">Workflow ended. <a href={runPath(item.id)} onclick={follow}>{item.name}</a></p>
+        {/each}
         {#if settled.length === 0}
           <p class="quiet">No other session has been active.</p>
         {:else}

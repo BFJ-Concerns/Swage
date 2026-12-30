@@ -727,6 +727,7 @@ mod tests {
             subject,
             alternatives: _,
             offered,
+            once_duration,
             tool_name,
             tool_arguments,
             prompt,
@@ -739,6 +740,7 @@ mod tests {
         };
         assert_eq!(parsed_approval_id, approval_id);
         assert_eq!(parsed_turn_id, turn_id);
+        assert_eq!(once_duration, None);
         assert_eq!(agent_id, "gateway");
         assert_eq!(
             subject,
@@ -761,6 +763,29 @@ mod tests {
         assert_eq!(context, Some(serde_json::json!({"cwd": "/tmp"})));
         assert_eq!(timeout_at.as_deref(), Some("2026-01-01T00:00:00Z"));
         assert_eq!(timeout_policy, "reject");
+    }
+
+    #[test]
+    fn approval_required_keeps_the_duration_of_a_late_folder_answer() {
+        let event: ServerEvent = serde_json::from_value(serde_json::json!({
+            "type": "approval_required",
+            "approval_id": Uuid::new_v4(),
+            "session_id": Uuid::new_v4(),
+            "agent_id": "gateway",
+            "subject": {"kind": "location", "path": "/notes", "access": "read"},
+            "offered": ["once", "session"],
+            "once_duration": "resumed_turn",
+            "prompt": "Read the notes?",
+            "timeout_policy": "reject"
+        }))
+        .unwrap();
+        assert!(matches!(
+            event,
+            ServerEvent::ApprovalRequired {
+                once_duration: Some(swage_protocol::client::question::OnceDuration::ResumedTurn),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -812,6 +837,8 @@ mod tests {
     #[test]
     fn send_message_serialises() {
         let event = ClientEvent::SendMessage {
+            steer_turn_id: None,
+            queue_only: false,
             client_id: None,
             retry_of: None,
             content: "hello".to_string(),

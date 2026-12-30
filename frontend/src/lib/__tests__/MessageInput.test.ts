@@ -1631,15 +1631,17 @@ describe("MessageInput", () => {
     expect(textarea().placeholder).toBe("Write the next message (sends when this turn ends).");
     expect(button("Stop")).toBeDefined();
     expect(button("Send")).toBeUndefined();
-    expect(button("Queue")).toBeUndefined();
+    expect(button("Queue")?.disabled).toBe(true);
 
     setTextareaValue("   Follow up after this turn   ");
     flushSync(() => button("Queue")!.click());
 
-    expect(store.startTurn).toHaveBeenCalledExactlyOnceWith("   Follow up after this turn   ", null, null, null, undefined, expect.any(Function));
+    expect(vi.mocked(store.startTurn).mock.calls.map(([prompt]) => prompt)).toEqual([
+      { content: "   Follow up after this turn   ", queue_only: true },
+    ]);
     expect(store.cancelTurn).not.toHaveBeenCalled();
     expect(textarea().value).toBe("");
-    expect(button("Queue")).toBeUndefined();
+    expect(button("Queue")?.disabled).toBe(true);
     expect(button("Stop")).toBeDefined();
   });
 

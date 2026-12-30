@@ -123,7 +123,7 @@ pub async fn get_run_standing(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<WorkflowRunStanding>, ApiError> {
-    let (state, open_decisions) = state
+    let (state, open_decisions, cannot_resume) = state
         .storage
         .workflow_run_standing(id)
         .await
@@ -132,6 +132,7 @@ pub async fn get_run_standing(
     Ok(Json(WorkflowRunStanding {
         state: run_state(&state)?,
         open_decisions,
+        cannot_resume,
     }))
 }
 

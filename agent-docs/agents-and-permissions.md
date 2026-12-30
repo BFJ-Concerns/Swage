@@ -512,8 +512,8 @@ question is refused with 409 (`handlers/approvals.rs`,
 `ONLY_THE_PERSON_ALLOWS`).
 
 For a question that accepts an answer in words, the person can send “allow”
-or “don't allow” as the whole message in the conversation that asked or a
-linked chat that received it. “Allow” alone takes the first scope in
+or “don't allow” by voice or as the whole message in a linked chat that
+received it. The browser’s message box sends those words to the agent. “Allow” alone takes the first scope in
 `offered`. Suggest a wider scope only if the question offers it. If several
 questions are open in a linked chat, point them to the
 [choice Swage offers there](#questions-that-wait-and-answers-in-words).
@@ -2024,13 +2024,12 @@ closed `<details>`.
 | When | What happens |
 |---|---|
 | An unattended turn needs a yes | `waiting::leave` stores the question owned by the conversation the work belongs to, sends it to every open view and linked chat, and the call returns with status `waiting`. The question keeps its timer. The same call tried again, or a schedule's second run, finds the first question and puts no other |
-| The person sends another message while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on |
+| The person steers while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on. Queue leaves the turn waiting |
 | The gateway stops | `waiting::keep_through_restart` does the same; `unsandboxed` and a turn's hook questions expire instead |
-| The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once. A yes for longer to a question that said it opens more is remembered and kept on the row too, since only the tool is remembered. `use_answer` records which turn spent it (`answer_used`), and a call that did not run after all gives it back |
+| The answer comes | A one-time yes to a folder or local service a turn asked about goes to the turn started by that answer. `validity::for_resumed_turn` takes the question id from the admitted platform input. `use_answer` leaves those answers alone and matches a call's own yes by its arguments. A yes for longer to a question that said it opens more is remembered and kept on the row too, since only the tool is remembered. Both paths record which turn spent the answer (`answer_used`). Only a call that did not run gives its answer back |
 | The answer is stored | `follow_up_due` is set in the same write, and `waiting::follow_up` does what follows: it queues a platform message that starts the work again, in the thread of the turn that asked (`QuestionPlace::turn_id`, `waiting::thread_of`), says a no in the conversation, or undoes a change nobody kept. A failure is tried again, and `deadline::restore_timers` does what a stopped gateway had not |
 
-In the conversation, an answer in words goes to the question shown on the
-page. A question a turn waits on comes before one the conversation keeps,
+In the browser, the person answers on the question itself. A question a turn waits on comes before one the conversation keeps,
 then the first asked takes precedence (`in_words::open_in`). `unrestricted`
 is answered in the control that raised it, never in words.
 
@@ -2043,7 +2042,7 @@ even after another question was answered in this chat. One reply answers
 at most one question, however often the inbox is read.
 
 A person's message that is an answer and nothing more is taken as one
-(`question/in_words.rs`): over the WebSocket, from a channel and from
+(`question/in_words.rs`) on WebSocket sends that allow answers, from a channel and from
 transcribed speech, never from `POST /api/turns`. The client is told with
 `message_answered`. A bare yes or no goes to the agent instead where the
 agent's latest reply in the message's thread asks something the person has
@@ -2204,6 +2203,7 @@ The `[context]` section of the configuration cascade (Global → Topic → Agent
 | `timeout` | positive integer | `5` | Assembly timeout in seconds |
 | `budget` | integer or absent | absent | Context token budget; must be positive when set |
 | `compaction_threshold` | `{ messages = N }` or `{ tokens = N }`, or absent | absent (100 messages) | Size past which a turn's context is compacted; `N` must be positive |
+| `diagnose_failures` | boolean | true | Whether repeated failures trigger diagnosis and replacement of older messages |
 | `diagnosis_reader_model` | string or absent | absent (session's own model) | Model entry or alias for the diagnosis readers during wall succession |
 | `diagnosis_synthesis_model` | string or absent | absent (session's own model) | Model entry or alias for the diagnosis synthesis during wall succession |
 
@@ -2588,11 +2588,12 @@ tool result and not marked `delivered`) wherever the history holds one:
 
 A wall is a repeated failure. Where a session meets one, whatever the
 context's size, a diagnosis of the older history written by models replaces
-it. Swage checks two triggers across the six most recent turns in
+it. With `context.diagnose_failures = false` only the usual compaction
+threshold applies. Otherwise Swage counts failures since the last
+successful tool call across the six most recent turns in
 `TurnState::Completed`, `Incomplete`, `Failed` or `Interrupted` state:
 
-- 3 failures of the identical tool call (same tool, same arguments) anywhere in
-  that window, or
+- 3 failures of the identical tool call (same tool, same arguments), or
 - at least 5 failed tool calls and failed turns combined.
 
 The first trigger is checked first; when both are present, the repeated-call

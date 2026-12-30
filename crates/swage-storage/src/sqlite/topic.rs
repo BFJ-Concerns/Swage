@@ -302,8 +302,11 @@ impl SqliteStorage {
 
 fn has_open_workflow_runs(tx: &rusqlite::Transaction<'_>, id: Uuid) -> rusqlite::Result<bool> {
     tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM workflow_runs
-             WHERE topic_id = ?1 AND state NOT IN ('completed', 'failed', 'cancelled'))",
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM workflow_runs r
+             WHERE r.topic_id = ?1 AND NOT {})",
+            super::workflow::NEVER_GOES_ON
+        ),
         params![id.to_string()],
         |row| row.get(0),
     )

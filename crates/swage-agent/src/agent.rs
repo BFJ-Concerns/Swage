@@ -731,6 +731,7 @@ mod approval_tests {
             leak_detector: None,
             approval_registrar: Some(registrar),
             request_judge: None,
+            request_inputs: Vec::new(),
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -1426,6 +1427,7 @@ mod approval_tests {
                 leak_detector: None,
                 approval_registrar: None,
                 request_judge: None,
+                request_inputs: Vec::new(),
                 model_call_steps: None,
                 required_step_failure: None,
                 interruption: None,
@@ -1799,6 +1801,7 @@ mod compaction_caller_tests {
             leak_detector: None,
             approval_registrar: None,
             request_judge: None,
+            request_inputs: Vec::new(),
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -2252,6 +2255,8 @@ pub struct Agent {
     /// taking the cases it is not sure of. Without one, an unattended turn's
     /// out-of-grant request fails closed.
     pub(crate) request_judge: Option<crate::judge::SharedRequestJudge>,
+
+    pub(crate) request_inputs: Vec<Arc<dyn crate::request_input::RequestInputs>>,
 
     /// The steps around each model call of the turn (crate::model_call):
     /// those before it settle the messages a round sends, those after it
@@ -3014,32 +3019,53 @@ impl Agent {
         use futures::StreamExt;
 
         let event_tx = reply_events.sender;
-        // The steps before the model call settle the messages this round
-        // sends. They stay in the caller's request, so the turn goes on
-        // from them, and the request recorded below is the one sent.
-        if let Some(steps) = &self.model_call_steps {
-            let messages = std::mem::take(&mut request.messages);
-            request.messages = tokio::select! {
-                biased;
-                () = cancel_token.cancelled() => {
-                    return Err(self
-                        .settle_stopped_turn(
-                            execution.thread_id,
-                            execution.turn_id,
-                            accumulated_prefix,
-                            reply_events,
-                        )
-                        .await);
+        // Each visit starts with the last round's complete results. Keep
+        // what the steps return in the request the next round builds on.
+        let prepare = async {
+            let mut batches = Vec::new();
+            for inputs in &self.request_inputs {
+                let arrivals = inputs.pending(execution, round, &request.messages).await?;
+                crate::request_input::append(&mut request.messages, &arrivals);
+                batches.push((inputs, arrivals));
+            }
+            if let Some(steps) = &self.model_call_steps {
+                request.messages = steps
+                    .before(round, std::mem::take(&mut request.messages))
+                    .await;
+            }
+            // The most recent tool-result images travel as images. Older
+            // ones are read as the text naming where each is saved.
+            self.carry_recent_result_images(&mut request.messages);
+            if let Some(error) = self.required_step_error() {
+                return Err(error);
+            }
+            for (inputs, arrivals) in batches {
+                let offers =
+                    crate::request_input::offers(execution, round, &request.messages, arrivals);
+                if !offers.is_empty() {
+                    inputs.offered(offers).await?;
                 }
-                messages = steps.before(round, messages) => messages,
-            };
+            }
+            Ok(())
+        };
+        match crate::compaction::while_active(Some(cancel_token), prepare).await {
+            None => {
+                return Err(self
+                    .settle_stopped_turn(
+                        execution.thread_id,
+                        execution.turn_id,
+                        accumulated_prefix,
+                        reply_events,
+                    )
+                    .await);
+            }
+            Some(Err(error)) => {
+                self.fail_reply(execution, accumulated_prefix, reply_events, &error)
+                    .await;
+                return Err(error);
+            }
+            Some(Ok(())) => {}
         }
-        // The most recent tool-result images in what is sent travel as
-        // images; older ones are read as the text naming where each is saved.
-        self.carry_recent_result_images(&mut request.messages);
-
-        self.check_required_step(execution, accumulated_prefix, reply_events)
-            .await?;
         let request_snapshot = self.provider.provider_request_snapshot(request, true);
         let _ = event_tx.send(AgentEvent::ProviderRequestPrepared {
             turn_id: execution.turn_id,
@@ -7086,6 +7112,7 @@ mod judge_seam_tests {
             leak_detector: None,
             approval_registrar: None,
             request_judge: judge,
+            request_inputs: Vec::new(),
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,

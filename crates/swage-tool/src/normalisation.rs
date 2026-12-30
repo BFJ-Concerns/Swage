@@ -108,6 +108,15 @@ pub fn without_ignored_arguments(
     params
 }
 
+/// A joined tool can already have the fields of a single action, for
+/// example from its tagged request type. Drop only the *other* fields of
+/// the complete schema. Leave undeclared names for validation.
+pub fn retain_action_arguments(params: &mut Value, schema: &Value, reads: impl Fn(&str) -> bool) {
+    if let Some(fields) = params.as_object_mut() {
+        fields.retain(|key, _| schema["properties"].get(key).is_none() || reads(key));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

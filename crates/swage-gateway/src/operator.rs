@@ -311,7 +311,7 @@ async fn list_operator_runs(
     let mut names = ListedNames::new(state);
     for topic in state.topic_store.list_scopes().await? {
         for run in state.storage.list_workflow_runs(topic.id).await? {
-            if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
+            if crate::tool::workflow_run_status::never_goes_on(&run) {
                 continue;
             }
             let parent_session_id = crate::workflow::dispatching_session(state, &run).await?;

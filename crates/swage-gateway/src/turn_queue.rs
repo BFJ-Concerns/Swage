@@ -2,7 +2,8 @@
 //!
 //! A person's message is never refused for arriving mid-turn: it is
 //! accepted, held durably in arrival order, shown as queued to every open
-//! view, and becomes input when the running turn ends. Consecutive messages
+//! view, and becomes input when the running turn ends, unless a request in
+//! that turn first takes it as a correction. Consecutive messages
 //! for the same thread and model choice share a turn. Each is recorded as
 //! its own message with the origin it arrived with. Stopping a turn leaves the queue intact:
 //! the person decides what happens next. A gateway restart drains any queue
@@ -52,6 +53,10 @@ impl SessionEventDelivery {
 /// The wire view of a queued message.
 pub fn queued_message_view(queued: &QueuedTurnInput) -> Result<QueuedMessageView, GatewayError> {
     Ok(QueuedMessageView {
+        steer_turn_id: queued
+            .turn_options
+            .as_ref()
+            .and_then(|options| options.steer_turn_id),
         id: queued.id,
         thread_id: queued.thread_id,
         client_id: queued.client_id,

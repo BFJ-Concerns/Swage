@@ -322,7 +322,7 @@ async fn stop_workflow_runs(
 ) -> Result<Option<String>, GatewayError> {
     let mut unstopped = None;
     for run in state.storage.list_workflow_runs(topic_id).await? {
-        if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
+        if crate::tool::workflow_run_status::never_goes_on(&run) {
             continue;
         }
         let asked = crate::workflow::cancel_workflow_run(

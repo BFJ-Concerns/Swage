@@ -3218,6 +3218,21 @@ code `skill_not_found` for a name the session cannot use; `deactivate_skill`
 answers `skill_deactivated`, or an `error` of code `request_failed`, which is
 what an agent-level skill always gets.
 
+While a turn runs, `steering_available` identifies a `turn_id` and
+`thread_id` that can take further input. It is replayed on reconnect.
+A `send_message` with `steer_turn_id` set to that turn can reach its
+next request on the same thread. A message with `queue_only: true`
+waits until the turn ends. Neither can answer a question. Retries,
+changes of model and slash commands require a new turn.
+Clients that omit both fields keep the existing send behaviour.
+
+The browser starts with `busy_send` set to `steer`. The setting also
+accepts `queue`. A message waits durably in either case. The
+`message_queued.queued.id` matches `queued_message_sent.queued_id`.
+If the recorded message's `turn_id` matches the target, the correction
+reached that turn after the preceding tool results. Otherwise it ran
+as queued input. A queued acknowledgement alone confirms no delivery.
+
 To retry a failed turn on the same thread, send a `send_message` frame
 with `retry_of` set to that turn's ID. Supply the original submitted text
 and attachments in order. Join the texts of a queued batch with two
@@ -3277,8 +3292,8 @@ application/json` and a body such as
 HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted turn,
 including when `status` is `queued`, and polling it always says what became of
 the request. Polling returns `state: "queued"` while the request waits behind
-a running turn or earlier messages; requests from every route reach turns in
-the order they were accepted. A turn that ends `cancelled` or `interrupted`
+a running turn or earlier messages. Requests waiting for a new turn reach
+turns in the order they were accepted. A turn that ends `cancelled` or `interrupted`
 does not start the queue: a request behind it stays `queued` until another
 message is sent to the conversation or the gateway restarts. When the queue
 drains, an API submission starts its own unattended turn with the same ID and
@@ -3511,7 +3526,8 @@ The partial text the model produced is retained on the assistant message.
 
 The agent loop ends a turn as `Failed` (`AgentError::RepeatedToolFailure`)
 once one call, the same tool with the same arguments, has failed
-`tools.max_identical_failures` times (default 3, from 1 to 100). A call
+`tools.max_identical_failures` times (default 3, from 1 to 100) since the
+last successful tool call or the start of the turn. A call
 refused without running (`ToolOutcome::Refused`) counts in every turn; a
 call that ran and failed counts only where approval prompts are off, an
 unattended turn. The failure message names the tool, how many times, and

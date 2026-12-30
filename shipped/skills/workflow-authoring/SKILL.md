@@ -176,8 +176,9 @@ worker exists.
 A failed worker's work is not lost with its reply. Its journal entry stays,
 marked failed, with the request it was sent and the error that ended it. A
 worktree it was given stays on disk when the run ends without returning. A
-run that returns reclaims every worker directory, a failed worker's included,
-so the script copies out anything it wants from a worktree before it returns.
+run that returns reclaims a failed worker's worktree. A successful worker's
+worktree stays on disk if it has changes or new commits, however the run
+ends. An unchanged one is removed when the worker finishes.
 
 ### Starting a worker without waiting
 

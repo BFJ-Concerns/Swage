@@ -483,9 +483,46 @@ fn has_answer(include_pending: bool) -> String {
 /// A run nothing will run again: it has ended, or it was interrupted and its
 /// account says it cannot resume. It keeps the state it was interrupted in,
 /// and wants no answer.
-const NEVER_GOES_ON: &str =
-    "(r.state IN ('completed','failed','cancelled') OR (r.state = 'interrupted' AND
+pub(super) const NEVER_GOES_ON: &str =
+    "(r.state IN ('completed','failed','cancelled') OR (r.state IN ('parked','interrupted') AND
     json_extract(r.terminal_account_json,'$.ending.ending') IS 'interrupted_without_resume'))";
+
+/// These states also describe resumable runs. Only an ending in one of
+/// them needs to be distinguished from the state the caller already saw.
+fn cannot_resume() -> String {
+    format!("({NEVER_GOES_ON} AND r.state IN ('parked','interrupted'))")
+}
+
+/// Withdraw permission questions in the same transaction as the worker
+/// or run ending. A session can work on successive calls, so only the
+/// asking turn identifies a failed call. At startup also cover runs that
+/// ended before the gateway began withdrawing these questions.
+pub(super) fn close_finished_worker_questions(
+    conn: &rusqlite::Connection,
+    run: Option<&str>,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        &format!(
+            "UPDATE approval_requests AS q
+             SET state='expired', offered='[]', decided_at=?2,
+                 decision_reason='The workflow work that asked has ended.'
+             WHERE q.state='pending' AND q.owner_session_id IS NOT NULL
+               AND json_extract(q.subject,'$.kind') NOT IN ('keep_change','schedule_needs','unrestricted')
+               AND json_extract(q.place,'$.turn_id') IS NOT NULL
+               AND EXISTS (
+                 SELECT 1 FROM sessions s JOIN workflow_runs r ON r.id=s.origin_source_id
+                 WHERE s.id=json_extract(q.place,'$.session_id') AND s.origin_kind='workflow_worker'
+                   AND (?1 IS NULL OR r.id=?1)
+                   AND ({NEVER_GOES_ON} OR EXISTS (
+                     SELECT 1 FROM workflow_journal j, json_each(j.dispatch_attempts_json) a
+                     WHERE j.run_id=r.id AND j.kind='agent_call' AND j.status!='started'
+                       AND json_extract(a.value,'$.turn_id')=json_extract(q.place,'$.turn_id')
+                   ))
+               )"
+        ),
+        params![run, Utc::now().to_rfc3339()],
+    )
+}
 
 /// The questions run `?1` posted as events that nobody has answered, `q` the
 /// event and `asked` the journal entry that posted it.
@@ -833,9 +870,7 @@ impl WorkflowStore for SqliteStorage {
         // A run that cannot be resumed has ended too, and keeps the state it
         // was interrupted in. A launch that returned that state said nothing
         // of its never resuming.
-        const NOT_RESUMABLE: &str = "(r.state = 'interrupted' AND
-            json_extract(r.terminal_account_json,'$.ending.ending') IS 'interrupted_without_resume')";
-        let ended = format!("(r.state IN ('completed','failed','cancelled') OR {NOT_RESUMABLE})");
+        let unavailable = cannot_resume();
         let filter = match (thread_id, run_id) {
             (Some(id), _) => ("t.thread_id = ?1", Some(id.to_string())),
             (_, Some(id)) => ("r.id = ?1", Some(id.to_string())),
@@ -843,13 +878,13 @@ impl WorkflowStore for SqliteStorage {
         };
         self.with_conn(move |conn| {
             let mut query = conn.prepare(&format!(
-                "SELECT t.thread_id, r.id, r.state, CASE WHEN NOT {ended} THEN t.id END, {NOT_RESUMABLE}
+                "SELECT t.thread_id, r.id, r.state, CASE WHEN NOT {NEVER_GOES_ON} THEN t.id END, {unavailable}
                  FROM workflow_runs r JOIN turns t ON t.id = r.dispatching_turn_id
                  JOIN threads h ON h.id = t.thread_id AND h.session_id = r.dispatching_session_id
                  WHERE {} AND (
                    t.state = 'cancelled' OR
-                   ({ended} AND t.completed_at IS NOT NULL AND
-                    (t.state = 'interrupted' OR {NOT_RESUMABLE} OR NOT EXISTS (
+                   ({NEVER_GOES_ON} AND t.completed_at IS NOT NULL AND
+                    (t.state = 'interrupted' OR {unavailable} OR NOT EXISTS (
                       SELECT 1 FROM tool_calls c
                       WHERE c.turn_id = t.id AND coalesce(c.admitted_tool, c.tool) = 'workflow_run'
                         AND CASE WHEN json_valid(c.result) THEN
@@ -857,8 +892,8 @@ impl WorkflowStore for SqliteStorage {
                         END))))
                  AND NOT EXISTS (
                    SELECT 1 FROM messages m WHERE m.workflow_run_id = r.id AND m.thread_id = t.thread_id
-                   AND (m.turn_id IS NULL) = {ended})
-                 ORDER BY coalesce(r.completed_at, r.created_at)",filter.0))?;
+                   AND (m.turn_id IS NULL) = {NEVER_GOES_ON})
+                 ORDER BY coalesce(r.completed_at, json_extract(r.terminal_account_json,'$.settled_at'), r.created_at)",filter.0))?;
             query.query_map(rusqlite::params_from_iter(filter.1), |row| Ok(crate::model::WorkflowNotice {
                 thread_id: uuid(row.get(0)?)?, run_id: uuid(row.get(1)?)?, state: row.get(2)?,
                 stopped_turn: row.get::<_,Option<String>>(3)?.map(uuid).transpose()?,
@@ -906,18 +941,22 @@ impl WorkflowStore for SqliteStorage {
         .await
     }
 
-    async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError> {
+    async fn workflow_run_standing(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(String, u32, bool)>, StorageError> {
         self.with_conn(move |conn| {
             conn.query_row(
                 &format!(
                     "SELECT r.state, CASE WHEN {NEVER_GOES_ON} THEN 0 ELSE
                     (SELECT COUNT(*) FROM workflow_run_holds WHERE run_id = ?1 AND state = 'open') +
                     (SELECT COUNT(*) FROM {})
-                 END FROM workflow_runs r WHERE r.id = ?1",
-                    open_event_questions(false)
+                 END, {} FROM workflow_runs r WHERE r.id = ?1",
+                    open_event_questions(false),
+                    cannot_resume()
                 ),
                 [id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
         })
@@ -1230,11 +1269,19 @@ impl WorkflowStore for SqliteStorage {
         let account = serde_json::to_string(&account)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE workflow_runs SET terminal_account_json=?2 \
-                 WHERE id=?1 AND (terminal_account_json IS NULL OR state='running')",
-                params![id.to_string(), account],
+            let tx = conn.unchecked_transaction()?;
+            let run_id = id.to_string();
+            let changed = tx.execute(
+                "UPDATE workflow_runs SET terminal_account_json=?2
+                 WHERE id=?1 AND (terminal_account_json IS NULL OR state='running')
+                   AND (json_extract(?2,'$.ending.ending') IS NOT 'interrupted_without_resume'
+                        OR state IN ('parked', 'interrupted'))",
+                params![run_id, account],
             )?;
+            if changed == 1 {
+                close_finished_worker_questions(&tx, Some(&run_id))?;
+            }
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -1268,6 +1315,7 @@ impl WorkflowStore for SqliteStorage {
             if !claimed {
                 return Ok(Ok(None));
             }
+            close_finished_worker_questions(&tx, Some(&run_id))?;
             tx.execute("UPDATE workflow_run_holds SET state='closed' WHERE run_id=?1 AND state='open'", [&run_id])?;
             let (count, mut order): (i64, i64) = tx.query_row(
                 "SELECT COUNT(*), COALESCE(MAX(completed_order), 0) FROM workflow_journal WHERE run_id=?1",
@@ -1416,7 +1464,9 @@ impl WorkflowStore for SqliteStorage {
             let id = event.run_id.to_string();
             let state: Option<String> = tx
                 .query_row(
-                    "SELECT state FROM workflow_runs WHERE id=?1",
+                    &format!(
+                        "SELECT r.state FROM workflow_runs r WHERE r.id=?1 AND NOT {NEVER_GOES_ON}"
+                    ),
                     [&id],
                     |row| row.get(0),
                 )
@@ -1642,15 +1692,17 @@ impl WorkflowStore for SqliteStorage {
             // run went terminal, so cancellation and answer have one winner
             // rather than a verdict attributed to a run that cannot take it.
             let changed = tx.execute(
-                "UPDATE workflow_run_holds \
+                &format!(
+                    "UPDATE workflow_run_holds \
                  SET state = 'answered', verdict = ?2, answer_surface = ?3, answer_agent_id = ?4, \
                      answer_session_id = ?5, answer_turn_id = ?6, answered_at = ?7, \
                      answer_note = ?8 \
                  WHERE id = ?1 AND state = 'open' AND EXISTS (\
-                     SELECT 1 FROM workflow_runs \
-                     WHERE workflow_runs.id = workflow_run_holds.run_id \
-                       AND workflow_runs.state NOT IN ('completed', 'failed', 'cancelled')\
-                 )",
+                     SELECT 1 FROM workflow_runs r \
+                     WHERE r.id = workflow_run_holds.run_id \
+                       AND NOT {NEVER_GOES_ON}\
+                 )"
+                ),
                 params![
                     id.to_string(),
                     answer.verdict,
@@ -1692,15 +1744,15 @@ impl WorkflowStore for SqliteStorage {
         let now = Utc::now();
         self.with_conn(move |conn| {
             let inserted = conn.execute(
-                "INSERT INTO workflow_run_hold_rejections (id, hold_id, attempted_verdict, feedback, source_surface, source_agent_id, source_session_id, source_turn_id, rejected_at) \
+                &format!("INSERT INTO workflow_run_hold_rejections (id, hold_id, attempted_verdict, feedback, source_surface, source_agent_id, source_session_id, source_turn_id, rejected_at) \
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
                  WHERE EXISTS (\
                      SELECT 1 FROM workflow_run_holds \
-                     JOIN workflow_runs ON workflow_runs.id = workflow_run_holds.run_id \
+                     JOIN workflow_runs r ON r.id = workflow_run_holds.run_id \
                      WHERE workflow_run_holds.id = ?2 \
                        AND workflow_run_holds.state = 'open' \
-                       AND workflow_runs.state NOT IN ('completed', 'failed', 'cancelled')\
-                 )",
+                       AND NOT {NEVER_GOES_ON}\
+                 )"),
                 params![
                     id.to_string(),
                     rejection.hold_id.to_string(),
@@ -1829,7 +1881,7 @@ impl WorkflowStore for SqliteStorage {
             )?;
             let order: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(completed_order),0)+1 FROM workflow_journal WHERE run_id=?1",
-                [run_id],
+                [&run_id],
                 |row| row.get(0),
             )?;
             tx.execute(
@@ -1839,6 +1891,7 @@ impl WorkflowStore for SqliteStorage {
                      ELSE json_patch(COALESCE(terminal_metadata_json, '{}'), ?6) END WHERE id=?1",
                 params![id.to_string(), error_message, order, now.to_rfc3339(), request, terminal_metadata],
             )?;
+            close_finished_worker_questions(&tx, Some(&run_id))?;
             tx.commit()?;
             conn.query_row(
                 &format!("SELECT {JOURNAL_COLUMNS} FROM workflow_journal WHERE id=?1"),

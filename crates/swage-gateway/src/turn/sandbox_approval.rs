@@ -110,13 +110,13 @@ pub(super) async fn request_sandbox_degradation_approval(
                 alternatives: Vec::new(),
                 owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
                 agent_id: agent_id.to_owned(),
-                subject: subject.clone(),
-                offered: offered.clone(),
+                subject,
+                offered,
                 tool_name: None,
                 tool_arguments: None,
                 hook_name: Some("sandbox_degradation".to_string()),
-                prompt: prompt.clone(),
-                context: Some(context.clone()),
+                prompt,
+                context: Some(context),
                 timeout_at,
                 timeout_policy: timeout_policy.clone(),
                 place: None,
@@ -124,20 +124,7 @@ pub(super) async fn request_sandbox_degradation_approval(
         )
         .await?;
 
-    let _ = ws_tx.send(ServerEvent::ApprovalRequired {
-        approval_id: approval.id,
-        owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
-        agent_id: agent_id.to_owned(),
-        subject,
-        alternatives: approval.alternatives.clone(),
-        offered,
-        tool_name: None,
-        tool_arguments: None,
-        prompt,
-        context: Some(context),
-        timeout_at: timeout_at.map(|at| at.to_rfc3339()),
-        timeout_policy: timeout_policy.to_string(),
-    });
+    let _ = ws_tx.send(crate::question::waiting::as_event(&approval));
     crate::service::announce_session_updated(&state.broadcast, session_id);
     crate::question::chats::tell_of(state, approval.id);
 

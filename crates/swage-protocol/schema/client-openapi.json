@@ -368,6 +368,17 @@
             },
             "type": "array"
           },
+          "once_duration": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OnceDuration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How long a one-time answer lasts, where it covers more than one use."
+          },
           "prompt": {
             "type": "string"
           },
@@ -2275,6 +2286,14 @@
         ],
         "type": "object"
       },
+      "BusySend": {
+        "description": "When Send or Enter gives a message to an agent already at work.",
+        "enum": [
+          "steer",
+          "queue"
+        ],
+        "type": "string"
+      },
       "CapabilitySource": {
         "description": "Where the value a model is served with comes from. The first of these\nto give a value decides it: a person's own answer wins over anything\nSwage found, a listing's statement over a check, and a check over what\nis known of the protocol.",
         "oneOf": [
@@ -2785,6 +2804,10 @@
                 "description": "True when the view confirmed no question card was showing at send\ntime, so a delayed, reloaded or retried message is never captured\nby a question that appeared afterwards.",
                 "type": "boolean"
               },
+              "queue_only": {
+                "description": "Hold for the next turn even if the words could answer a question.",
+                "type": "boolean"
+              },
               "retry_of": {
                 "description": "The failed turn whose request the person is sending again.\nA matching unanswered attempt stays in the transcript only.",
                 "format": "uuid",
@@ -2794,6 +2817,14 @@
                 ]
               },
               "selected_model_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steer_turn_id": {
+                "description": "Deliver with this turn's next request, or queue if the turn finishes first.\nA message addressed to a turn cannot answer a question.",
+                "format": "uuid",
                 "type": [
                   "string",
                   "null"
@@ -3253,6 +3284,18 @@
             ],
             "description": "When a turn's context is too large and the turn continues on a\nsuccessor: a message count or a token count. Unset, a turn compacts\nonce its thread holds more than 100 messages."
           },
+          "diagnose_failures": {
+            "default": true,
+            "description": "When calls or turns keep failing, replace older messages with notes and a diagnosis. Switch off to keep the usual conversation history and size limits.",
+            "title": "Repeated failures",
+            "type": "boolean",
+            "x-input-label": "Diagnose repeated failures",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
+          },
           "diagnosis_reader_model": {
             "description": "The model entry (a catalogue name or alias) that reads the history\nfor where things went wrong when a session keeps hitting walls.\nUnset, the session's own model reads it.",
             "type": [
@@ -3284,7 +3327,8 @@
         },
         "required": [
           "assembly",
-          "timeout"
+          "timeout",
+          "diagnose_failures"
         ],
         "type": "object",
         "x-settings-panel": "automation",
@@ -8702,6 +8746,16 @@
         ],
         "type": "object"
       },
+      "OnceDuration": {
+        "description": "What a one-time permission lasts for when it extends beyond one use.",
+        "enum": [
+          "command",
+          "action",
+          "turn",
+          "resumed_turn"
+        ],
+        "type": "string"
+      },
       "OpenAiApi": {
         "description": "Which of OpenAI's two APIs an endpoint is spoken to in. OpenAI's own\nendpoint answers both, and an endpoint compatible with OpenAI's may\nanswer either alone, or one for some of its models and the other for the\nrest.",
         "oneOf": [
@@ -11387,6 +11441,14 @@
             "format": "date-time",
             "type": "string"
           },
+          "steer_turn_id": {
+            "description": "The turn this input should reach if it makes another request.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "thread_id": {
             "format": "uuid",
             "type": "string"
@@ -12541,6 +12603,17 @@
             ],
             "default": null
           },
+          "busy_send": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BusySend"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "communication": {
             "anyOf": [
               {
@@ -13033,6 +13106,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/AttachmentsConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "busy_send": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BusySend"
               },
               {
                 "type": "null"
@@ -15073,6 +15157,29 @@
             "type": "object"
           },
           {
+            "description": "This turn can receive a correction without ending the work in progress.",
+            "properties": {
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "steering_available",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "turn_id",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
             "description": "A message arrived while the session's turn was running and is held\nfor the next turn; open views show it as queued.",
             "properties": {
               "queued": {
@@ -15960,6 +16067,17 @@
                 },
                 "type": "array"
               },
+              "once_duration": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OnceDuration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How long a one-time answer lasts, where it covers more than one use."
+              },
               "prompt": {
                 "description": "Human-readable description of the action to be approved.",
                 "type": "string"
@@ -16562,6 +16680,13 @@
             },
             "type": "array"
           },
+          "tool_grants": {
+            "description": "Additional names accepted in permission rules and bundles. These\nname parts of tools and cannot be selected as a plugin's tool.",
+            "items": {
+              "$ref": "#/components/schemas/SettingsChoice"
+            },
+            "type": "array"
+          },
           "unavailable_tool_names": {
             "description": "Previously declared plugin tools absent from the picker. Their\nnames still have meaning in a rule when a bundle is renamed.",
             "items": {
@@ -16590,6 +16715,12 @@
           },
           "attachments": {
             "$ref": "#/components/schemas/AttachmentsConfig"
+          },
+          "busy_send": {
+            "$ref": "#/components/schemas/BusySend",
+            "default": "steer",
+            "x-settings-panel": "none",
+            "x-settings-save-route": "general"
           },
           "can_restart": {
             "type": "boolean"
@@ -18068,7 +18199,7 @@
             "type": "array"
           },
           "max_identical_failures": {
-            "description": "Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.",
+            "description": "End the turn after this many failures of the same tool with the same arguments since the last successful tool call. Refusals count in every turn. Calls that ran and failed count only in unattended turns.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -18174,7 +18305,7 @@
             "type": "array"
           },
           "max_identical_failures": {
-            "description": "Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.",
+            "description": "End the turn after this many failures of the same tool with the same arguments since the last successful tool call. Refusals count in every turn. Calls that ran and failed count only in unattended turns.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -20269,6 +20400,12 @@
             "$ref": "#/components/schemas/WorkflowCallUsage",
             "description": "What the call spent, or why that is not known. A call the provider\nreported no usage for reads as unavailable with a reason, so budget\nreconstruction never reads absence as zero spend."
           },
+          "waiting_for_permission": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "worktree": {
             "anyOf": [
               {
@@ -20445,6 +20582,19 @@
             "properties": {
               "cause": {
                 "const": "first",
+                "type": "string"
+              }
+            },
+            "required": [
+              "cause"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The worker continued after a permission decision.",
+            "properties": {
+              "cause": {
+                "const": "after_answer",
                 "type": "string"
               }
             },
@@ -22556,6 +22706,10 @@
             "format": "uuid",
             "type": "string"
           },
+          "journal_entry_id": {
+            "format": "uuid",
+            "type": "string"
+          },
           "note": {
             "description": "What the answerer said beside the verdict, where they said anything.\nThe script receives it with the verdict.",
             "type": [
@@ -22604,6 +22758,7 @@
         "required": [
           "id",
           "run_id",
+          "journal_entry_id",
           "seq",
           "content",
           "verdicts",
@@ -22762,6 +22917,10 @@
       },
       "WorkflowRunStanding": {
         "properties": {
+          "cannot_resume": {
+            "description": "A parked or interrupted run can end without resuming.",
+            "type": "boolean"
+          },
           "open_decisions": {
             "format": "uint32",
             "minimum": 0,
@@ -23285,7 +23444,7 @@
             ]
           },
           "placement": {
-            "description": "The directory the worker ran in — the worktree kept rather than torn\ndown when the run did not return, so its work is still on disk.",
+            "description": "The worker's directory, if kept. A successful worker keeps a Git\nworktree with changes or new commits however the run ends, and\nremoves an unchanged one when it finishes. A run that does not\nreturn also keeps unfinished work for inspection.",
             "type": [
               "string",
               "null"
