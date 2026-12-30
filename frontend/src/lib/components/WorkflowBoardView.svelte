@@ -31,7 +31,15 @@
   const slot = $derived(opening ? "new" : discussion?.id);
   const draft = $derived(slot ? boardDraft(runId, slot) : undefined);
   const writing = $derived(draft ?? { title: "", body: "" });
-  const list = $derived(view?.latest.filter(item => page !== "following" || item.following) ?? []);
+  // Keep browsing the same collection when a link opens beside it.
+  // A direct link from elsewhere starts with all discussions.
+  const readingPost = $derived(!!page && page !== "following" && page !== "inbox");
+  let collection = $state("");
+  $effect(() => {
+    if (!readingPost) collection = page;
+  });
+  const list = $derived(view?.latest.filter(item => collection !== "following" || item.following) ?? []);
+  let replyField = $state<HTMLTextAreaElement>();
   const selected = $derived(discussion && (!target || discussion.posts.some(post => post.id === target)));
 
   // The browser may have followed the fragment before the posts arrived.
@@ -40,7 +48,13 @@
     selected && target ? "post-" + target : "board");
   $effect(() => {
     void hash;
-    if (anchor) document.getElementById(anchor)?.scrollIntoView({ block: "start" });
+    if (!anchor) return;
+    const destination = document.getElementById(anchor);
+    destination?.scrollIntoView({ block: "start" });
+    if (readingPost) {
+      const focus = anchor === "board" ? document.getElementById("discussion-reader") : destination;
+      focus?.focus({ preventScroll: true });
+    }
   });
 
   let posting = $state<string | null>(null);
@@ -197,78 +211,95 @@
     {/if}
     {#if view}
       <nav aria-label="Browse discussions">
-        <a href={path} aria-current={!page ? "page" : undefined}>All</a>
-        <a href="{path}/following" aria-current={page === "following" ? "page" : undefined}>Following</a>
-        <a href="{path}/inbox" aria-current={page === "inbox" ? "page" : undefined}>Inbox ({view.inbox.length})</a>
+        <a href={path} aria-current={!collection ? "location" : undefined}>All</a>
+        <a href="{path}/following" aria-current={collection === "following" ? "location" : undefined}>Following</a>
+        <a href="{path}/inbox" aria-current={collection === "inbox" ? "location" : undefined}>Inbox ({view.inbox.length})</a>
       </nav>
       {#if ended}
         <p class="meta">This run has ended. Discussions are read-only.</p>
       {/if}
-      {#if sent && page === discussionId(sent.post)}
-        <p role="status" class="meta">
-          {sent.message} <a href="{path}/{discussionId(sent.post)}/{sent.post.id}">View post #{sent.post.seq}</a>
-        </p>
-      {/if}
-      {#if page === "inbox"}
-        {#each view.inbox as item (item.post.id)}
-          {@render entry(item.discussion, item.post, true)}
-        {:else}
-          <p class="meta">No posts have been sent to your inbox.</p>
-        {/each}
-      {:else if opening}
-        <h4>New discussion</h4>
-        {#if !ended}<p class="meta">Everyone on this board can read it. You’ll follow it automatically.</p>{/if}
-        {@render composer()}
-      {:else if discussion && selected}
-        <div class="row">
-          <h4>{discussion.title}</h4>
-          {#if !ended}
-            <button class="btn" disabled={!!changing} onclick={follow}>
-              {changing === discussion.id ? "Saving…" : discussion.following ? "Leave" : "Follow"}
-            </button>
+      <div class:split={readingPost}>
+        <div class="entries">
+          {#if collection === "inbox"}
+            {#each view.inbox as item (item.post.id)}
+              {@render entry(item.discussion, item.post, true)}
+            {:else}
+              <p class="meta">No posts have been sent to your inbox.</p>
+            {/each}
+          {:else}
+            {#each list as item (item.id)}
+              {@render entry(item, item.latest, false)}
+            {:else}
+              <p class="meta">{collection === "following" ? "You’re not following any discussions." : "No discussions yet."}</p>
+            {/each}
           {/if}
         </div>
-        <p class="meta">Followers · {discussion.followers.map(view.name).join(", ") || "None"}</p>
-        {#if followError?.id === discussion.id}
-          <p role="alert">Could not confirm the change. {followError.message}</p>
-        {/if}
-        {#each discussion.posts as post (post.id)}
-          <article id="post-{post.id}" class:linked={target === post.id}>
-            {#if target === post.id}
-              <a class="context" href="{path}/{discussion.id}">{discussion.title} · Run {runId.slice(0, 8)}</a>
-            {/if}
-            <div class="row">
-              <strong>
-                {view.name(post.author_id)}
-                {#if post.author_id === view.person && post.source.agent_id}
-                  via {describeAnswerer(post.source)}
-                {/if}
-              </strong>
-              <a class="stamp" href="{path}/{discussion.id}/{post.id}">#{post.seq} · {formatRunTime(post.posted_at)}</a>
-            </div>
-            {#if post.post.reply_to && discussion.posts.some(other => other.id === post.post.reply_to)}
-              <a href="{path}/{discussion.id}/{post.post.reply_to}">In reply to an earlier post</a>
-            {/if}
-            <p class="body">{post.post.body}</p>
-            {#each view.deliveries.get(post.id) ?? [] as record (record.member_id)}
-              <p class="meta" class:missed={record.delivery.kind === "missed"}>
-                {view.name(record.member_id)} · {deliveryStatus(record)}
+        {#if readingPost}
+          <div id="discussion-reader" tabindex="-1">
+            {#if sent && page === discussionId(sent.post)}
+              <p role="status" class="meta">
+                {sent.message} <a href="{path}/{discussionId(sent.post)}/{sent.post.id}">View post #{sent.post.seq}</a>
               </p>
-            {/each}
-          </article>
-        {/each}
-        {@render composer()}
-      {:else if sent && page === sent.post.id && !discussion}
-        <p role="status">Opening your discussion…</p>
-      {:else if page && page !== "following"}
-        <p role="status">That discussion or post isn’t on this board.</p>
-      {:else}
-        {#each list as item (item.id)}
-          {@render entry(item, item.latest, false)}
-        {:else}
-          <p class="meta">{page === "following" ? "You’re not following any discussions." : "No discussions yet."}</p>
-        {/each}
-      {/if}
+            {/if}
+            {#if opening}
+              <h4>New discussion</h4>
+              {#if !ended}<p class="meta">Everyone on this board can read it. You’ll follow it automatically.</p>{/if}
+              {@render composer()}
+            {:else if discussion && selected}
+              <div class="row">
+                <h4>{discussion.title}</h4>
+                {#if !ended}
+                  <button class="btn" disabled={!!changing} onclick={follow}>
+                    {changing === discussion.id ? "Saving…" : discussion.following ? "Leave" : "Follow"}
+                  </button>
+                {/if}
+              </div>
+              <p class="meta">Followers · {discussion.followers.map(view.name).join(", ") || "None"}</p>
+              {#if followError?.id === discussion.id}
+                <p role="alert">Could not confirm the change. {followError.message}</p>
+              {/if}
+              <div class="shortcuts">
+                {#if discussion.posts.length > 1}
+                  <a href="{path}/{discussion.id}/{discussion.latest.id}">Latest post (#{discussion.latest.seq})</a>
+                {/if}
+                {#if !ended}
+                  <button class="btn" onclick={() => replyField?.focus()}>Write a reply</button>
+                {/if}
+              </div>
+              {#each discussion.posts as post (post.id)}
+                <article tabindex="-1" id="post-{post.id}" class:linked={target === post.id}>
+                  {#if target === post.id}
+                    <a class="context" href="{path}/{discussion.id}">{discussion.title} · Run {runId.slice(0, 8)}</a>
+                  {/if}
+                  <div class="row">
+                    <strong>
+                      {view.name(post.author_id)}
+                      {#if post.author_id === view.person && post.source.agent_id}
+                        via {describeAnswerer(post.source)}
+                      {/if}
+                    </strong>
+                    <a class="stamp" href="{path}/{discussion.id}/{post.id}">#{post.seq} · {formatRunTime(post.posted_at)}</a>
+                  </div>
+                  {#if post.post.reply_to && discussion.posts.some(other => other.id === post.post.reply_to)}
+                    <a href="{path}/{discussion.id}/{post.post.reply_to}">In reply to an earlier post</a>
+                  {/if}
+                  <p class="body">{post.post.body}</p>
+                  {#each view.deliveries.get(post.id) ?? [] as record (record.member_id)}
+                    <p class="meta" class:missed={record.delivery.kind === "missed"}>
+                      {view.name(record.member_id)} · {deliveryStatus(record)}
+                    </p>
+                  {/each}
+                </article>
+              {/each}
+              {@render composer()}
+            {:else if sent && page === sent.post.id && !discussion}
+              <p role="status">Opening your discussion…</p>
+            {:else}
+              <p role="status">That discussion or post isn’t on this board.</p>
+            {/if}
+          </div>
+        {/if}
+      </div>
     {:else if !readError}
       <p role="status">Loading discussions…</p>
     {/if}
@@ -276,7 +307,8 @@
 {/if}
 
 {#snippet entry(item: Discussion, post: BoardPost, inbox: boolean)}
-  <a class="entry" href="{path}/{item.id}{inbox ? '/' + post.id : ''}">
+  <a class="entry" aria-current={item.id === discussion?.id && (!inbox || post.id === target) ? "page" : undefined}
+    href="{path}/{item.id}{inbox ? '/' + post.id : ''}">
     <strong>{item.title}</strong>
     <span class="meta">
       {view?.name(post.author_id)} · {formatRunTime(post.posted_at)}
@@ -314,7 +346,7 @@
         </label>
       {/if}
       <label>{opening ? "Opening post" : "Reply"}
-        <textarea class="input" rows="3" required value={writing.body}
+        <textarea bind:this={replyField} class="input" rows="3" required value={writing.body}
           oninput={event => edit(writing.title, event.currentTarget.value)}></textarea>
       </label>
       {#if !opening}<p class="meta">Replying doesn’t change which discussions you follow. Workers who follow get posts on their next turn.</p>{/if}
@@ -331,7 +363,7 @@
 
 <style>
   section {
-    max-width: var(--measure);
+    container-type: inline-size;
     margin-bottom: var(--space-4);
     overflow-wrap: anywhere;
     border-block: var(--border);
@@ -374,8 +406,49 @@
     padding-block: var(--space-3);
   }
 
-  .entry + .entry, article, form {
+  .entry, article, form {
     border-top: var(--rule);
+  }
+
+  .shortcuts {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+    margin-bottom: var(--space-2);
+  }
+  .shortcuts:empty { display: none; }
+  .split .entries { display: none; }
+  .entry { padding-inline: var(--space-3); }
+  .entry:hover { background: var(--surface-2); }
+  .entry[aria-current] {
+    background: var(--surface-3);
+    box-shadow: inset 3px 0 var(--accent);
+  }
+  .entry:focus-visible { outline-offset: -2px; }
+  #discussion-reader { min-width: 0; }
+
+  @container (min-width: 46rem) {
+    .entries {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      column-gap: var(--space-4);
+    }
+    .split {
+      display: grid;
+      grid-template-columns: 33% minmax(0, 1fr);
+      gap: var(--space-5);
+      align-items: start;
+    }
+    .split .entries {
+      display: block;
+      position: sticky;
+      top: var(--space-3);
+      max-height: 80dvh;
+      overflow-y: auto;
+      border-right: var(--border);
+    }
+    h4 { font-size: var(--font-title-2); }
   }
 
   .preview {

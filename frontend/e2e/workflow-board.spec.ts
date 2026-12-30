@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, test } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import type { TopicResponse } from "../src/lib/protocol/TopicResponse";
 import type { WorkflowRun } from "../src/lib/protocol/WorkflowRun";
 
@@ -14,12 +14,23 @@ const source = `
   await awaitEvent({ kinds: ["issue.publish"] });
   await openDiscussion({ title: "Print deadline", body: args.deadline, followers: ["editor"] });
   await openDiscussion({ title: "Cover artwork", body: args.cover, followers: ["operator"] });
+  await awaitEvent({ kinds: ["issue.update"] });
+  await openDiscussion({
+    title: "Should we print a second edition for the weekend?",
+    body: "The Saturday market closes early. Can we get the papers there before the stalls open?"
+  });
   await awaitEvent({ kinds: ["issue.finish"] });
   await close(editor);
 `;
 
-test("a phone keeps team discussions, inbox deliveries and drafts with the right run", async ({ page, request }) => {
-  await page.setViewportSize({ width: 360, height: 760 });
+for (const width of [1440, 360]) {
+  test(`a ${width}px page keeps team discussions, inbox deliveries and drafts with the right run`, async ({ page, request }) => {
+    await followDiscussions(page, request, width);
+  });
+}
+
+async function followDiscussions(page: Page, request: APIRequestContext, width: number) {
+  await page.setViewportSize({ width, height: width === 360 ? 760 : 800 });
   const response = await request.post("/api/topics", { data: { name: `Newsroom ${randomUUID()}` } });
   expect(response.ok()).toBe(true);
   const topic: TopicResponse = await response.json();
@@ -42,6 +53,7 @@ test("a phone keeps team discussions, inbox deliveries and drafts with the right
   const link = (name: string | RegExp) => board.getByRole("link", { name, exact: true });
   const button = (name: string) => board.getByRole("button", { name, exact: true });
   const reply = board.getByRole("textbox", { name: "Reply" });
+  const posts = board.getByRole("article");
 
   await page.goto(first);
   await expect(page.getByRole("region", { name: "Awaited work" })).toContainText("issue.start");
@@ -53,16 +65,42 @@ test("a phone keeps team discussions, inbox deliveries and drafts with the right
   await link("Inbox (1)").click();
   await expect(link(/Print deadline/)).toHaveCount(0);
   await link(/Cover artwork/).click();
-  await expect(board.getByText("Use the harbour photograph.", { exact: true })).toBeVisible();
+  await expect(posts.getByText("Use the harbour photograph.", { exact: true })).toBeVisible();
+  if (width === 1440) {
+    await expect(link(/Cover artwork.*harbour/)).toBeInViewport();
+    await expect(link(/Print deadline/)).toHaveCount(0);
+  }
   await button("Leave").click();
   await expect(button("Follow")).toBeVisible();
   await link("Following").click();
   await expect(board.getByText("You’re not following any discussions.")).toBeVisible();
   await link("All").click();
   await link(/Print deadline/).click();
-  await expect(board.getByText("Friday at noon", { exact: true })).toBeVisible();
+  await expect(posts.getByText("Friday at noon", { exact: true })).toBeVisible();
   await expect(board.getByText(/Followers .*editor/)).toBeVisible();
   await expect(button("Follow")).toBeVisible();
+
+  // A new discussion arrives while the person is typing.
+  await button("Write a reply").press("Enter");
+  await expect(reply).toBeFocused();
+  await page.keyboard.type("What about the printer?");
+  await signal(first, "issue.update");
+  const weekend = link(/second edition/);
+  if (width === 1440) {
+    await expect(weekend).toBeInViewport();
+    await expect(reply).toBeFocused();
+    const row = await weekend.boundingBox();
+    const post = await posts.first().boundingBox();
+    expect(row!.x + row!.width).toBeLessThanOrEqual(post!.x);
+    await weekend.press("Enter");
+    await expect(posts.first()).toContainText("The Saturday market");
+    await expect(reply).toHaveValue("");
+    await link(/Print deadline.*Draft/).click();
+    await expect(reply).toHaveValue("What about the printer?");
+  } else {
+    await expect(link(/Cover artwork/)).toBeHidden();
+  }
+  expect(await board.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
 
   // Lose a request, then its retry's receipt and the next read. On
   // reopening, the last available snapshot still lacks the saved reply.
@@ -121,20 +159,23 @@ test("a phone keeps team discussions, inbox deliveries and drafts with the right
   await expect(board.getByRole("article").filter({ hasText: correction })).toHaveCount(1);
   await expect(reply).toHaveValue(unfinished);
   await expect(button("Follow")).toBeVisible();
+  const original = await posts.filter({ hasText: correction }).getByRole("link").getAttribute("href");
+  expect(original).toContain(first);
+  await link(/Latest post/).click();
+  await expect(posts.getByText(correction, { exact: true })).toBeInViewport();
   await button("Follow").click();
   await expect(button("Leave")).toBeVisible();
-  const original = await board.getByRole("article").filter({ hasText: correction }).getByRole("link").getAttribute("href");
-  expect(original).toContain(first);
 
   await signal(second, "issue.start");
   await signal(second, "issue.publish");
+  await signal(second, "issue.update");
   await page.goto(original!.replace(first, second));
   await expect(board.getByText(/isn’t on this board/)).toBeVisible();
   await expect(reply).toHaveCount(0);
   await link("All").click();
   await expect(link(/Cover artwork/)).toContainText("Use the bridge photograph.");
   await link(/Print deadline/).click();
-  await expect(board.getByText("Monday at noon", { exact: true })).toBeVisible();
+  await expect(posts.getByText("Monday at noon", { exact: true })).toBeVisible();
   await expect(board).not.toContainText(correction);
   await expect(reply).toHaveValue("");
   await expect(button("Follow")).toBeVisible();
@@ -143,7 +184,7 @@ test("a phone keeps team discussions, inbox deliveries and drafts with the right
   await board.getByLabel("Opening post").fill("Confirm the photographer’s name.");
   await button("Open discussion").click();
   await expect(button("Leave")).toBeVisible();
-  await expect(board.getByText("Confirm the photographer’s name.", { exact: true })).toBeVisible();
+  await expect(posts.getByText("Confirm the photographer’s name.", { exact: true })).toBeVisible();
   // The run ends after the person presses Post, before the gateway gets
   // the request. Keep what they typed while the outcome was in doubt.
   const late = "Credit the local paper.";
@@ -162,7 +203,7 @@ test("a phone keeps team discussions, inbox deliveries and drafts with the right
   await expect(board.getByRole("article").filter({ hasText: late })).toHaveCount(0);
 
   await page.goto(original!);
-  await expect(board.getByText(correction, { exact: true })).toBeInViewport();
+  await expect(posts.getByText(correction, { exact: true })).toBeInViewport();
   await expect(reply).toHaveValue(unfinished);
   await expect(button("Leave")).toBeVisible();
   await expect(link("Inbox (1)")).toBeVisible();
@@ -177,4 +218,4 @@ test("a phone keeps team discussions, inbox deliveries and drafts with the right
   await link("Inbox (1)").click();
   await expect(link(/Cover artwork/)).toContainText("Use the harbour photograph.");
   await expect(board.getByRole("link", { name: /Print deadline/ })).toHaveCount(0);
-});
+}
