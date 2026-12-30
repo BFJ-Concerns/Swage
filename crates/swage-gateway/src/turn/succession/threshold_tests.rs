@@ -551,10 +551,9 @@ async fn a_message_threshold_keeps_the_pending_request_and_rendered_briefing() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains(SUCCESSOR_SUMMARY), "the successor: {text}");
-    assert_eq!(
-        streamed[0].messages.last().unwrap().text_content(),
-        "continue"
-    );
+    let pending = streamed[0].messages.last().unwrap();
+    assert!(pending.is_from_person());
+    assert_eq!(pending.text_content().lines().next(), Some("continue"));
     assert!(
         text.contains("Project codename: HEXAGON-MARIGOLD-77"),
         "the operator's briefing, rendered from the variable store: {text}"

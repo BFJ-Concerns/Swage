@@ -6290,7 +6290,7 @@ mod conversation_compaction {
             request: CompletionRequest,
         ) -> Result<SummaryAnswer, ProviderError> {
             let body = swage_core::transcript_for_model_context(&request.messages);
-            let mut requests = self.0.lock().unwrap();
+            let mut requests = self.0.lock().expect("summary requests");
             requests.push(body);
             Ok(SummaryAnswer {
                 summary: Ok(format!("Progress {}", requests.len())),
@@ -6327,7 +6327,7 @@ mod conversation_compaction {
             )])
         }
         async fn offered(&self, offers: Vec<InputOffer>) -> Result<(), AgentError> {
-            self.offers.lock().unwrap().extend(offers);
+            self.offers.lock().expect("input offers").extend(offers);
             Ok(())
         }
     }
@@ -6508,7 +6508,7 @@ mod conversation_compaction {
             &self,
             request: CompletionRequest,
         ) -> Result<SummaryAnswer, ProviderError> {
-            let mut requests = self.requests.lock().unwrap();
+            let mut requests = self.requests.lock().expect("journal requests");
             requests.push(swage_core::transcript_for_model_context(&request.messages));
             let summary = match requests.len() {
                 1 => Ok("No glue. Chose oak. Offcuts in bin 17."),

@@ -1108,7 +1108,8 @@ async fn a_935_call_session_over_its_threshold_is_sent_once() {
         streamed
             .messages
             .iter()
-            .any(|message| message.text_content() == "continue")
+            .any(|message| message.is_from_person()
+                && message.text_content().lines().next() == Some("continue"))
     );
     assert_eq!(records[0]["actual_strategy"], "succession", "{records:?}");
     assert!(records[0]["duration_ms"].is_u64());

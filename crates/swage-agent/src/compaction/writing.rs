@@ -3,7 +3,10 @@
 //! is too long for the writer. Never replace the stored originals with these
 //! intermediate results.
 
-use super::*;
+use super::{
+    Agent, AgentError, ChatMessage, CompletionRequest, ConversationStretch, SuccessionCall,
+    succession,
+};
 use swage_context::succession::SuccessionError;
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
 
