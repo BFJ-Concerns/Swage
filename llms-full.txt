@@ -8645,26 +8645,32 @@ Set `minEffort` on `agent()` or `agentStart()` to the lowest acceptable
 `effort` level. For held workers use the `defaults` header. Neither
 `session()` nor `send()` accepts `minEffort` directly.
 
-Swage uses the call’s `effort`, then a continued session’s
-recorded effort, then the model’s default or its provider’s listed default.
-Swage records `EffortFloorError` before contacting the provider if the
-resolved effort is below the floor, no effort is set, the model lacks
-effort control or the model offers only an on/off switch and the floor
-exceeds `off`. The floor does not apply to the declared `fallbackModel`.
+Swage uses the call’s `effort`, then a continued session’s recorded
+effort, then the model’s default or its provider’s listed default.
+With `minEffort` set, a missing effort, an omitted control or a level
+below the floor raises `EffortFloorError` before a provider request.
+The floor does not apply to the declared `fallbackModel`.
 
-An unsupported level becomes the nearest supported level below it,
-or the lowest supported level when none is below it. Swage uses `off`
-only for an explicit request on a model that can switch reasoning off.
-A model with named levels that cannot switch reasoning off uses its
-lowest level for that request.
+Check `effort_levels` in `model_list` before choosing a floor.
 
-Use `model_list` to read the calling agent’s catalogue. It returns each
-model’s `id`, provider `model` name,
-`aliases` where it has any and vendor `family` (`claude`, `gpt` or `gemini`)
-where the name matches one, with `effort_levels`, the levels the model serves
-as asked, lowest first and including `off` where the model can switch
-reasoning off; empty where it takes no effort setting, and with
-`effort_switches_reasoning: true` for a switch. Its `conversation_model`
+- **Named levels.** Swage rounds an unsupported reasoning level down to
+  the nearest supported reasoning level, or uses the lowest if none is
+  lower. It never rounds down to `off`. Asking for `off` on a model that
+  cannot disable reasoning selects its lowest level.
+- **Only `["off"]`, without `effort_switches_reasoning`.** Swage omits
+  any other requested level. Even `minEffort: "off"` then raises
+  `EffortFloorError`. Set both `effort` and `minEffort` to `"off"` to
+  disable reasoning and meet that floor.
+- **`["off"]` with `effort_switches_reasoning: true`.** Any other level
+  switches reasoning on at the model’s own depth. Only a floor of
+  `"off"` can be met.
+- **Empty list.** The model has no effort control and cannot meet any
+  floor.
+
+The `model_list` tool reads the calling agent’s catalogue. Each entry
+lists supported levels lowest first, the catalogue `id`, the provider’s
+`model` name, any `aliases` and the vendor `family` (`claude`, `gpt` or
+`gemini`) where known. The response’s `conversation_model`
 (`{id, model, family?}`), left out where that model is no longer offered, is
 the model the calling conversation is on: its `id` is what a call that opens a
 new worker and gives no `model`, `agent` or `task`, in itself or in the
@@ -8783,12 +8789,16 @@ and fails the run unless the script catches it.
 
 ### Composition bounds
 
-Only a top-level run can start a child. A child receives its own copy
-of the parent’s budget settings. `workflow(name, args)` waits while the
-child is `running`, `parked` or `interrupted`. It returns the completed
-child’s output. Any other ending rejects with `WorkflowCompositionError`
-and leaves a failed `workflow_call` entry. Replay returns the same error
-or resumes an interrupted child, subject to [Cancellation](#cancellation).
+Only a top-level run can start a child. Each child gets its own copy of
+the parent’s budget settings. `workflow(name, args)` waits for a
+`running` or `parked` child. For an `interrupted` child, it waits only
+while `run.terminal_account` is `null`.
+
+A `completed` child returns its output. A failed or cancelled child, or
+an interrupted child with a terminal account, rejects the call with
+`WorkflowCompositionError`. The parent’s `workflow_call` entry records
+the failure. Replay returns that error. If the call was still waiting,
+replay can resume the child, subject to [Cancellation](#cancellation).
 
 Inline scripts have neither [script grant](#script-grants). Only saved
 scripts with a delivery grant can use `deliver()`. Workflows carried by a
@@ -8980,12 +8990,16 @@ funds calls after wind-down. The limits for each ledger are:
 
 ### Wind-down trigger
 
-A new agent call or `budgetSnapshot()` starts wind-down when the
-top-level working allowance no longer covers a [per-call reservation](#token-accounting)
-after subtracting settled spend and reservations for calls in progress.
+With a closing reserve, a new agent call or `budgetSnapshot()` starts
+wind-down when the top-level working allowance can no longer cover a
+[per-call reservation](#token-accounting) after subtracting settled
+spend and reservations for calls in progress.
 
-- If a call triggers wind-down, it gets `BudgetWindDownError`. The
-  `wind_down` journal entry records the balances and `closing_limit`.
+- If a call triggers wind-down, it gets `BudgetWindDownError`. Read
+  `result.closing_remaining` in the `wind_down` journal entry for the
+  closing reserve at that point. `result.closing_limit` is `null` for
+  the top-level budget. Only a [provider route](#per-route-budgets)
+  records a numeric limit.
 - If a snapshot triggers it, the snapshot succeeds with
   `winding_down: true`. Its `budget` entry records the change without a
   separate `wind_down` entry.
@@ -9111,24 +9125,30 @@ alongside an open hold. Holds can settle in either order.
 
 ### How parking works
 
-A parked run has state `parked` and a `wake_at`. Its engine is stopped, and it
-has no terminal account: it is dormant, not finished. A timer that arrives
-while the run is parking lowers `wake_at` to the earlier of the two.
+When a run parks, its state becomes `parked` and `wake_at` gives the next
+wake time. A timer that arrives during parking can bring that time forward.
 
 ### Resumption
 
 The gateway checks at startup and waits five seconds between passes.
 It resumes interrupted runs and due parked runs by replaying their
 journals, unless a [recorded ending](#cancellation) takes precedence.
-A temporary failure to restart leaves the run `interrupted` without an
-account. The gateway tries again on the next pass.
 
-Only a run that cannot be resumed at all (its source or script version is
-gone) gets an `interrupted_without_resume` account. It keeps the state
-`interrupted`, is shown with no open question or hold, and is listed to agents
-and scheduled checks among the endings rather than the open runs. Setting it
-`running` again clears the account and who had acknowledged that ending. A pass
-that fails on a read or a write tries again on the next.
+Monitor both `parked` and `interrupted` runs. The gateway retries temporary
+failures on the next pass.
+
+- If the gateway cannot read the script version or delivery grant before
+  the run changes to `running`, the state stays `parked` or `interrupted`.
+- If the run changes to `running` but the gateway cannot read it back or
+  prepare it to restart, it returns to `interrupted` without a terminal
+  account.
+
+If the source or script version is missing, the gateway records
+`interrupted_without_resume` without changing the run’s state. Read
+`run.terminal_account.ending.reason`. An `interrupted` run with this
+account has no open questions or holds and appears among the endings
+for agents and scheduled checks. Returning to `running` clears the
+account and its acknowledgements.
 
 ### Timer replay on wake
 

@@ -405,9 +405,16 @@ sending a request to the provider. Check which of these reasons it gives.
   if you ask for less or the model rounds an unsupported level down.
 - Swage found no effort setting on the call or the session it continues,
   and no default on the model or in the provider’s listing.
-- The model has no effort control.
+- The model has no effort control, or it accepts only `off` and you
+  requested another level. In the latter case, Swage leaves out the
+  setting even if your minimum is `off`. To turn reasoning off, set
+  both `effort` and `minEffort` to `"off"`.
 - The model can only switch reasoning on or off, and your minimum is
   above `off`.
+
+If `effort_levels` lists only `"off"`, look for
+`effort_switches_reasoning: true`. That flag identifies an on/off switch.
+Without it, the model accepts only `off`.
 
 Swage checks the initial model only. If a `fallbackModel` takes over, it
 can run below your minimum.
@@ -418,10 +425,10 @@ can run below your minimum.
 child run, however the run was started, so there is nothing to switch on and
 nesting stops after one level. Each child receives a copy of
 the parent's budget settings and spends against its own ledger.
-The call waits while the child runs, is parked on a timer, hold or event
-wait, or is interrupted and waiting to resume, and returns the child's
-output once it completes; a child that fails or is cancelled rejects the
-call with `WorkflowCompositionError`.
+The call waits while the child runs, is parked or is waiting to resume.
+It returns the child’s output on success. If the child fails, is cancelled
+or is interrupted with a [terminal account](#terminal-account) saying it
+can’t resume, the wait ends and the call raises `WorkflowCompositionError`.
 
 ### Delivering results
 
@@ -634,25 +641,22 @@ by `max_agent_calls`, or by `max_concurrent_agent_calls` (4 unless set, and 0
 counts as 1) where you declare no total, rounded down but never below 1. A
 `max_agent_calls` of 0 refuses every agent call, whatever the reserve.
 
-Wind-down triggers when a new agent call or a journalled `budgetSnapshot()`
-finds the working partition's remaining capacity has dropped below the working
-estimate, one equal share of the working partition, and the `closing_limit`
-latches to `spent + reserved_closing_tokens`. When an agent call triggers it,
-a `wind_down` journal entry is written with a budget reading. When
-`budgetSnapshot()` triggers it, the snapshot's own `budget` entry records the
-reading with `winding_down: true` and the snapshot succeeds; the next agent
-call is admitted against the closing allowance.
+Wind-down starts when a new agent call or `budgetSnapshot()` finds
+less than one working reservation left. The closing limit starts at
+the tokens already spent plus `reserved_closing_tokens`. If an agent
+call triggers wind-down, the top-level `wind_down` journal entry shows
+the reserve in `closing_remaining` and leaves `closing_limit` null.
+If a snapshot triggers it, the snapshot succeeds and its `budget` entry
+records `winding_down: true`.
 
-After wind-down, new agent calls are admitted against `closing_limit` rather
-than `max_total_tokens`. When the closing partition is also exhausted, calls
-are refused with `BudgetExceededError`.
+After wind-down, each new agent call must fit within the closing
+allowance or Swage refuses it with `BudgetExceededError`.
 
 ### In-flight working calls
 
 Working-partition calls admitted before wind-down but settling after it do not
-consume the closing allowance. Their actual token spend extends
-`closing_limit`, so the closing partition is not penalised for work the
-run had already committed to.
+consume the closing allowance. Their actual token spend raises the
+closing limit by the same amount.
 Replay rebuilds the same closing limit from the journal.
 
 ### Budget reads
@@ -717,9 +721,11 @@ each run from its journal. If Swage already recorded an ending or a
 cancellation, it finishes the run without replaying it, even if a
 parked run’s wake time hasn’t arrived.
 
-If Swage can’t restart a run this time, it tries again on the next pass.
-For a run that stays `interrupted`, see [Recovering a run](#recovering-a-run)
-or [Cancellation](#cancellation).
+If Swage temporarily can’t read the script or its delivery permissions,
+a run due to wake can still show as `parked`. If it reaches `running` but
+can’t finish restarting, it can return to `interrupted`. Swage retries
+on the next pass. If the run stays in either state, see
+[Recovering a run](#recovering-a-run) or [Cancellation](#cancellation).
 
 ### Recovering a run
 
