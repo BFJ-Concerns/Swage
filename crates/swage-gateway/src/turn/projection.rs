@@ -25,6 +25,7 @@ use swage_protocol::client::conversation::ProviderFailure;
 /// What the coordinator resolved before the agent started, borrowed by the
 /// loop for the turn's life.
 pub(super) struct TurnProjection<'a> {
+    pub(super) corrections: Option<std::sync::Arc<super::steering::Corrections>>,
     pub(super) session_id: Uuid,
     pub(super) workflow_run_id: Option<Uuid>,
     /// The turn row the coordinator prepared; the parent of any delegation
@@ -232,7 +233,9 @@ pub(super) async fn project_agent_events<T>(
     mut event_rx: mpsc::UnboundedReceiver<AgentEvent>,
     mut runtime: tokio::task::JoinHandle<T>,
 ) -> (ProjectedTurn, Result<T, tokio::task::JoinError>) {
+    let mut announced = std::collections::HashSet::new();
     let TurnProjection {
+        corrections,
         session_id,
         workflow_run_id,
         prepared_turn_id,
@@ -488,6 +491,13 @@ pub(super) async fn project_agent_events<T>(
                     round,
                     outcome,
                     &mut record_integrity_lost,
+                )
+                .await;
+                super::steering::announce(
+                    corrections.as_deref(),
+                    session_id,
+                    prepared_turn_id,
+                    &mut announced,
                 )
                 .await;
                 notify_workflow();
@@ -789,6 +799,13 @@ pub(super) async fn project_agent_events<T>(
         report_json,
         &mut pending_snapshot_flush,
         &mut record_integrity_lost,
+    )
+    .await;
+    super::steering::announce(
+        corrections.as_deref(),
+        session_id,
+        prepared_turn_id,
+        &mut announced,
     )
     .await;
     // The channel can close before the runtime returns or panics.

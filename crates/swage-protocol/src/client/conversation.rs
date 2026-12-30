@@ -380,6 +380,9 @@ pub struct ConversationDetail {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct QueuedMessageView {
+    /// The turn this input should reach if it makes another request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_turn_id: Option<Uuid>,
     /// Identifies the client's optimistic send, when supplied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_id: Option<Uuid>,

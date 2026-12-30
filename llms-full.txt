@@ -513,8 +513,8 @@ question is refused with 409 (`handlers/approvals.rs`,
 `ONLY_THE_PERSON_ALLOWS`).
 
 For a question that accepts an answer in words, the person can send “allow”
-or “don't allow” as the whole message in the conversation that asked or a
-linked chat that received it. “Allow” alone takes the first scope in
+or “don't allow” by voice or as the whole message in a linked chat that
+received it. The browser’s message box sends those words to the agent. “Allow” alone takes the first scope in
 `offered`. Suggest a wider scope only if the question offers it. If several
 questions are open in a linked chat, point them to the
 [choice Swage offers there](#questions-that-wait-and-answers-in-words).
@@ -2025,13 +2025,12 @@ closed `<details>`.
 | When | What happens |
 |---|---|
 | An unattended turn needs a yes | `waiting::leave` stores the question owned by the conversation the work belongs to, sends it to every open view and linked chat, and the call returns with status `waiting`. The question keeps its timer. The same call tried again, or a schedule's second run, finds the first question and puts no other |
-| The person sends another message while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on |
+| The person steers while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on. Queue leaves the turn waiting |
 | The gateway stops | `waiting::keep_through_restart` does the same; `unsandboxed` and a turn's hook questions expire instead |
 | The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once. A yes for longer to a question that said it opens more is remembered and kept on the row too, since only the tool is remembered. `use_answer` records which turn spent it (`answer_used`), and a call that did not run after all gives it back |
 | The answer is stored | `follow_up_due` is set in the same write, and `waiting::follow_up` does what follows: it queues a platform message that starts the work again, in the thread of the turn that asked (`QuestionPlace::turn_id`, `waiting::thread_of`), says a no in the conversation, or undoes a change nobody kept. A failure is tried again, and `deadline::restore_timers` does what a stopped gateway had not |
 
-In the conversation, an answer in words goes to the question shown on the
-page. A question a turn waits on comes before one the conversation keeps,
+In the browser, the person answers on the question itself. A question a turn waits on comes before one the conversation keeps,
 then the first asked takes precedence (`in_words::open_in`). `unrestricted`
 is answered in the control that raised it, never in words.
 
@@ -2044,7 +2043,7 @@ even after another question was answered in this chat. One reply answers
 at most one question, however often the inbox is read.
 
 A person's message that is an answer and nothing more is taken as one
-(`question/in_words.rs`): over the WebSocket, from a channel and from
+(`question/in_words.rs`) on WebSocket sends that allow answers, from a channel and from
 transcribed speech, never from `POST /api/turns`. The client is told with
 `message_answered`. A bare yes or no goes to the agent instead where the
 agent's latest reply in the message's thread asks something the person has
@@ -6084,6 +6083,21 @@ code `skill_not_found` for a name the session cannot use; `deactivate_skill`
 answers `skill_deactivated`, or an `error` of code `request_failed`, which is
 what an agent-level skill always gets.
 
+While a turn runs, `steering_available` identifies a `turn_id` and
+`thread_id` that can take further input. It is replayed on reconnect.
+A `send_message` with `steer_turn_id` set to that turn can reach its
+next request on the same thread. A message with `queue_only: true`
+waits until the turn ends. Neither can answer a question. Retries,
+changes of model and slash commands require a new turn.
+Clients that omit both fields keep the existing send behaviour.
+
+The browser starts with `busy_send` set to `steer`. The setting also
+accepts `queue`. A message waits durably in either case. The
+`message_queued.queued.id` matches `queued_message_sent.queued_id`.
+If the recorded message's `turn_id` matches the target, the correction
+reached that turn after the preceding tool results. Otherwise it ran
+as queued input. A queued acknowledgement alone confirms no delivery.
+
 To retry a failed turn on the same thread, send a `send_message` frame
 with `retry_of` set to that turn's ID. Supply the original submitted text
 and attachments in order. Join the texts of a queued batch with two
@@ -6143,8 +6157,8 @@ application/json` and a body such as
 HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted turn,
 including when `status` is `queued`, and polling it always says what became of
 the request. Polling returns `state: "queued"` while the request waits behind
-a running turn or earlier messages; requests from every route reach turns in
-the order they were accepted. A turn that ends `cancelled` or `interrupted`
+a running turn or earlier messages. Requests waiting for a new turn reach
+turns in the order they were accepted. A turn that ends `cancelled` or `interrupted`
 does not start the queue: a request behind it stays `queued` until another
 message is sent to the conversation or the gateway restarts. When the queue
 drains, an API submission starts its own unattended turn with the same ID and

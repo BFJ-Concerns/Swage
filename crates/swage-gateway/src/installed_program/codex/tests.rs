@@ -2,6 +2,7 @@
 
 mod costs;
 mod sign_in;
+mod steering;
 
 use std::path::Path;
 
@@ -226,10 +227,10 @@ async fn put_on_the_list(state: &AppState, tool: &str) {
     .unwrap_or_else(|_| panic!("{tool} is listed"));
 }
 
-struct Ran {
+struct Ran<S = crate::test_support::MockStorage> {
     result: Result<OutboundMessage, AgentError>,
     frames: Vec<Value>,
-    storage: Arc<crate::test_support::MockStorage>,
+    storage: Arc<S>,
     events: Vec<AgentEvent>,
     turn_id: Uuid,
     state: AppState,
@@ -325,8 +326,27 @@ impl Scripted {
 
     async fn run(self) -> Ran {
         let storage = Arc::new(crate::test_support::MockStorage::new());
-        let (mut state, session_id) =
-            crate::test_support::make_state_with_storage(Vec::new(), Arc::clone(&storage)).await;
+        if let Some(kind) = self.fail_audit_writes_of {
+            storage.fail_audit_writes_of(kind);
+        }
+        if self.refuses_writes {
+            storage.fail_next_response_write();
+            storage.fail_failure_message_writes();
+        }
+        self.run_on(storage, None).await
+    }
+
+    async fn run_on<S: Storage + swage_storage::store::TopicStore + 'static>(
+        self,
+        storage: Arc<S>,
+        inputs: Option<Arc<dyn swage_agent::request_input::RequestInputs>>,
+    ) -> Ran<S> {
+        let (mut state, session_id) = crate::test_support::make_state_with_storage_and_root(
+            Vec::new(),
+            Arc::clone(&storage),
+            None,
+        )
+        .await;
         if let Some(price) = self.price {
             let mut config = state.active_config();
             for model in ["fake-codex", "fallback"] {
@@ -381,13 +401,6 @@ impl Scripted {
                 };
                 state.storage.remember_answer(yes, None).await.unwrap();
             }
-        }
-        if let Some(kind) = self.fail_audit_writes_of {
-            storage.fail_audit_writes_of(kind);
-        }
-        if self.refuses_writes {
-            storage.fail_next_response_write();
-            storage.fail_failure_message_writes();
         }
         let claim = state.turn_ownership.session(session_id).claim().await;
         let owner = claim
@@ -451,6 +464,9 @@ impl Scripted {
                 state.approval_channels.clone(),
             ))
             .interruption(Arc::clone(&state.turn_interruption));
+        if let Some(inputs) = inputs {
+            agent = agent.request_inputs(inputs);
+        }
         if let Some(policy) = &self.step_failures {
             agent = agent.required_step_failure(policy.stop_reason());
         }
@@ -4553,6 +4569,7 @@ async fn what_a_turn_codex_began_late_started_is_stopped_and_recorded() {
         opened: Value::Null,
         events: client.subscribe_thread("fake-thread"),
         work: Work::default(),
+        steering: super::steering::Steering::default(),
         held: Vec::new(),
         said: None,
         calls: ModelCalls::on("fake-thread", false),

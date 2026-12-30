@@ -78,6 +78,7 @@ mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;
 mod sandbox_policy;
+mod steering;
 mod succession;
 mod turn_input;
 pub(crate) mod turn_release;
@@ -2463,10 +2464,23 @@ async fn coordinate_turn(
             .as_deref()
             .unwrap_or(&agent_config.working_directory),
     );
+    // A new task for a worker, a channel or a schedule must not inherit a
+    // person's correction. A plugin that admits messages at turn opening
+    // also needs that boundary for vetoes, rewrites and their audit.
+    let corrections = if attendance == TurnAttendance::Attended
+        && origin == swage_storage::MessageOrigin::User
+        && workflow_run_id.is_none()
+        && inbound_plugin_hooks.is_empty()
+    {
+        steering::Corrections::for_turn(state, &config, &ws_tx)
+    } else {
+        None
+    };
     let agent_handle = heap_future::build(|| {
         launch_turn_runtime(
             state,
             RuntimeLaunch {
+                corrections: corrections.clone(),
                 config: &config,
                 session_id,
                 thread_id,
@@ -2510,6 +2524,7 @@ async fn coordinate_turn(
         project_agent_events(
             state,
             TurnProjection {
+                corrections,
                 session_id,
                 workflow_run_id,
                 prepared_turn_id,

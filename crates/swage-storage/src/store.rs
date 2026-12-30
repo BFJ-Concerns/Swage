@@ -605,6 +605,41 @@ pub trait TaskDefinitionStore: Send + Sync {
 /// as one batch by the drain that starts the next turn.
 #[async_trait]
 pub trait TurnQueueStore: Send + Sync {
+    /// Only corrections addressed to this turn. Hosted programs can ask
+    /// repeatedly while the rest of the queue waits for the next turn.
+    async fn pending_steers(
+        &self,
+        _session_id: Uuid,
+        _thread_id: Uuid,
+        _turn_id: Uuid,
+    ) -> Result<Vec<QueuedTurnInput>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Record admitted inputs before dispatch. Until receipt they stay queued.
+    async fn offer_steering(
+        &self,
+        _offers: Vec<crate::request_input::InputOffer>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed("steering is unsupported".into()))
+    }
+
+    /// Settle an offer when a hosted program confirms its inclusion in a request.
+    async fn confirm_program_steering(
+        &self,
+        _receipt: crate::request_input::InputReceipt,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed("steering is unsupported".into()))
+    }
+
+    /// The first requests that took queued messages, in replay order.
+    async fn steering_receipts(
+        &self,
+        _turn_ids: &[Uuid],
+    ) -> Result<Vec<crate::request_input::InputReceipt>, StorageError> {
+        Ok(Vec::new())
+    }
+
     /// Enqueue a batch atomically, retaining one row per input in sequence.
     async fn enqueue_turn_inputs(
         &self,

@@ -254,7 +254,16 @@ async function handle(request, response) {
   // A turn that hands the rest of its message on to a delegated agent.
   const handedOn = /^hand on: (.+)$/s.exec(lastText ?? "")?.[1];
   const thinking = handedOn ? null : /stream reasoning ([a-z0-9-]+)( after a tool)?/.exec(askedText);
-  if (lastText === "load the research skill" && body.tools?.some((tool) => tool.name === "skill_activate")) {
+  const steering = /^Inspect the directory ([a-f0-9-]+)$/.exec(lastText)?.[1];
+  if (steering) {
+    response.flushHeaders();
+    if (!await released(response, `inspect-${steering}`)) return;
+    await toolResponse(response, "inspect-files", "shell_read_only", { command: "ls" });
+  } else if (lastText?.startsWith("Separate assignment ")) {
+    await textResponse(response, ["Separate assignment complete."]);
+  } else if (hasToolResult(body.messages, "inspect-files")) {
+    await textResponse(response, ["Inspection complete."]);
+  } else if (lastText === "load the research skill" && body.tools?.some((tool) => tool.name === "skill_activate")) {
     await toolResponse(response, "read-research", "skill_activate", { name: "research" });
   } else if (hasToolResult([body.messages.at(-1)], "read-research") &&
       lastMessage.includes("A research sweep turns a subject") && lastMessage.includes("directory")) {
