@@ -10,7 +10,7 @@ use swage_protocol::client::workflow::board::{
     BoardDestination, BoardDirectory, BoardFollowRequest, BoardMember, BoardPost, BoardPostRequest,
     BoardReceipt, BoardRole, BoardSetup, WorkflowBoard,
 };
-use swage_storage::{ActingAgent, BoardRefusal, NewBoardPost, WorkflowStore};
+use swage_storage::{ActingAgent, BoardPublication, BoardRefusal, NewBoardPost, WorkflowStore};
 use uuid::Uuid;
 
 use super::internal;
@@ -197,16 +197,30 @@ impl BoardAccess {
     pub async fn send(
         &self,
         state: &AppState,
-        mut request: BoardPostRequest,
+        request: BoardPostRequest,
         followers: Vec<String>,
     ) -> Result<BoardReceipt, ApiError> {
-        if let BoardCaller::Script { entry_id, .. } = self.caller {
-            request.request_id = entry_id;
-        } else if !followers.is_empty() {
-            return Err(ApiError::forbidden(
-                "Only the workflow can enrol followers.",
-            ));
-        }
+        Ok(self.publish(state, request, followers).await?.receipt)
+    }
+
+    pub(super) async fn publish(
+        &self,
+        state: &AppState,
+        mut request: BoardPostRequest,
+        followers: Vec<String>,
+    ) -> Result<BoardPublication, ApiError> {
+        let journal_entry_id = match self.caller {
+            BoardCaller::Script { entry_id, .. } => {
+                request.request_id = entry_id;
+                Some(entry_id)
+            }
+            _ if !followers.is_empty() => {
+                return Err(ApiError::forbidden(
+                    "Only the workflow can enrol followers.",
+                ));
+            }
+            _ => None,
+        };
         if request.body.trim().is_empty() {
             return Err(ApiError::validation(
                 "Write a post before sending it.".into(),
@@ -220,16 +234,18 @@ impl BoardAccess {
         let run_id = self.directory.run_id;
         let post = NewBoardPost {
             run_id,
+            journal_entry_id,
             author_id: self.member_id,
             source: self.source(state).await?,
             request,
         };
-        let mut receipt = state
+        let mut publication = state
             .storage
             .send_board_post(post, followers)
             .await
             .map_err(internal)?
             .map_err(|error| refusal(run_id, error))?;
+        let receipt = &mut publication.receipt;
         if !receipt.already_sent {
             let _ = state
                 .broadcast
@@ -240,7 +256,7 @@ impl BoardAccess {
         for address in &mut receipt.goes_to {
             mask_record_text(address, &secrets);
         }
-        Ok(receipt)
+        Ok(publication)
     }
 
     pub async fn follow(

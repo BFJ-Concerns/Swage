@@ -4340,11 +4340,20 @@ pub enum BoardRefusal {
 
 pub type BoardResult<T> = Result<T, BoardRefusal>;
 
+/// A script opening commits the journal result with the post.
+/// Other authors have only a receipt.
+pub struct BoardPublication {
+    pub receipt: swage_protocol::client::workflow::board::BoardReceipt,
+    pub journal: Option<WorkflowJournalRecord>,
+}
+
 /// One attributed send. Resolve recipients from this intent in the same
 /// transaction that records the post, including any specialist work due.
 #[derive(Clone, Debug)]
 pub struct NewBoardPost {
     pub run_id: Uuid,
+    /// Only script openings settle a journal entry with their post.
+    pub journal_entry_id: Option<Uuid>,
     pub author_id: Uuid,
     pub source: swage_protocol::client::workflow::WorkflowRunEventSource,
     pub request: swage_protocol::client::workflow::board::BoardPostRequest,

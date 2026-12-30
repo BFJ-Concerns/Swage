@@ -65,6 +65,7 @@ async fn team(state: &AppState, topic: Uuid) -> (Uuid, Uuid) {
             .open_workflow_board(opening, directory)
             .await
             .unwrap()
+            .is_some()
     );
     (run_id, writer.id)
 }

@@ -10,7 +10,7 @@ use swage_core::{Role, StorageError};
 use swage_protocol::client::question::RememberedAnswer;
 use swage_protocol::client::workflow::{
     WorkflowRunEventSource,
-    board::{BoardDirectory, BoardFollowRequest, BoardReceipt, WorkflowBoard},
+    board::{BoardDirectory, BoardFollowRequest, WorkflowBoard},
 };
 use swage_protocol::hosting::SecretProblem;
 use swage_storage::model::{
@@ -31,7 +31,7 @@ use swage_storage::store::{
     SkillActivationStore, ThreadStore, ToolCallStore, TopicStore, TurnGraphStore, TurnOpeningStore,
     TurnStore, WorkspaceAttachmentStore, started_call_settled_record, started_call_settlement,
 };
-use swage_storage::{BoardResult, NewBoardPost};
+use swage_storage::{BoardPublication, BoardResult, NewBoardPost};
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
@@ -248,8 +248,12 @@ impl swage_storage::ProviderRoundStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::WorkflowStore for MockStorage {
-    async fn open_workflow_board(&self, _: Uuid, _: BoardDirectory) -> Result<bool, StorageError> {
-        Ok(false)
+    async fn open_workflow_board(
+        &self,
+        _: Uuid,
+        _: BoardDirectory,
+    ) -> Result<Option<swage_storage::WorkflowJournalRecord>, StorageError> {
+        Ok(None)
     }
 
     async fn workflow_board_inputs(
@@ -274,7 +278,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         &self,
         _: NewBoardPost,
         _: Vec<String>,
-    ) -> Result<BoardResult<BoardReceipt>, StorageError> {
+    ) -> Result<BoardResult<BoardPublication>, StorageError> {
         unimplemented!()
     }
 

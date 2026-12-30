@@ -1,13 +1,13 @@
 mod board;
 pub(super) use board::record_deliveries;
 
-use crate::{BoardResult, NewBoardPost};
+use crate::{BoardPublication, BoardResult, NewBoardPost};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use swage_protocol::client::workflow::{
     WorkflowRunEventSource,
-    board::{BoardDirectory, BoardFollowRequest, BoardReceipt, WorkflowBoard},
+    board::{BoardDirectory, BoardFollowRequest, WorkflowBoard},
 };
 use uuid::Uuid;
 
@@ -502,13 +502,34 @@ fn open_event_questions(include_pending: bool) -> String {
     )
 }
 
+fn complete_entry(
+    tx: &rusqlite::Transaction<'_>,
+    id: Uuid,
+    result: serde_json::Value,
+) -> rusqlite::Result<WorkflowJournalRecord> {
+    let id = id.to_string();
+    tx.execute(
+        "UPDATE workflow_journal AS entry
+         SET status='completed', result_json=?2, completed_at=?3,
+             completed_order=(SELECT COALESCE(MAX(j.completed_order),0)+1
+                              FROM workflow_journal j WHERE j.run_id=entry.run_id)
+         WHERE id=?1",
+        params![id, result.to_string(), Utc::now().to_rfc3339()],
+    )?;
+    tx.query_row(
+        &format!("SELECT {JOURNAL_COLUMNS} FROM workflow_journal WHERE id=?1"),
+        [id],
+        journal_row,
+    )
+}
+
 #[async_trait]
 impl WorkflowStore for SqliteStorage {
     async fn open_workflow_board(
         &self,
         opening_id: Uuid,
         board: BoardDirectory,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<Option<WorkflowJournalRecord>, StorageError> {
         self.with_conn(move |conn| board::open(conn, opening_id, board))
             .await
     }
@@ -566,7 +587,7 @@ impl WorkflowStore for SqliteStorage {
         &self,
         post: NewBoardPost,
         followers: Vec<String>,
-    ) -> Result<BoardResult<BoardReceipt>, StorageError> {
+    ) -> Result<BoardResult<BoardPublication>, StorageError> {
         self.with_conn(move |conn| board::send(conn, post, followers))
             .await
     }
@@ -1727,10 +1748,13 @@ impl WorkflowStore for SqliteStorage {
         id: Uuid,
         result: serde_json::Value,
     ) -> Result<WorkflowJournalRecord, StorageError> {
-        let result =
-            serde_json::to_string(&result).map_err(|e| StorageError::QueryFailed(e.to_string()))?;
-        let now = Utc::now();
-        self.with_conn(move |conn| { let tx=conn.unchecked_transaction()?; let run_id:String=tx.query_row("SELECT run_id FROM workflow_journal WHERE id=?1",[id.to_string()],|row|row.get(0))?; let order:i64=tx.query_row("SELECT COALESCE(MAX(completed_order),0)+1 FROM workflow_journal WHERE run_id=?1",[run_id],|row|row.get(0))?; tx.execute("UPDATE workflow_journal SET status='completed', result_json=?2, completed_order=?3, completed_at=?4 WHERE id=?1",params![id.to_string(),result,order,now.to_rfc3339()])?; tx.commit()?; conn.query_row(&format!("SELECT {JOURNAL_COLUMNS} FROM workflow_journal WHERE id=?1"),[id.to_string()],journal_row) }).await
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let entry = complete_entry(&tx, id, result)?;
+            tx.commit()?;
+            Ok(entry)
+        })
+        .await
     }
 
     async fn set_workflow_journal_terminal_metadata(
