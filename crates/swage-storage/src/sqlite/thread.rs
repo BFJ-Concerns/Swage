@@ -592,8 +592,8 @@ impl ThreadStore for SqliteStorage {
             } else {
                 anchor_time
             };
-            let through = activity_before_steer(&tx, branched_from_message_id)?
-                .map_or(through, |latest| latest.max(through));
+            let preceding_work = activity_before_steer(&tx, branched_from_message_id)?;
+            let through = preceding_work.map_or(through, |latest| latest.max(through));
             let through_text = through.to_rfc3339();
             let last_position = source_position - i32::from(before);
             let child_thread_id = Uuid::new_v4();
@@ -747,9 +747,11 @@ impl ThreadStore for SqliteStorage {
                             Box::new(StrError(error)),
                         )
                     })?;
-                    // A reply or a received input can carry its recorded
-                    // work without carrying the live turn's state.
-                    let has_activity = retained_reply.is_some() || retained.iter().any(|m| m.steered);
+                    // Editing the first correction excludes the correction
+                    // itself, but keeps the work its receipt places before it.
+                    let has_activity = retained_reply.is_some()
+                        || retained.iter().any(|m| m.steered)
+                        || (preceding_work.is_some() && source_turn_id.as_deref() == Some(original_turn_id));
                     if !recorded_state.is_terminal() && !has_activity {
                         continue;
                     }

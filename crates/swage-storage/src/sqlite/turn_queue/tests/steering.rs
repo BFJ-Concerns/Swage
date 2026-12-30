@@ -445,3 +445,88 @@ async fn a_program_receipt_only_takes_its_own_offer_and_follows_the_message_on_a
         }]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_the_first_steer_keeps_the_work_before_it_during_and_after_the_turn() {
+    use crate::model::NewToolCall;
+    use crate::store::ToolCallStore;
+
+    let (storage, session, thread) = session_and_thread().await;
+    let turn = running(&storage, thread).await;
+    storage
+        .append_message(AppendMessage {
+            turn_id: Some(turn),
+            ..append_message(thread, Role::User, "Measure it")
+        })
+        .await
+        .unwrap();
+    let input = storage
+        .enqueue_turn_input(correction(session, thread, turn, "Use millimetres"))
+        .await
+        .unwrap();
+    let candidate = offer(turn, input.id, 2, 3);
+    storage.offer_steering(vec![candidate]).await.unwrap();
+    // The person sent the correction before the measurement came back.
+    for (round, name) in [(1, "measure"), (2, "convert")] {
+        storage
+            .record_provider_round_reply(turn, i64::from(round), name.into(), None, vec![], vec![])
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(NewToolCall {
+                turn_id: turn,
+                agent_id: "gateway".into(),
+                call_id: name.into(),
+                tool: name.into(),
+                arguments: "{}".into(),
+                result: Some("32".into()),
+                model_result: Some(swage_core::compact_tool_result_for_model("32", false)),
+                status: Some("success".into()),
+                duration_ms: Some(1),
+                truncated: false,
+                total_bytes: None,
+                provider_round: round,
+                position: 0,
+                parent_call_id: None,
+                display_summary: None,
+                execution: None,
+            })
+            .await
+            .unwrap();
+    }
+    let request = json!({"provider":"openai","protocol":"chat_completions","body":{
+        "messages":[{"role":"user","content":input.content}]}});
+    snapshot(
+        &storage,
+        turn,
+        json!({"provider_attempts":[{
+            "id":"second","round":2,"outcome":"succeeded","request":request
+        }]}),
+    )
+    .await;
+
+    for completed in [false, true] {
+        if completed {
+            storage
+                .update_turn_state(turn, TurnState::Completed)
+                .await
+                .unwrap();
+        }
+        let branch = storage.create_branch(thread, input.id, true).await.unwrap();
+        let rows = storage
+            .list_messages_by_thread(branch.child_thread_id)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].content, "Measure it");
+        let prefix = rows[0]
+            .turn_id
+            .expect("turn with the completed measurement");
+        let calls = storage.list_tool_calls_by_turn(prefix).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].call_id, "measure");
+        assert_eq!(calls[0].result.as_deref(), Some("32"));
+        let rounds = storage.list_provider_round_text(prefix).await.unwrap();
+        assert_eq!(rounds.iter().map(|r| r.round).collect::<Vec<_>>(), [1]);
+    }
+}
