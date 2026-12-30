@@ -201,7 +201,7 @@ mod tests {
         DateTime::from_timestamp(1_798_600_000 + seconds, 0).expect("a time")
     }
 
-    fn delivery<'a>(reads: bool, takes_part: bool, body: PostBody<'a>) -> IncomingPosts<'a> {
+    fn delivery(reads: bool, takes_part: bool, body: PostBody<'_>) -> IncomingPosts<'_> {
         IncomingPosts {
             run_id: Uuid::from_u128(1),
             address: "writer",
