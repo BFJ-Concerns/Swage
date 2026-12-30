@@ -438,6 +438,13 @@ impl Tool for WorkflowSaveTool {
                     "description": "What the workflow does and when to start it, for whoever reads it in `workflow_list`. Where the `source` given in the same call opens with a `meta` header that declares a `description`, the header's is kept and this one is ignored, on `save` and on `update` alike. Otherwise, on `save` this is the description, and leaving it out keeps the workflow with none, even where it had one before; on `update` this replaces the description, and leaving it out leaves the description as it is."
                 }
             },
+            "oneOf": [
+                { "properties": { "action": { "const": "save" }, "description": true }, "required": ["source"] },
+                {
+                    "properties": { "action": { "const": "update" } },
+                    "anyOf": [{ "required": ["source"] }, { "required": ["description"] }]
+                }
+            ],
             "required": ["action", "name"],
             "additionalProperties": false
         })

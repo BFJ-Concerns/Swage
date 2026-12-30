@@ -1324,6 +1324,36 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
             "operation title content observation_ids",
         ),
         ("schedule", "list", "action", "action"),
+        (
+            "schedule",
+            "runs",
+            "action schedule_id",
+            "action schedule_id",
+        ),
+        (
+            "schedule",
+            "pause",
+            "action schedule_id",
+            "action schedule_id",
+        ),
+        (
+            "schedule",
+            "send_again",
+            "action schedule_id run_id destination",
+            "action schedule_id run_id",
+        ),
+        (
+            "plugin_package",
+            "install",
+            "action source_path topic_id scope",
+            "action source_path",
+        ),
+        (
+            "plugin_settings",
+            "read",
+            "action plugin section key",
+            "action plugin section",
+        ),
         ("plugin_package", "list", "action", "action"),
         ("session_effort", "read", "action", "action"),
         ("plugin_settings", "list", "action", "action"),
@@ -1362,6 +1392,26 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
     // Narrowing reads and deletions must leave writes complete.
     for (tool, operation, call) in [
         (
+            "login",
+            "ask",
+            json!({"action":"ask","name":"Account","purpose":"Test","site":"https://example.org"}),
+        ),
+        (
+            "workflow_hold",
+            "answer",
+            json!({"action":"answer","hold_id":"abc","verdict":"confirmed","note":"yes"}),
+        ),
+        (
+            "schedule",
+            "create",
+            json!({"action":"create","message":"Work","timing":"cron","cron":"0 10 * * *","session":"fresh","agent_id":"a","runs_need":[]}),
+        ),
+        (
+            "schedule",
+            "update",
+            json!({"action":"update","schedule_id":"s","timing":"every","every":"5m","remove_script":true,"gate_action":"clear"}),
+        ),
+        (
             "agent_definition",
             "create",
             json!({"action":"create","id":"a","display_name":"A","description":"A","instructions":"Work","scope":"topic","tool_permissions":null}),
@@ -1386,11 +1436,42 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
             .execute(json!({"tool":tool, "operation":operation}), &ctx)
             .await
             .unwrap();
-        let validator = jsonschema::validator_for(&result["arguments_schema"]).unwrap();
-        assert!(validator.is_valid(&call), "{tool} {operation}");
-        assert!(
-            !validator.is_valid(&json!({"action":operation})),
-            "{tool} {operation}"
-        );
+        if tool == "schedule" {
+            let fields = &result["arguments_schema"]["properties"];
+            for key in [
+                "at",
+                "every",
+                "cron",
+                "routing",
+                "script",
+                "message",
+                "timing",
+                "runs_need",
+            ] {
+                assert!(fields.get(key).is_some(), "{operation} needs {key}");
+            }
+            assert_eq!(fields.get("agent_id").is_some(), operation == "create");
+            assert_eq!(fields.get("remove_script").is_some(), operation == "update");
+            assert!(fields.get("destination").is_none());
+        }
+        let whole = help
+            .execute(json!({"tool":tool, "whole":true}), &ctx)
+            .await
+            .unwrap();
+        for schema in [&result["arguments_schema"], &whole["arguments_schema"]] {
+            let validator = jsonschema::validator_for(schema).unwrap();
+            assert!(validator.is_valid(&call), "{tool} {operation}");
+            let incomplete = match tool {
+                "workflow_save" => json!({"action":"update","name":"plan"}),
+                "login" => json!({"action":"ask","name":"Account"}),
+                "workflow_hold" => json!({"action":"answer","hold_id":"abc"}),
+                "task_definition" => json!({"action":"upsert","id":"a"}),
+                "schedule" if operation == "create" => {
+                    json!({"action":"create","timing":"every","message":"Work"})
+                }
+                _ => json!({"action":operation}),
+            };
+            assert!(!validator.is_valid(&incomplete), "{tool} {operation}");
+        }
     }
 }

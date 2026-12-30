@@ -66,6 +66,13 @@ impl Tool for WorkflowHoldTool {
                     "description": "For action=answer, optional text the script receives beside the verdict. Blank counts as absent. Only the verdict decides acceptance."
                 }
             },
+            "oneOf": [
+                { "properties": { "action": { "const": "list" } } },
+                {
+                    "properties": { "action": { "const": "answer" }, "note": true },
+                    "required": ["hold_id", "verdict"]
+                }
+            ],
             "required": ["action"]
         })
     }
