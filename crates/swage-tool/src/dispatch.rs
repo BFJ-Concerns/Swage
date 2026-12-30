@@ -570,6 +570,9 @@ impl ToolDispatcher {
 
     fn canonical_call(&self, tool: &dyn Tool, params: Value, session: &str) -> Value {
         let mut params = tool.normalise_call(params);
+        operation::agents::bind_grant(tool.name(), &mut params, |key| {
+            self.offers_grant(tool.name(), key)
+        });
         operation::surfaces::bind_session(tool.name(), &mut params, session, |key| {
             self.grant_for_tool(tool, key)
         });
