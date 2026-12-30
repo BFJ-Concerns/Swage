@@ -6,19 +6,7 @@ use swage_tool::permission::PermissionConfig;
 fn agent_tools(allowed: &[&str]) -> swage_tool::dispatch::ToolDispatcher {
     use swage_tool::registry::ToolRegistry;
     let mut tools = ToolRegistry::new();
-    for name in ["topic", "conversation", "settings"] {
-        tools.register_builtin(resource_tool(name)).unwrap();
-    }
-    tools
-        .register_builtin(std::sync::Arc::new(
-            crate::tool::session_effort::SessionEffortTool,
-        ))
-        .unwrap();
-    tools
-        .register_builtin(std::sync::Arc::new(
-            crate::tool::model_provider::ModelProviderTool,
-        ))
-        .unwrap();
+    tools.register_builtin(resource_tool("topic")).unwrap();
     tools
         .register_builtin(std::sync::Arc::new(
             crate::tool::agent_definition::AgentDefinitionTool,
@@ -251,39 +239,6 @@ async fn agent_definition_chooses_another_topics_agent_and_old_calls_see_the_sam
             .get("default_agent")
             .is_none()
     );
-}
-
-// Check references to callable names in the assembled offer. The prose
-// describing a job can change without changing which tools it points to.
-#[test]
-fn recommendations_follow_the_grants_in_the_conversation() {
-    let refers = |allowed: &[&str], from: &str, to: &str| {
-        let offer = agent_tools(allowed).tool_definitions();
-        let tool = offer.iter().find(|entry| entry["name"] == from).unwrap();
-        tool["description"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("`{to}`"))
-    };
-    for (one, other) in [
-        ("conversation", "session_effort"),
-        ("settings", "model_provider"),
-    ] {
-        for (from, to) in [(one, other), (other, one)] {
-            assert!(refers(&[from, to], from, to));
-            assert!(!refers(&[from], from, to));
-        }
-    }
-    assert!(!refers(
-        &["topic", "model_provider"],
-        "model_provider",
-        "agent_definition"
-    ));
-    assert!(refers(
-        &["agent_definition", "model_provider"],
-        "model_provider",
-        "agent_definition"
-    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]

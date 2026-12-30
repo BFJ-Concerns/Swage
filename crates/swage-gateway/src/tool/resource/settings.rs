@@ -37,13 +37,27 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         the top of that reading means the list could not be read, not that it is empty. A \
         `problem` on an entry means that wrapper cannot run, and blocks every provider \
         call while it is in force.",
-    about_other_tools: &[AboutOtherTools {
-        tools: &["model_provider"],
-        text: " Where one configured model's settings are all that changes, or one model is \
+    about_other_tools: &[
+        AboutOtherTools {
+            tools: &[
+                "security_settings",
+                "plugin_settings",
+                "plugin_package",
+                "skill",
+            ],
+            text: " The security checks, the sandbox, what agents must \
+                ask about and the sites the browser opens without asking are \
+                `security_settings`'s, a plugin's own settings `plugin_settings`'s, installing a \
+                plugin `plugin_package`'s, and switching a skill on or off `skill`'s.",
+        },
+        AboutOtherTools {
+            tools: &["model_provider"],
+            text: " Where one configured model's settings are all that changes, or one model is \
             made the default or the Light work model, use `model_provider`. Adding, removing \
             and switching providers and models on or off are done here, as are changes to \
             several models, or to a model and other settings, in one call.",
-    }],
+        },
+    ],
     operations: &[
         "get_settings",
         "change_settings",
