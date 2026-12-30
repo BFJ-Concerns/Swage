@@ -167,5 +167,10 @@ pub(in crate::tool) async fn parked(
         .map_err(|e| failed(WORKFLOW_RUN, e))?
         .ok_or_else(|| failed(WORKFLOW_RUN, "The workflow run was not found."))?;
     result["questions"] = Value::Array(for_run(state, ctx, &run, true, None, !reads).await?);
+    if !reads {
+        // Mark the scope even when no question was omitted. The caller
+        // may see holds but cannot tell whether the run asked by event.
+        result["questions_may_be_incomplete"] = Value::Bool(true);
+    }
     Ok(())
 }

@@ -1014,3 +1014,29 @@ async fn denying_workflow_names_still_offers_the_event_grant() {
     assert!(properties.get("for_person").is_none());
     assert!(!tools.iter().any(|t| t["name"] == "workflow_inspect"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_separately_reviewed_read_keeps_the_questions_view_in_the_opening() {
+    for reader in ["workflow_run_status", "workflow"] {
+        let mut config = allowing(&["workflow_hold", reader]);
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple(reader.into())];
+        let (tools, _) = Box::pin(opening(config, &[])).await;
+        let inspect = tools
+            .iter()
+            .find(|t| t["name"] == "workflow_inspect")
+            .unwrap();
+        swage_tool::validation::validate_tool_schema(
+            "workflow_inspect",
+            &inspect["parameters"],
+            &serde_json::json!({"view":"questions"}),
+        )
+        .unwrap();
+        assert!(
+            inspect["parameters"]["properties"]["view"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("questions"))
+        );
+    }
+}

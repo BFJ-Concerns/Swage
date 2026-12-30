@@ -147,6 +147,7 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
     let id = run["id"].clone();
     assert_eq!(run["state"], "parked", "{run}");
     let first = &run["questions"][0];
+    assert!(run.get("questions_may_be_incomplete").is_none());
     assert_eq!(first["asks"], "Publish?");
     assert_eq!(first["may_answer"], "yourself");
     let reply = |question: &Value, verdict: &str| json!({"action":"answer","question_id":question["question_id"],"verdict":verdict});
@@ -241,9 +242,15 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
     let mut answer = reply(second, "keep");
     answer["fields"] = json!({"location":"here"});
     answer["note"] = json!("  agreed  ");
+    let poster = configured(PermissionConfig {
+        allow: vec!["run_event_post".into()],
+        deny: vec!["workflow_*".into()],
+        ..Default::default()
+    });
+    let poster_ctx = context(&state, session, &poster);
     let (a, b) = tokio::join!(
-        d.dispatch(WORKFLOW_CONTROL, answer.clone(), &ctx, "gateway"),
-        d.dispatch(WORKFLOW_CONTROL, answer, &ctx, "gateway")
+        poster.dispatch(WORKFLOW_CONTROL, answer.clone(), &poster_ctx, "gateway"),
+        poster.dispatch(WORKFLOW_CONTROL, answer, &poster_ctx, "gateway")
     );
     assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
     let ended = watch(true).await;
@@ -599,4 +606,106 @@ async fn an_event_grant_survives_denials_of_other_workflow_tools() {
     assert_eq!(events[0].payload["action"], "post");
     assert_eq!(events[1].payload["action"], "post_event");
     assert!(events.iter().all(|e| e.source_session_id == Some(session)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_holds_and_reading_a_run_keep_their_own_approvals() {
+    use swage_tool::permission::RequireApprovalEntry;
+
+    let (state, session) = sqlite_state_with_session().await;
+    let with_review = |reader: &str, reviewed: &str| {
+        configured(PermissionConfig {
+            allow: vec!["workflow_run".into(), "workflow_hold".into(), reader.into()],
+            require_approval: vec![RequireApprovalEntry {
+                tool_name: reviewed.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    };
+    let d = with_review("workflow_run_status", "workflow_run_status");
+    let ctx = context(&state, session, &d);
+    let source = r#"
+        await postEvent("decision.needed", {nonce:"private",content:"Archive" + "?",options:["keep","discard"]});
+        await hold({content:"Publish?",verdicts:["yes","no"]});
+    "#;
+    let run = d
+        .dispatch(
+            WORKFLOW_RUN,
+            json!({"source":source,"wait":true}),
+            &ctx,
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(run["state"], "parked", "{run}");
+    assert_eq!(run["questions_may_be_incomplete"], true);
+    assert_eq!(run["questions"].as_array().unwrap().len(), 1);
+    assert_eq!(run["questions"][0]["asks"], "Publish?");
+    assert!(!run.to_string().contains("Archive?"));
+    let list = json!({"view":"questions"});
+    for reader in ["workflow_run_status", "workflow"] {
+        let d = with_review(reader, reader);
+        let ctx = context(&state, session, &d);
+        let holds = d
+            .dispatch(WORKFLOW_INSPECT, list.clone(), &ctx, "gateway")
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(holds["questions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            holds["questions"][0]["question_id"],
+            run["questions"][0]["question_id"]
+        );
+        let mut read = json!({"run_id":run["id"]});
+        if reader == "workflow" {
+            read["any_topic"] = json!(true);
+        }
+        let ToolError::RequiresApproval { call } = d
+            .dispatch(WORKFLOW_INSPECT, read.clone(), &ctx, "gateway")
+            .await
+            .unwrap_err()
+        else {
+            panic!("the separate reading needs approval")
+        };
+        assert!(matches!(&call.subject, QuestionSubject::ToolCall { tool, .. } if tool == reader));
+        let whole = d
+            .dispatch_approved(&call.name, call.arguments, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(whole["runs"][0]["questions"].as_array().unwrap().len(), 2);
+        let reverse = with_review(reader, "workflow_hold");
+        let ctx = context(&state, session, &reverse);
+        reverse
+            .dispatch(WORKFLOW_INSPECT, read, &ctx, "gateway")
+            .await
+            .unwrap();
+        assert!(matches!(
+            reverse.dispatch(WORKFLOW_INSPECT, list.clone(), &ctx, "gateway").await,
+            Err(ToolError::RequiresApproval { call }) if matches!(&call.subject, QuestionSubject::ToolCall { tool, .. } if tool == "workflow_hold")
+        ));
+    }
+    let event_only = d.dispatch(
+        WORKFLOW_RUN,
+        json!({"source":r#"
+            await postEvent("decision.needed", {nonce:"second",content:"Send?",options:["yes","no"]});
+            await awaitEvent({kinds:["decision.answer"]});
+        "#,"wait":true}),
+        &ctx, "gateway",
+    ).await.unwrap().result;
+    assert_eq!(event_only["questions"], json!([]));
+    assert_eq!(event_only["questions_may_be_incomplete"], true);
+    let stop = dispatcher(&["workflow"]);
+    for target in [run, event_only] {
+        stop.dispatch(
+            WORKFLOW_CONTROL,
+            json!({"action":"stop","run_id":target["id"]}),
+            &context(&state, session, &stop),
+            "gateway",
+        )
+        .await
+        .unwrap();
+    }
 }

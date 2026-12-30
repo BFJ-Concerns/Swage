@@ -247,11 +247,7 @@ impl Tool for WorkflowTool {
         // Validation accepts the old call form too. Only projected()
         // supplies schemas to the model. The former tool checks its own
         // schema in validate_call, including the resource's route list.
-        let mut schema = full(self.0).1.clone();
-        if self.0 == WORKFLOW_INSPECT {
-            schema["properties"]["view"]["enum"] = json!(["ending", "questions", "journal"]);
-        }
-        json!({"type":"object","anyOf":[schema,{
+        json!({"type":"object","anyOf":[full(self.0).1,{
             "type":"object","properties":{"previous":{"type":"string"},"call":{"type":"object"}},
             "required":["previous","call"],"additionalProperties":false
         }]})
