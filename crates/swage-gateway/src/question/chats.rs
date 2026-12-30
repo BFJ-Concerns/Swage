@@ -445,28 +445,20 @@ impl Reply {
             Self::Notice(text) => Ok(text),
             Self::Answer(reply) => match reply
                 .answer
-                .give_discarding(state, discard_inbox_id)
+                .give_discarding(
+                    state,
+                    Some(swage_storage::model::ChatAnswerSource {
+                        chat: swage_storage::PendingChannelOrigin {
+                            integration: reply.chat.integration.as_metadata_value().to_owned(),
+                            account: reply.chat.account,
+                            conversation: reply.chat.conversation,
+                        },
+                        inbox_id: discard_inbox_id,
+                    }),
+                )
                 .await?
             {
-                Ok(answered) => {
-                    if let Err(error) = state
-                        .storage
-                        .mark_chat_delivery_answered(
-                            answered.question.id,
-                            reply.chat.integration.as_metadata_value(),
-                            &reply.chat.account,
-                            &reply.chat.conversation,
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            approval_id = %answered.question.id,
-                            %error,
-                            "could not mark chat delivery answered"
-                        );
-                    }
-                    Ok(taken(&answered))
-                }
+                Ok(answered) => Ok(taken(&answered)),
                 Err(told) => Ok(told),
             },
         }

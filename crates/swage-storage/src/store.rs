@@ -2257,31 +2257,31 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Record that `approval_id` was sent to the linked chat identified by
     /// `(integration, account, conversation)` at `sent_at`.
-    /// Like [`Self::decide_session_question`], also discarding `discard_inbox_id`
+    /// Like [`Self::decide_session_question`], also recording the answering chat and consuming its inbox message
     /// atomically in the same transaction when the decision commits.
     async fn decide_session_question_discarding(
         &self,
         session_id: Uuid,
         id: Uuid,
         decision: crate::model::SessionQuestionDecision,
-        _discard_inbox_id: Option<Uuid>,
+        _answer_source: Option<crate::model::ChatAnswerSource>,
     ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
         self.decide_session_question(session_id, id, decision).await
     }
 
-    /// Like [`Self::update_approval_state`], also discarding `discard_inbox_id`
+    /// Like [`Self::update_approval_state`], also recording the answering chat and consuming its inbox message
     /// atomically in the same transaction when the update commits.
     async fn update_approval_state_discarding(
         &self,
         id: Uuid,
         state: ApprovalState,
         reason: Option<&str>,
-        _discard_inbox_id: Option<Uuid>,
+        _answer_source: Option<crate::model::ChatAnswerSource>,
     ) -> Result<bool, StorageError> {
         self.update_approval_state(id, state, reason).await
     }
 
-    /// Like [`Self::approve_and_remember`], also discarding `discard_inbox_id`
+    /// Like [`Self::approve_and_remember`], also recording the answering chat and consuming its inbox message
     /// atomically in the same transaction when the decision commits.
     #[allow(clippy::too_many_arguments)]
     async fn approve_and_remember_discarding(
@@ -2291,7 +2291,7 @@ pub trait ApprovalStore: Send + Sync {
         alternative: Option<u32>,
         answer: swage_protocol::client::question::RememberedAnswer,
         login: Option<(Uuid, u32)>,
-        _discard_inbox_id: Option<Uuid>,
+        _answer_source: Option<crate::model::ChatAnswerSource>,
     ) -> Result<Option<bool>, StorageError> {
         self.approve_and_remember(id, reason, alternative, answer, login)
             .await
@@ -2354,18 +2354,6 @@ pub trait ApprovalStore: Send + Sync {
     /// Remove a provisional chat delivery row after a clean pre-send failure
     /// where nothing reached the chat.
     async fn remove_chat_delivery(
-        &self,
-        _approval_id: Uuid,
-        _integration: &str,
-        _account: &str,
-        _conversation: &str,
-    ) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    /// Record that `approval_id` was answered from the linked chat
-    /// `(integration, account, conversation)`.
-    async fn mark_chat_delivery_answered(
         &self,
         _approval_id: Uuid,
         _integration: &str,
