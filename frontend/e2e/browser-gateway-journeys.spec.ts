@@ -1519,6 +1519,7 @@ test("steers the running turn too late and gets one reply from the queue", async
   expect((await providerRequests()).filter(r => r.prompt === correction)).toHaveLength(1);
   await page.reload();
   await expect(message).toHaveCount(1);
+  await expect(message).toContainText("Sent from the queue");
   await expect(page.getByLabel("Assistant message")).toHaveCount(2);
 });
 

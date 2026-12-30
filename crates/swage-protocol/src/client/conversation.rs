@@ -613,6 +613,9 @@ impl ProviderFailure {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct MessageView {
+    /// The turn the person tried to steer. A different turn took a late correction from the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_turn_id: Option<Uuid>,
     /// The run a workflow notice links to, even if its starting call never returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_run_id: Option<Uuid>,

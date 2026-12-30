@@ -397,6 +397,22 @@ impl TurnQueueStore for SqliteStorage {
         .await
     }
 
+    async fn queued_steering_targets(
+        &self,
+        messages: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Uuid>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT message_id, json_extract(source, '$.queue.turn_options.steer_turn_id') AS target
+                 FROM turn_input_accounts
+                 WHERE message_id IN (SELECT value FROM json_each(?1)) AND target IS NOT NULL",
+            )?;
+            stmt.query_map([serde_json::to_string(messages).map_err(json_write_error)?], |row| {
+                Ok((parse_uuid(&row.get::<_, String>(0)?)?, parse_uuid(&row.get::<_, String>(1)?)?))
+            })?.collect()
+        }).await
+    }
+
     async fn steering_receipts(
         &self,
         turn_ids: &[Uuid],

@@ -907,7 +907,7 @@
         </header>
         <div class="body" class:route={!isPersonsMessage(message)}>
         {#if isPersonsMessage(message)}
-          {@const target = message.id && stream?.steeringTargets?.get(message.id)}
+          {@const target = message.steer_turn_id ?? (message.id && stream?.steeringTargets?.get(message.id))}
           {#if target && message.turn_id}
             <p class="waiting-note" role="status">
               {target === message.turn_id

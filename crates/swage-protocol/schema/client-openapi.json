@@ -7891,6 +7891,14 @@
           "role": {
             "type": "string"
           },
+          "steer_turn_id": {
+            "description": "The turn the person tried to steer. A different turn took a late correction from the queue.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "step_failure_notices": {
             "description": "The reasons of failed steps whose caller asked for them to be\nreported. Each site falls back as it does for any failure; where that\nfallback is to fail, the turn fails too.",
             "items": {
