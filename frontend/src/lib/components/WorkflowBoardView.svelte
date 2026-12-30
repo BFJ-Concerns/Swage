@@ -7,7 +7,7 @@
   import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
   import { randomUuid } from "../random-uuid";
   import { formatRunTime } from "../run-times";
-  import { boardDraft, writeBoardDraft } from "../stores/board-drafts";
+  import { boardDraft, confirmBoardDraft, writeBoardDraft } from "../stores/board-drafts";
   import { deliveryStatus, discussionId, readBoard, type Discussion } from "../workflow-board";
   import { describeAnswerer, runTakesAnswers } from "../workflow-decisions";
 
@@ -46,7 +46,8 @@
   let posting = $state<string | null>(null);
   let changing = $state<string | null>(null);
   let followError = $state<{ id: string; message: string } | null>(null);
-  let errors = $state<Record<string, string>>({});
+  let errors = $state<Record<string, { requestId: string; message: string }>>({});
+  const sendError = $derived(slot && errors[slot]?.requestId === draft?.requestId ? errors[slot]?.message : null);
   let sent = $state<{ post: BoardPost; message: string } | null>(null);
 
   function message(error: unknown) {
@@ -59,8 +60,7 @@
     const id = discussionId(post);
     if (post.run_id !== runId || !id) return;
     const key = post.post.destination.kind === "open" ? "new" : id;
-    if (boardDraft(runId, key)?.requestId !== post.post.request_id) return;
-    writeBoardDraft(runId, key, { title: "", body: "" });
+    if (!confirmBoardDraft(runId, key, post.post.request_id)) return;
     delete errors[key];
     sent = { post, message: text };
     if (key === "new" && !disposed && window.location.pathname + window.location.hash === path + "/new") {
@@ -70,7 +70,7 @@
 
   function show(next: WorkflowBoard) {
     if (next.directory.run_id !== runId) throw new Error("This board belongs to a different run.");
-    if (board?.ended && !next.ended) return;
+    if (board && ((board.ended && !next.ended) || board.posts.length > next.posts.length)) return;
     board = next;
     absent = false;
     readError = "";
@@ -80,8 +80,17 @@
     }
   }
 
+  // Show progress even if the run changes faster than a board read.
+  // Only a successful local change can supersede an outstanding read.
+  let reading = false;
+  let readAgain = false;
   async function refresh() {
-    const read = ++revision;
+    if (reading) {
+      readAgain = true;
+      return;
+    }
+    reading = true;
+    const read = revision;
     try {
       const next = await getWorkflowBoard(runId);
       if (!disposed && read === revision) show(next);
@@ -92,6 +101,12 @@
         board = null;
       } else {
         readError = message(error);
+      }
+    } finally {
+      reading = false;
+      if (readAgain && !disposed) {
+        readAgain = false;
+        void refresh();
       }
     }
   }
@@ -106,19 +121,17 @@
     if (!item || changing || ended) return;
     changing = item.id;
     followError = null;
-    const change = ++revision;
     try {
       const next = await followWorkflowDiscussion(runId, { discussion_id: item.id, following: !item.following });
       if (disposed) return;
-      // A read started during this change could fall either side of it.
-      if (change === revision) show(next);
-      else await refresh();
+      revision++;
+      show(next);
     } catch (error) {
       if (disposed) return;
       followError = { id: item.id, message: message(error) };
-      await refresh();
     } finally {
       changing = null;
+      if (!disposed) void refresh();
     }
   }
 
@@ -131,12 +144,13 @@
   async function send() {
     if (!slot || !draft || ended || posting || !draft.body.trim() || (opening && !draft.title.trim())) return;
     const key = slot;
+    const retry = !!draft.requestId;
     const requestId = draft.requestId ?? randomUuid();
     posting = requestId;
     delete errors[key];
     sent = null;
     const { title, body } = draft;
-    writeBoardDraft(runId, key, { title, body, requestId });
+    if (!draft.requestId) writeBoardDraft(runId, key, { title, body, requestId });
     try {
       const receipt = await postWorkflowBoard(runId, {
         request_id: requestId, body, addressed: [],
@@ -146,16 +160,17 @@
       if (post.run_id !== runId || post.post.request_id !== requestId) {
         throw new Error("The confirmation was for a different post.");
       }
+      revision++;
       const recipients = receipt.goes_to.length ? ` Recipients · ${receipt.goes_to.join(", ")}` : "";
       confirmPost(post, (receipt.already_sent ? "Already posted." : "Posted.") + recipients);
     } catch (error) {
       if (boardDraft(runId, key)?.requestId === requestId) {
-        if (error instanceof ApiError && error.status < 500 && error.status !== 408 && !error.is("save_unconfirmed")) {
-          writeBoardDraft(runId, key, { title, body });
-          errors[key] = "Not posted. " + message(error);
-        } else {
-          errors[key] = "Could not confirm this post. " + message(error);
-        }
+        // A refusal on a retry says nothing about the earlier attempt.
+        // Only an edit gives the draft a new identity.
+        const refused = !retry && error instanceof ApiError && error.status < 500 &&
+          error.status !== 408 && !error.is("save_unconfirmed");
+        const status = refused ? "Not posted. " : "Could not confirm this post. ";
+        errors[key] = { requestId, message: status + message(error) };
       }
     } finally {
       posting = null;
@@ -303,7 +318,7 @@
           oninput={event => edit(writing.title, event.currentTarget.value)}></textarea>
       </label>
       {#if !opening}<p class="meta">Replying doesn’t change which discussions you follow. Workers who follow get posts on their next turn.</p>{/if}
-      {#if slot && errors[slot]}<p class="missed" role="alert">{errors[slot]}</p>{/if}
+      {#if sendError}<p class="missed" role="alert">{sendError}</p>{/if}
       {#if draft?.requestId && posting !== draft.requestId}
         <p class="meta">Retrying won’t post twice. Editing starts a new post.</p>
       {/if}
@@ -368,6 +383,7 @@
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
+    line-clamp: 2;
     overflow: hidden;
   }
 

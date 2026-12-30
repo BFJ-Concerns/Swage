@@ -61,6 +61,16 @@ describe("WorkflowRunStanding", () => {
     expect(signals.close).toHaveBeenCalledOnce();
   });
 
+  it.each(["parked", "interrupted"])("shows the ending when a run cannot resume from %s", async (state) => {
+    answering({ ...runDetail(state), cannot_resume: true });
+    const signals = channel();
+    component = mount(WorkflowRunStanding, { target: document.body, props: { runId: "run-1", notice: true, channelFactory: signals.factory } });
+    await vi.waitFor(() => expect(document.querySelector(".standing")?.textContent).toBe("Cannot resume"));
+    expect(document.querySelector("a")?.getAttribute("href")).toBe("/workflow-runs/run-1");
+    expect(document.querySelector("button")).toBeNull();
+    expect(signals.close).toHaveBeenCalledOnce();
+  });
+
   it("follows a going run to its ending, one read to a burst of signals", async () => {
     vi.useFakeTimers();
     const fetch = answering(

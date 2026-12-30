@@ -123,7 +123,12 @@ pub(crate) async fn post_external_run_event(
         .map_err(internal)?
         .filter(|run| topic_scope.is_none_or(|topic_id| run.topic_id == topic_id))
         .ok_or_else(|| ApiError::not_found("workflow run", run_id))?;
-    if matches!(run.state.as_str(), "completed" | "failed" | "cancelled") {
+    if crate::tool::workflow_run_status::never_goes_on(&run) {
+        if matches!(run.state.as_str(), "parked" | "interrupted") {
+            return Err(ApiError::conflict(
+                "This workflow cannot resume. Start a new run to continue.".into(),
+            ));
+        }
         return Err(ApiError::conflict(format!(
             "workflow run {run_id} is already {}",
             run.state

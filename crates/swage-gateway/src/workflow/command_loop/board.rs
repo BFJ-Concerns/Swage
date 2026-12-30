@@ -1,10 +1,11 @@
 //! A settled command replays without touching membership or followers.
-//! If the write survived but its reply did not, retry with the same intent id.
+//! Each opening commits its result in the same transaction as the board write.
 
 use serde_json::{Value, json};
 use swage_protocol::client::workflow::board::{BoardDestination, BoardPostRequest, BoardSetup};
-use swage_storage::NewWorkflowJournalIntent;
+use swage_storage::{NewWorkflowJournalIntent, WorkflowJournalRecord};
 use swage_workflow::{DiscussionOpen, journal_args_hash};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{Outcome, Run};
@@ -13,7 +14,16 @@ use crate::workflow::board::{BoardAccess, BoardCaller, opening_directory};
 use crate::workflow::host::BoardAction;
 use crate::workflow::journal::journal_entry_at;
 
-pub(super) async fn execute(run: &Run, action: BoardAction) -> Outcome<Result<Value, String>> {
+pub(super) async fn execute(
+    run: &Run,
+    action: BoardAction,
+    cancellation: CancellationToken,
+) -> Outcome<Result<Value, String>> {
+    // Admission is the boundary. Drain a queued call after Stop without
+    // opening anything. Once admitted, finish recording the outcome.
+    if cancellation.is_cancelled() {
+        return Outcome::Direct(Err("WorkflowCancelledError: workflow stopped".into()));
+    }
     let seq = run.next_seq();
     let request = json!(action);
     let hash = journal_args_hash(&request);
@@ -71,12 +81,10 @@ pub(super) async fn execute(run: &Run, action: BoardAction) -> Outcome<Result<Va
             .map_err(|error| error.to_string()),
     };
     let result = match opened {
-        Ok(value) => run
-            .state
-            .complete_workflow_journal_entry(entry_id, value.clone())
-            .await
-            .map(|_| value)
-            .map_err(|error| error.to_string()),
+        Ok(entry) => {
+            run.state.broadcast_terminal_workflow_entry(&entry);
+            entry.result.ok_or_else(|| "missing board result".into())
+        }
         Err(message) => run
             .state
             .fail_workflow_journal_entry(entry_id, &message)
@@ -87,25 +95,25 @@ pub(super) async fn execute(run: &Run, action: BoardAction) -> Outcome<Result<Va
     Outcome::Ordered(seq, result)
 }
 
-async fn open_board(run: &Run, entry_id: Uuid, setup: BoardSetup) -> Result<Value, String> {
+async fn open_board(
+    run: &Run,
+    entry_id: Uuid,
+    setup: BoardSetup,
+) -> Result<WorkflowJournalRecord, String> {
     let board = opening_directory(run.run_id, setup, |id| run.held_workers.contains_key(&id))?;
-    let opened = run
-        .state
+    run.state
         .storage
         .open_workflow_board(entry_id, board)
         .await
-        .map_err(|error| error.to_string())?;
-    if !opened {
-        return Err("The run has ended or already has a board.".into());
-    }
-    Ok(json!({"run_id": run.run_id}))
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "The run has ended or already has a board.".into())
 }
 
 async fn open_discussion(
     run: &Run,
     entry_id: Uuid,
     discussion: DiscussionOpen,
-) -> Result<Value, ApiError> {
+) -> Result<WorkflowJournalRecord, ApiError> {
     let run_id = run.run_id;
     let caller = BoardCaller::Script { run_id, entry_id };
     let access = BoardAccess::resolve(run.state.storage.as_ref(), run_id, caller).await?;
@@ -119,12 +127,9 @@ async fn open_discussion(
         reply_to: None,
         answers: None,
     };
-    let receipt = access
-        .send(&run.state, request, discussion.followers)
-        .await?;
-    Ok(json!({
-        "run_id": run_id,
-        "discussion_id": receipt.post.id,
-        "post_id": receipt.post.id,
-    }))
+    access
+        .publish(&run.state, request, discussion.followers)
+        .await?
+        .journal
+        .ok_or_else(|| crate::workflow::internal("missing discussion journal entry"))
 }

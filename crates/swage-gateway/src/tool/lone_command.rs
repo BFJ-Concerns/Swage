@@ -122,8 +122,41 @@ impl Stretch {
     /// writes it cannot tell which the machine that runs it has.
     pub(super) fn command(&self) -> Option<String> {
         let path = shlex::try_quote(&self.path).ok()?;
-        let (start, length) = (self.from + 1, self.length);
+        let (start, length) = (self.from.checked_add(1)?, self.length);
         Some(format!("{READ} -c +{start} -- {path} | head -c {length}"))
+    }
+
+    /// Recognise the exact command emitted for saved output. Leave other
+    /// commands, including ordinary byte slices of workspace files, alone.
+    /// The actual machine may have a smaller limit. Read around both ends
+    /// under the same confinement as the command itself.
+    pub(super) fn saved_page(command: &str, cap: usize) -> Option<SavedPage> {
+        use super::cut_edges::AROUND;
+        let stretch = Self::parse(command)?;
+        if stretch.command()? != command || !is_saved_output(&stretch.path) {
+            return None;
+        }
+        let limit = cap.min(usize::try_from(stretch.length).ok()?);
+        if limit == 0 {
+            return None;
+        }
+        let offset = usize::try_from(stretch.from).ok()?;
+        let before = offset.min(AROUND);
+        let wanted = super::file_read::window_size(limit, before);
+        offset.checked_add(wanted)?;
+        let command = Self {
+            path: stretch.path.clone(),
+            from: (offset - before) as u64,
+            length: wanted as u64,
+        }
+        .command()?;
+        Some(SavedPage {
+            command,
+            path: stretch.path,
+            offset,
+            limit,
+            wanted,
+        })
     }
 
     fn parse(command: &str) -> Option<Self> {
@@ -139,6 +172,38 @@ impl Stretch {
             from: start.saturating_sub(1),
             length: length.trim().parse().ok()?,
         })
+    }
+}
+
+/// Only for identifying an offered continuation. Actual access is
+/// determined by the confined command on the executing machine.
+pub(super) fn is_saved_output(path: &str) -> bool {
+    Path::new(path)
+        .ancestors()
+        .any(|p| p.ends_with(swage_tool::context::TOOL_OUTPUT_ROOT))
+}
+
+pub(super) struct SavedPage {
+    pub command: String,
+    path: String,
+    offset: usize,
+    limit: usize,
+    pub wanted: usize,
+}
+
+impl SavedPage {
+    pub fn result(&self, bytes: &[u8]) -> serde_json::Value {
+        super::file_read::page(
+            bytes,
+            self.wanted,
+            &self.path,
+            self.offset,
+            self.limit,
+            None,
+            (bytes.len() < self.wanted).then_some(
+                (self.offset.saturating_sub(super::cut_edges::AROUND) + bytes.len()) as u64,
+            ),
+        )
     }
 }
 

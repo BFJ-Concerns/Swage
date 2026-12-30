@@ -1805,7 +1805,26 @@ pub(crate) async fn conversation_name(state: &AppState, id: Uuid) -> Option<Stri
 /// The agent as the person knows it.
 pub(crate) async fn agent_name(state: &AppState, agent_id: &str, session_id: Uuid) -> String {
     let topic_id = match state.storage.get_session(session_id).await {
-        Ok(Some(session)) => session.topic_id,
+        Ok(Some(session)) => {
+            if let swage_storage::SessionOrigin::WorkflowWorker { run_id } = session.origin {
+                let name = crate::workflow::session_agent_display_name(
+                    state.storage.as_ref(),
+                    agent_id,
+                    session.topic_id,
+                )
+                .await
+                .unwrap_or_else(|_| "Workflow worker".into());
+                if let Ok(Some(run)) = state.storage.get_workflow_run(run_id).await {
+                    return format!(
+                        "{name} on {} ({})",
+                        crate::workflow::RunName::of(state, &run),
+                        short_uuid(run_id)
+                    );
+                }
+                return name;
+            }
+            session.topic_id
+        }
         _ => Uuid::nil(),
     };
     agent_name_in(state, agent_id, topic_id).await

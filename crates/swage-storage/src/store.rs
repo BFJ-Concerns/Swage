@@ -2,12 +2,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::{BoardResult, NewBoardPost};
+use crate::{BoardPublication, BoardResult, NewBoardPost};
 use swage_core::StorageError;
 use swage_protocol::client::question::{AlsoOpens, QuestionPlace, RememberedAnswer};
 use swage_protocol::client::workflow::{
     WorkflowRunEventSource,
-    board::{BoardDirectory, BoardFollowRequest, BoardReceipt, WorkflowBoard},
+    board::{BoardDirectory, BoardFollowRequest, WorkflowBoard},
 };
 use swage_protocol::hosting::SecretProblem;
 
@@ -2806,21 +2806,22 @@ pub trait ChannelQueueStore: Send + Sync {
 /// Durable saved workflow definitions and detached run state.
 #[async_trait]
 pub trait WorkflowStore: Send + Sync {
-    /// Create the directory once. True also on replay of the same opening,
-    /// false if the run cannot open a board or another command already did.
+    /// Commit a directory and its journal result together. Return the
+    /// same entry on retry, or None if the opening was refused.
     async fn open_workflow_board(
         &self,
         opening_id: Uuid,
         board: BoardDirectory,
-    ) -> Result<bool, StorageError>;
+    ) -> Result<Option<WorkflowJournalRecord>, StorageError>;
     async fn workflow_board(&self, run_id: Uuid) -> Result<Option<BoardDirectory>, StorageError>;
 
-    /// Include attempts that failed before creating a directory. A run's
-    /// inputs can carry board material from the first attempted call.
-    async fn workflow_runs_with_board_calls(
+    /// Runs whose inputs can contain board material, including attempts
+    /// that failed before creating a directory. For each, identify the
+    /// journal positions that passed inputs to a child on the way to a board.
+    async fn workflow_board_inputs(
         &self,
         run_ids: &[Uuid],
-    ) -> Result<std::collections::HashSet<Uuid>, StorageError>;
+    ) -> Result<std::collections::HashMap<Uuid, std::collections::HashSet<u64>>, StorageError>;
 
     async fn board_worker(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError>;
     async fn board_snapshot(&self, run_id: Uuid) -> Result<WorkflowBoard, StorageError>;
@@ -2836,7 +2837,7 @@ pub trait WorkflowStore: Send + Sync {
         &self,
         post: NewBoardPost,
         followers: Vec<String>,
-    ) -> Result<BoardResult<BoardReceipt>, StorageError>;
+    ) -> Result<BoardResult<BoardPublication>, StorageError>;
 
     async fn set_board_following(
         &self,
@@ -2926,8 +2927,12 @@ pub trait WorkflowStore: Send + Sync {
     /// taken. An answer still queued, or one the script passes over, takes
     /// none.
     async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError>;
-    /// What a conversation card needs, without loading worker instructions or results.
-    async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
+    /// State, open decision count and whether the run cannot resume, for a
+    /// conversation card without loading worker instructions or results.
+    async fn workflow_run_standing(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(String, u32, bool)>, StorageError>;
     /// The questions `workflow_run_standing` counts, first asked first,
     /// whichever way the script asked each.
     async fn open_workflow_questions(
@@ -5558,7 +5563,7 @@ mod tests {
             &self,
             _: NewBoardPost,
             _: Vec<String>,
-        ) -> Result<BoardResult<BoardReceipt>, StorageError> {
+        ) -> Result<BoardResult<BoardPublication>, StorageError> {
             unimplemented!()
         }
 
@@ -5576,14 +5581,15 @@ mod tests {
             &self,
             _: Uuid,
             _: BoardDirectory,
-        ) -> Result<bool, StorageError> {
+        ) -> Result<Option<WorkflowJournalRecord>, StorageError> {
             unimplemented!()
         }
 
-        async fn workflow_runs_with_board_calls(
+        async fn workflow_board_inputs(
             &self,
             _: &[Uuid],
-        ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
+        ) -> Result<std::collections::HashMap<Uuid, std::collections::HashSet<u64>>, StorageError>
+        {
             unimplemented!()
         }
 
@@ -5667,7 +5673,7 @@ mod tests {
         async fn workflow_run_standing(
             &self,
             _: Uuid,
-        ) -> Result<Option<(String, u32)>, StorageError> {
+        ) -> Result<Option<(String, u32, bool)>, StorageError> {
             Ok(None)
         }
         async fn open_workflow_questions(

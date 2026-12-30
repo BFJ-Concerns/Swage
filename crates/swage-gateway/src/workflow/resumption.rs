@@ -156,11 +156,13 @@ pub(super) async fn owed_ending(
         .map_err(internal)?
     {
         Some(stopped_at) => stopped_at,
-        None if parent.state == "interrupted" => match resume_source(state, &parent).await {
-            Ok(_) => return Ok(None),
-            Err(ResumeFailure::NotResumable(_)) => chrono::Utc::now(),
-            Err(ResumeFailure::TryAgain(error)) => return Err(error),
-        },
+        None if matches!(parent.state.as_str(), "parked" | "interrupted") => {
+            match resume_source(state, &parent).await {
+                Ok(_) => return Ok(None),
+                Err(ResumeFailure::NotResumable(_)) => chrono::Utc::now(),
+                Err(ResumeFailure::TryAgain(error)) => return Err(error),
+            }
+        }
         None => return Ok(None),
     };
     Ok(Some(OwedEnding::Cancellation(
@@ -176,7 +178,7 @@ pub(super) async fn parent_stopped_at(
     storage: &dyn swage_storage::Storage,
     parent: &WorkflowRunRecord,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, swage_core::StorageError> {
-    if crate::tool::workflow_run_status::is_terminal_run_state(&parent.state) {
+    if crate::tool::workflow_run_status::never_goes_on(parent) {
         return Ok(Some(parent.completed_at.unwrap_or_else(chrono::Utc::now)));
     }
     if let Some(stop) = recorded_cancellation(storage, parent.id).await? {
@@ -255,36 +257,29 @@ async fn resume_source(
 ) -> Result<(String, Option<serde_json::Value>), ResumeFailure> {
     let unread = |error| ResumeFailure::TryAgain(internal(error));
     let missing = |what: &str| ResumeFailure::NotResumable(internal(what));
-    let source = match (&run.source, run.script_version_id) {
-        (Some(source), _) => source.clone(),
-        (None, Some(version_id)) => {
-            state
-                .storage
-                .get_workflow_script_version(version_id)
-                .await
-                .map_err(unread)?
-                .ok_or_else(|| missing("workflow script version is missing"))?
-                .source
-        }
-        (None, None) => return Err(missing("workflow run has no source")),
+    let Some(version_id) = run.script_version_id else {
+        return run
+            .source
+            .clone()
+            .map(|source| (source, None))
+            .ok_or_else(|| missing("workflow run has no source"));
     };
-    let grant = if let Some(version_id) = run.script_version_id {
-        let version = state
-            .storage
-            .get_workflow_script_version(version_id)
-            .await
-            .map_err(unread)?
-            .ok_or_else(|| missing("workflow script version is missing"))?;
-        state
-            .storage
-            .get_workflow_script(version.script_id)
-            .await
-            .map_err(unread)?
-            .and_then(|script| script.effective_delivery_grant())
-    } else {
-        None
-    };
-    Ok((source, grant))
+    let version = state
+        .storage
+        .get_workflow_script_version(version_id)
+        .await
+        .map_err(unread)?
+        .ok_or_else(|| missing("workflow script version is missing"))?;
+    let script = state
+        .storage
+        .get_workflow_script(version.script_id)
+        .await
+        .map_err(unread)?
+        .ok_or_else(|| missing("workflow script is missing"))?;
+    Ok((
+        run.source.clone().unwrap_or(version.source),
+        script.effective_delivery_grant(),
+    ))
 }
 
 async fn claim_and_relaunch(
@@ -293,7 +288,7 @@ async fn claim_and_relaunch(
     source: String,
     grant: Option<serde_json::Value>,
 ) -> Result<WorkflowRun, ApiError> {
-    let Some(generation) = claim_run(&state, &run).await.map_err(internal)? else {
+    let Some(generation) = claim_run(&state, &run).await? else {
         return Err(ApiError::conflict(format!(
             "workflow run {} is no longer {}; not resuming",
             run.id, run.state
@@ -337,11 +332,7 @@ async fn resumable_workflow_runs(state: &AppState) -> Vec<WorkflowRunRecord> {
 /// ended at the next pass, not when its wake falls due — a wait on an event
 /// may have none for a century.
 async fn parked_workflow_runs(state: &AppState) -> Vec<WorkflowRunRecord> {
-    let furthest = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
-        .and_then(|date| date.and_hms_opt(23, 59, 59))
-        .expect("a valid date")
-        .and_utc();
-    match state.storage.list_due_parked_workflow_runs(furthest).await {
+    match state.storage.list_parked_workflow_runs().await {
         Ok(runs) => runs,
         Err(error) => {
             tracing::warn!(%error, "could not list parked workflow runs");
@@ -389,11 +380,27 @@ async fn end_if_owed(state: &AppState, run: &WorkflowRunRecord) -> bool {
 /// everything else `resumable_workflow_runs` owes. Returns how many runs
 /// were relaunched.
 pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
+    super::child_run::stop_orphaned_generations(state).await;
     let mut resumed = 0;
     let due = resumable_workflow_runs(state).await;
     for run in parked_workflow_runs(state).await {
-        if !due.iter().any(|owed| owed.id == run.id) {
-            end_if_owed(state, &run).await;
+        if due.iter().any(|owed| owed.id == run.id) || end_if_owed(state, &run).await {
+            continue;
+        }
+        // An event may never arrive. Discover missing source before
+        // inviting an answer that cannot reach the script.
+        if run.terminal_account.is_none()
+            && (run.source.is_none() || run.script_version_id.is_some())
+        {
+            match resume_source(state, &run).await {
+                Err(ResumeFailure::NotResumable(error)) => {
+                    record_unavailable(state, run.id, &error).await
+                }
+                Err(ResumeFailure::TryAgain(error)) => {
+                    tracing::warn!(run_id = %run.id, %error, "could not check a waiting run's script")
+                }
+                Ok(_) => {}
+            }
         }
     }
     for run in due {
@@ -412,43 +419,42 @@ pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
                 tracing::warn!(%run_id, error = %error, "could not resume workflow run; trying again next pass");
             }
             Err(ResumeFailure::NotResumable(error)) => {
-                tracing::warn!(%run_id, error = %error, "failed to resume workflow run");
-                // A run this pass cannot relaunch has ended by gateway death:
-                // nothing will run its script again, so it accounts for
-                // itself here rather than reading as silence. Resume policy
-                // is untouched: the run's own state is left exactly as it
-                // was found.
-                let result = match account_for_interrupted_run(
-                    state.storage.as_ref(),
-                    run_id,
-                    error.message().to_string(),
-                )
-                .await
-                {
-                    Ok(account) => {
-                        record_terminal_account(
-                            state.storage.as_ref(),
-                            &state.worktree_host,
-                            run_id,
-                            account,
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
-                match result {
-                    // Every pass comes back to this run, and its ending is
-                    // news only once.
-                    Ok(()) if accounted_for => {}
-                    Ok(()) => announce_ending(state, run_id).await,
-                    Err(error) => {
-                        tracing::warn!(%run_id, %error, "could not record the interrupted run's terminal account")
-                    }
+                if !accounted_for {
+                    record_unavailable(state, run_id, &error).await;
                 }
             }
         }
     }
     resumed
+}
+
+/// A missing source ends the run whether it needed to wake now or
+/// later. Keep the state in which the interruption found it.
+async fn record_unavailable(state: &AppState, run_id: Uuid, error: &ApiError) {
+    let result = match account_for_interrupted_run(
+        state.storage.as_ref(),
+        run_id,
+        error.message().to_string(),
+    )
+    .await
+    {
+        Ok(account) => {
+            record_terminal_account(
+                state.storage.as_ref(),
+                &state.worktree_host,
+                run_id,
+                account,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) => announce_ending(state, run_id).await,
+        Err(error) => {
+            tracing::warn!(%run_id, %error, "could not record the interrupted run's terminal account")
+        }
+    }
 }
 
 /// Durable waits need no held-open process: this loop is what wakes parked

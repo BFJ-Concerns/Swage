@@ -172,6 +172,32 @@ async fn deleting_a_topic_ends_the_turns_and_workflow_runs_in_it() {
         .await
         .unwrap();
 
+    // These already ended. They neither prevent deletion nor count
+    // towards what the deletion stopped.
+    for status in ["parked", "interrupted"] {
+        let ended = running
+            .storage
+            .create_workflow_run(swage_storage::fixtures::new_workflow_run(running.topic_id))
+            .await
+            .unwrap();
+        running
+            .storage
+            .try_transition_workflow_run_state(ended.id, "running", status)
+            .await
+            .unwrap();
+        running
+            .storage
+            .set_workflow_run_terminal_account(
+                ended.id,
+                serde_json::json!({
+                    "ending":{"ending":"interrupted_without_resume", "reason":"source missing"},
+                    "settled_at": chrono::Utc::now(),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
     let deletion = timeout(
         BOUND,
         remove_topic(&running.state, running.topic_id, &RouteCaller::PERSON),

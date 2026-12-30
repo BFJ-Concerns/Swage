@@ -191,7 +191,13 @@ pub(super) async fn execute(
     let (ended_runs, more) = if anywhere {
         // A topic listing has no acknowledgement cursor. Include every
         // matching ending, even those this session has already seen.
-        ended.sort_by_key(|r| std::cmp::Reverse(r.completed_at.unwrap_or(r.created_at)));
+        ended.sort_by_cached_key(|run| {
+            let settled = run.completed_at.or_else(|| {
+                let account = run.terminal_account.as_ref()?;
+                account["settled_at"].as_str()?.parse().ok()
+            });
+            std::cmp::Reverse(settled.unwrap_or(run.created_at))
+        });
         let notices = ended
             .into_iter()
             .map(crate::workflow::ending_notice)

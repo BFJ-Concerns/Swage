@@ -720,6 +720,135 @@ async fn listing_holds_and_reading_a_run_keep_their_own_approvals() {
     }
 }
 
+#[test]
+fn joined_workflow_and_surface_tools_and_order_sensitive_reads_declare_overlap_effects() {
+    use crate::tool::{
+        login::LoginTool,
+        skill_activate::SkillActivateTool,
+        surface::{SurfaceLibraryTool, SurfaceReadTool, SurfaceWriteTool},
+        workflow_run::WorkflowRunTool,
+    };
+    use swage_core::ToolCall;
+    use swage_tool::session_policy::CallEffect;
+
+    let dispatcher = ToolDispatcher::allow_all(vec![
+        Arc::new(WorkflowRunTool) as Arc<dyn Tool>,
+        Arc::new(SCRIPTS),
+        Arc::new(INSPECT),
+        Arc::new(CONTROL),
+        Arc::new(SurfaceReadTool),
+        Arc::new(SurfaceWriteTool),
+        Arc::new(SurfaceLibraryTool),
+        Arc::new(SkillActivateTool),
+        Arc::new(LoginTool),
+    ]);
+    let call = |name: &str, arguments: Value| ToolCall {
+        call_id: "c".into(),
+        name: name.into(),
+        arguments,
+    };
+
+    // Joined workflow tools: reads may overlap, changes and acknowledgements may not.
+    assert!(dispatcher.only_observes(&call(WORKFLOW_INSPECT, json!({}))));
+    assert!(dispatcher.only_observes(&call(WORKFLOW_INSPECT, json!({"view": "questions"}))));
+    assert!(!dispatcher.only_observes(&call(
+        WORKFLOW_INSPECT,
+        json!({"acknowledge_run_ids": ["00000000-0000-0000-0000-000000000001"]})
+    )));
+    assert!(!dispatcher.always_observes(WORKFLOW_INSPECT));
+    assert!(dispatcher.only_observes(&call(WORKFLOW_SCRIPTS, json!({"action": "list"}))));
+    assert!(!dispatcher.only_observes(&call(
+        WORKFLOW_SCRIPTS,
+        json!({"action": "save", "name": "s", "source": "x"})
+    )));
+    assert!(!dispatcher.only_observes(&call(
+        WORKFLOW_CONTROL,
+        json!({"action": "stop", "run_id": "00000000-0000-0000-0000-000000000001"})
+    )));
+    assert!(!dispatcher.only_observes(&call(WORKFLOW_RUN, json!({"source": "1"}))));
+
+    // Joined surface tools: reads and library browse may overlap, writes and add may not.
+    assert!(dispatcher.always_observes("surface_read"));
+    assert!(dispatcher.only_observes(&call("surface_read", json!({}))));
+    assert!(dispatcher.only_observes(&call("surface_read", json!({"surface_name": "Notes"}))));
+    assert!(!dispatcher.always_observes("surface_write"));
+    assert!(!dispatcher.only_observes(&call(
+        "surface_write",
+        json!({"action": "create", "title": "T"})
+    )));
+    assert!(!dispatcher.always_observes("surface_library"));
+    assert!(dispatcher.only_observes(&call("surface_library", json!({"action": "list"}))));
+    assert!(!dispatcher.only_observes(&call(
+        "surface_library",
+        json!({"action": "add", "entry_id": "00000000-0000-0000-0000-000000000001"})
+    )));
+
+    // Skill activation and login keep Observe permission effect, yet stay in reply order.
+    for (name, args) in [
+        ("skill_activate", json!({"name": "email"})),
+        (
+            "login",
+            json!({"action": "ask", "name": "github", "purpose": "push"}),
+        ),
+    ] {
+        let tool = dispatcher.registry().get(name).unwrap();
+        assert_eq!(tool.effect(&args), CallEffect::Observe, "{name}");
+        assert!(!dispatcher.always_observes(name), "{name}");
+        assert!(!dispatcher.only_observes(&call(name, args)), "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_topic_lists_a_permanent_interruption_by_when_it_ended() {
+    let (state, session) = sqlite_state_with_session().await;
+    let topic = state.topic_store.general_scope().await.unwrap().id;
+    let start = async || {
+        state
+            .storage
+            .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic))
+            .await
+            .unwrap()
+            .id
+    };
+    let old = start().await;
+    let newer = start().await;
+    state
+        .storage
+        .update_workflow_run_state(newer, "completed", None, None, None)
+        .await
+        .unwrap();
+    state
+        .storage
+        .record_gateway_interruption(chrono::Utc::now())
+        .await
+        .unwrap();
+    state
+        .storage
+        .set_workflow_run_terminal_account(
+            old,
+            json!({
+                "ending":{"ending":"interrupted_without_resume","reason":"script gone"},
+                "settled_at":chrono::Utc::now()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let d = dispatcher(&["workflow"]);
+    let listed = d
+        .dispatch(
+            WORKFLOW_INSPECT,
+            json!({"topic_id":"current"}),
+            &context(&state, session, &d),
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(listed["ended_runs"][0]["run_id"], json!(old));
+    assert_eq!(listed["ended_runs"][1]["run_id"], json!(newer));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn padded_workflow_actions_keep_their_targets_and_grants() {
     let (state, session) = sqlite_state_with_session().await;

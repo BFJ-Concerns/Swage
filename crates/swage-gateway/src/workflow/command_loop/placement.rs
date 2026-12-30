@@ -15,6 +15,7 @@ pub(super) async fn provision(
     run: &Run,
     cwd: Option<String>,
     isolation: WorkerIsolation,
+    cancellation: &tokio_util::sync::CancellationToken,
 ) -> Outcome<Result<Option<ResolvedWorkerPlacement>, String>> {
     let (run_id, topic_id) = (run.run_id, run.topic_id);
     let current_seq = run.take_seq();
@@ -27,6 +28,7 @@ pub(super) async fn provision(
         run.inherited_worker_placement.as_ref(),
         cwd,
         isolation,
+        cancellation,
     )
     .await;
     Outcome::Ordered(current_seq, result)

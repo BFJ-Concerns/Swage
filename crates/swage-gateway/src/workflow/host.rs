@@ -50,6 +50,7 @@ pub(super) enum HostCommand {
         reply: oneshot::Sender<Result<AgentCallResult, WorkflowHostError>>,
     },
     ProvisionWorker {
+        cancellation: CancellationToken,
         cwd: Option<String>,
         isolation: swage_protocol::client::workflow::WorkerIsolation,
         reply: oneshot::Sender<Result<Option<ResolvedWorkerPlacement>, String>>,
@@ -89,6 +90,7 @@ pub(super) enum HostCommand {
     },
     Board {
         action: BoardAction,
+        cancellation: CancellationToken,
         reply: oneshot::Sender<Result<Value, String>>,
     },
     PostEvent {
@@ -209,9 +211,17 @@ impl HostCommand {
 }
 
 impl ChannelWorkflowHost {
-    async fn board(&self, action: BoardAction) -> Result<Value, String> {
+    async fn board(
+        &self,
+        action: BoardAction,
+        cancellation: CancellationToken,
+    ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::Board { action, reply })?;
+        let _unheard = self.ask(HostCommand::Board {
+            action,
+            cancellation,
+            reply,
+        })?;
         receive
             .await
             .map_err(|_| "workflow host dropped board reply".to_string())?
@@ -311,7 +321,7 @@ impl WorkflowHost for ChannelWorkflowHost {
     async fn resolve_worker_placement(
         &self,
         request: &AgentCallRequest,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Option<ResolvedWorkerPlacement>, String> {
         let Some(isolation) = request.isolation else {
             let Some(cwd) = request.cwd.as_deref() else {
@@ -328,6 +338,7 @@ impl WorkflowHost for ChannelWorkflowHost {
         };
         let (reply, receive) = oneshot::channel();
         let _unheard = self.ask(HostCommand::ProvisionWorker {
+            cancellation,
             cwd: request.cwd.clone(),
             isolation,
             reply,
@@ -421,17 +432,18 @@ impl WorkflowHost for ChannelWorkflowHost {
     async fn open_board(
         &self,
         setup: BoardSetup,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Value, String> {
-        self.board(BoardAction::Open { setup }).await
+        self.board(BoardAction::Open { setup }, cancellation).await
     }
 
     async fn open_discussion(
         &self,
         discussion: DiscussionOpen,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Value, String> {
-        self.board(BoardAction::OpenDiscussion(discussion)).await
+        self.board(BoardAction::OpenDiscussion(discussion), cancellation)
+            .await
     }
 
     async fn post_run_event(

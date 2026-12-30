@@ -167,6 +167,10 @@ async fn a_value_across_either_edge_of_what_a_long_output_leaves_out_is_not_show
             }
             // The count is of what is not here.
             let (head, rest) = output.split_once("\n[stdout cut here: ").unwrap();
+            assert_eq!(
+                result["stdout_follow_up"]["arguments"]["offset_bytes"],
+                head.len()
+            );
             let (left_out, rest) = rest.split_once(" of ").unwrap();
             let (total, tail) = rest.split_once(" bytes left out]\n").unwrap();
             assert_eq!(total, text.len().to_string());
@@ -200,6 +204,70 @@ async fn both_streams_of_a_command_are_cut_clear_of_values() {
             assert!(stream.contains("cut here"), "{stream}");
             assert!(stream.trim_end().ends_with("bbbb"), "{stream}");
         }
+    }
+}
+
+/// An invalid byte displayed as U+FFFD still occupies one byte in the
+/// saved file. A literal U+FFFD, by contrast, occupies three.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lossy_stream_continues_at_the_source_byte_after_the_clear_prefix() {
+    let machine = Machine::holding(&[WORD, "QZ�JKVWXY"]);
+    for (suffix, kept) in [
+        (b"abcde".as_slice(), 100),
+        (b"QZJKV", 95),
+        (b"QZ\xffJK", 95),
+        ("QZ�".as_bytes(), 95),
+    ] {
+        let mut text = vec![b'a'; 95];
+        text[10] = 0xff;
+        text.extend(suffix);
+        text.extend(b"marker");
+        text.extend([b'b'; 500]);
+        machine.write("bytes", &text);
+        let result = machine
+            .call(&shell(400), json!({"command":"cat bytes; cat bytes >&2"}))
+            .await;
+        for stream in ["stdout", "stderr"] {
+            let args = &result[format!("{stream}_follow_up")]["arguments"];
+            assert_eq!(args["offset_bytes"], kept, "{stream}, {suffix:?}");
+            let rest = machine
+                .call(
+                    &FileReadTool {
+                        max_output_bytes: 1_000,
+                    },
+                    args.clone(),
+                )
+                .await;
+            assert_eq!(
+                rest["output"],
+                String::from_utf8_lossy(&text[kept..]).as_ref()
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_a_lossy_cut_either_way_keeps_the_text_around_a_masked_value() {
+    let machine = Machine::holding(&["QZ�JKVWXY"]);
+    let text = b"first QZ\xe2\x82JKVWXY then more text";
+    let expected = format!("first {MARKER} then more text");
+    machine.write("notes", text);
+    for limit in [2, 6, 11, 12] {
+        let pages = machine
+            .followed(
+                &FileReadTool {
+                    max_output_bytes: limit,
+                },
+                json!({"path": "notes", "max_output_bytes": limit}),
+            )
+            .await;
+        assert_eq!(pages.concat(), expected, "file limit {limit}");
+        let printed = Prints {
+            text: text.to_vec(),
+            limit,
+        };
+        let pages = machine.followed(&printed, json!({})).await;
+        assert_eq!(pages.concat(), expected, "print limit {limit}");
     }
 }
 

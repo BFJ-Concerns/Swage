@@ -972,7 +972,7 @@ impl Work<'_> {
         };
         let closing = CancellationToken::new();
         let taken_up = TakenUp::default();
-        let mut serving = Box::pin(requests::serve(
+        let serving = requests::serve(
             self.state,
             turn,
             request.reach.as_deref(),
@@ -980,66 +980,65 @@ impl Work<'_> {
             &taken_up,
             &closing,
             &mut asked,
-        ));
-        let mut served = false;
-        let mut outcome = {
-            // Dropped with this block where the turn stops first, which
-            // stops the program. What it still waited for leave to do goes
-            // with it.
-            let mut working = self.worker.run(&task);
-            let mut holds_too_much = self.worker.holds_too_much();
-            loop {
-                tokio::select! {
-                    biased;
-                    () = turn.stopped() => break Err(Ended::Turn(AgentError::Cancelled)),
-                    error = &mut holds_too_much => break Err(Ended::Turn(error)),
-                    Some(heard) = hearing.recv() => {
-                        if let Err(error) = now
-                            .hear(self.state, request, heard, &mut attempt, conversation, reply)
-                            .await
-                        {
-                            break Err(Ended::Turn(error));
+        );
+        let program_loop = async {
+            let mut outcome = {
+                // Dropped with this block where the turn stops first, which
+                // stops the program. What it still waited for leave to do goes
+                // with it.
+                let mut working = self.worker.run(&task);
+                let mut holds_too_much = self.worker.holds_too_much();
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = turn.stopped() => break Err(Ended::Turn(AgentError::Cancelled)),
+                        error = &mut holds_too_much => break Err(Ended::Turn(error)),
+                        Some(heard) = hearing.recv() => {
+                            if let Err(error) = now
+                                .hear(self.state, request, heard, &mut attempt, conversation, reply)
+                                .await
+                            {
+                                break Err(Ended::Turn(error));
+                            }
                         }
+                        done = &mut working => break done.map_err(|failure| Ended::Program {
+                            failure,
+                            began: false,
+                        }),
                     }
-                    result = &mut serving => {
-                        served = true;
-                        break result.map_err(Ended::Turn);
-                    }
-                    done = &mut working => break done.map_err(|failure| Ended::Program {
-                        failure,
-                        began: false,
-                    }),
+                }
+            };
+            while let Ok(heard) = hearing.try_recv() {
+                if let Err(error) = now
+                    .hear(
+                        self.state,
+                        request,
+                        heard,
+                        &mut attempt,
+                        conversation,
+                        reply,
+                    )
+                    .await
+                {
+                    outcome = Err(Ended::Turn(error));
                 }
             }
-        };
-        while let Ok(heard) = hearing.try_recv() {
-            if let Err(error) = now
-                .hear(
-                    self.state,
-                    request,
-                    heard,
-                    &mut attempt,
-                    conversation,
-                    reply,
-                )
-                .await
-            {
-                outcome = Err(Ended::Turn(error));
+            // What is still being served is seen to its end: heard out where the
+            // round completed, and stopped where the turn is ending, which it is
+            // once a program has failed with anything of it taken up.
+            let took_up = taken_up.any.load(Ordering::Relaxed);
+            if match &outcome {
+                Ok(()) => false,
+                Err(Ended::Program { .. }) => took_up || now.began,
+                Err(Ended::Turn(_)) => true,
+            } {
+                turn.stop();
             }
-        }
-        // What is still being served is seen to its end: heard out where the
-        // round completed, and stopped where the turn is ending, which it is
-        // once a program has failed with anything of it taken up.
+            closing.cancel();
+            outcome
+        };
+        let (rest, outcome) = tokio::join!(serving, program_loop);
         let took_up = taken_up.any.load(Ordering::Relaxed);
-        if match &outcome {
-            Ok(()) => false,
-            Err(Ended::Program { .. }) => took_up || now.began,
-            Err(Ended::Turn(_)) => true,
-        } {
-            turn.stop();
-        }
-        closing.cancel();
-        let rest = if served { Ok(()) } else { serving.await };
         // What the program still tells of a round that is over, the last of
         // its reply and what its model took included, is the round's.
         if outcome.is_err() {
@@ -1066,7 +1065,11 @@ impl Work<'_> {
         let calls = calls.saturating_add(u32::try_from(now.own_calls.len()).unwrap_or(u32::MAX));
         self.own_calls.extend(std::mem::take(&mut now.own_calls));
         let outcome = match (outcome, rest) {
-            (Ok(()), Err(error)) => Err(Ended::Turn(error)),
+            // A fatal tool error stops sibling calls first. The turn can
+            // hear that stop before the last sibling has settled.
+            (Ok(()) | Err(Ended::Turn(AgentError::Cancelled)), Err(error)) => {
+                Err(Ended::Turn(error))
+            }
             (Err(Ended::Program { failure, .. }), _) => Err(Ended::Program {
                 failure,
                 began: now.began || took_up,

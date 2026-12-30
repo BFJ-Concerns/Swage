@@ -412,7 +412,7 @@ impl Tool for WorkflowSaveTool {
          be run: `workflow_run` takes source directly, and saving is for one worth starting \
          again. The result gives the name the workflow is kept under, its version and \
          whether it was newly created. The script interface is set out by the \
-         `workflow-authoring` skill and by the `workflow-engine` document that `docs_read` \
+         `workflow-authoring` skill and by the `workflow-engine` document that `reference_read` \
          returns."
     }
 

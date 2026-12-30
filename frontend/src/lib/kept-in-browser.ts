@@ -59,6 +59,8 @@ export interface Shelf {
   /** Keep `value` under `key`, in place of what was there. */
   put(key: string, value: unknown): void;
   remove(key: string): void;
+  /** Clear a plain record only if it still belongs to this operation. */
+  removeIf?(key: string, matches: (record: unknown) => boolean): Promise<boolean>;
   /**
    * Make every change `changes` asks for before it returns as one: all of
    * them are kept, or none is. What moves from one record to another is
@@ -487,6 +489,21 @@ async function open(keptFor: string): Promise<Shelf | null> {
       },
       remove(key) {
         ask({ type: "remove", key });
+      },
+      async removeIf(key, matches) {
+        if (!owned || canHoldPictures(key) || key.startsWith(PICTURE)) return false;
+        // Compare and delete in the same transaction. A newer pending
+        // write in another tab must survive even before its notification.
+        const tx = database.transaction(STORE, "readwrite");
+        const store = tx.objectStore(STORE);
+        const [owner, stored] = await Promise.all([settled(store.get(OWNER)), settled(store.get(key))]);
+        const pending = ownPending(key);
+        if (owner !== keptFor || !matches(changed(stored, pending))) return false;
+        store.delete(key);
+        await done(tx);
+        if (pending) clearPending(key, [pending.token]);
+        channel?.postMessage({ keptFor, key });
+        return true;
       },
       together(changes) {
         if (gathered) {

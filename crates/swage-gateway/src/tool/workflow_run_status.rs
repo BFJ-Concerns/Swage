@@ -27,7 +27,11 @@ pub fn is_terminal_run_state(state: &str) -> bool {
 /// and its account says it cannot resume.
 pub(crate) fn never_goes_on(run: &WorkflowRunRecord) -> bool {
     is_terminal_run_state(&run.state)
-        || (run.state == "interrupted" && run.terminal_account.is_some())
+        || (matches!(run.state.as_str(), "parked" | "interrupted")
+            && run
+                .terminal_account
+                .as_ref()
+                .is_some_and(|account| account["ending"]["ending"] == "interrupted_without_resume"))
 }
 
 const PAGE_SIZE: usize = 5;
@@ -367,8 +371,12 @@ pub struct WorkflowRunStatusTool;
 
 #[async_trait]
 impl Tool for WorkflowRunStatusTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
-        swage_tool::session_policy::CallEffect::Observe
+    fn effect(&self, params: &Value) -> swage_tool::session_policy::CallEffect {
+        if params["acknowledge_run_ids"].is_null() {
+            swage_tool::session_policy::CallEffect::Observe
+        } else {
+            swage_tool::session_policy::CallEffect::Act
+        }
     }
 
     fn name(&self) -> &str {
@@ -1070,7 +1078,7 @@ mod tests {
         assert_eq!(queued["latest_decision_seq"], question);
         assert_eq!(
             storage.workflow_run_standing(run).await.unwrap(),
-            Some(("running".into(), 1))
+            Some(("running".into(), 1, false))
         );
 
         let waiting = entry(5, "await_event").await;
@@ -1083,7 +1091,7 @@ mod tests {
         assert!(taken["latest_decision_seq"].is_null(), "{taken}");
         assert_eq!(
             storage.workflow_run_standing(run).await.unwrap(),
-            Some(("running".into(), 0))
+            Some(("running".into(), 0, false))
         );
         // The script has yet to retire its question, which is still there
         // to read and says it needs nothing more.

@@ -6667,7 +6667,10 @@
       "KnowledgeSearchResponse": {
         "properties": {
           "guidance": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "results": {
             "items": {
@@ -6677,13 +6680,16 @@
           }
         },
         "required": [
-          "results",
-          "guidance"
+          "results"
         ],
         "type": "object"
       },
       "KnowledgeSearchResult": {
         "properties": {
+          "citable": {
+            "description": "Whether the passage was derived from retained source material.",
+            "type": "boolean"
+          },
           "observation_id": {
             "format": "uuid",
             "type": "string"
@@ -6719,7 +6725,8 @@
           "observation_id",
           "version",
           "retrieved_at",
-          "passage"
+          "passage",
+          "citable"
         ],
         "type": "object"
       },
@@ -14682,8 +14689,16 @@
             "type": "object"
           },
           {
-            "description": "Discard all proposals when the attempt ends, even on retry.",
+            "description": "Drop the indexed proposal once it starts or ends without starting.\nNo index discards the whole attempt, including on retry.",
             "properties": {
+              "index": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "type": {
                 "const": "tool_preparation_ended",
                 "type": "string"
@@ -20261,6 +20276,12 @@
             "$ref": "#/components/schemas/WorkflowCallUsage",
             "description": "What the call spent, or why that is not known. A call the provider\nreported no usage for reads as unavailable with a reason, so budget\nreconstruction never reads absence as zero spend."
           },
+          "waiting_for_permission": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "worktree": {
             "anyOf": [
               {
@@ -20437,6 +20458,19 @@
             "properties": {
               "cause": {
                 "const": "first",
+                "type": "string"
+              }
+            },
+            "required": [
+              "cause"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The worker continued after a permission decision.",
+            "properties": {
+              "cause": {
+                "const": "after_answer",
                 "type": "string"
               }
             },
@@ -22548,6 +22582,10 @@
             "format": "uuid",
             "type": "string"
           },
+          "journal_entry_id": {
+            "format": "uuid",
+            "type": "string"
+          },
           "note": {
             "description": "What the answerer said beside the verdict, where they said anything.\nThe script receives it with the verdict.",
             "type": [
@@ -22596,6 +22634,7 @@
         "required": [
           "id",
           "run_id",
+          "journal_entry_id",
           "seq",
           "content",
           "verdicts",
@@ -22754,6 +22793,10 @@
       },
       "WorkflowRunStanding": {
         "properties": {
+          "cannot_resume": {
+            "description": "A parked or interrupted run can end without resuming.",
+            "type": "boolean"
+          },
           "open_decisions": {
             "format": "uint32",
             "minimum": 0,
@@ -23711,7 +23754,7 @@
   },
   "info": {
     "title": "Swage client surface",
-    "version": "0.4.0"
+    "version": "0.5.0"
   },
   "openapi": "3.1.0",
   "paths": {

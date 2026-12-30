@@ -135,6 +135,22 @@ pub(crate) fn dispatcher(permissions: PermissionConfig) -> ToolDispatcher {
 }
 
 #[test]
+fn only_the_read_operation_can_overlap_another_call() {
+    let dispatcher = dispatcher(PermissionConfig::default());
+    let may_overlap = |name: &str, arguments| {
+        dispatcher.only_observes(&swage_core::ToolCall {
+            call_id: "c".into(),
+            name: name.into(),
+            arguments,
+        })
+    };
+    assert!(may_overlap("cupboard", json!({"action":"look"})));
+    assert!(may_overlap("cupboard_list", json!({})));
+    assert!(!may_overlap("cupboard", json!({"action":"put"})));
+    assert!(!may_overlap("cupboard", json!({})));
+}
+
+#[test]
 fn a_join_does_not_change_what_an_existing_pattern_denies() {
     use crate::permission::{check_permission, expands_name};
     use crate::run_access::RunAccess;
@@ -213,6 +229,11 @@ async fn a_bundle_can_give_just_the_old_read_and_a_hook_cannot_turn_it_into_a_wr
         json!(["look"])
     );
     assert!(!definition["description"].as_str().unwrap().contains("put"));
+    let offered = dispatch.offered();
+    assert!(offered.is_offered("cupboard"));
+    assert!(!offered.is_offered("cupboard_list"));
+    assert!(offered.offers_grant("cupboard", "cupboard_list"));
+    assert!(!offered.offers_grant("cupboard", "cupboard_store"));
     assert_eq!(
         dispatch
             .dispatch("cupboard_list", json!({}), &ctx, "a")

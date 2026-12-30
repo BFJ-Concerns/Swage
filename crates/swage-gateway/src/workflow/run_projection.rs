@@ -123,7 +123,7 @@ pub async fn get_run_standing(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<WorkflowRunStanding>, ApiError> {
-    let (state, open_decisions) = state
+    let (state, open_decisions, cannot_resume) = state
         .storage
         .workflow_run_standing(id)
         .await
@@ -132,6 +132,7 @@ pub async fn get_run_standing(
     Ok(Json(WorkflowRunStanding {
         state: run_state(&state)?,
         open_decisions,
+        cannot_resume,
     }))
 }
 
@@ -155,9 +156,9 @@ pub(super) async fn for_run_reader(
     let ids: Vec<_> = runs.iter().map(|run| run.id).collect();
     // A stop or resume may have committed already. Keep its outcome
     // even if we cannot establish which inputs may be shared.
-    match state.storage.workflow_runs_with_board_calls(&ids).await {
+    match state.storage.workflow_board_inputs(&ids).await {
         Ok(private) => {
-            for run in runs.iter_mut().filter(|run| private.contains(&run.id)) {
+            for run in runs.iter_mut().filter(|run| private.contains_key(&run.id)) {
                 hide_board_inputs(run);
             }
         }
@@ -174,9 +175,15 @@ pub(crate) async fn get_run_for_caller(
     path: Path<Uuid>,
 ) -> Result<Json<WorkflowRunDetailResponse>, ApiError> {
     use swage_protocol::client::workflow::WorkflowJournalEntryKind;
-    let Json(mut detail) = get_run(state, path).await?;
+    let Json(mut detail) = get_run(state.clone(), path).await?;
     if caller.agent().is_some() {
-        let mut board = detail.has_board;
+        let private = state
+            .storage
+            .workflow_board_inputs(&[detail.run.id])
+            .await
+            .map_err(internal)?;
+        let calls = private.get(&detail.run.id);
+        let mut board = detail.has_board || calls.is_some();
         for entry in &mut detail.journal {
             if entry.kind == WorkflowJournalEntryKind::Board {
                 // A result links to the post. An error can name an address
@@ -184,6 +191,12 @@ pub(crate) async fn get_run_for_caller(
                 entry.result = None;
                 entry.error_message = None;
                 board = true;
+            } else if entry.kind == WorkflowJournalEntryKind::WorkflowCall
+                && calls.is_some_and(|seqs| seqs.contains(&entry.seq))
+            {
+                // The same input is stored twice, on the child and on
+                // the call that launched it. Keep the name and output.
+                entry.request = serde_json::json!({"name":entry.request["name"]});
             }
         }
         if board {

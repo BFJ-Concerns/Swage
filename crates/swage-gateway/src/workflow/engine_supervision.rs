@@ -81,7 +81,7 @@ impl PartialEq for ActiveWorkflowRun {
 pub(super) async fn claim_run(
     state: &AppState,
     run: &WorkflowRunRecord,
-) -> Result<Option<ActiveWorkflowRun>, swage_core::StorageError> {
+) -> Result<Option<ActiveWorkflowRun>, ApiError> {
     let mut active = state.active_workflow_runs.lock().await;
     // The generation that parked may not have let go yet. Its Stop is its
     // supervisor's to write as the run's ending.
@@ -91,13 +91,19 @@ pub(super) async fn claim_run(
     {
         return Ok(None);
     }
+    // Another generation may have claimed this row, accepted Stop
+    // and failed back to the very same state since the caller read it.
+    if super::resumption::owed_ending(state, run).await?.is_some() {
+        return Ok(None);
+    }
     // The transition is a compare-and-swap on the state the caller read:
     // losing it means someone else moved the run first, by ending it or by
     // waking it, and launching would resurrect what they settled.
     if !state
         .storage
         .try_transition_workflow_run_state(run.id, &run.state, "running")
-        .await?
+        .await
+        .map_err(internal)?
     {
         return Ok(None);
     }
@@ -142,6 +148,15 @@ impl ActiveWorkflowRun {
             });
         self.stop.cancel();
         self.halt.cancel();
+    }
+
+    /// Take an ending under the same lock that accepts Stop. Before
+    /// this point Stop decides the ending. Afterwards it only halts work
+    /// still draining. A park or gateway shutdown has no ending to take.
+    async fn take_result(&self, state: &AppState, ended: bool) -> bool {
+        let _active = state.active_workflow_runs.lock().await;
+        self.result_taken.store(ended, Ordering::SeqCst);
+        self.is_stopped()
     }
 
     fn requester(&self) -> Option<StopRequester> {
@@ -397,22 +412,37 @@ async fn fail_unlaunched_run(
     generation: ActiveWorkflowRun,
     problem: &str,
 ) {
-    {
-        let _active = state.active_workflow_runs.lock().await;
-        generation.result_taken.store(true, Ordering::SeqCst);
-    }
-    let error = format!("the workflow run could not be launched: {problem}");
-    let handover = serde_json::to_value(degraded_failed_run_handover(Some(&error)))
-        .expect("workflow handover serialises to JSON");
-    let outcome = WorkflowRunOutcome {
+    let stopped = generation.take_result(state, true).await;
+    let mut outcome = WorkflowRunOutcome {
         expected_state: "running",
-        state: "failed",
+        state: if stopped { "cancelled" } else { "failed" },
         output: None,
-        handover: Some(handover),
-        error: Some(error),
+        handover: None,
+        error: None,
         cancellation: None,
         events: Vec::new(),
     };
+    if stopped {
+        if let Some(requester) = generation.requester() {
+            if !requester.recorded {
+                outcome
+                    .events
+                    .push(super::cancellation::cancellation_request_event(
+                        record.id,
+                        record.dispatching_session_id,
+                        &requester.cancellation,
+                    ));
+            }
+            outcome.cancellation = Some(requester.cancellation);
+        }
+    } else {
+        let error = format!("the workflow run could not be launched: {problem}");
+        outcome.handover = Some(
+            serde_json::to_value(degraded_failed_run_handover(Some(&error)))
+                .expect("workflow handover serialises to JSON"),
+        );
+        outcome.error = Some(error);
+    }
     let budget = budget_wire(&record.budget);
     let settle = {
         let state = state.clone();
@@ -505,6 +535,9 @@ async fn write_ending_until_written(
 
 /// Tell open views a run has ended, with the record as it now stands.
 pub(super) async fn announce_ending(state: &AppState, run_id: Uuid) {
+    // A child may have resumed independently before its parent got
+    // back to the call. The wake pass repeats any missed Stop.
+    super::child_run::stop_children(state, run_id).await;
     crate::turn::deliver_workflow_arrivals(state, Some(run_id)).await;
     match state.storage.get_workflow_run(run_id).await {
         Ok(Some(record)) => match run_wire(record) {
@@ -776,13 +809,15 @@ async fn supervise_generation(
     .await;
     // A Stop records its request and halts under the active-run lock, so
     // reading it under the same lock sees a Stop whole or not at all.
-    let mut stopped = {
-        let _active = active.lock().await;
-        generation
-            .result_taken
-            .store(!halted && !park.is_cancelled(), Ordering::SeqCst);
-        generation.is_stopped()
-    };
+    let mut stopped = generation
+        .take_result(&state, !halted && !park.is_cancelled())
+        .await;
+    // A failed script can leave a sibling waiting indefinitely for
+    // permission. Halt outstanding work before joining it. The engine's
+    // error still decides the ending. A normal return lets work finish.
+    if !matches!(&engine_result, Ok(Ok(_))) {
+        generation.halt.cancel();
+    }
     // The engine drops its host sender before producing the result. Drain the
     // command loop so fire-and-forget log/phase records are durable before the
     // run becomes terminal and visible to trace readers.

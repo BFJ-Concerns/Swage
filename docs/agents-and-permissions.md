@@ -1172,8 +1172,8 @@ An approval rule tells Swage when to ask. It never overrides a denial.
 ### What happens when an agent restricts its allow list
 
 With the default installation rule `*`, an agent with
-`allow: ["knowledge_search", "knowledge_orient"]` starts with just those
-two tools. With `allow: []` it starts with none. Getting another tool by name
+`allow: ["knowledge_search", "knowledge_orient"]` starts with just
+`knowledge_search`, with both evidence and cards available. With `allow: []` it starts with none. Getting another tool by name
 is separate from permission to make the call. Under **Only what you gave it**
 with questions enabled, Swage asks before the agent gets a non-denied tool
 outside `allow`. Under **Gets what it needs**, **No limits, but asks about the

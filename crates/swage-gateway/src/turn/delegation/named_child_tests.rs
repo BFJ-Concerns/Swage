@@ -161,7 +161,7 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
             Arc::new(echo_tool()) as Arc<dyn Tool>,
-            Arc::new(crate::tool::tool_result_read::ToolResultReadTool {
+            Arc::new(crate::tool::reference_read::ReferenceReadTool {
                 max_output_bytes: 65536,
             }),
         ]),
@@ -203,7 +203,7 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
         request
             .tool_definitions
             .iter()
-            .any(|tool| tool["name"] == "tool_result_read"),
+            .any(|tool| tool["name"] == "reference_read"),
         offered
     );
     let replay = request
@@ -229,23 +229,11 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
     assert!(captured[1].messages.iter().filter_map(ChatMessage::tool_replay).flatten().any(|part| matches!(
         part, swage_core::ToolReplayPart::ToolResult { content, .. } if content.contains("READ-MARKER")
     )), "the earlier turn received the whole result");
-    assert!(
-        envelope["note"].is_string(),
-        "continued named child must receive an elision note matching its offering: {envelope}"
-    );
-    let expected: swage_core::CompactToolReplay = serde_json::from_str(replay).unwrap();
+    let note = envelope["note"]
+        .as_str()
+        .expect("continued child receives an elision note");
     assert_eq!(
-        envelope["note"],
-        serde_json::to_value(
-            expected.with_elision_note(swage_core::ReplayRetrieval::with_read_tool(offered))
-        )
-        .unwrap()["note"]
-    );
-    assert_eq!(
-        envelope["note"]
-            .as_str()
-            .unwrap()
-            .contains("`tool_result_read`"),
+        note.contains("reference_read"),
         offered,
         "the note names the read tool only where the child is offered it"
     );

@@ -1319,6 +1319,7 @@ impl ExtractionDerivation {
 /// lossy search transformation prevents the passage being located exactly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeSearchHit {
+    pub citable: bool,
     pub observation_id: Uuid,
     pub derivation_version: u32,
     pub origin: ObservationOrigin,
@@ -4171,7 +4172,7 @@ pub struct WorkflowNotice {
     pub run_id: Uuid,
     pub state: String,
     /// The run was interrupted and accounted for as one that cannot resume.
-    /// It has ended, though its stored state still reads `interrupted`.
+    /// It has ended, though its state still reads `parked` or `interrupted`.
     pub not_resumable: bool,
     /// A notice of continuing work belongs to the cancelled turn. A later
     /// ending stands on its own.
@@ -4346,11 +4347,20 @@ pub struct BoardPrefix {
     pub shown_chars: usize,
 }
 
+/// A script opening commits the journal result with the post.
+/// Other authors have only a receipt.
+pub struct BoardPublication {
+    pub receipt: swage_protocol::client::workflow::board::BoardReceipt,
+    pub journal: Option<WorkflowJournalRecord>,
+}
+
 /// One attributed send. Resolve recipients from this intent in the same
 /// transaction that records the post, including any specialist work due.
 #[derive(Clone, Debug)]
 pub struct NewBoardPost {
     pub run_id: Uuid,
+    /// Only script openings settle a journal entry with their post.
+    pub journal_entry_id: Option<Uuid>,
     pub author_id: Uuid,
     pub source: swage_protocol::client::workflow::WorkflowRunEventSource,
     pub request: swage_protocol::client::workflow::board::BoardPostRequest,

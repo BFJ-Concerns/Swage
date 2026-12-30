@@ -10,7 +10,16 @@ use crate::tool::Tool;
 /// Definitions in registry order, before trimming references to neighbours.
 #[derive(Default)]
 pub struct ToolSelection {
-    pub(super) tools: Vec<(Arc<dyn Tool>, String, Value)>,
+    pub(super) tools: Vec<SelectedTool>,
+}
+
+#[derive(Clone)]
+pub(super) struct SelectedTool {
+    pub tool: Arc<dyn Tool>,
+    pub description: String,
+    pub parameters: Value,
+    // A reference can require just one operation of a joined tool.
+    pub grants: Vec<String>,
 }
 
 impl ToolSelection {
@@ -20,7 +29,7 @@ impl ToolSelection {
             tools: self
                 .tools
                 .iter()
-                .filter(|(tool, ..)| include(tool.name()))
+                .filter(|entry| include(entry.tool.name()))
                 .cloned()
                 .collect(),
         }
@@ -32,15 +41,27 @@ impl ToolSelection {
 
     pub(super) fn beside(&self, also_listed: impl Fn(&str) -> bool) -> Vec<Value> {
         let listed = |name: &str| {
-            also_listed(name) || self.tools.iter().any(|(tool, ..)| tool.name() == name)
+            also_listed(name) || self.tools.iter().any(|entry| entry.tool.name() == name)
         };
         self.tools
             .iter()
-            .map(|(tool, description, parameters)| {
+            .map(|entry| {
+                let SelectedTool {
+                    tool,
+                    description,
+                    parameters,
+                    ..
+                } = entry;
                 let mut description = description.clone();
                 let mut parameters = parameters.clone();
                 for stretch in tool.about_other_tools() {
-                    if !stretch.tools.iter().all(|name| listed(name)) {
+                    if !stretch.tools.iter().all(|name| {
+                        listed(name)
+                            || self
+                                .tools
+                                .iter()
+                                .any(|entry| entry.grants.iter().any(|key| key == name))
+                    }) {
                         description = description.replacen(stretch.text, "", 1);
                     }
                 }

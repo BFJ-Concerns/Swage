@@ -156,6 +156,10 @@ pub(crate) async fn declaration(state: &AppState, params: &Value) -> Result<Reso
 
 #[async_trait]
 impl Tool for AdministratorTool {
+    fn continuation_fields(&self) -> &[&str] {
+        &["stdout_follow_up", "stderr_follow_up"]
+    }
+
     fn name(&self) -> &str {
         NAME
     }
