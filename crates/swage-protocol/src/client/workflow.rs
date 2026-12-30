@@ -1089,6 +1089,10 @@ pub struct WorkflowJournalEntry {
 #[ts(optional_fields = nullable)]
 pub struct WorkflowRunStanding {
     pub state: WorkflowRunState,
+    /// A parked or interrupted run can end without resuming.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub cannot_resume: bool,
     pub open_decisions: u32,
 }
 

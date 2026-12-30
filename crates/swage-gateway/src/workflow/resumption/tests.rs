@@ -592,15 +592,49 @@ async fn an_interrupted_run_without_source_refuses_even_a_known_hold_id() {
 }
 
 async fn missing_source_refuses_answers(status: &str) {
-    use swage_storage::{NewWorkflowRunEvent, NewWorkflowRunHold, WorkflowRunHoldAnswer};
+    use swage_storage::{
+        MessageStore, NewThread, NewTurn, NewWorkflowRunEvent, NewWorkflowRunHold,
+        WorkflowRunHoldAnswer,
+    };
 
     let (state, storage) = workflow_test_state();
     let topic = storage.general_scope().await.unwrap();
-    let run = storage
-        .create_workflow_run(NewWorkflowRun {
-            source: None,
-            ..swage_storage::fixtures::new_workflow_run(topic.id)
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id,
+            state: TurnState::Processing,
+            user_input: Some("Run the report".into()),
+            parent_turn_id: None,
         })
+        .await
+        .unwrap();
+    let run = storage
+        .create_workflow_run_for_turn(
+            NewWorkflowRun {
+                source: None,
+                dispatching_session_id: Some(session.id),
+                ..swage_storage::fixtures::new_workflow_run(topic.id)
+            },
+            Some(turn.id),
+        )
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(turn.id, TurnState::Completed)
         .await
         .unwrap();
     let entry = storage
@@ -640,7 +674,40 @@ async fn missing_source_refuses_answers(status: &str) {
         storage.open_workflow_questions(run.id).await.unwrap().len(),
         1
     );
+    let standing = async || {
+        crate::workflow::get_run_standing(State(state.clone()), Path(run.id))
+            .await
+            .unwrap()
+            .0
+    };
+    assert!(!standing().await.cannot_resume);
+    crate::turn::deliver_workflow_arrivals(&state, None).await;
+    assert!(
+        storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     assert_eq!(resume_owed_workflow_runs(&state).await, 0);
+    let card = standing().await;
+    assert!(card.cannot_resume);
+    assert_eq!(card.open_decisions, 0);
+    let notices = storage.list_messages_by_thread(thread.id).await.unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].workflow_run_id, Some(run.id));
+    assert!(notices[0].turn_id.is_none());
+    assert!(notices[0].content.contains("could not be resumed"));
+    crate::turn::deliver_workflow_arrivals(&state, None).await;
+    assert_eq!(
+        storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     let ended = storage.get_workflow_run(run.id).await.unwrap().unwrap();
     assert_eq!(ended.state, status);
     assert!(crate::tool::workflow_run_status::never_goes_on(&ended));

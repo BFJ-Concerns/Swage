@@ -483,9 +483,15 @@ fn has_answer(include_pending: bool) -> String {
 /// A run nothing will run again: it has ended, or it was interrupted and its
 /// account says it cannot resume. It keeps the state it was interrupted in,
 /// and wants no answer.
-const NEVER_GOES_ON: &str =
+pub(super) const NEVER_GOES_ON: &str =
     "(r.state IN ('completed','failed','cancelled') OR (r.state IN ('parked','interrupted') AND
     json_extract(r.terminal_account_json,'$.ending.ending') IS 'interrupted_without_resume'))";
+
+/// These states also describe resumable runs. Only an ending in one of
+/// them needs to be distinguished from the state the caller already saw.
+fn cannot_resume() -> String {
+    format!("({NEVER_GOES_ON} AND r.state IN ('parked','interrupted'))")
+}
 
 /// Withdraw permission questions in the same transaction as the worker
 /// or run ending. A session can work on successive calls, so only the
@@ -802,9 +808,7 @@ impl WorkflowStore for SqliteStorage {
         // A run that cannot be resumed has ended too, and keeps the state it
         // was interrupted in. A launch that returned that state said nothing
         // of its never resuming.
-        const NOT_RESUMABLE: &str = "(r.state = 'interrupted' AND
-            json_extract(r.terminal_account_json,'$.ending.ending') IS 'interrupted_without_resume')";
-        let ended = format!("(r.state IN ('completed','failed','cancelled') OR {NOT_RESUMABLE})");
+        let unavailable = cannot_resume();
         let filter = match (thread_id, run_id) {
             (Some(id), _) => ("t.thread_id = ?1", Some(id.to_string())),
             (_, Some(id)) => ("r.id = ?1", Some(id.to_string())),
@@ -812,13 +816,13 @@ impl WorkflowStore for SqliteStorage {
         };
         self.with_conn(move |conn| {
             let mut query = conn.prepare(&format!(
-                "SELECT t.thread_id, r.id, r.state, CASE WHEN NOT {ended} THEN t.id END, {NOT_RESUMABLE}
+                "SELECT t.thread_id, r.id, r.state, CASE WHEN NOT {NEVER_GOES_ON} THEN t.id END, {unavailable}
                  FROM workflow_runs r JOIN turns t ON t.id = r.dispatching_turn_id
                  JOIN threads h ON h.id = t.thread_id AND h.session_id = r.dispatching_session_id
                  WHERE {} AND (
                    t.state = 'cancelled' OR
-                   ({ended} AND t.completed_at IS NOT NULL AND
-                    (t.state = 'interrupted' OR {NOT_RESUMABLE} OR NOT EXISTS (
+                   ({NEVER_GOES_ON} AND t.completed_at IS NOT NULL AND
+                    (t.state = 'interrupted' OR {unavailable} OR NOT EXISTS (
                       SELECT 1 FROM tool_calls c
                       WHERE c.turn_id = t.id AND coalesce(c.admitted_tool, c.tool) = 'workflow_run'
                         AND CASE WHEN json_valid(c.result) THEN
@@ -826,8 +830,8 @@ impl WorkflowStore for SqliteStorage {
                         END))))
                  AND NOT EXISTS (
                    SELECT 1 FROM messages m WHERE m.workflow_run_id = r.id AND m.thread_id = t.thread_id
-                   AND (m.turn_id IS NULL) = {ended})
-                 ORDER BY coalesce(r.completed_at, r.created_at)",filter.0))?;
+                   AND (m.turn_id IS NULL) = {NEVER_GOES_ON})
+                 ORDER BY coalesce(r.completed_at, json_extract(r.terminal_account_json,'$.settled_at'), r.created_at)",filter.0))?;
             query.query_map(rusqlite::params_from_iter(filter.1), |row| Ok(crate::model::WorkflowNotice {
                 thread_id: uuid(row.get(0)?)?, run_id: uuid(row.get(1)?)?, state: row.get(2)?,
                 stopped_turn: row.get::<_,Option<String>>(3)?.map(uuid).transpose()?,
@@ -875,18 +879,22 @@ impl WorkflowStore for SqliteStorage {
         .await
     }
 
-    async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError> {
+    async fn workflow_run_standing(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(String, u32, bool)>, StorageError> {
         self.with_conn(move |conn| {
             conn.query_row(
                 &format!(
                     "SELECT r.state, CASE WHEN {NEVER_GOES_ON} THEN 0 ELSE
                     (SELECT COUNT(*) FROM workflow_run_holds WHERE run_id = ?1 AND state = 'open') +
                     (SELECT COUNT(*) FROM {})
-                 END FROM workflow_runs r WHERE r.id = ?1",
-                    open_event_questions(false)
+                 END, {} FROM workflow_runs r WHERE r.id = ?1",
+                    open_event_questions(false),
+                    cannot_resume()
                 ),
                 [id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
         })

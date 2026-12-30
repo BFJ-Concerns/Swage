@@ -202,7 +202,7 @@ async fn a_held_run_parks_until_an_agent_answers_it_through_the_tool() {
     assert_eq!(status["runs"][0]["holds"][0]["id"], hold_id);
     assert_eq!(
         storage.workflow_run_standing(started.id).await.unwrap(),
-        Some(("parked".into(), 1))
+        Some(("parked".into(), 1, false))
     );
     assert_eq!(listed["holds"][0]["content"], "Ship the release?");
     assert_eq!(

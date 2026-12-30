@@ -205,7 +205,8 @@ export interface RunStanding {
 }
 
 /** How a run stands, in a word or two, for a card that links to it. */
-export function runStanding({state, open_decisions: waiting}: WorkflowRunStanding): RunStanding {
+export function runStanding({ state, open_decisions: waiting, cannot_resume }: WorkflowRunStanding): RunStanding {
+  if (cannot_resume) return { label: "Cannot resume", tone: "trouble", ended: true };
   switch (state) {
     case "completed":
       return { label: "Finished", tone: "done", ended: true };

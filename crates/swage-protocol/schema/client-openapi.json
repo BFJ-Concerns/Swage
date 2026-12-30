@@ -22771,6 +22771,10 @@
       },
       "WorkflowRunStanding": {
         "properties": {
+          "cannot_resume": {
+            "description": "A parked or interrupted run can end without resuming.",
+            "type": "boolean"
+          },
           "open_decisions": {
             "format": "uint32",
             "minimum": 0,
