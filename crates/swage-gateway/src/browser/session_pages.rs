@@ -181,6 +181,7 @@ impl PageUse {
         let why = tokio::select! {
             biased;
             () = self.process_closed.cancelled() => {
+                self.said_closed.store(true, Ordering::Relaxed);
                 "the browser stopped before the page was handed back"
             }
             _ = page_id.wait_for(|now| *now != Some(id)) => {

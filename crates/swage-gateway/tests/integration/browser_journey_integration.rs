@@ -4138,12 +4138,13 @@ async fn stopping_the_browser_releases_the_pending_sign_in() {
         config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
         let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
         let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+        let (reopen, reopen_round) = tokio::sync::mpsc::channel(4);
         let (finish, finish_round) = tokio::sync::mpsc::channel(4);
         let state = browser_tool_state(
             temp.path(),
             ChannelProvider::new(
                 "browser-channel-model",
-                vec![navigate_round, hand_over_round, finish_round],
+                vec![navigate_round, hand_over_round, reopen_round, finish_round],
             ),
             config,
             Arc::new(SqliteStorage::in_memory().unwrap()),
@@ -4188,7 +4189,19 @@ async fn stopping_the_browser_releases_the_pending_sign_in() {
                 .contains(asked["approval_id"].as_str().unwrap()),
             "{waiting}"
         );
-        // The agent goes on from there.
+        // The agent has already heard about the stop. The first try opens it.
+        send_browser_call(
+            reopen,
+            "reopen",
+            "browser_navigate",
+            json!({"url": site.url("/account")}),
+        )
+        .await;
+        let opened = ws_recv_until(&mut ws_read, |event| {
+            event["type"] == "tool_end" && event["call_id"] == "reopen"
+        })
+        .await;
+        assert_eq!(opened["status"], "success", "{opened}");
         for chunk in [
             StreamChunk::Delta {
                 content: "The browser stopped.".into(),
