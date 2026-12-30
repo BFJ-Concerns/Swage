@@ -204,7 +204,7 @@ impl Tool for SurfaceTool {
         // recovery hint depends on that offer, never the target check.
         let offered = if op.grant.name == ANY
             || gateway
-                .session_dispatcher()
+                .tool_grants()
                 .is_some_and(|d| d.offers_grant(tool, ANY))
         {
             Offered::SurfaceGrant

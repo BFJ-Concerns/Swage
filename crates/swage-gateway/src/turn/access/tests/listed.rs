@@ -461,3 +461,42 @@ async fn taking_surface_widens_the_tools_already_sent_once() {
     }
     turn.end().await;
 }
+
+pub(super) struct CallFromProgram;
+#[async_trait::async_trait]
+impl Tool for CallFromProgram {
+    fn name(&self) -> &str {
+        "program"
+    }
+    fn description(&self) -> &str {
+        "Test program"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        let gateway = ctx
+            .as_any()
+            .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+            .unwrap();
+        let dispatcher = if params["python"] == true {
+            &gateway.python_execution.as_ref().unwrap().dispatcher
+        } else {
+            gateway.session_dispatcher().unwrap()
+        };
+        use swage_python::NestedToolHost;
+        let host = crate::tool::nested_tool_runtime::NestedToolRuntime::for_call(
+            gateway,
+            Arc::clone(dispatcher),
+            ctx.turn_id().unwrap(),
+            ctx.call_id().unwrap().into(),
+        );
+        Ok(host
+            .dispatch_tool(params["tool"].as_str().unwrap(), params["args"].clone())
+            .await
+            .unwrap())
+    }
+}

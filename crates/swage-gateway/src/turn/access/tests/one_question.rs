@@ -129,6 +129,12 @@ impl Working {
             .unwrap()
     }
 
+    async fn value(&self, tool: &str, arguments: Value) -> Value {
+        let output = self.call(tool, arguments).await;
+        assert!(!output.is_error, "{}", output.content);
+        serde_json::from_str(&output.content).unwrap()
+    }
+
     /// What each question said, in order.
     fn asked(&self) -> Vec<String> {
         let asked = self.asked.lock().unwrap();
@@ -1327,5 +1333,42 @@ async fn listing_surface_during_a_turn_keeps_a_remembered_yes_to_one_action() {
             action: Some(action.into())
         })
     );
+    working.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_sees_the_workflow_answers_its_session_can_give() {
+    let Some(turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
+        config.runtime.tools.permissions.allow = [
+            "program",
+            "workflow_run",
+            "workflow_run_status",
+            "workflow_hold",
+        ]
+        .map(String::from)
+        .into();
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work([]).await;
+    let source = r#"await hold({content:"Publish?",verdicts:["yes","no"]});"#;
+    let run = working
+        .value("workflow_run", json!({"source":source,"wait":true}))
+        .await;
+    assert_eq!(run["questions"][0]["may_answer"], "yourself", "{run}");
+    for python in [false, true] {
+        let read = working
+            .value(
+                "program",
+                json!({"python":python,"tool":"workflow_inspect","args":{"run_id":run["id"]}}),
+            )
+            .await;
+        assert_eq!(
+            read["runs"][0]["questions"][0]["may_answer"], "yourself",
+            "{read}"
+        );
+    }
     working.end().await;
 }

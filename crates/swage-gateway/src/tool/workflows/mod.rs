@@ -98,14 +98,14 @@ pub(super) fn has(ctx: &dyn ToolContext, grant: Grant) -> bool {
 fn offers(ctx: &dyn ToolContext, key: &str) -> bool {
     ctx.as_any()
         .downcast_ref::<GatewayToolContext>()
-        .and_then(GatewayToolContext::session_dispatcher)
+        .and_then(GatewayToolContext::tool_grants)
         .is_some_and(|dispatcher| dispatcher.offers_key(key))
 }
 
 pub(super) fn may_read(ctx: &dyn ToolContext, grant: Grant) -> bool {
     ctx.as_any()
         .downcast_ref::<GatewayToolContext>()
-        .and_then(GatewayToolContext::session_dispatcher)
+        .and_then(GatewayToolContext::tool_grants)
         .is_some_and(|d| d.may_include_reading(grant.name()))
 }
 
