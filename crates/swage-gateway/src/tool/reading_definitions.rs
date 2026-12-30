@@ -40,13 +40,15 @@
 //! What a search matches is what the text says of it, so a change to the
 //! search is a change to make here too:
 //!
-//! - **Evidence** is matched over the whole of a source's text: the newest
-//!   text derived for each observation of the topic, leaving out an
-//!   observation whose latest judgement is duplicate, superseded or stale.
-//!   Those that hold every word are returned, best first. Only where none of
-//!   them does are those that hold at least one returned, which is also what
-//!   happens where every text that holds them all has been judged out. The
-//!   result does not say which of the two searches answered.
+//! - **Evidence** is matched over the whole of the text kept for a source,
+//!   never over the source itself: the newest text of each observation of
+//!   the topic, which Swage derived from what it retained or the recording
+//!   agent supplied, leaving out an observation whose latest judgement is
+//!   duplicate, superseded or stale. Those that hold every word are
+//!   returned, best first. Only where none of them does are those that hold
+//!   at least one returned, which is also what happens where every text that
+//!   holds them all has been judged out. The result does not say which of
+//!   the two searches answered.
 //! - **A `passage`** is one excerpt of at most 24 words from the matched
 //!   text, so it can lack words the text holds elsewhere, and each
 //!   observation gives one result. Searching for a single word returns an
@@ -234,20 +236,22 @@ fn search(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
     );
     if evidence {
         text.push_str(
-            "\n\nGive a `query` to find evidence. The search reads the whole text of each \
-             gathered source, apart from those marked as a duplicate, superseded or \
-             stale, and returns the sources that hold every word of the `query`, in any \
-             order and any distance apart, best match first. Only where none of them \
-             holds every word does it return those that hold at least one. Each result \
-             is one source: where it came from (`source`), when it was retrieved, a \
-             `passage` from its text, and the `observation_id` and `version` which \
+            "\n\nGive a `query` to find evidence. The search reads the whole of the text \
+             kept for each gathered source: what Swage took from it, or what an agent \
+             supplied in recording it, either of which can be less than the source \
+             holds. Sources marked as a duplicate, superseded or stale are not searched. \
+             The search returns the sources whose text holds every word of the `query`, \
+             in any order and any distance apart, best match first. Only where no text \
+             holds every word does it return those whose text holds at least one. Each \
+             result is one source: where it came from (`source`), when it was retrieved, \
+             a `passage` from its text, and the `observation_id` and `version` which \
              identify that text.",
         );
         text.push_str(SEARCH_ABOUT_CITE);
         text.push_str(
             " The `passage` is a short excerpt, two dozen words at most, so it need not \
              show every word of the `query`: a missing word may be elsewhere in the \
-             source's text or, where the search found no source with every word, not in \
+             source's text or, where the search found no text with every word, not in \
              it at all. To see the text around one word, search for that word alone. \
              `citable` is false for text that an agent supplied when it recorded a \
              source. Such a passage can be found and can never support a citation: only \
@@ -256,8 +260,9 @@ fn search(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
     }
     if cards {
         text.push_str(if evidence {
-            "\n\nCall with no `query` for an overview, which helps when you do not yet \
-             know what the knowledge base covers or which words it uses. It returns the \
+            "\n\nCall with neither `query` nor `search_in` for an overview, which helps \
+             when you do not yet know what the knowledge base covers or which words it \
+             uses. It returns the \
              newest cards: short signposts that agents have written from the evidence, \
              each saying what part of the knowledge base it covers and which words find \
              it. To search the cards, give a `query` with `search_in` `cards`. It returns \
@@ -281,7 +286,7 @@ fn search(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         json!({
             "type": "string",
             "description": match (evidence, cards) {
-                (true, true) => format!("The words to find. {HOW_A_WORD_MATCHES} Omit for the overview."),
+                (true, true) => format!("The words to find. {HOW_A_WORD_MATCHES} Omit it and `search_in` for the overview."),
                 (true, false) => format!("The words to find. {HOW_A_WORD_MATCHES}"),
                 _ => format!("The words to find in the cards. {HOW_A_WORD_MATCHES} Omit for the overview."),
             }
@@ -338,15 +343,16 @@ pub fn evidence_guidance(
 ) -> Option<String> {
     if !found {
         let mut text = String::from(
-            "No source searched holds any of those words in the form given. The material \
-             may be here in other words or in another form of these, may be in a source \
-             that is left out because it was marked as a duplicate, superseded or stale, \
-             or may not have been gathered, so this is no sign that it does not exist.",
+            "The text kept for the sources searched holds none of those words in the \
+             form given. The material may be here in other words or in another form of \
+             these, may be in a source that is left out because it was marked as a \
+             duplicate, superseded or stale, or may not have been gathered, so this is \
+             no sign that it does not exist.",
         );
         if held.contains(&Grant::Cards) {
             text.push_str(
-                " A call with no `query` returns the newest cards, which signpost some of \
-                 what it holds and the words that find it.",
+                " A call with neither `query` nor `search_in` returns the newest cards, \
+                 which signpost some of what it holds and the words that find it.",
             );
         }
         return Some(text);
@@ -399,7 +405,7 @@ pub fn cards_guidance(held: &[Grant], searched: bool, found: bool) -> String {
         }
         (false, false, true) => {
             "No card has been written for this knowledge base, which says nothing of \
-             what evidence it holds: search it with a `query`."
+             what evidence it holds: search it with a `query` and no `search_in`."
         }
         (false, false, false) => {
             "No card has been written for this knowledge base, which says nothing of \
