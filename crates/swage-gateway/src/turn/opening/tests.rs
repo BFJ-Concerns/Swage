@@ -1930,12 +1930,40 @@ async fn discovery_keeps_the_opening_but_loses_access_to_a_withdrawn_tool() {
 async fn a_specialists_skill_list_stays_bounded_with_or_without_the_discovery_tools() {
     for (denied, full) in [
         (&["skill_activate"][..], false),
-        (&["tool_help"], false),
+        (&["tool_help", "skill"], false),
+        (&["tool_search", "skill"], false),
+        (&["tool_search", "tool_help", "skill"], false),
         (&["tool_search", "skill_activate"], false),
         (&[][..], false),
         (&["skill_activate"], true),
+        (&["tool_help"], true),
     ] {
-        let conversation = Conversation::new(vec![says("Done.")]).await;
+        let can_load = !denied.contains(&"skill_activate");
+        let search = !full && can_load && !denied.contains(&"tool_search");
+        let last = "filing-in-department-319";
+        let mut rounds = Vec::new();
+        if can_load && !full {
+            rounds.push(if search {
+                calls(
+                    "find",
+                    "tool_search",
+                    serde_json::json!({"kind":"skill","query":"department 319"}),
+                )
+            } else {
+                calls(
+                    "find",
+                    "skill_activate",
+                    serde_json::json!({"list_from":320,"name":""}),
+                )
+            });
+            rounds.push(calls(
+                "load",
+                "skill_activate",
+                serde_json::json!({"name":last, "list_from":0}),
+            ));
+        }
+        rounds.push(says("Done."));
+        let conversation = Conversation::new(rounds).await;
         conversation.configure(|config| {
             config.runtime.tools.permissions.allow = vec!["*".into()];
             config.runtime.tools.permissions.deny =
@@ -1957,18 +1985,76 @@ async fn a_specialists_skill_list_stays_bounded_with_or_without_the_discovery_to
             conversation.write_skill(name, "File it.");
         }
         conversation.turn("Hello").await;
-        let request = &conversation.requests()[0];
+        let requests = conversation.requests();
+        let request = &requests[0];
         let text = system_text(request);
         let listed = names.iter().filter(|name| text.contains(*name)).count();
         assert!(listed > 0, "{denied:?}");
         assert_eq!(listed == names.len(), full, "{denied:?}: {listed}");
-        assert_eq!(
+        let definition = |name| {
             request
                 .tool_definitions
                 .iter()
-                .any(|tool| tool["name"] == "tool_search"),
-            denied.is_empty(),
-            "{denied:?}"
-        );
+                .find(|tool| tool["name"] == name)
+        };
+        assert_eq!(definition("tool_search").is_some(), search, "{denied:?}");
+        assert_eq!(definition("skill_activate").is_some(), can_load);
+        if can_load && !full {
+            assert!(!text.contains(last));
+            if search {
+                assert!(text.contains("tool_search"));
+                let description = definition("tool_search").unwrap()["description"]
+                    .as_str()
+                    .unwrap();
+                for name in ["tool_help", "tool_call", "skill_activate"] {
+                    assert_eq!(
+                        description.contains(name),
+                        definition(name).is_some(),
+                        "{name}: {description}"
+                    );
+                }
+            } else {
+                assert!(text.contains("list_from"));
+            }
+            let result = result_of(&requests[1], "find");
+            assert!(!result.contains("File it."));
+            let found: serde_json::Value =
+                serde_json::from_str(&result).unwrap_or_else(|_| panic!("{result}"));
+            let group = if search { "matches" } else { "skills" };
+            assert_eq!(found[group][0]["name"], last, "{found}");
+            assert_eq!(found[group][0]["description"], format!("About {last}"));
+            assert!(result_of(&requests[2], "load").contains("File it."));
+        }
     }
+}
+
+#[tokio::test]
+async fn search_can_find_an_operator_loadable_skill_without_suggesting_a_withheld_loader() {
+    let conversation = Conversation::new(vec![
+        calls(
+            "find",
+            "tool_search",
+            serde_json::json!({"query":"filing","kind":"skill"}),
+        ),
+        says("Done."),
+    ])
+    .await;
+    discovery_tools(&conversation, &["skill_activate"]);
+    conversation.write_skill("filing", "Private instructions.");
+    conversation.turn("What skills are there for filing?").await;
+    let requests = conversation.requests();
+    let search = requests[0]
+        .tool_definitions
+        .iter()
+        .find(|tool| tool["name"] == "tool_search")
+        .unwrap();
+    assert!(
+        !search["description"]
+            .as_str()
+            .unwrap()
+            .contains("skill_activate")
+    );
+    let result = result_of(&requests[1], "find");
+    assert!(result.contains("About filing"), "{result}");
+    assert!(!result.contains("Private instructions."));
 }

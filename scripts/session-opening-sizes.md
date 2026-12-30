@@ -21,21 +21,21 @@ be given by name.
 
 | Part | Full list | Default | Default with all skills |
 |---|---:|---:|---:|
-| orientation | 1,300 | 2,312 | 2,333 |
+| orientation | 1,298 | 2,293 | 2,312 |
 | working norms | 202 | 202 | 202 |
 | memory index | 450 | 450 | 450 |
 | prompts | 0 | 0 | 0 |
 | active skills | 0 | 0 | 0 |
 | history | 36 | 36 | 36 |
-| tool definitions | 43,258 | 6,254 | 6,254 |
-| **everything** | **45,237** | **9,245** | **9,266** |
+| tool definitions | 44,079 | 6,096 | 6,096 |
+| **everything** | **46,056** | **9,068** | **9,087** |
 
 The total counts the start of a request once. Each part counts it too.
 Before the change the same fresh install measured 45,233 tokens.
 
 ## Tool definitions in the default request
 
-The full list carries 62 definitions. The default carries ten of those
+The full list carries 62 definitions. The default carries eleven of those
 and three for finding, reading up on and calling the rest. The orientation
 includes the short list. Search still covers entries that do not fit.
 
@@ -44,13 +44,14 @@ includes the short list. Search still covers entries that do not fit.
 | `shell` | 1,046 |
 | `file_edit` | 900 |
 | `delegate` | 849 |
-| `python_execute` | 611 |
-| `url_fetch` | 476 |
 | `file_write` | 468 |
+| `url_fetch` | 459 |
 | `file_read` | 448 |
 | `memory_save` | 405 |
-| `skill_activate` | 226 |
+| `skill_activate` | 378 |
 | `knowledge_search` | 220 |
-| `tool_search` | 218 |
+| `tool_search` | 217 |
+| `memory_read` | 211 |
 | `tool_help` | 204 |
 | `tool_call` | 183 |
+| `browser_snapshot` | 108 |

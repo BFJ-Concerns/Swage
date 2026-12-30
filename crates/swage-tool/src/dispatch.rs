@@ -1044,7 +1044,8 @@ impl ToolDispatcher {
         match &self.sent_definitions {
             SentDefinitions::Fixed(FixedDefinitions::Settled(sent)) => sent.clone(),
             SentDefinitions::Fixed(FixedDefinitions::Selected(selected, route)) => {
-                let mut definitions = selected.beside(also_listed);
+                let mut definitions =
+                    selected.beside(|name| route["name"] == name || also_listed(name));
                 definitions.push(route.clone());
                 definitions.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
                 definitions

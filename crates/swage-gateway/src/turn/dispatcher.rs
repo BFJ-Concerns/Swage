@@ -2132,12 +2132,7 @@ impl DispatcherEnvironment {
         // Bind to the scope after plugins join, before deriving the nested
         // registries. The opening decides what fits once it has the schemas.
         let registry = if self.advertisement_filter.is_none()
-            && [
-                swage_context::tool_discovery::SEARCH_TOOL,
-                swage_context::tool_discovery::HELP_TOOL,
-            ]
-            .into_iter()
-            .all(|name| tool_permission_offers(&permissions, name))
+            && tool_permission_offers(&permissions, swage_context::tool_discovery::SEARCH_TOOL)
         {
             let mut scoped = registry.withholding(&[]);
             let view = ToolDispatcher::new(
@@ -2150,7 +2145,13 @@ impl DispatcherEnvironment {
             )
             .with_call_policy(call_policy)
             .with_execution_strategy(Arc::new(strategy()));
-            super::discovery::register(&mut scoped, Arc::new(view)).map_err(|error| {
+            let register =
+                if tool_permission_offers(&permissions, swage_context::tool_discovery::HELP_TOOL) {
+                    super::discovery::register
+                } else {
+                    super::discovery::register_search
+                };
+            register(&mut scoped, Arc::new(view)).map_err(|error| {
                 swage_core::SandboxError::SpawnFailed {
                     message: error.to_string(),
                 }

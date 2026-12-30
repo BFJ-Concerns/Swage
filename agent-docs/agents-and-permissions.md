@@ -1876,7 +1876,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `tool_call { tool, action }` | A call of a granted tool that needs review: `require_approval`, a hook's request, an `Admit` call, or an `Act` or `Run` call outside a sandbox that is enabled. `tool` is the registered name; `action` is present only for a tool asked about one action at a time | every one |
 | `tool_version { tool, arguments_hash, digest }` | A call bound to what the tool inspected. For a plugin install this covers the package and the changes shown to the person. Timed by the `tool_call` table | every one |
 | `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | every one |
-| `skill { name, directory, digest }` | In a sandboxed turn, a call that needs review and either is `skill_activate` or is a `shell` call running a script of an active skill directly (`skill/trust.rs`). `directory` is the skill's directory under the data root; `digest` is the SHA-384 of the whole bundle as it was asked about; the copy that runs is checked against it. Timed by the `tool_call` table | every one |
+| `skill { name, directory, digest }` | In a sandboxed turn, a call that needs review and either loads a named skill through `skill_activate` or is a `shell` call running a script of an active skill directly (`skill/trust.rs`). `directory` is the skill's directory under the data root; `digest` is the SHA-384 of the whole bundle as it was asked about; the copy that runs is checked against it. Timed by the `tool_call` table | every one |
 | `secret { secret_id, name, site }` | A call that needs review and would hand a stored secret to a website: `browser_act` typing a `secret://` reference. `site` is the origin of the document holding the field. A secret whose scope does not cover the site is refused with no question ([Where a tool may use a secret](interfaces-and-tooling.md#where-a-tool-may-use-a-secret)). Timed by the `tool_call` table | every one |
 | `site { host }` | Driving the browser on a site | every one but `once` and `topic` |
 | `resource { resource }` | Anything else an agent names and does not have: something on the list, or a change to what holds agents, which offers `once` alone | every one |
@@ -2454,8 +2454,10 @@ other tools and skills. The agent can search by name or purpose
 (`tool_help`) and call a tool by name (`tool_call`). Search covers even the
 names that did not fit. Loading a skill still takes `skill_activate`.
 Permissions, approval and the record of a call follow the tool that runs.
-A session with only a few tools or without access to search and help keeps
-the full list.
+When a session gets all its tools in full, a long list of skills still
+starts with just the names and descriptions that fit. An agent that can
+load skills can find the rest with search even without tool help. Without
+search it can read the list a page at a time through `skill_activate`.
 
 To compare with sending every definition, start a new conversation after
 setting this in `config.toml`.

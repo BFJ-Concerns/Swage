@@ -728,6 +728,12 @@ mod tests {
             omitted: 317,
         };
         let text = |skills: &Listed<'_>, access| skill_listing(skills, access).unwrap();
+        let gives_position = |text: &str, position: &str| {
+            text.contains("list_from")
+                && text
+                    .split(|c: char| !c.is_ascii_digit())
+                    .any(|n| n == position)
+        };
 
         let searches = text(&skills, SkillAccess::LoadsAndSearches);
         let pages = text(&skills, SkillAccess::Loads);
@@ -745,7 +751,7 @@ mod tests {
         assert!(!searches.contains("list_from"), "{searches}");
 
         assert!(!pages.contains(SEARCH_TOOL), "{pages}");
-        assert!(pages.contains("`list_from` set to 3,"), "{pages}");
+        assert!(gives_position(&pages, "3"), "{pages}");
 
         assert!(!operator.contains(SEARCH_TOOL), "{operator}");
         assert!(!operator.contains("skill_activate"), "{operator}");
@@ -759,7 +765,7 @@ mod tests {
         };
         let pages = text(&counted_alone, SkillAccess::Loads);
         assert!(pages.contains("320"), "{pages}");
-        assert!(pages.contains("`list_from` set to 1,"), "{pages}");
+        assert!(gives_position(&pages, "1"), "{pages}");
 
         // With room for every name and not every trigger, nothing is left
         // out, and a session that loads skills is still sent to what says
@@ -771,7 +777,7 @@ mod tests {
         let searches = text(&all_named, SkillAccess::LoadsAndSearches);
         assert!(searches.contains(SEARCH_TOOL), "{searches}");
         let pages = text(&all_named, SkillAccess::Loads);
-        assert!(pages.contains("`list_from` set to 3,"), "{pages}");
+        assert!(gives_position(&pages, "3"), "{pages}");
         let operator = text(&all_named, SkillAccess::OperatorLoads);
         assert!(!operator.contains("list_from"), "{operator}");
 

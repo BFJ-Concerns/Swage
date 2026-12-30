@@ -67,20 +67,22 @@ pub(crate) struct Catalogue {
 
 impl Catalogue {
     /// Pass the effective skills from available_skills_for_agent.
-    pub(crate) async fn current(
-        dispatcher: &ToolDispatcher,
-        mut skills: Vec<AvailableSkill>,
-    ) -> Self {
+    pub(crate) async fn current(dispatcher: &ToolDispatcher, skills: Vec<AvailableSkill>) -> Self {
         let sources = dispatcher.discoverable_tools().await;
         let tools = sources.definitions();
-        if !tools.iter().any(|tool| tool["name"] == SKILL_ACTIVATE_TOOL) {
-            skills.clear();
-        }
         Self {
             sources,
             tools,
             skills,
         }
+    }
+
+    // Search can also find skills the person can load. Only point
+    // the agent at the loader if it can make the call itself.
+    fn can_activate(&self) -> bool {
+        self.tools
+            .iter()
+            .any(|tool| tool["name"] == SKILL_ACTIVATE_TOOL)
     }
 
     /// The complete input to search and to lookup by kind and exact name,
@@ -121,13 +123,14 @@ impl Catalogue {
             });
         whole.extend(controls.map(str::to_owned));
         let definitions = self.sources.select(|name| whole.contains(name));
+        let can_activate = self.can_activate();
         let listed = self
             .entries()
             .filter(|entry| match entry {
                 Entry::Tool(tool) => !tool["name"]
                     .as_str()
                     .is_some_and(|name| whole.contains(name)),
-                Entry::Skill(_) => true,
+                Entry::Skill(_) => can_activate,
             })
             .collect();
         Some(Plan {
@@ -182,9 +185,9 @@ impl Plan<'_> {
 mod help;
 mod readers;
 
-pub(crate) use readers::{explain_call_error, register};
+pub(crate) use readers::{close_names, explain_call_error, register, register_search};
 use swage_context::tool_discovery::{
-    self as words, CALL_TOOL, HELP_TOOL, Kind, Listed, SEARCH_TOOL,
+    self as words, CALL_TOOL, HELP_TOOL, Kind, Listed, SEARCH_TOOL, SkillAccess,
 };
 
 fn context_window(config: &swage_config::ResolvedConfig) -> usize {
@@ -199,32 +202,43 @@ fn listing_budget(window: usize) -> usize {
     (window / 20).clamp(256, 1500)
 }
 
+pub(crate) enum Listing {
+    Tools(String),
+    Skills(String),
+}
+
 impl Policy {
-    /// Even without the discovery tools, orientation can list skills the
-    /// person can load. Bound that list too, including for a child without
-    /// a dispatcher. Active skills and the catalogue used by calls are separate.
-    pub(super) fn opening_skills(
+    /// With every tool sent whole, a long skill list still needs a way
+    /// to reach the rest, including for a child without a dispatcher.
+    pub(super) fn skill_listing(
         self,
-        mut skills: Vec<AvailableSkill>,
-        listing: Option<&str>,
-        offered: &swage_tool::registry::OfferedTools,
+        skills: &[AvailableSkill],
+        offered: &BTreeSet<String>,
         config: &swage_config::ResolvedConfig,
         tokeniser: &dyn Tokeniser,
-    ) -> Vec<AvailableSkill> {
-        if listing.is_some() {
-            return Vec::new();
+    ) -> Option<Listing> {
+        if matches!(self, Self::InFull) || skills.is_empty() {
+            return None;
         }
-        if matches!(self, Self::Discover) {
-            let budget = listing_budget(context_window(config));
-            let can_activate = offered.is_offered(SKILL_ACTIVATE_TOOL);
-            let fits = |n| {
-                tokeniser.count_text(&available_skill_list(&skills[..n], can_activate)) <= budget
-            };
-            if !skills.is_empty() && !fits(skills.len()) {
-                skills.truncate(fitting_count(skills.len() - 1, fits));
-            }
+        let budget = listing_budget(context_window(config));
+        let can_activate = offered.contains(SKILL_ACTIVATE_TOOL);
+        if tokeniser.count_text(&available_skill_list(skills, can_activate)) <= budget {
+            return None;
         }
-        skills
+        let access = if !can_activate {
+            SkillAccess::OperatorLoads
+        } else if offered.contains(SEARCH_TOOL) {
+            SkillAccess::LoadsAndSearches
+        } else {
+            SkillAccess::Loads
+        };
+        let entries = skills.iter().map(Entry::Skill).collect::<Vec<_>>();
+        Some(Listing::Skills(render(
+            &entries,
+            tokeniser,
+            budget,
+            |_, skills| words::skill_listing(skills, access),
+        )))
     }
 }
 
@@ -237,12 +251,16 @@ pub(super) async fn prepare(
     standing: Option<&StandingOpening>,
     skills: &[AvailableSkill],
     tokeniser: &TiktokenTokeniser,
-) -> (ToolDispatcher, Option<String>) {
+) -> (ToolDispatcher, Option<Listing>) {
     let full = |dispatcher: ToolDispatcher| {
-        (
-            dispatcher.without_advertising(&[SEARCH_TOOL, HELP_TOOL]),
-            None,
-        )
+        let offered = dispatcher.offered_tools();
+        let listing = policy.skill_listing(skills, &offered, config, tokeniser);
+        let dispatcher = if listing.is_some() && offered.contains(SKILL_ACTIVATE_TOOL) {
+            dispatcher.without_advertising(&[HELP_TOOL])
+        } else {
+            dispatcher.without_advertising(&[SEARCH_TOOL, HELP_TOOL])
+        };
+        (dispatcher, listing)
     };
     if matches!(policy, Policy::InFull) || dispatcher.registry().call_route().is_none() {
         return full(dispatcher);
@@ -279,10 +297,10 @@ pub(super) async fn prepare(
     }
     let listing = plan
         .listing(tokeniser, budget, |entries, budget| {
-            render(entries, tokeniser, budget)
+            render(entries, tokeniser, budget, words::listing)
         })
         .expect("the listing always fits with both groups omitted");
-    (plan.portable(dispatcher), Some(listing))
+    (plan.portable(dispatcher), Some(Listing::Tools(listing)))
 }
 
 fn choose(sizes: &[ToolDefinitionReport], window: usize) -> BTreeSet<String> {
@@ -342,7 +360,14 @@ fn brief(text: &str, limit: usize) -> String {
     format!("{}…", &prefix[..end])
 }
 
-fn render(entries: &[Entry<'_>], tokeniser: &dyn Tokeniser, budget: usize) -> String {
+const TRIGGER_CHARS: usize = 72;
+
+fn render(
+    entries: &[Entry<'_>],
+    tokeniser: &dyn Tokeniser,
+    budget: usize,
+    format: impl Fn(&Listed<'_>, &Listed<'_>) -> Option<String>,
+) -> String {
     let mut tools = Vec::new();
     let mut skills = Vec::new();
     for entry in entries {
@@ -352,7 +377,7 @@ fn render(entries: &[Entry<'_>], tokeniser: &dyn Tokeniser, budget: usize) -> St
         } else {
             &mut skills
         };
-        group.push((name, brief(text, 72)));
+        group.push((name, brief(text, TRIGGER_CHARS)));
     }
     // Keep names before spending the remaining space on descriptions.
     // Measure the final framing too. Search still sees the entire catalogue.
@@ -382,7 +407,7 @@ fn render(entries: &[Entry<'_>], tokeniser: &dyn Tokeniser, budget: usize) -> St
                 named_skills.push(*name);
             }
         }
-        words::listing(
+        format(
             &Listed {
                 described: &described_tools,
                 named: &named_tools,
@@ -412,4 +437,40 @@ fn fitting_count(mut high: usize, fits: impl Fn(usize) -> bool) -> usize {
         }
     }
     low
+}
+
+/// Positions count from one, in the same effective order as the opening.
+/// Include the continuation in the measurement since the reply stays in history.
+pub(crate) fn skill_page(
+    skills: &[swage_config::skill::SkillDefinition],
+    from: usize,
+    config: &swage_config::ResolvedConfig,
+) -> Value {
+    let tokeniser = super::assembly_tokeniser(config);
+    let budget = listing_budget(context_window(config));
+    let rest = skills.get(from - 1..).unwrap_or_default();
+    let page = |count: usize, limit| {
+        let entries = rest[..count]
+            .iter()
+            .map(|skill| {
+                json!({
+                    "name": skill.name, "description": brief(&skill.description, limit),
+                })
+            })
+            .collect::<Vec<_>>();
+        let remaining = rest.len() - count;
+        let mut result = json!({"skills": entries, "remaining": remaining});
+        if remaining > 0 {
+            result["next"] = json!({"list_from": from + count});
+        }
+        result
+    };
+    let fits = |count, limit| tokeniser.count_text(&page(count, limit).to_string()) <= budget;
+    let count = fitting_count(rest.len().min(budget), |n| fits(n, TRIGGER_CHARS));
+    if count == 0 && !rest.is_empty() {
+        // A single long name and a trigger expensive to encode. Keep the
+        // exact name and advance even in the smallest window.
+        return page(1, fitting_count(TRIGGER_CHARS, |limit| fits(1, limit)));
+    }
+    page(count, TRIGGER_CHARS)
 }

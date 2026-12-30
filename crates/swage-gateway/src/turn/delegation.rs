@@ -688,7 +688,15 @@ impl GatewayDelegatedContextAssembler {
                 .await;
                 (Some(dispatcher), listing)
             }
-            None => (None, None),
+            None => (
+                None,
+                context_choices.offer.skill_listing(
+                    &available_skills,
+                    &offered_tools.names,
+                    &self.config,
+                    &tokeniser,
+                ),
+            ),
         };
         let lent = super::opening::lent(&workspace_policy, reference_materials.as_ref());
         let elements = build_assembly_elements(
@@ -699,13 +707,7 @@ impl GatewayDelegatedContextAssembler {
             memory_index,
             reference_materials,
             environment,
-            context_choices.offer.opening_skills(
-                available_skills,
-                listing.as_deref(),
-                &offered_tools,
-                &self.config,
-                &tokeniser,
-            ),
+            available_skills,
             listing,
             offered_tools,
             self.config.tools_without_effect.clone(),

@@ -581,6 +581,7 @@ pub struct OrientationElement {
     /// a session that finds them when it needs them; `None` for one sent
     /// every tool whole.
     tool_listing: Option<String>,
+    skill_listing: Option<String>,
 }
 
 impl OrientationElement {
@@ -597,6 +598,7 @@ impl OrientationElement {
             secret_reference_parameters,
             tools_without_effect: Vec::new(),
             tool_listing: None,
+            skill_listing: None,
         }
     }
 
@@ -606,6 +608,13 @@ impl OrientationElement {
     /// in place of the list of available skills, whose skills it holds.
     pub fn with_tool_listing(mut self, listing: String) -> Self {
         self.tool_listing = Some(listing);
+        self
+    }
+
+    /// Use a bounded list in the same opening part as the full skill
+    /// catalogue, without changing how the session calls its tools.
+    pub fn with_skill_listing(mut self, listing: String) -> Self {
+        self.skill_listing = Some(listing);
         self
     }
 
@@ -757,10 +766,12 @@ impl OrientationElement {
                 listing.as_str(),
             ));
         } else if !self.available_skills.is_empty() {
-            let skills = available_skill_list(
-                &self.available_skills,
-                self.offered_tools.contains("skill_activate"),
-            );
+            let skills = self.skill_listing.clone().unwrap_or_else(|| {
+                available_skill_list(
+                    &self.available_skills,
+                    self.offered_tools.contains("skill_activate"),
+                )
+            });
             blocks.push(OpeningPart::new(
                 "available_skills",
                 "Skills available in this session",

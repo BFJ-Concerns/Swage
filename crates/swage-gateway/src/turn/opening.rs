@@ -360,7 +360,7 @@ fn element_holds_a_secret(element: &KeptElement, values: &[String]) -> bool {
 /// `now`, no longer has. Their instructions, or how those begin, still stand
 /// in the calls' results.
 fn withdrawn_skills(history: &[ChatMessage], now: &[KeptElement]) -> Vec<OpeningChange> {
-    let mut calls: Vec<(&str, &str)> = Vec::new();
+    let mut calls: Vec<(&str, Option<&str>)> = Vec::new();
     let mut loaded = BTreeSet::new();
     for part in history
         .iter()
@@ -375,11 +375,11 @@ fn withdrawn_skills(history: &[ChatMessage], now: &[KeptElement]) -> Vec<Opening
                 arguments,
                 ..
             } => {
-                if name == crate::tool::skill_activate::SKILL_ACTIVATE_TOOL
-                    && let Some(skill) = arguments["name"].as_str()
-                {
-                    calls.push((call_id, skill));
-                }
+                // A page answers a call too, but loads no skill.
+                let skill = arguments["name"].as_str().filter(|skill| {
+                    name == crate::tool::skill_activate::SKILL_ACTIVATE_TOOL && !skill.is_empty()
+                });
+                calls.push((call_id, skill));
             }
             ToolReplayPart::ToolResult {
                 call_id, is_error, ..
@@ -388,7 +388,7 @@ fn withdrawn_skills(history: &[ChatMessage], now: &[KeptElement]) -> Vec<Opening
                 // call of its id that has none yet.
                 if let Some(at) = calls.iter().position(|(id, _)| id == call_id) {
                     let (_, skill) = calls.remove(at);
-                    if !is_error {
+                    if !is_error && let Some(skill) = skill {
                         loaded.insert(skill);
                     }
                 }

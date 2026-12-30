@@ -53,7 +53,7 @@ pub(crate) fn build_assembly_elements(
     materials: Option<MaterialsElement>,
     environment: SessionEnvironment,
     available_skills: Vec<AvailableSkill>,
-    tool_listing: Option<String>,
+    listing: Option<super::discovery::Listing>,
     offered_tools: swage_tool::registry::OfferedTools,
     tools_without_effect: Vec<swage_protocol::client::context::ToolWithoutEffect>,
     model_id: &str,
@@ -68,8 +68,11 @@ pub(crate) fn build_assembly_elements(
         offered_tools.secret_reference_parameters,
     )
     .with_tools_without_effect(tools_without_effect);
-    if let Some(listing) = tool_listing {
-        orientation = orientation.with_tool_listing(listing);
+    if let Some(listing) = listing {
+        orientation = match listing {
+            super::discovery::Listing::Tools(text) => orientation.with_tool_listing(text),
+            super::discovery::Listing::Skills(text) => orientation.with_skill_listing(text),
+        };
     }
     let mut elements: Vec<Arc<dyn ContextElement>> = vec![
         Arc::new(orientation),

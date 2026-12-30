@@ -2239,8 +2239,10 @@ other tools and skills. The agent can search by name or purpose
 (`tool_help`) and call a tool by name (`tool_call`). Search covers even the
 names that did not fit. Loading a skill still takes `skill_activate`.
 Permissions, approval and the record of a call follow the tool that runs.
-A session with only a few tools or without access to search and help keeps
-the full list.
+When a session gets all its tools in full, a long list of skills still
+starts with just the names and descriptions that fit. An agent that can
+load skills can find the rest with search even without tool help. Without
+search it can read the list a page at a time through `skill_activate`.
 
 To compare with sending every definition, start a new conversation after
 setting this in `config.toml`.
