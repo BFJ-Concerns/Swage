@@ -14,28 +14,31 @@ enabled = true
 forced_variant = "in-full"
 ```
 
-For the last column, use `--switch-on email --settings FILE` with
-`[tools]`, `allow = ["*"]` and `deny = []` on separate lines. This switches
-on every shipped skill. The wildcard still leaves out tools that have to
-be given by name.
+For the last two columns, use `--switch-on email --settings FILE` with
+`[tools]`, `allow = ["*", "workflow", "workflow_question"]` and
+`deny = []` on separate lines. This switches on every shipped skill and
+adds two grants that extend the workflow tools. With the wildcard alone
+and email on, the default request costs 8,971 tokens.
 
-| Part | Full list | Default | Default with all skills |
-|---|---:|---:|---:|
-| orientation | 1,300 | 2,312 | 2,333 |
-| working norms | 202 | 202 | 202 |
-| memory index | 450 | 450 | 450 |
-| prompts | 0 | 0 | 0 |
-| active skills | 0 | 0 | 0 |
-| history | 36 | 36 | 36 |
-| tool definitions | 43,258 | 6,254 | 6,254 |
-| **everything** | **45,237** | **9,245** | **9,266** |
+| Part | Full list | Default | Full list with everything on | Default with everything on |
+|---|---:|---:|---:|---:|
+| orientation | 1,295 | 2,178 | 1,370 | 2,197 |
+| working norms | 202 | 202 | 202 | 202 |
+| memory index | 450 | 450 | 450 | 450 |
+| prompts | 0 | 0 | 0 | 0 |
+| active skills | 0 | 0 | 0 | 0 |
+| history | 36 | 36 | 36 | 36 |
+| tool definitions | 42,478 | 6,096 | 43,351 | 6,096 |
+| **everything** | **44,452** | **8,953** | **45,400** | **8,972** |
 
 The total counts the start of a request once. Each part counts it too.
-Before the change the same fresh install measured 45,233 tokens.
+In the full list, the four workflow definitions together cost 3,194 tokens
+by default and 4,067 with both named grants. Switching off Workflow Authoring
+leaves the tools available.
 
 ## Tool definitions in the default request
 
-The full list carries 62 definitions. The default carries ten of those
+The full list carries 56 definitions. The default carries eleven of those
 and three for finding, reading up on and calling the rest. The orientation
 includes the short list. Search still covers entries that do not fit.
 
@@ -44,13 +47,14 @@ includes the short list. Search still covers entries that do not fit.
 | `shell` | 1,046 |
 | `file_edit` | 900 |
 | `delegate` | 849 |
-| `python_execute` | 611 |
-| `url_fetch` | 476 |
 | `file_write` | 468 |
+| `url_fetch` | 459 |
 | `file_read` | 448 |
 | `memory_save` | 405 |
-| `skill_activate` | 226 |
+| `skill_activate` | 378 |
 | `knowledge_search` | 220 |
-| `tool_search` | 218 |
+| `tool_search` | 217 |
+| `memory_read` | 211 |
 | `tool_help` | 204 |
 | `tool_call` | 183 |
+| `browser_snapshot` | 108 |

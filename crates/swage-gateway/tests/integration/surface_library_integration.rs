@@ -1118,19 +1118,24 @@ async fn the_library_tool_lists_topic_tagged_entries_first_and_adds_by_choice() 
     assert!(names(&no_such_tag).is_empty());
     assert_eq!(no_such_tag["entries_not_shown"], 2);
 
-    let resource = swage_gateway::tool::resource::resource_tools()
-        .into_iter()
-        .find(|tool| tool.name() == "surface")
-        .unwrap();
+    let dispatch = swage_gateway::tool::ToolDispatcher::allow_all([Arc::new(
+        swage_gateway::tool::surface::SurfaceLibraryTool,
+    ) as Arc<dyn Tool>]);
     for (query, expected) in [
         (json!({}), &listing),
         (json!({"tag": " Sprint "}), &by_tag),
         (json!({"tag": "finance"}), &no_such_tag),
     ] {
-        let result = resource
-            .execute(json!({"operation":"list_library", "query":query}), &ctx)
+        let result = dispatch
+            .dispatch(
+                "surface",
+                json!({"operation":"list_library", "query":query}),
+                &ctx,
+                "gateway",
+            )
             .await
-            .expect("surface resource catalogue");
+            .expect("saved catalogue call")
+            .result;
         assert_eq!(names(&result), names(expected));
         assert_eq!(result["entries_not_shown"], expected["entries_not_shown"]);
         assert!(!result.to_string().contains("shipped the gateway"));
@@ -1145,10 +1150,16 @@ async fn the_library_tool_lists_topic_tagged_entries_first_and_adds_by_choice() 
         let ctx = GatewayToolContext::new(&base, ws_tx, Arc::clone(&storage) as Arc<dyn Storage>)
             .with_app_state(Some(state.clone()));
         let listing = tool.execute(json!({}), &ctx).await.expect("catalogue");
-        let other = resource
-            .execute(json!({"operation":"list_library"}), &ctx)
+        let other = dispatch
+            .dispatch(
+                "surface",
+                json!({"operation":"list_library"}),
+                &ctx,
+                "gateway",
+            )
             .await
-            .unwrap();
+            .unwrap()
+            .result;
         assert_eq!(names(&other), names(&person));
         assert_eq!(other["entries_not_shown"], 0);
         assert_eq!(listing["topic_tags"], json!([]));

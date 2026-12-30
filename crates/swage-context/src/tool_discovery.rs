@@ -9,6 +9,16 @@
 //! name ([`CALL_TOOL`]). The orientation's own paragraph on the two groups
 //! is `TOOLS_FOUND_WHEN_NEEDED` in [`crate::orientation`].
 //!
+//! A session sent every tool whole can still have more skills than its
+//! opening has room for. It reads a shortened list of them
+//! ([`skill_listing`]), which describes as many as fit, names more and
+//! counts the rest. Where the session loads skills itself, the list ends by
+//! saying that a skill it does not describe may be the one for the task, and
+//! what tells what those are for with the tools that session has
+//! ([`SkillAccess`]): the search, which is then of use without the other
+//! two, or the pages `skill_activate` returns in place of loading a skill
+//! ([`SKILL_ACTIVATE_LISTS`]).
+//!
 //! Everything here is instruction text, so edits to it are drafting-tier
 //! work. What is chosen, measured, searched, projected, decoded and run is
 //! the caller's; this module holds the words and the shapes a model sees.
@@ -46,10 +56,21 @@
 //! [`CALL_TOOL`] answers with the called tool's own result or error, under
 //! the called tool's name. Only the mistakes below are its own.
 //!
+//! `skill_activate` with a `name` answers as it always has. With
+//! `list_from` it answers `{"skills": [{"name", "description"}],
+//! "remaining", "next": {"list_from"}}`: the skills from that position in
+//! the session's list, each `description` its trigger as a list of skills
+//! would show it; how many come after the page; and the arguments of the
+//! call for the page after it. The last page has `"remaining": 0` and no
+//! `next`, and so does a page asked for from past the end, whose `skills`
+//! is empty.
+//!
 //! # Mistakes a model can put right
 //!
 //! [`CALL_NEEDS_TOOL`], [`arguments_unreadable`], [`no_such_tool`],
-//! [`skill_is_no_tool`] and [`no_such_operation`] are each the message of an
+//! [`skill_is_no_tool`], [`no_such_operation`], [`SKILL_NAME_AND_LIST`],
+//! [`SKILL_NEEDS_NAME`], [`LIST_FROM_IS_A_POSITION`] and [`no_such_skill`]
+//! are each the message of an
 //! invalid-parameters error, which says what to change and that the call can
 //! be made again. None of them is a refusal: whether a tool may be called is
 //! decided when it is called, by the rules that decide any call, and said in
@@ -100,14 +121,28 @@ pub struct Listed<'a> {
     pub omitted: usize,
 }
 
+/// What the line that counts the entries a list leaves out says of reaching
+/// them. It names a tool only where the session has that tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftOut {
+    /// [`SEARCH_TOOL`] finds them, which the line says.
+    Searched,
+    /// The line only counts them, since the sentence after the list says
+    /// what reaches them ([`Listed::beyond_described`]).
+    SaidAfter,
+    /// Nothing the session has reaches them, and the line says only that
+    /// they are not listed.
+    Counted,
+}
+
 impl Listed<'_> {
     fn is_empty(&self) -> bool {
         self.described.is_empty() && self.named.is_empty() && self.omitted == 0
     }
 
     /// The entries as list lines: a line each, then the names alone, then
-    /// how many are left out and what finds them.
-    fn lines(&self) -> String {
+    /// how many are left out and what reaches them.
+    fn lines(&self, left_out: LeftOut) -> String {
         let mut lines: Vec<String> = self
             .described
             .iter()
@@ -117,16 +152,64 @@ impl Listed<'_> {
             lines.push(format!("- by name alone: {}", self.named.join(", ")));
         }
         if self.omitted > 0 {
-            lines.push(if lines.is_empty() {
-                format!(
-                    "- {} not listed here, which `tool_search` finds",
-                    self.omitted
-                )
+            let alone = lines.is_empty();
+            let count = if alone {
+                format!("- {} not listed here", self.omitted)
             } else {
-                format!("- and {} more, which `tool_search` finds", self.omitted)
+                format!("- and {} more", self.omitted)
+            };
+            lines.push(match left_out {
+                LeftOut::Searched => format!("{count}, which `tool_search` finds"),
+                LeftOut::Counted if !alone => format!("{count}, not listed here"),
+                LeftOut::SaidAfter | LeftOut::Counted => count,
             });
         }
         lines.join("\n")
+    }
+
+    /// What a shortened list of skills ends with for a session that loads
+    /// skills itself: that a skill the list does not describe may be the one
+    /// for the task, and what tells what those skills are for. `None` where
+    /// the list describes every skill.
+    ///
+    /// The list's framing says to load a skill that fits, and a model can
+    /// judge the fit only of a skill whose trigger it has read. Without this
+    /// a model that knows another way to do the work has no reason to look
+    /// past the skills described, and one given a bare name can learn what
+    /// the skill is for only by loading it. It is said as what may be so
+    /// and not as an order to look, since looking costs a call or several
+    /// pages that stay in the conversation, and whether the task is work a
+    /// skill would cover is the model's to judge.
+    ///
+    /// The pages begin at the first skill not described, so they give the
+    /// triggers of the skills named alone before those of the skills left
+    /// out.
+    fn beyond_described(&self, access: SkillAccess) -> Option<String> {
+        if self.named.is_empty() && self.omitted == 0 {
+            return None;
+        }
+        let (may_fit, them) = if self.described.is_empty() {
+            ("One of these skills may fit the task.", "them")
+        } else {
+            (
+                "When no skill described above fits the task, one of the others may.",
+                "the others",
+            )
+        };
+        let reach = match access {
+            SkillAccess::LoadsAndSearches => {
+                "`tool_search` finds a skill by its name or by what it does, and says what it \
+                 is for."
+                    .to_owned()
+            }
+            SkillAccess::Loads => format!(
+                "`skill_activate` with `list_from` set to {}, and no `name`, loads nothing and \
+                 returns {them} a page at a time, each with what it is for.",
+                self.described.len() + 1
+            ),
+            SkillAccess::OperatorLoads => return None,
+        };
+        Some(format!("{may_fit} {reach}"))
     }
 }
 
@@ -144,17 +227,67 @@ pub fn listing(tools: &Listed<'_>, skills: &Listed<'_>) -> Option<String> {
     if !tools.is_empty() {
         groups.push(format!(
             "Tools you call through `tool_call`:\n{}",
-            tools.lines()
+            tools.lines(LeftOut::Searched)
         ));
     }
     if !skills.is_empty() {
         groups.push(format!(
             "Skills. {}\n{}",
             crate::orientation::SKILL_LOADING,
-            skills.lines()
+            skills.lines(LeftOut::Searched)
         ));
     }
     (!groups.is_empty()).then(|| format!("## {LISTING_LABEL}\n{}", groups.join("\n\n")))
+}
+
+/// How a session comes by its skills: who loads one, and what tells what
+/// the skills its list does not describe are for. Each is a session the
+/// wording differs for, told apart by the tools the request carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillAccess {
+    /// The session has `skill_activate` and [`SEARCH_TOOL`]: it loads a
+    /// skill itself and searches for one the list does not describe.
+    LoadsAndSearches,
+    /// The session has `skill_activate` and no [`SEARCH_TOOL`]: it loads a
+    /// skill itself and reads the ones the list does not describe a page at
+    /// a time, through `skill_activate` ([`SKILL_ACTIVATE_LISTS`]).
+    Loads,
+    /// The session has no `skill_activate`. Its operator loads a skill, and
+    /// the session is sent to no tool for one.
+    OperatorLoads,
+}
+
+/// The list of a session's skills where there are more than its opening has
+/// room for and its tools were sent whole, so that no "More tools and
+/// skills" list holds them. It stands where the full list
+/// ([`crate::orientation::available_skill_list`]) would, under the same
+/// heading and framing, and counts what it leaves out. Where the session
+/// loads skills itself and the list does not describe them all, a sentence
+/// after the list says what tells what the rest are for. `None` where there
+/// is no skill.
+///
+/// Under [`SkillAccess::Loads`] that sentence sends a model to the position
+/// after the last skill described. So `skills` holds the first skills in the
+/// order `skill_activate` lists them in, with none passed over: those
+/// described, then those named alone. Where the session also has a tool that
+/// manages the installation's skills, the wording is the same: that tool
+/// lists what is installed and switched on, which is not what this session
+/// can load.
+pub fn skill_listing(skills: &Listed<'_>, access: SkillAccess) -> Option<String> {
+    use crate::orientation::{OPERATOR_LOADS_SKILLS, SKILL_LOADING, SKILLS_HEADING};
+    if skills.is_empty() {
+        return None;
+    }
+    let (framing, left_out) = match access {
+        SkillAccess::LoadsAndSearches | SkillAccess::Loads => (SKILL_LOADING, LeftOut::SaidAfter),
+        SkillAccess::OperatorLoads => (OPERATOR_LOADS_SKILLS, LeftOut::Counted),
+    };
+    let mut text = format!("{SKILLS_HEADING}\n{framing}\n{}", skills.lines(left_out));
+    if let Some(beyond) = skills.beyond_described(access) {
+        text.push_str("\n\n");
+        text.push_str(&beyond);
+    }
+    Some(text)
 }
 
 // ── Searching ─────────────────────────────────────────────────────────────────
@@ -163,17 +296,30 @@ pub fn listing(tools: &Listed<'_>, skills: &Listed<'_>) -> Option<String> {
 /// found and not something to do, so the description says how each kind is
 /// used and leaves the choosing to the task: a tool the request carries whole
 /// is called as the orientation says, and a skill is loaded on the terms the
-/// list of skills gives. The last sentence is [`SEARCH_LOADS_SKILLS`], which
-/// goes where the session cannot load a skill.
+/// list of skills gives.
+///
+/// The search is of use to a session that has neither [`HELP_TOOL`] nor
+/// [`CALL_TOOL`], whose tools are all listed with its request and whose
+/// skills are too many to list. So the description names no list by its
+/// heading, since that session's list is not "More tools and skills", and
+/// its last two sentences each go where the session lacks a tool they send
+/// it to: [`SEARCH_READS_AND_CALLS`] and [`SEARCH_LOADS_SKILLS`].
 pub const SEARCH_DESCRIPTION: &str = "\
 Find tools and skills by what they do. It searches every tool and skill this \
-session may use now, including any that the \"More tools and skills\" list \
-leaves out or that came after it. Returns `matches`, best first, each with \
-its `kind` (`tool` or `skill`), its `name` and a short `description`. A \
-search runs nothing. To use a tool it finds: one listed with this request is \
-called by name, and any other is read up with `tool_help` and called with \
+session may use now, including any that a list you were given leaves out and \
+any that came after that list. Returns `matches`, best first, each with its \
+`kind` (`tool` or `skill`), its `name` and a short `description`. A search \
+runs nothing. A tool it finds that is listed with this request is called by \
+name. Any other tool it finds is read up with `tool_help` and called with \
 `tool_call`. Where a skill it finds fits the task and you do not already \
 have its instructions, `skill_activate` with its name loads them.";
+
+/// The stretch of [`SEARCH_DESCRIPTION`] about [`HELP_TOOL`] and
+/// [`CALL_TOOL`], with the space before it. It goes where the request
+/// carries either without the other, or neither: every tool such a session
+/// has is listed with its request.
+pub const SEARCH_READS_AND_CALLS: &str = " Any other tool it finds is read up with `tool_help` \
+and called with `tool_call`.";
 
 /// The stretch of [`SEARCH_DESCRIPTION`] about `skill_activate`, with the
 /// space before it.
@@ -365,6 +511,89 @@ pub fn no_such_operation(tool: &str, operation: &str, operations: &[&str]) -> St
     )
 }
 
+// ── Reading the list of skills through `skill_activate` ───────────────────────
+
+/// The paragraph `skill_activate`'s description ends with, with the break
+/// before it: the call that lists the session's skills and loads none.
+///
+/// A session whose list of skills is shortened has to reach the rest
+/// whatever else it was given, and one let use `skill_activate` by name is
+/// let use nothing new under another name. So the pages come from the tool
+/// every such session has, and they hold what the list in its opening would
+/// have shown had there been room: names and triggers, in that list's
+/// order, with no words to match and nothing loaded. They are also where
+/// such a session reads the trigger of a skill its list had room to name
+/// and not to describe, which it could otherwise learn only by loading the
+/// skill. Every session with `skill_activate` reads the paragraph, so it
+/// names no other tool.
+pub const SKILL_ACTIVATE_LISTS: &str = "\n\n\
+With `list_from` in place of `name`, the call loads nothing and returns a \
+page of the skills this session can load: `skills`, each with its `name` and \
+a `description` of what it is for; `remaining`, how many come after the \
+page; and `next`, the arguments of the call for the page after it, which the \
+last page leaves out. It is for the skills that a list you were given \
+leaves out or names without saying what they are for.";
+
+/// The arguments of `skill_activate`: the name of the skill to load, or the
+/// position to list skills from. Neither is required by the schema, since a
+/// call gives exactly one, which [`SKILL_NAME_AND_LIST`] and
+/// [`SKILL_NEEDS_NAME`] say where it gives both or neither. A model that
+/// fills every argument sends an empty `name` or a `list_from` of 0 for the
+/// one it does not mean, so those count as not given.
+pub fn skill_activate_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "The skill's name as this session lists or finds it, without a slash.",
+                "pattern": "^[a-z0-9-]+$"
+            },
+            "list_from": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Give this in place of `name` to list skills and load none. It is the position, counting from 1, of the first skill to return in this session's list of skills."
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
+/// For a call of `skill_activate` that gives a name and a position.
+pub const SKILL_NAME_AND_LIST: &str = "Nothing was loaded or listed, because the call gave both \
+`name` and `list_from`. Give `name` alone to load that skill, or `list_from` alone to list \
+skills, then call again.";
+
+/// For a call of `skill_activate` that gives neither a name nor a position.
+pub const SKILL_NEEDS_NAME: &str = "Nothing was loaded, because the call gave no `name`. Put \
+the skill's name in `name` and call again. To read the skills this session can load, give \
+`list_from` in its place, starting at 1.";
+
+/// For a call of `skill_activate` with no name whose `list_from` is given
+/// and is not a whole number from 1.
+pub const LIST_FROM_IS_A_POSITION: &str = "Nothing was listed, because `list_from` is not a \
+whole number from 1. It is the position of the first skill to return: 1 for the start of the \
+list, or the number that a list of skills or the `next` of an earlier page gave. Call again \
+with that number.";
+
+/// For a name in `skill_activate` that is no skill the session can load.
+/// `close` holds the names nearest to it, nearest first, and may be empty. A
+/// skill the session cannot load reads the same as one that does not exist.
+/// The way to the right name is the tool's own, so the message stands
+/// whatever else the session has.
+pub fn no_such_skill(name: &str, close: &[&str]) -> String {
+    let close = if close.is_empty() {
+        String::new()
+    } else {
+        format!(" Names close to it: {}.", ticked(close))
+    };
+    format!(
+        "No skill named `{name}` is among the skills this session can load.{close} Check the \
+         name against the list of skills you were given, or read that list from the start \
+         with `list_from` set to 1 in place of `name`."
+    )
+}
+
 fn ticked(names: &[&str]) -> String {
     names
         .iter()
@@ -378,9 +607,14 @@ mod tests {
     use super::*;
 
     /// Whatever the list had room for, a model can tell from it what it may
-    /// use: every entry it holds is there by name, and what it leaves out is
-    /// counted beside the tool that finds it. With nothing to list there is
-    /// no list.
+    /// use: every entry it was given is there, by name and with what it is
+    /// for where that was given, and what it leaves out is counted. Each
+    /// count goes with its own kind, and a kind the list had room for none
+    /// of still has its count, since the count is then all that tells a
+    /// model there is more to find. A kind with nothing to list sends a
+    /// model to no tool for it, so a session that cannot load a skill,
+    /// whose list holds none, is not told to load one. With nothing of
+    /// either kind there is no list.
     #[test]
     fn the_list_names_what_it_holds_and_counts_what_it_leaves_out() {
         assert_eq!(listing(&Listed::default(), &Listed::default()), None);
@@ -391,37 +625,204 @@ mod tests {
             omitted: 12,
         };
         let skills = Listed {
-            omitted: 3,
+            described: &[("release-notes", "drafting release notes for a tagged build")],
+            omitted: 37,
             ..Listed::default()
         };
         let text = listing(&tools, &skills).unwrap();
-        for said in ["schedule", "model_list", "plugin_package", "12", "3"] {
+        for said in [
+            "schedule",
+            "Create and manage standing schedules.",
+            "model_list",
+            "plugin_package",
+            "12",
+            "release-notes",
+            "drafting release notes for a tagged build",
+            "37",
+        ] {
             assert!(text.contains(said), "{said}: {text}");
         }
-        assert_eq!(text.matches(SEARCH_TOOL).count(), 2, "{text}");
-        assert!(text.contains(&format!("## {LISTING_LABEL}")), "{text}");
 
+        let tools_alone = listing(&tools, &Listed::default()).unwrap();
+        assert!(tools_alone.contains("12"), "{tools_alone}");
+        assert!(!tools_alone.contains("37"), "{tools_alone}");
+        assert!(!tools_alone.contains("skill_activate"), "{tools_alone}");
         let skills_alone = listing(&Listed::default(), &skills).unwrap();
+        assert!(skills_alone.contains("37"), "{skills_alone}");
+        assert!(!skills_alone.contains("12"), "{skills_alone}");
         assert!(!skills_alone.contains(CALL_TOOL), "{skills_alone}");
+
+        let counted_alone = Listed {
+            omitted: 64,
+            ..Listed::default()
+        };
+        for text in [
+            listing(&counted_alone, &Listed::default()),
+            listing(&Listed::default(), &counted_alone),
+            listing(&counted_alone, &skills),
+            listing(&tools, &counted_alone),
+        ] {
+            let text = text.expect("a count alone is something to list");
+            assert!(text.contains("64"), "{text}");
+        }
     }
 
-    /// A search held to one kind that matched nothing names the argument to
-    /// leave out to search the other kind too. A search of both has nothing
-    /// to widen and does not name it.
+    /// A search that matched nothing is answered for the search that was
+    /// made: the note gives the words searched for, and a search held to
+    /// tools, one held to skills and one of both each read differently,
+    /// since what a search of one kind missed says nothing of the other.
     #[test]
-    fn a_search_of_one_kind_that_matched_nothing_says_how_to_widen_it() {
-        let tools_alone = no_matches("send a fax", Some(Kind::Tool));
-        assert!(tools_alone.contains("`kind`"), "{tools_alone}");
-
-        let both = no_matches("send a fax", None);
-        assert!(!both.contains("`kind`"), "{both}");
+    fn a_search_that_matched_nothing_is_answered_for_the_kind_it_was_held_to() {
+        let notes = [None, Some(Kind::Tool), Some(Kind::Skill)].map(|kind| {
+            let note = no_matches("send a fax", kind);
+            assert!(note.contains("send a fax"), "{note}");
+            note
+        });
+        assert_ne!(notes[0], notes[1]);
+        assert_ne!(notes[0], notes[2]);
+        assert_ne!(notes[1], notes[2]);
     }
 
-    /// The description of the search loses its sentence on loading a skill
-    /// where the session cannot load one, so the sentence has to be in it as
-    /// the stretch that is taken out.
+    /// The description of the search loses its stretch on loading a skill
+    /// where the session cannot load one, and its stretch on reading up and
+    /// calling where the session lacks the tools for that. Each stretch has
+    /// to be in the description to be taken out, and what is left has to
+    /// send a model to no tool that such a session lacks. A session with
+    /// the search alone is left a description that names no other tool.
     #[test]
-    fn the_search_description_holds_its_stretch_on_loading_skills() {
-        assert!(SEARCH_DESCRIPTION.ends_with(SEARCH_LOADS_SKILLS));
+    fn the_search_description_sends_a_session_only_to_tools_it_has() {
+        assert!(SEARCH_DESCRIPTION.contains(SEARCH_LOADS_SKILLS));
+        assert!(SEARCH_DESCRIPTION.contains(SEARCH_READS_AND_CALLS));
+
+        let cannot_load = SEARCH_DESCRIPTION.replacen(SEARCH_LOADS_SKILLS, "", 1);
+        assert!(!cannot_load.contains("skill_activate"), "{cannot_load}");
+
+        let tools_whole = SEARCH_DESCRIPTION.replacen(SEARCH_READS_AND_CALLS, "", 1);
+        assert!(tools_whole.contains("skill_activate"), "{tools_whole}");
+        for lacked in [HELP_TOOL, CALL_TOOL, LISTING_LABEL] {
+            assert!(!tools_whole.contains(lacked), "{lacked}: {tools_whole}");
+        }
+
+        let search_alone = tools_whole.replacen(SEARCH_LOADS_SKILLS, "", 1);
+        for lacked in [HELP_TOOL, CALL_TOOL, "skill_activate"] {
+            assert!(!search_alone.contains(lacked), "{lacked}: {search_alone}");
+        }
+    }
+
+    /// A session sent its tools whole and more skills than fit is told how
+    /// many its list leaves out. One that loads skills itself is also told
+    /// what gives the purpose of every skill the list does not describe,
+    /// and only with a tool it has: the search where it has that, and
+    /// otherwise the pages of `skill_activate`, from the first skill the
+    /// list does not describe, so that a skill named alone need not be
+    /// loaded to learn what it is for. One that cannot load a skill is
+    /// sent to no tool at all.
+    #[test]
+    fn a_shortened_skill_list_sends_a_session_after_the_rest_with_what_it_has() {
+        let skills = Listed {
+            described: &[
+                ("release-notes", "drafting release notes for a tagged build"),
+                ("stock-take", "counting what the warehouse holds"),
+            ],
+            named: &["tax-return"],
+            omitted: 317,
+        };
+        let text = |skills: &Listed<'_>, access| skill_listing(skills, access).unwrap();
+        let gives_position = |text: &str, position: &str| {
+            text.contains("list_from")
+                && text
+                    .split(|c: char| !c.is_ascii_digit())
+                    .any(|n| n == position)
+        };
+
+        let searches = text(&skills, SkillAccess::LoadsAndSearches);
+        let pages = text(&skills, SkillAccess::Loads);
+        let operator = text(&skills, SkillAccess::OperatorLoads);
+        for text in [&searches, &pages, &operator] {
+            for said in ["release-notes", "stock-take", "tax-return", "317"] {
+                assert!(text.contains(said), "{said}: {text}");
+            }
+            for lacked in [HELP_TOOL, CALL_TOOL] {
+                assert!(!text.contains(lacked), "{lacked}: {text}");
+            }
+        }
+        assert!(searches.contains(SEARCH_TOOL), "{searches}");
+        assert!(searches.contains("skill_activate"), "{searches}");
+        assert!(!searches.contains("list_from"), "{searches}");
+
+        assert!(!pages.contains(SEARCH_TOOL), "{pages}");
+        assert!(gives_position(&pages, "3"), "{pages}");
+
+        assert!(!operator.contains(SEARCH_TOOL), "{operator}");
+        assert!(!operator.contains("skill_activate"), "{operator}");
+        assert!(!operator.contains("list_from"), "{operator}");
+
+        // With room for none, the count is all the list holds, and the
+        // pages start at the first skill.
+        let counted_alone = Listed {
+            omitted: 320,
+            ..Listed::default()
+        };
+        let pages = text(&counted_alone, SkillAccess::Loads);
+        assert!(pages.contains("320"), "{pages}");
+        assert!(gives_position(&pages, "1"), "{pages}");
+
+        // With room for every name and not every trigger, nothing is left
+        // out, and a session that loads skills is still sent to what says
+        // what the named ones are for.
+        let all_named = Listed {
+            omitted: 0,
+            ..skills
+        };
+        let searches = text(&all_named, SkillAccess::LoadsAndSearches);
+        assert!(searches.contains(SEARCH_TOOL), "{searches}");
+        let pages = text(&all_named, SkillAccess::Loads);
+        assert!(gives_position(&pages, "3"), "{pages}");
+        let operator = text(&all_named, SkillAccess::OperatorLoads);
+        assert!(!operator.contains("list_from"), "{operator}");
+
+        // With every skill described, no session is sent after anything.
+        let whole = Listed {
+            named: &[],
+            ..all_named
+        };
+        for access in [
+            SkillAccess::LoadsAndSearches,
+            SkillAccess::Loads,
+            SkillAccess::OperatorLoads,
+        ] {
+            let text = text(&whole, access);
+            assert!(!text.contains(SEARCH_TOOL), "{text}");
+            assert!(!text.contains("list_from"), "{text}");
+        }
+        assert_eq!(skill_listing(&Listed::default(), SkillAccess::Loads), None);
+    }
+
+    /// Every session that can load a skill reads what `skill_activate` says
+    /// of listing them, and any of them may lack the search, the help and
+    /// the call by name. So neither the paragraph, the arguments nor a
+    /// mistake's message sends a model to one of those, and a wrong name is
+    /// answered with the names near it and the way to read the list.
+    #[test]
+    fn listing_skills_through_skill_activate_names_no_tool_a_session_may_lack() {
+        let wrong_name = no_such_skill("relese-notes", &["release-notes"]);
+        assert!(wrong_name.contains("relese-notes"), "{wrong_name}");
+        assert!(wrong_name.contains("release-notes"), "{wrong_name}");
+        assert!(wrong_name.contains("list_from"), "{wrong_name}");
+
+        let parameters = skill_activate_parameters().to_string();
+        for text in [
+            SKILL_ACTIVATE_LISTS,
+            SKILL_NAME_AND_LIST,
+            SKILL_NEEDS_NAME,
+            LIST_FROM_IS_A_POSITION,
+            wrong_name.as_str(),
+            no_such_skill("fax", &[]).as_str(),
+            parameters.as_str(),
+        ] {
+            for lacked in [SEARCH_TOOL, HELP_TOOL, CALL_TOOL] {
+                assert!(!text.contains(lacked), "{lacked}: {text}");
+            }
+        }
     }
 }

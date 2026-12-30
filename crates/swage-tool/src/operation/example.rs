@@ -5,6 +5,7 @@ use serde_json::json;
 use swage_protocol::client::question::QuestionSubject;
 
 use super::*;
+use crate::approval_subject::{ReviewedVersion, VersionReview};
 use crate::context::{MockToolContext, ToolContext};
 use crate::dispatch::{CallHookDecision, ToolCallHook, ToolDispatcher};
 use crate::permission::{PermissionConfig, RequireApprovalEntry};
@@ -67,6 +68,24 @@ fn definition(ops: &[&Operation]) -> (String, Value) {
 
 struct Cupboard;
 
+impl Cupboard {
+    fn contents(&self) -> Value {
+        json!(["mug"])
+    }
+}
+
+#[async_trait]
+impl VersionReview for Cupboard {
+    async fn inspect(
+        &self,
+        args: &Value,
+        _: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        Ok((args["action"] == "look")
+            .then(|| ReviewedVersion::new(&self.contents(), "One mug".into())))
+    }
+}
+
 #[async_trait]
 impl Tool for Cupboard {
     fn name(&self) -> &str {
@@ -82,12 +101,27 @@ impl Tool for Cupboard {
         Some(definition(ops))
     }
 
-    async fn execute(&self, args: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+    fn version_review(&self) -> Option<&dyn VersionReview> {
+        Some(self)
+    }
+
+    async fn execute(&self, args: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        if let Some(version) = ctx.reviewed_version()
+            && version != swage_core::canonical_json_hash(&self.contents())
+        {
+            return Err(ToolError::Refused {
+                name: self.name().into(),
+                reason: None,
+            });
+        }
         Ok(args)
     }
 }
 
-fn dispatcher(permissions: PermissionConfig) -> ToolDispatcher {
+pub(crate) fn dispatcher(permissions: PermissionConfig) -> ToolDispatcher {
     let mut tools = ToolRegistry::new();
     tools.register_builtin(Arc::new(Cupboard)).unwrap();
     ToolDispatcher::new(
@@ -114,6 +148,47 @@ fn only_the_read_operation_can_overlap_another_call() {
     assert!(may_overlap("cupboard_list", json!({})));
     assert!(!may_overlap("cupboard", json!({"action":"put"})));
     assert!(!may_overlap("cupboard", json!({})));
+}
+
+#[test]
+fn a_join_does_not_change_what_an_existing_pattern_denies() {
+    use crate::permission::{check_permission, expands_name};
+    use crate::run_access::RunAccess;
+    use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
+
+    let tool = |name: &str| Resource::here(ResourceItem::Tool { name: name.into() });
+    let mut rules = PermissionConfig {
+        allow: vec!["cupboard".into()],
+        deny: vec!["*board".into(), "*_list".into()],
+        bundles: [("storage".into(), vec!["cupboard".into()])].into(),
+        ..Default::default()
+    };
+    // The names carried into a bound, with no grant for standing in.
+    assert_eq!(
+        expands_name("storage", Some(&rules.bundles["storage"]), |_| false),
+        ["cupboard_list", "cupboard_store"]
+    );
+    assert!(check_permission(&rules, "cupboard_list").is_err());
+    assert!(check_permission(&rules, "cupboard_store").is_ok());
+    assert!(check_permission(&rules, "lend_for_owner").is_err());
+
+    let mut access = RunAccess {
+        held: vec![tool("cupboard_list"), tool("cupboard_store")],
+        refused: rules.deny.iter().map(|name| tool(name)).collect(),
+        ..Default::default()
+    };
+    let store = tool("cupboard_store");
+    assert_eq!(
+        access.standing(&tool("cupboard_list")),
+        Standing::CannotHave
+    );
+    assert_eq!(access.hand_on().standing(&store), Standing::Has);
+    for entry in ["cupboard", "storage"] {
+        rules.deny = vec![entry.into()];
+        assert!(check_permission(&rules, "cupboard_store").is_err());
+    }
+    access.refused.push(tool("cupboard"));
+    assert_eq!(access.hand_on().standing(&store), Standing::CannotHave);
 }
 
 #[tokio::test]

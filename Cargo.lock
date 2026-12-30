@@ -3789,6 +3789,7 @@ dependencies = [
  "ripgrep",
  "rusqlite",
  "rust-embed",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",

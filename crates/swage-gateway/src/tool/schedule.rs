@@ -1297,6 +1297,41 @@ impl Tool for ScheduleTool {
                     "additionalProperties": false
                 }
             },
+            "oneOf": [
+                { "properties": { "action": { "const": "list" } } },
+                {
+                    "properties": {
+                        "action": { "enum": ["pause", "resume", "remove", "run_now", "stop_script", "runs"] }
+                    },
+                    "required": ["schedule_id"]
+                },
+                {
+                    "properties": { "action": { "const": "send_again" }, "destination": true },
+                    "required": ["schedule_id", "run_id"]
+                },
+                {
+                    "properties": {
+                        "action": { "const": "create" },
+                        "topic_id": true, "agent_id": true, "continuation_session_id": true,
+                        "at": true, "cron": true, "every": true, "routing": true,
+                        "administrator_commands": true, "runs_need": true,
+                        "gate_model": true, "gate_criteria": true, "gate_observe_files": true,
+                        "script": true, "script_needs": true, "script_then": true, "script_timeout_secs": true
+                    },
+                    "required": ["message", "timing", "session"]
+                },
+                {
+                    "properties": {
+                        "action": { "const": "update" },
+                        "message": true, "timing": true, "gate_action": true, "remove_script": true,
+                        "at": true, "cron": true, "every": true, "routing": true,
+                        "administrator_commands": true, "runs_need": true,
+                        "gate_model": true, "gate_criteria": true, "gate_observe_files": true,
+                        "script": true, "script_needs": true, "script_then": true, "script_timeout_secs": true
+                    },
+                    "required": ["schedule_id"]
+                }
+            ],
             "required": ["action"]
         })
     }
@@ -1396,27 +1431,6 @@ impl Tool for ScheduleTool {
             )),
         }
     }
-}
-
-/// Keep just the arguments the chosen action takes in the tool's schema.
-pub(crate) fn select_action(schema: &mut Value, action: &str) {
-    let fields = schema["properties"]
-        .as_object_mut()
-        .expect("declared properties");
-    fields.retain(|name, _| match name.as_str() {
-        "action" => true,
-        "schedule_id" => !matches!(action, "list" | "create"),
-        "run_id" | "destination" => action == "send_again",
-        "session" | "topic_id" | "agent_id" | "continuation_session_id" => action == "create",
-        "gate_action" | "remove_script" => action == "update",
-        _ => matches!(action, "create" | "update"),
-    });
-    schema["required"] = match action {
-        "create" => json!(["action", "message", "timing", "session"]),
-        "list" => json!(["action"]),
-        "send_again" => json!(["action", "schedule_id", "run_id"]),
-        _ => json!(["action", "schedule_id"]),
-    };
 }
 
 /// The limits the calling agent hands on with a schedule's runs.

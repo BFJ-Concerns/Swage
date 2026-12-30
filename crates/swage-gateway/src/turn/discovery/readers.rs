@@ -31,13 +31,21 @@ pub(crate) fn register(
         },
         decode,
     })?;
-    for name in [SEARCH_TOOL, HELP_TOOL] {
-        registry.register_builtin(Arc::new(Reader {
-            name,
-            view: view.clone(),
-        }))?;
-    }
-    Ok(())
+    registry.register_builtin(Arc::new(Reader {
+        name: HELP_TOOL,
+        view: view.clone(),
+    }))?;
+    register_search(registry, view)
+}
+
+pub(crate) fn register_search(
+    registry: &mut ToolRegistry,
+    view: Arc<ToolDispatcher>,
+) -> Result<(), ToolError> {
+    registry.register_builtin(Arc::new(Reader {
+        name: SEARCH_TOOL,
+        view,
+    }))
 }
 
 fn invalid(name: &str, message: impl Into<String>) -> ToolError {
@@ -103,10 +111,16 @@ impl Tool for Reader {
     }
     fn about_other_tools(&self) -> &[AboutOtherTools] {
         if self.name == SEARCH_TOOL {
-            &[AboutOtherTools {
-                tools: &[super::SKILL_ACTIVATE_TOOL],
-                text: words::SEARCH_LOADS_SKILLS,
-            }]
+            &[
+                AboutOtherTools {
+                    tools: &[HELP_TOOL, CALL_TOOL],
+                    text: words::SEARCH_READS_AND_CALLS,
+                },
+                AboutOtherTools {
+                    tools: &[super::SKILL_ACTIVATE_TOOL],
+                    text: words::SEARCH_LOADS_SKILLS,
+                },
+            ]
         } else {
             &[]
         }
@@ -206,35 +220,31 @@ impl Catalogue {
     }
 
     pub(super) fn missing(&self, name: &str) -> String {
-        if self.skills.iter().any(|skill| skill.name == name) {
+        if self.can_activate() && self.skills.iter().any(|skill| skill.name == name) {
             return words::skill_is_no_tool(name);
         }
-        let mut close: Vec<_> = self
-            .tools
-            .iter()
-            .filter_map(|tool| tool["name"].as_str())
-            .map(|candidate| {
-                (
-                    candidate
-                        .chars()
-                        .zip(name.chars())
-                        .take_while(|(a, b)| a == b)
-                        .count(),
-                    candidate,
-                )
-            })
-            .filter(|(n, _)| *n >= 2)
-            .collect();
-        close.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
-        words::no_such_tool(
-            name,
-            &close
-                .into_iter()
-                .take(3)
-                .map(|(_, name)| name)
-                .collect::<Vec<_>>(),
-        )
+        let names = self.tools.iter().filter_map(|tool| tool["name"].as_str());
+        words::no_such_tool(name, &close_names(name, names))
     }
+}
+
+pub(crate) fn close_names<'a>(
+    name: &str,
+    candidates: impl Iterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    let mut close: Vec<_> = candidates
+        .map(|candidate| {
+            let prefix = candidate
+                .chars()
+                .zip(name.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            (prefix, candidate)
+        })
+        .filter(|(n, _)| *n >= 2)
+        .collect();
+    close.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    close.into_iter().take(3).map(|(_, name)| name).collect()
 }
 
 async fn current(
@@ -295,6 +305,7 @@ mod tests {
     #[test]
     fn overflowing_the_opening_does_not_lose_a_tool_or_a_skill() {
         let catalogue = Catalogue {
+            sources: Default::default(),
             tools: (0..400)
                 .map(|i| json!({"name":format!("tool_{i}"), "description":"A long description ".repeat(80)}))
                 .collect(),
@@ -304,8 +315,12 @@ mod tests {
             }],
         };
         let tokeniser = TiktokenTokeniser::new("local");
-        let opening =
-            super::super::render(&catalogue.entries().collect::<Vec<_>>(), &tokeniser, 256);
+        let opening = super::super::render(
+            &catalogue.entries().collect::<Vec<_>>(),
+            &tokeniser,
+            256,
+            words::listing,
+        );
         assert!(tokeniser.count_text(&opening) <= 256);
         assert!(!opening.contains("tool_399"));
         for (kind, query, expected) in [

@@ -117,6 +117,7 @@ impl Tool for RunEventPostTool {
                 turn_id: ctx.turn_id(),
             },
             Some(session.topic_id),
+            None,
         )
         .await
         .map_err(|error| execution_failed(error.message()))?;

@@ -47,8 +47,56 @@ async fn an_approval_gated_tool_is_offered_on_either_runtime() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_plugin_tool_discloses_its_action_scope_before_it_is_offered() {
+    for (selector, alternatives, shared, condition) in [
+        ("operation", "oneOf", "", ""),
+        ("mode", "oneOf", "", ""),
+        ("action", "anyOf", "", ""),
+        (
+            "mode",
+            "anyOf",
+            "dependentSchemas = { verbose = { required = [\"item\"] } }",
+            "",
+        ),
+        (
+            "mode",
+            "oneOf",
+            "",
+            r#", if = { properties = { verbose = { const = true } }, required = ["verbose"] }, then = { required = ["item"] }"#,
+        ),
+        (
+            "operation",
+            "anyOf",
+            "",
+            r#", if = { properties = { verbose = { const = false } } }, else = { required = ["item"] }"#,
+        ),
+        (
+            "action",
+            "oneOf",
+            "",
+            r#", dependentRequired = { verbose = ["item"] }"#,
+        ),
+    ] {
+        check_plugin_scope_and_help(selector, alternatives, shared, condition, false).await;
+    }
+    check_plugin_scope_and_help("mode", "oneOf", "", r#", required = ["source"]"#, true).await;
+}
+
+async fn check_plugin_scope_and_help(
+    selector: &str,
+    alternatives: &str,
+    shared: &str,
+    condition: &str,
+    reference: bool,
+) {
+    use serde_json::json;
     use swage_storage::store::Storage;
 
+    let conditional = !reference && (!shared.is_empty() || !condition.is_empty());
+    let source = if reference {
+        r##", source = { "$ref" = "#/properties/item" }"##
+    } else {
+        ""
+    };
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::sqlite::SqliteStorage::in_memory().unwrap());
     let topic = TopicStore::create(
@@ -88,17 +136,25 @@ action_argument = "operation"
 [provides.tools.parameters]
 type = "object"
 required = ["operation"]
-properties = { operation = { enum = ["read", "clear"] }, item = { type = "string" } }
+additionalProperties = false
+SHARED
+properties = { operation = { enum = ["read", "clear"] }, item = { type = "string" }, reason = { type = "string", description = "LONG" }, verbose = { type = "boolean" }SOURCE }
 oneOf = [
-    { properties = { operation = { const = "read" } } },
-    { properties = { operation = { const = "clear" } }, required = ["item"] },
+    { properties = { operation = { const = "read" } }CONDITION },
+    { properties = { operation = { enum = ["clear"] }, reason = true }, required = ["item"] },
 ]
 
 [[provides.tools]]
 name = "whole_demo"
 description = "Reads an item."
 parameters = { type = "object" }
-"#,
+"#
+            .replace("operation", selector)
+            .replace("oneOf", alternatives)
+            .replace("SHARED", shared)
+            .replace("SOURCE", source)
+            .replace("CONDITION", condition)
+            .replace("LONG", &"An item. ".repeat(400)),
     )
     .unwrap();
     std::fs::write(
@@ -161,7 +217,7 @@ swage.provide.tool("whole_demo", () => null);
     let subject = |operation: &str| {
         swage_tool::approval_subject::approval_subject(
             tool.as_ref(),
-            &serde_json::json!({"operation": operation}),
+            &json!({(selector): operation}),
         )
     };
     assert!(!answers.cover(&subject("read")));
@@ -170,19 +226,93 @@ swage.provide.tool("whole_demo", () => null);
     let dispatcher = swage_tool::dispatch::ToolDispatcher::allow_all([Arc::clone(&tool)]);
     let ctx = swage_tool::context::MockToolContext::new("gateway", session.id.to_string());
     let missing = dispatcher
-        .dispatch(
-            "scoped_demo",
-            serde_json::json!({"operation": "clear"}),
-            &ctx,
-            "gateway",
-        )
+        .dispatch("scoped_demo", json!({(selector): "clear"}), &ctx, "gateway")
         .await
         .expect_err("clear needs an item");
+    if alternatives == "oneOf" {
+        assert!(
+            missing
+                .to_string()
+                .contains("\"item\" is a required property"),
+            "{missing}"
+        );
+    }
+
+    let mut registry = dispatcher.registry().withholding(&[]);
+    crate::turn::discovery::register(&mut registry, Arc::new(dispatcher)).unwrap();
+    let help = registry.called("tool_help").unwrap();
+    let ctx = crate::tool_executor::GatewayToolContext::new(
+        &ctx,
+        mpsc::unbounded_channel().0,
+        state.storage.clone(),
+    )
+    .with_app_state(Some(state));
+    let overview = help
+        .execute(json!({"tool":"scoped_demo"}), &ctx)
+        .await
+        .unwrap();
+    assert!(overview.get("arguments_schema").is_none());
+    assert_eq!(
+        overview["operations"],
+        json!([{"name":"read"}, {"name":"clear"}])
+    );
+    for operation in ["read", "clear"] {
+        let result = help
+            .execute(json!({"tool":"scoped_demo", "operation":operation}), &ctx)
+            .await
+            .unwrap();
+        let schema = &result["arguments_schema"];
+        let fields = &schema["properties"];
+        assert_eq!(fields[selector]["enum"], json!([operation]));
+        assert!(fields.get("verbose").is_some());
+        assert_eq!(fields.get("reason").is_some(), operation == "clear");
+        assert_eq!(
+            fields.get("item").is_some(),
+            operation == "clear" || conditional || reference
+        );
+        let validator = jsonschema::validator_for(schema).unwrap();
+        assert_eq!(
+            validator.is_valid(&json!({(selector):"read", "verbose": true})),
+            operation == "read" && !conditional && !reference
+        );
+        if reference {
+            let read = json!({(selector):"read","source":"abc"});
+            assert!(
+                jsonschema::validator_for(&tool.parameters())
+                    .unwrap()
+                    .is_valid(&read)
+            );
+            assert_eq!(validator.is_valid(&read), operation == "read");
+            assert!(!validator.is_valid(&json!({(selector):"read","source":123})));
+        }
+        if conditional {
+            let verbose = json!({(selector):"read","verbose":true,"item":"a"});
+            assert!(
+                jsonschema::validator_for(&tool.parameters())
+                    .unwrap()
+                    .is_valid(&verbose)
+            );
+            assert_eq!(validator.is_valid(&verbose), operation == "read");
+            assert_eq!(
+                validator.is_valid(&json!({(selector):"read"})),
+                operation == "read"
+            );
+        }
+        assert_eq!(
+            validator.is_valid(&json!({(selector):"clear", "item":"a"})),
+            operation == "clear"
+        );
+        assert!(!validator.is_valid(&json!({(selector):"clear"})));
+    }
+    let whole = help
+        .execute(json!({"tool":"scoped_demo", "whole":true}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(whole["arguments_schema"], tool.parameters());
     assert!(
-        missing
-            .to_string()
-            .contains("\"item\" is a required property"),
-        "{missing}"
+        help.execute(json!({"tool":"scoped_demo","operation":"unknown"}), &ctx)
+            .await
+            .is_err()
     );
 }
 
@@ -293,29 +423,14 @@ async fn a_tool_that_cannot_work_here_is_not_offered() {
     }
 }
 
-/// The tools in the first request of a new session, and every text of it: the
-/// instructions, and what each tool says of itself and its parameters.
-async fn opening(
-    config: swage_config::ResolvedConfig,
+async fn first_request(
+    config: &swage_config::ResolvedConfig,
     skills: &[(&str, bool)],
-) -> (Vec<serde_json::Value>, Vec<String>) {
-    fn texts(value: &serde_json::Value, found: &mut Vec<String>) {
-        match value {
-            serde_json::Value::String(text) => found.push(text.clone()),
-            serde_json::Value::Array(items) => items.iter().for_each(|item| texts(item, found)),
-            serde_json::Value::Object(fields) => {
-                for (name, field) in fields {
-                    found.push(name.clone());
-                    texts(field, found);
-                }
-            }
-            _ => {}
-        }
-    }
+) -> swage_core::CompletionRequest {
     let (provider, request) = CapturingProvider::new(vec![StreamChunk::Done {
         finish_reason: None,
     }]);
-    let (state, topic, _root) = install(&config, skills, provider).await;
+    let (state, topic, _root) = install(config, skills, provider).await;
     let session = new_session(topic.id);
     let session = state.storage.create_session(session).await.unwrap();
     let thread = NewThread {
@@ -336,7 +451,41 @@ async fn opening(
     )
     .await
     .unwrap();
-    let request = request.lock().unwrap().take().unwrap();
+    request.lock().unwrap().take().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_conversation_leaves_room_for_work_in_a_32k_window() {
+    use swage_context::tokeniser::Tokeniser;
+
+    let config = swage_config::ResolvedConfig::default();
+    let first = first_request(&config, &[("email", true)]).await;
+    let tokeniser = crate::turn::assembly_tokeniser(&config);
+    let tokens = tokeniser.count_messages(&first.messages)
+        + tokeniser.count_text(&serde_json::to_string(&first.tool_definitions).unwrap());
+    assert!(tokens <= 10000, "New conversation takes {tokens} tokens");
+}
+
+/// The tools in the first request of a new session, and every text of it: the
+/// instructions, and what each tool says of itself and its parameters.
+async fn opening(
+    config: swage_config::ResolvedConfig,
+    skills: &[(&str, bool)],
+) -> (Vec<serde_json::Value>, Vec<String>) {
+    fn texts(value: &serde_json::Value, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => found.push(text.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|item| texts(item, found)),
+            serde_json::Value::Object(fields) => {
+                for (name, field) in fields {
+                    found.push(name.clone());
+                    texts(field, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let request = first_request(&config, skills).await;
     let mut said = Vec::new();
     texts(&serde_json::to_value(&request).unwrap(), &mut said);
     (request.tool_definitions, said)
@@ -354,7 +503,7 @@ async fn a_session_can_still_ask_for_the_full_list() {
     );
     let (tools, _) = opening(config, &[("workflow-authoring", false)]).await;
     let present = |name: &str| tools.iter().any(|tool| tool["name"] == name);
-    assert!(present("schedule") && present("workflow_list"));
+    assert!(present("schedule") && present("workflow_scripts"));
     assert!(!present("tool_call") && !present("tool_help") && !present("tool_search"));
 }
 
@@ -482,29 +631,45 @@ async fn a_tool_whose_program_may_not_be_run_is_not_offered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn workflow_tools_remain_available_without_the_authoring_skill() {
-    let writing = [
-        "workflow",
-        "workflow_list",
-        "workflow_save",
-        "workflow_hold",
-        "workflow_question",
-        "workflow_run_account",
-        "run_event_post",
-    ];
-    let switched_off = &[("workflow-authoring", false)];
-    let told = told_of(allowing(&["*"]), &[]).await;
-    let without = told_of(allowing(&["*"]), switched_off).await;
-    let named = told_of(allowing(&writing), switched_off).await;
-    let has = |told: &[String], tool: &str| told.iter().any(|name| name == tool);
-    for tool in writing {
-        assert!(has(&told, tool), "{tool}");
-        assert!(has(&without, tool), "{tool}");
-        assert!(has(&named, tool), "{tool}");
+async fn workflow_tools_follow_grants_with_or_without_the_guide() {
+    for on in [false, true] {
+        let tools = told_of(allowing(&["*"]), &[("workflow-authoring", on)]).await;
+        let names = tools
+            .iter()
+            .map(String::as_str)
+            .filter(|n| n.starts_with("workflow") || *n == "run_event_post")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "workflow_control",
+                "workflow_inspect",
+                "workflow_run",
+                "workflow_scripts"
+            ]
+        );
     }
-    for tool in ["workflow_run", "workflow_run_status"] {
-        assert!(has(&without, tool), "{tool}");
-    }
+    let (tools, _) = opening(
+        allowing(&["workflow_list", "workflow_hold"]),
+        &[("workflow-authoring", false)],
+    )
+    .await;
+    let schema =
+        |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["parameters"]["properties"];
+    assert_eq!(
+        schema("workflow_scripts")["action"]["enum"],
+        serde_json::json!(["list"])
+    );
+    assert_eq!(
+        schema("workflow_control")["action"]["enum"],
+        serde_json::json!(["answer"])
+    );
+    assert_eq!(
+        schema("workflow_inspect")["view"]["enum"],
+        serde_json::json!(["questions"])
+    );
+    assert!(schema("workflow_control").get("for_person").is_none());
+    assert!(schema("workflow_scripts").get("source").is_none());
 }
 
 /// What a call may name as its needs is long, and the same for every tool that
@@ -1004,7 +1169,6 @@ async fn tool_context_working_directory_is_passed_during_tool_execution() {
 async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
     use crate::test_support::CapturingMultiRoundProvider;
     use serde_json::{Value, json};
-    use swage_context::tokeniser::Tokeniser;
     use swage_core::ToolReplayPart;
 
     let mut config = allowing(&["*"]);
@@ -1022,7 +1186,7 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
             "tool_call",
             json!({"tool":"mcp__session__schedule","arguments":"{\"action\":\"list\"}"}),
         ),
-        ("tool_search", json!({"query":"workflow_list"})),
+        ("tool_search", json!({"query":"workflow_scripts"})),
         ("tool_search", json!({"query":"research","kind":"skill"})),
         ("tool_search", json!({"query":"file_edit","kind":"tool"})),
         ("tool_help", json!({"tool":"file_edit"})),
@@ -1090,10 +1254,6 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
     }
     let requests = requests.lock().unwrap();
     let first = &requests[0];
-    let tokeniser = crate::turn::assembly_tokeniser(&config);
-    let tokens = tokeniser.count_messages(&first.messages)
-        + tokeniser.count_text(&serde_json::to_string(&first.tool_definitions).unwrap());
-    assert!(tokens < 10500, "New conversation takes {tokens} tokens");
     assert!(
         first
             .tool_definitions
@@ -1142,7 +1302,7 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
     assert!(fields.get("cron").is_none());
     assert!(results[3].0 && results[4].0);
     assert!(!results[5].0, "{:?}", results[5]);
-    assert_eq!(results[6].1["matches"][0]["name"], "workflow_list");
+    assert_eq!(results[6].1["matches"][0]["name"], "workflow_scripts");
     assert_eq!(results[7].1["matches"][0]["kind"], "skill");
     assert_eq!(results[7].1["matches"][0]["name"], "research");
     let matches = results[8].1["matches"].as_array().unwrap();
@@ -1157,4 +1317,526 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
             .get("cron")
             .is_some()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_uses_current_workflow_and_surface_names_throughout() {
+    use serde_json::json;
+
+    let request = first_request(&allowing(&["*"]), &[("workflow-authoring", false)]).await;
+    let opening = crate::test_support::system_text(&request);
+    let (registry, ctx, _root) = discovery_session().await;
+    let search = registry.called("tool_search").unwrap();
+    let help = registry.called("tool_help").unwrap();
+    for name in [
+        "workflow_control",
+        "workflow_scripts",
+        "workflow_inspect",
+        "workflow_run",
+        "surface_write",
+        "surface_read",
+        "surface_library",
+    ] {
+        assert!(opening.contains(name), "{name}: {opening}");
+        let found = search
+            .execute(json!({"query":name,"kind":"tool"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(found["matches"][0]["name"], name);
+        let definition = help
+            .execute(json!({"tool":name,"whole":true}), &ctx)
+            .await
+            .unwrap();
+        if let Some(actions) =
+            definition["arguments_schema"]["properties"]["action"]["enum"].as_array()
+        {
+            for action in actions {
+                let answer = help
+                    .execute(json!({"tool":name,"operation":action}), &ctx)
+                    .await
+                    .unwrap();
+                let schema = &answer["arguments_schema"];
+                assert_eq!(schema["properties"]["action"]["enum"], json!([action]));
+                jsonschema::validator_for(schema).unwrap();
+            }
+        }
+    }
+    let request = serde_json::to_string(&request).unwrap();
+    for old in [
+        "workflow_list",
+        "workflow_save",
+        "workflow_hold",
+        "workflow_run_status",
+        "workflow_run_account",
+        "workflow_question",
+        "run_event_post",
+    ] {
+        assert!(!request.contains(old), "{old}");
+        let found = search
+            .execute(json!({"query":old,"kind":"tool"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            found["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|hit| hit["name"] != old)
+        );
+    }
+}
+
+async fn discovery_session() -> (
+    swage_tool::registry::ToolRegistry,
+    crate::tool_executor::GatewayToolContext,
+    tempfile::TempDir,
+) {
+    use swage_tool::context::MockToolContext;
+
+    let (state, topic, root) = install(&allowing(&["*"]), &[], MockProvider::new(vec![])).await;
+    let session = state
+        .storage
+        .create_session(new_session(topic.id))
+        .await
+        .unwrap();
+    let ctx = crate::tool_executor::GatewayToolContext::new(
+        &MockToolContext::new("gateway", session.id.to_string()),
+        mpsc::unbounded_channel().0,
+        state.storage.clone(),
+    )
+    .with_app_state(Some(state.clone()));
+    let view = state.active_tool_dispatcher();
+    let mut registry = view.registry().withholding(&[]);
+    crate::turn::discovery::register(&mut registry, view).unwrap();
+    (registry, ctx, root)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_resource_help_allows_inspection_before_execution_arguments_are_known() {
+    use serde_json::json;
+
+    let (registry, ctx, _root) = discovery_session().await;
+    let help = registry.called("tool_help").unwrap();
+    for (tool, operation, mut call, needs_arguments) in [
+        (
+            "topic",
+            "create_topic",
+            json!({"body":{"name":"Work"}}),
+            true,
+        ),
+        (
+            "topic",
+            "get_topic",
+            json!({"path":{"id":Uuid::new_v4()}}),
+            true,
+        ),
+        (
+            "topic",
+            "update_topic",
+            json!({"path":{"id":Uuid::new_v4()},"body":{"name":"Work"}}),
+            true,
+        ),
+        (
+            "conversation",
+            "search_conversations",
+            json!({"query":{"text":"work"}}),
+            true,
+        ),
+        ("conversation", "create_conversation", json!({}), false),
+        ("topic", "list_directories", json!({}), false),
+        ("topic", "list_topics", json!({}), false),
+    ] {
+        let answer = help
+            .execute(json!({"tool":tool,"operation":operation}), &ctx)
+            .await
+            .unwrap();
+        let validator = jsonschema::validator_for(&answer["arguments_schema"]).unwrap();
+        let inspect = json!({"operation":operation,"explain":true});
+        assert!(validator.is_valid(&inspect), "{operation}");
+        let explained = registry
+            .called(tool)
+            .unwrap()
+            .execute(inspect, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(explained["operation"], operation);
+        assert!(!validator.is_valid(&json!({"explain":true})));
+        assert!(!validator.is_valid(&json!({"operation":"unknown","explain":true})));
+        for bare in [
+            json!({"operation":operation}),
+            json!({"operation":operation,"explain":false}),
+        ] {
+            assert_eq!(validator.is_valid(&bare), !needs_arguments, "{operation}");
+        }
+        call["operation"] = json!(operation);
+        assert!(validator.is_valid(&call), "{operation}");
+        if needs_arguments {
+            for key in ["path", "query", "body"] {
+                if call.get(key).is_some() {
+                    let mut incomplete = call.clone();
+                    incomplete.as_object_mut().unwrap().remove(key);
+                    assert!(!validator.is_valid(&incomplete), "{operation} {key}");
+                    incomplete[key] = json!({});
+                    if operation != "update_topic" || key != "body" {
+                        assert!(!validator.is_valid(&incomplete), "{operation} {key}");
+                    }
+                    incomplete["explain"] = json!(true);
+                    assert!(validator.is_valid(&incomplete), "{operation} {key}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_help_gives_just_the_fields_the_operation_takes() {
+    use serde_json::json;
+
+    let (registry, ctx, _root) = discovery_session().await;
+    let help = registry.called("tool_help").unwrap();
+    for (tool, operation, fields, needed) in [
+        ("login", "list", "action", "action"),
+        (
+            "login",
+            "ask",
+            "action name purpose kind username site",
+            "action name purpose",
+        ),
+        (
+            "agent_definition",
+            "clear_default",
+            "action scope",
+            "action",
+        ),
+        (
+            "agent_definition",
+            "set_default",
+            "action id scope",
+            "action id",
+        ),
+        ("agent_definition", "delete", "action id scope", "action id"),
+        ("agent_definition", "list", "action", "action"),
+        ("task_definition", "delete", "action id", "action id"),
+        ("task_definition", "list", "action", "action"),
+        ("session_values", "remove", "action name", "action name"),
+        (
+            "session_values",
+            "set",
+            "action name value",
+            "action name value",
+        ),
+        (
+            "workflow_scripts",
+            "save",
+            "action name source description",
+            "action name source",
+        ),
+        (
+            "workflow_scripts",
+            "update",
+            "action name source description",
+            "action name",
+        ),
+        (
+            "surface_write",
+            "create",
+            "action title session_id",
+            "action title",
+        ),
+        (
+            "surface_write",
+            "edit",
+            "action surface_id surface_name session_id module_id expected_revision old_text new_text",
+            "action module_id expected_revision old_text new_text",
+        ),
+        ("surface_library", "list", "action tag", "action"),
+        (
+            "surface_library",
+            "add",
+            "action entry_id title session_id",
+            "action entry_id",
+        ),
+        (
+            "workflow_control",
+            "post_event",
+            "action run_id kind payload",
+            "action run_id kind payload",
+        ),
+        ("workflow_scripts", "list", "action", "action"),
+        (
+            "workflow_control",
+            "answer",
+            "action question_id verdict note fields",
+            "action question_id verdict",
+        ),
+        (
+            "knowledge_curate_orientation",
+            "retire",
+            "operation card_id",
+            "operation card_id",
+        ),
+        (
+            "knowledge_curate_orientation",
+            "supersede",
+            "operation card_id replacement_card_id",
+            "operation card_id replacement_card_id",
+        ),
+        (
+            "knowledge_curate_orientation",
+            "author",
+            "operation title content observation_ids",
+            "operation title content observation_ids",
+        ),
+        ("schedule", "list", "action", "action"),
+        (
+            "schedule",
+            "runs",
+            "action schedule_id",
+            "action schedule_id",
+        ),
+        (
+            "schedule",
+            "pause",
+            "action schedule_id",
+            "action schedule_id",
+        ),
+        (
+            "schedule",
+            "send_again",
+            "action schedule_id run_id destination",
+            "action schedule_id run_id",
+        ),
+        (
+            "plugin_package",
+            "install",
+            "action source_path topic_id scope",
+            "action source_path",
+        ),
+        (
+            "plugin_settings",
+            "read",
+            "action plugin section key",
+            "action plugin section",
+        ),
+        ("plugin_package", "list", "action", "action"),
+        ("session_effort", "read", "action", "action"),
+        ("plugin_settings", "list", "action", "action"),
+        ("model_provider", "list", "action", "action"),
+    ] {
+        let result = help
+            .execute(json!({"tool": tool, "operation": operation}), &ctx)
+            .await
+            .unwrap();
+        let schema = &result["arguments_schema"];
+        let actual = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            actual,
+            fields.split_whitespace().collect(),
+            "{tool} {operation}"
+        );
+        let required = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            required,
+            needed.split_whitespace().collect(),
+            "{tool} {operation}"
+        );
+        jsonschema::validator_for(schema).unwrap();
+    }
+
+    // Narrowing reads and deletions must leave writes complete.
+    for (tool, operation, call) in [
+        (
+            "login",
+            "ask",
+            json!({"action":"ask","name":"Account","purpose":"Test","site":"https://example.org"}),
+        ),
+        (
+            "workflow_control",
+            "answer",
+            json!({"action":"answer","question_id":"hold:abc","verdict":"confirmed","note":"yes"}),
+        ),
+        (
+            "schedule",
+            "create",
+            json!({"action":"create","message":"Work","timing":"cron","cron":"0 10 * * *","session":"fresh","agent_id":"a","runs_need":[]}),
+        ),
+        (
+            "schedule",
+            "update",
+            json!({"action":"update","schedule_id":"s","timing":"every","every":"5m","remove_script":true,"gate_action":"clear"}),
+        ),
+        (
+            "agent_definition",
+            "create",
+            json!({"action":"create","id":"a","display_name":"A","description":"A","instructions":"Work","scope":"topic","tool_permissions":null}),
+        ),
+        (
+            "agent_definition",
+            "update",
+            json!({"action":"update","id":"a","output_schema":{}}),
+        ),
+        (
+            "task_definition",
+            "upsert",
+            json!({"action":"upsert","id":"a","instructions":"Work","output_max_retries":1}),
+        ),
+        (
+            "workflow_scripts",
+            "update",
+            json!({"action":"update","name":"plan","description":"Plan"}),
+        ),
+    ] {
+        let result = help
+            .execute(json!({"tool":tool, "operation":operation}), &ctx)
+            .await
+            .unwrap();
+        if tool == "schedule" {
+            let fields = &result["arguments_schema"]["properties"];
+            for key in [
+                "at",
+                "every",
+                "cron",
+                "routing",
+                "script",
+                "message",
+                "timing",
+                "runs_need",
+            ] {
+                assert!(fields.get(key).is_some(), "{operation} needs {key}");
+            }
+            assert_eq!(fields.get("agent_id").is_some(), operation == "create");
+            assert_eq!(fields.get("remove_script").is_some(), operation == "update");
+            assert!(fields.get("destination").is_none());
+        }
+        let whole = help
+            .execute(json!({"tool":tool, "whole":true}), &ctx)
+            .await
+            .unwrap();
+        for schema in [&result["arguments_schema"], &whole["arguments_schema"]] {
+            let validator = jsonschema::validator_for(schema).unwrap();
+            assert!(validator.is_valid(&call), "{tool} {operation}");
+            let incomplete = match tool {
+                "workflow_scripts" => json!({"action":"update","name":"plan"}),
+                "login" => json!({"action":"ask","name":"Account"}),
+                "workflow_control" => json!({"action":"answer","question_id":"hold:abc"}),
+                "task_definition" => json!({"action":"upsert","id":"a"}),
+                "schedule" if operation == "create" => {
+                    json!({"action":"create","timing":"every","message":"Work"})
+                }
+                _ => json!({"action":operation}),
+            };
+            assert!(!validator.is_valid(&incomplete), "{tool} {operation}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surface_tools_sent_to_the_provider_cover_only_the_granted_work() {
+    let surface_offer = async |allowed: &[&str]| {
+        let (tools, _) = opening(allowing(allowed), &[]).await;
+        tools
+            .into_iter()
+            .filter(|tool| tool["name"].as_str().unwrap().starts_with("surface"))
+            .map(|tool| {
+                (
+                    tool["name"].as_str().unwrap().to_string(),
+                    tool["parameters"]["properties"].clone(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let read = surface_offer(&["surfaces-read"]).await;
+    assert_eq!(read.len(), 2);
+    assert!(read["surface_read"].get("resolved_notes").is_none());
+    assert!(
+        read.values()
+            .all(|fields| fields.get("session_id").is_none())
+    );
+    assert_eq!(
+        read["surface_library"]["action"]["enum"],
+        serde_json::json!(["list", "add"])
+    );
+    let write = surface_offer(&["surfaces-write"]).await;
+    assert_eq!(write.len(), 1);
+    assert!(write["surface_write"].get("session_id").is_none());
+    let actions = write["surface_write"]["action"]["enum"].as_array().unwrap();
+    assert!(actions.iter().any(|a| a == "edit"));
+    assert!(!actions.iter().any(|a| a == "restore" || a == "edit_note"));
+    let full = surface_offer(&["surface"]).await;
+    assert_eq!(full.len(), 3);
+    assert!(!full.contains_key("surface"));
+    assert!(
+        full.values()
+            .all(|fields| fields.get("session_id").is_some() && fields.get("operation").is_none())
+    );
+    assert!(full["surface_read"].get("resolved_notes").is_some());
+    for (tool, action) in [
+        ("surface_write", "restore_note"),
+        ("surface_library", "open"),
+        ("surface_library", "update"),
+    ] {
+        assert!(
+            full[tool]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == action)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn denying_workflow_names_still_offers_the_event_grant() {
+    let mut config = allowing(&["run_event_post", "workflow_hold"]);
+    config.runtime.tools.permissions.deny = vec!["workflow_*".into()];
+    let (tools, _) = opening(config, &[]).await;
+    let control = tools
+        .iter()
+        .find(|t| t["name"] == "workflow_control")
+        .unwrap();
+    let properties = &control["parameters"]["properties"];
+    assert!(
+        properties["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("post_event"))
+    );
+    assert!(properties.get("for_person").is_none());
+    assert!(!tools.iter().any(|t| t["name"] == "workflow_inspect"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_separately_reviewed_read_keeps_the_questions_view_in_the_opening() {
+    for reader in ["workflow_run_status", "workflow"] {
+        let mut config = allowing(&["workflow_hold", reader]);
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple(reader.into())];
+        let (tools, _) = Box::pin(opening(config, &[])).await;
+        let inspect = tools
+            .iter()
+            .find(|t| t["name"] == "workflow_inspect")
+            .unwrap();
+        swage_tool::validation::validate_tool_schema(
+            "workflow_inspect",
+            &inspect["parameters"],
+            &serde_json::json!({"view":"questions"}),
+        )
+        .unwrap();
+        assert!(
+            inspect["parameters"]["properties"]["view"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("questions"))
+        );
+    }
 }

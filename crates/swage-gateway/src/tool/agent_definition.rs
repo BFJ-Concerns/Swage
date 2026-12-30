@@ -820,6 +820,28 @@ impl Tool for AgentDefinitionTool {
                     "description": "How many times a reply failing `output_schema` is retried before the turn fails, in place of the configured default."
                 }
             },
+            "oneOf": [
+                { "properties": { "action": { "const": "list" } } },
+                { "properties": { "action": { "const": "clear_default" } } },
+                { "properties": { "action": { "enum": ["set_default", "delete"] } }, "required": ["id"] },
+                {
+                    "properties": {
+                        "action": { "const": "create" },
+                        "model_id": true, "light_work": true, "tool_permissions": true,
+                        "skills": true, "output_schema": true, "output_max_retries": true
+                    },
+                    "required": ["id", "display_name", "description", "instructions"]
+                },
+                {
+                    "properties": {
+                        "action": { "const": "update" },
+                        "display_name": true, "description": true, "instructions": true,
+                        "model_id": true, "light_work": true, "tool_permissions": true,
+                        "skills": true, "output_schema": true, "output_max_retries": true
+                    },
+                    "required": ["id"]
+                }
+            ],
             "required": ["action"],
             "additionalProperties": false
         })

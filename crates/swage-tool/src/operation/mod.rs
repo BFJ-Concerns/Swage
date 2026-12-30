@@ -27,7 +27,7 @@ pub mod surfaces;
 pub mod workflows;
 
 #[cfg(test)]
-mod example;
+pub(crate) mod example;
 
 fn joins() -> impl Iterator<Item = &'static JoinedTool> {
     const FAMILIES: &[&[JoinedTool]] = &[
@@ -43,7 +43,9 @@ fn joins() -> impl Iterator<Item = &'static JoinedTool> {
 
 /// A rule can name this grant directly or by any of its other names.
 /// Include a fresh tool name in aliases only for the work it gives.
-/// A retained wire name keeps its previous reach.
+/// Aliases are exact selectors, including in bundles. A denial pattern
+/// still sees the grant's own name. A retained wire name keeps its
+/// previous reach.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Grant {
     pub name: &'static str,
@@ -198,7 +200,9 @@ pub(crate) fn project(
     visible: impl Fn(&str) -> bool,
 ) -> Option<(String, Value)> {
     let Some(join) = joined(tool.name()) else {
-        return Some((tool.description().to_owned(), tool.parameters()));
+        return tool
+            .describe_with_grants(&[], &visible)
+            .or_else(|| Some((tool.description().to_owned(), tool.parameters())));
     };
     let operations: Vec<_> = join
         .operations
@@ -209,7 +213,7 @@ pub(crate) fn project(
     if operations.is_empty() {
         return None;
     }
-    tool.describe_operations(&operations)
+    tool.describe_with_grants(&operations, &visible)
 }
 
 /// Expanding a grant a second time must never give more work. A shared

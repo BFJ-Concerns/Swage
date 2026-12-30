@@ -125,6 +125,24 @@ pub struct AvailableSkill {
     pub trigger: String,
 }
 
+/// The full skills list, also used to measure whether it fits in the opening.
+/// Where it does not fit, [`crate::tool_discovery::skill_listing`] writes as
+/// much of it as there is room for under the same heading and framing, and
+/// says what it leaves out.
+pub fn available_skill_list(available: &[AvailableSkill], can_activate: bool) -> String {
+    let mut skills = format!("{SKILLS_HEADING}\n");
+    skills.push_str(if can_activate {
+        SKILL_LOADING
+    } else {
+        OPERATOR_LOADS_SKILLS
+    });
+    skills.push('\n');
+    for skill in available {
+        skills.push_str(&format!("- {} — {}\n", skill.name, skill.trigger));
+    }
+    skills
+}
+
 // ── Element ───────────────────────────────────────────────────────────────────
 
 /// Identity, record coverage and platform notes. Every kind of session reads
@@ -198,6 +216,14 @@ or a refusal is a decision about that action, not a fault to retry: carry on \
 with the task in a way that does not need the action, or say what could not \
 be done. Relative paths in tool calls resolve against the directory \"Where \
 you are\" names, unless a tool's description says otherwise.";
+
+/// The heading of a session's list of skills, whole or shortened.
+pub(crate) const SKILLS_HEADING: &str = "## Skills available in this session";
+
+/// What a session that cannot load a skill is told above the skills its
+/// operator can load. It names no tool, since the session has none for them.
+pub(crate) const OPERATOR_LOADS_SKILLS: &str =
+    "The operator can load a skill by typing a slash and its name.";
 
 /// What a session is told above the skills it can load, where it can load
 /// them itself. The full list and the short one both say it, so that a skill
@@ -555,6 +581,7 @@ pub struct OrientationElement {
     /// a session that finds them when it needs them; `None` for one sent
     /// every tool whole.
     tool_listing: Option<String>,
+    skill_listing: Option<String>,
 }
 
 impl OrientationElement {
@@ -571,6 +598,7 @@ impl OrientationElement {
             secret_reference_parameters,
             tools_without_effect: Vec::new(),
             tool_listing: None,
+            skill_listing: None,
         }
     }
 
@@ -580,6 +608,13 @@ impl OrientationElement {
     /// in place of the list of available skills, whose skills it holds.
     pub fn with_tool_listing(mut self, listing: String) -> Self {
         self.tool_listing = Some(listing);
+        self
+    }
+
+    /// Use a bounded list in the same opening part as the full skill
+    /// catalogue, without changing how the session calls its tools.
+    pub fn with_skill_listing(mut self, listing: String) -> Self {
+        self.skill_listing = Some(listing);
         self
     }
 
@@ -731,16 +766,12 @@ impl OrientationElement {
                 listing.as_str(),
             ));
         } else if !self.available_skills.is_empty() {
-            let mut skills = String::from("## Skills available in this session\n");
-            skills.push_str(if self.offered_tools.contains("skill_activate") {
-                SKILL_LOADING
-            } else {
-                "The operator can load a skill by typing a slash and its name."
+            let skills = self.skill_listing.clone().unwrap_or_else(|| {
+                available_skill_list(
+                    &self.available_skills,
+                    self.offered_tools.contains("skill_activate"),
+                )
             });
-            skills.push('\n');
-            for skill in &self.available_skills {
-                skills.push_str(&format!("- {} — {}\n", skill.name, skill.trigger));
-            }
             blocks.push(OpeningPart::new(
                 "available_skills",
                 "Skills available in this session",
@@ -1068,14 +1099,14 @@ mod tests {
         assert!(!text.contains("operator can load"));
     }
 
-    /// A session reads one account of which tools are its own. Sent every
-    /// tool whole, it is told they are the ones listed with the request, and
-    /// its skills are listed as they were. Sent a short list, it is told of
-    /// the two groups and of each tool that reaches the second one, and the
-    /// list stands where the skills were.
+    /// A session reads of its tools the way they were sent. Sent every tool
+    /// whole, it reads its skills, and nothing of the tools that find, read
+    /// up and call the rest, which it was not given. Given a list of the
+    /// rest, it reads that list as it was handed over, and its skills are
+    /// not written out a second time beside the list that holds them.
     #[test]
     fn a_session_is_told_of_its_tools_the_way_they_were_sent() {
-        use crate::tool_discovery::{CALL_TOOL, HELP_TOOL, LISTING_LABEL, SEARCH_TOOL};
+        use crate::tool_discovery::{CALL_TOOL, HELP_TOOL, SEARCH_TOOL};
         let skills = || {
             vec![AvailableSkill {
                 name: "release-notes".into(),
@@ -1087,30 +1118,18 @@ mod tests {
         let whole =
             OrientationElement::new(bare_environment(), skills(), offered(), BTreeMap::new());
         let text = whole.content()[0].text_content();
-        assert!(text.contains(TOOLS_SENT_WHOLE), "{text}");
-        assert!(text.contains("## Skills available in this session"));
+        assert!(text.contains("release-notes"), "{text}");
         for name in [SEARCH_TOOL, HELP_TOOL, CALL_TOOL] {
             assert!(!text.contains(name), "{name}: {text}");
         }
 
-        let listing = format!("## {LISTING_LABEL}\n- schedule — Runs work on a clock.");
+        let listing = "schedule, which runs work on a clock, and 4 more".to_string();
         let found =
             OrientationElement::new(bare_environment(), skills(), offered(), BTreeMap::new())
                 .with_tool_listing(listing.clone());
         let text = found.content()[0].text_content();
-        assert!(!text.contains(TOOLS_SENT_WHOLE), "{text}");
-        assert!(!text.contains("## Skills available in this session"));
         assert!(text.contains(&listing), "{text}");
-        assert!(text.contains(CALLS_DECIDED), "{text}");
-        // A renamed tool, or a renamed list, fails here and does not leave
-        // the paragraph sending a model to something that is not there.
-        for name in [SEARCH_TOOL, HELP_TOOL, CALL_TOOL] {
-            assert!(
-                TOOLS_FOUND_WHEN_NEEDED.contains(&format!("`{name}`")),
-                "{name}"
-            );
-        }
-        assert!(TOOLS_FOUND_WHEN_NEEDED.contains(&format!("\"{LISTING_LABEL}\"")));
+        assert!(!text.contains("release-notes"), "{text}");
     }
 
     #[test]

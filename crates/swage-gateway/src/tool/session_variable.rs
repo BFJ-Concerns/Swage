@@ -48,7 +48,10 @@ impl Tool for SessionVariableTool {
             "action":{"type":"string","enum":["set","remove"]},
             "name":{"type":"string","description":"A lowercase name containing letters, digits, or hyphens."},
             "value":{"type":"string","description":"Opaque text to save. Required for set; ignored for remove."}
-        },"required":["action","name"]})
+        },"oneOf":[
+            {"properties":{"action":{"const":"set"}},"required":["value"]},
+            {"properties":{"action":{"const":"remove"}}}
+        ],"required":["action","name"]})
     }
     fn requires_device_execution(&self) -> bool {
         true

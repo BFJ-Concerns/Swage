@@ -34,6 +34,14 @@ pub async fn account_for_run(
         .filter(|record| record.topic_id == session.topic_id)
         .ok_or_else(|| format!("workflow run {run_id} was not found"))?;
 
+    account(state, record).await
+}
+
+pub(super) async fn account(
+    state: &AppState,
+    record: swage_storage::WorkflowRunRecord,
+) -> Result<Value, String> {
+    let run_id = record.id;
     let account = record
         .terminal_account
         .map(serde_json::from_value::<WorkflowRunTerminalAccount>)

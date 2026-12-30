@@ -280,6 +280,13 @@ pub struct WorkflowFindingDisposition {
     pub note: Option<String>,
 }
 
+impl WorkflowFindingDisposition {
+    pub fn list_schema() -> Value {
+        serde_json::to_value(schemars::schema_for!(Vec<Self>))
+            .expect("dispositions schema serialises")
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkflowFindingAction {

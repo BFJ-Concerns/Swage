@@ -360,7 +360,7 @@ fn element_holds_a_secret(element: &KeptElement, values: &[String]) -> bool {
 /// `now`, no longer has. Their instructions, or how those begin, still stand
 /// in the calls' results.
 fn withdrawn_skills(history: &[ChatMessage], now: &[KeptElement]) -> Vec<OpeningChange> {
-    let mut calls: Vec<(&str, &str)> = Vec::new();
+    let mut calls: Vec<(&str, Option<&str>)> = Vec::new();
     let mut loaded = BTreeSet::new();
     for part in history
         .iter()
@@ -375,11 +375,11 @@ fn withdrawn_skills(history: &[ChatMessage], now: &[KeptElement]) -> Vec<Opening
                 arguments,
                 ..
             } => {
-                if name == crate::tool::skill_activate::SKILL_ACTIVATE_TOOL
-                    && let Some(skill) = arguments["name"].as_str()
-                {
-                    calls.push((call_id, skill));
-                }
+                // A page answers a call too, but loads no skill.
+                let skill = arguments["name"].as_str().filter(|skill| {
+                    name == crate::tool::skill_activate::SKILL_ACTIVATE_TOOL && !skill.is_empty()
+                });
+                calls.push((call_id, skill));
             }
             ToolReplayPart::ToolResult {
                 call_id, is_error, ..
@@ -388,7 +388,7 @@ fn withdrawn_skills(history: &[ChatMessage], now: &[KeptElement]) -> Vec<Opening
                 // call of its id that has none yet.
                 if let Some(at) = calls.iter().position(|(id, _)| id == call_id) {
                     let (_, skill) = calls.remove(at);
-                    if !is_error {
+                    if !is_error && let Some(skill) = skill {
                         loaded.insert(skill);
                     }
                 }
@@ -803,12 +803,15 @@ pub(super) async fn settle(
                         })
                         .collect();
                     changed.extend(tool_changes);
-                    let withdrawn_definition_holds_one = definitions.iter().any(|definition| {
-                        !tools.contains_key(definition["name"].as_str().unwrap_or_default())
+                    // Keeping a withdrawn tool can also restore text in
+                    // another definition that a fresh opening would omit.
+                    let restored_definition_holds_one = definitions.iter().any(|definition| {
+                        let name = definition["name"].as_str().unwrap_or_default();
+                        tools.get(name).is_none_or(|(_, fresh)| fresh != definition)
                             && holds_a_secret(&definition.to_string(), values)
                     });
                     let note = change_note(&changed);
-                    if withdrawn_definition_holds_one
+                    if restored_definition_holds_one
                         || note
                             .as_deref()
                             .is_some_and(|note| holds_a_secret(note, values))
