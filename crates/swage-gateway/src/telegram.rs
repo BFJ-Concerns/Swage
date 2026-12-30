@@ -1108,16 +1108,15 @@ fn link_code_from_text(text: &str) -> Option<String> {
 pub(crate) async fn recover_interrupted_link_commands(
     state: &AppState,
 ) -> Result<usize, GatewayError> {
-    let pending = state
-        .storage
-        .list_pending_link_commands("telegram")
-        .await?;
+    let pending = state.storage.list_pending_link_commands("telegram").await?;
     let mut recovered = 0usize;
     for command in pending {
         if !command.sending {
             continue;
         }
-        let outcome = command.outcome.unwrap_or(PendingLinkCommandOutcome::Invalid);
+        let outcome = command
+            .outcome
+            .unwrap_or(PendingLinkCommandOutcome::Invalid);
         let reason = "Swage stopped before Telegram confirmed the link reply.";
         if let Err(error) = record_telegram_audit(
             state,
@@ -1135,7 +1134,10 @@ pub(crate) async fn recover_interrupted_link_commands(
         {
             warn!("failed to audit interrupted telegram link reply: {error}");
         }
-        state.storage.finish_pending_link_command(command.id).await?;
+        state
+            .storage
+            .finish_pending_link_command(command.id)
+            .await?;
         recovered += 1;
     }
     Ok(recovered)
@@ -1197,20 +1199,21 @@ async fn process_pending_link_command(
     {
         return Ok(());
     }
-    if !state
-        .storage
-        .begin_pending_link_reply(command.id)
-        .await?
-    {
+    if !state.storage.begin_pending_link_reply(command.id).await? {
         return Ok(());
     }
     let reply_text = link_reply_text(outcome);
     let sent = client
-        .send_while(Some(&command.account), &command.conversation, reply_text, || {
-            !state
-                .turn_shutdown_started
-                .load(std::sync::atomic::Ordering::Acquire)
-        })
+        .send_while(
+            Some(&command.account),
+            &command.conversation,
+            reply_text,
+            || {
+                !state
+                    .turn_shutdown_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+            },
+        )
         .await;
     match sent {
         Ok(None) => {
@@ -1229,7 +1232,10 @@ async fn process_pending_link_command(
                 }),
             )
             .await;
-            state.storage.finish_pending_link_command(command.id).await?;
+            state
+                .storage
+                .finish_pending_link_command(command.id)
+                .await?;
         }
         Err(error) if error.unanswered || error.confirmed_parts > 0 => {
             let reason = error.to_string();
@@ -1246,7 +1252,10 @@ async fn process_pending_link_command(
                 }),
             )
             .await;
-            state.storage.finish_pending_link_command(command.id).await?;
+            state
+                .storage
+                .finish_pending_link_command(command.id)
+                .await?;
         }
         Err(error) => {
             let reason = error.to_string();
@@ -1263,7 +1272,10 @@ async fn process_pending_link_command(
                 }),
             )
             .await;
-            state.storage.finish_pending_link_command(command.id).await?;
+            state
+                .storage
+                .finish_pending_link_command(command.id)
+                .await?;
         }
     }
     Ok(())
@@ -3742,10 +3754,7 @@ mod tests {
         );
         state2.telegram = Some(client2.clone());
 
-        assert_eq!(
-            recover_interrupted_link_commands(&state2).await.unwrap(),
-            0
-        );
+        assert_eq!(recover_interrupted_link_commands(&state2).await.unwrap(), 0);
         // Draining the channel queue processes pending link commands first, so
         // chat 777's message in the same batch finds its new link.
         crate::channel_gateway::drain_channel_queue_checked(&state2)
@@ -3772,7 +3781,11 @@ mod tests {
         );
         assert_eq!(count_for("500", "reply-1"), 1);
         assert_eq!(count_for("777", "reply-2"), 1);
-        assert_eq!(sent.len(), 4, "no message or link reply may repeat: {sent:?}");
+        assert_eq!(
+            sent.len(),
+            4,
+            "no message or link reply may repeat: {sent:?}"
+        );
         assert!(
             reopened
                 .list_pending_link_commands("telegram")
@@ -3851,7 +3864,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_redeem.len(), 1);
-        assert_eq!(after_redeem[0].outcome, Some(PendingLinkCommandOutcome::Linked));
+        assert_eq!(
+            after_redeem[0].outcome,
+            Some(PendingLinkCommandOutcome::Linked)
+        );
         assert!(after_redeem[0].code_digest.is_none());
         assert!(!after_redeem[0].sending);
 
@@ -3909,7 +3925,11 @@ mod tests {
         drain_pending_link_commands(&state2).await;
 
         let sent = telegram.sent.lock().unwrap().clone();
-        assert_eq!(sent.len(), 1, "only unsent confirmation 701 should send: {sent:?}");
+        assert_eq!(
+            sent.len(),
+            1,
+            "only unsent confirmation 701 should send: {sent:?}"
+        );
         assert_eq!(sent[0].chat_id, "701");
         assert_eq!(sent[0].text, "Telegram is linked to Swage.");
         assert!(

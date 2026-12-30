@@ -1125,7 +1125,11 @@ async fn a_queued_report_never_goes_to_a_destination_added_after_start_and_respe
         problem.contains("removed from the schedule"),
         "withheld delivery must explain why it needs a new decision: {problem}"
     );
-    let recorded = reopened.get_schedule_run(settled.id).await.unwrap().unwrap();
+    let recorded = reopened
+        .get_schedule_run(settled.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(recorded.instructions.as_deref(), Some("Prepare report A"));
 
     // An explicit Send again delivers only to the run's original destination A.

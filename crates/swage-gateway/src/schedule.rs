@@ -2548,8 +2548,10 @@ async fn agent_outcome(
         from,
         &message,
         |secrets| {
-            let name =
-                name_in_notice_for(instructions.as_deref().unwrap_or(&schedule.message), secrets);
+            let name = name_in_notice_for(
+                instructions.as_deref().unwrap_or(&schedule.message),
+                secrets,
+            );
             let mut notice = format!("“{name}”\n\n{explanation} See the run in Swage for details.");
             if schedule.kind != ScheduleKind::OneShot {
                 notice.push_str(
@@ -2560,7 +2562,7 @@ async fn agent_outcome(
             notice
         },
     )) as futures::future::BoxFuture<'_, _>)
-    .await
+        .await
     {
         Ok(told) => told,
         Err(error) => {
@@ -2746,9 +2748,14 @@ async fn tell_of_trouble_from(
             text
         });
     let problem = (Box::pin(delivery::send_all(
-        state, schedule, run_id, from, &notice, Sends::Notice,
+        state,
+        schedule,
+        run_id,
+        from,
+        &notice,
+        Sends::Notice,
     )) as futures::future::BoxFuture<'_, _>)
-    .await?;
+        .await?;
     if let Some(problem) = problem {
         tracing::warn!(schedule_id = %schedule.id, %run_id, %problem, "schedule notice delivery problem");
     }
@@ -2953,7 +2960,9 @@ fn schedule_targets(schedule: &Schedule) -> Result<Vec<DeliveryTarget>, GatewayE
     routing_targets(&schedule.delivery_routing)
 }
 
-fn routing_targets(delivery_routing: &serde_json::Value) -> Result<Vec<DeliveryTarget>, GatewayError> {
+fn routing_targets(
+    delivery_routing: &serde_json::Value,
+) -> Result<Vec<DeliveryTarget>, GatewayError> {
     let routing: DeliveryRoutingRequest = serde_json::from_value(delivery_routing.clone())
         .map_err(|error| {
             GatewayError::ValidationError(format!("invalid stored delivery routing: {error}"))

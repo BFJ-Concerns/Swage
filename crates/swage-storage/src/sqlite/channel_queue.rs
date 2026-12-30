@@ -83,15 +83,13 @@ fn row_to_channel_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelIn
 }
 
 fn parse_link_outcome(value: String) -> rusqlite::Result<PendingLinkCommandOutcome> {
-    value
-        .parse::<PendingLinkCommandOutcome>()
-        .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                0,
-                rusqlite::types::Type::Text,
-                Box::new(ParseError(error)),
-            )
-        })
+    value.parse::<PendingLinkCommandOutcome>().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(ParseError(error)),
+        )
+    })
 }
 
 fn row_to_pending_link_command(

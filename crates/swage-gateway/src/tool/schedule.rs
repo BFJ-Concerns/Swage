@@ -752,8 +752,8 @@ async fn resolve_send_again_plan(
                 };
                 lines.push(line);
 
-                let partial = delivery.received_bytes > 0
-                    && delivery.received_bytes < delivery.content.len();
+                let partial =
+                    delivery.received_bytes > 0 && delivery.received_bytes < delivery.content.len();
                 let mut text = if partial {
                     delivery
                         .content
@@ -779,9 +779,11 @@ async fn resolve_send_again_plan(
     } else {
         "Message to send"
     };
-    let same_content = previews
-        .first()
-        .is_some_and(|first| previews.iter().all(|one| one.1 == first.1 && one.2 == first.2));
+    let same_content = previews.first().is_some_and(|first| {
+        previews
+            .iter()
+            .all(|one| one.1 == first.1 && one.2 == first.2)
+    });
     let content_section = if same_content {
         let (_, partial, text) = &previews[0];
         let heading = if *partial {

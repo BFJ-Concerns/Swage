@@ -2433,8 +2433,8 @@ mod tests {
         use crate::channel_gateway::{DeliveryTarget, ExternalChannelIntegration};
         use crate::tool::schedule::ScheduleTool;
         use swage_protocol::client::schedule::{
-            CreateScheduleRequest, ScheduleRunState, ScheduleRunTrigger,
-            ScheduleScript, ScheduleScriptUpdate, ScheduleSpec, ScriptFollowUp, SessionPolicy,
+            CreateScheduleRequest, ScheduleRunState, ScheduleRunTrigger, ScheduleScript,
+            ScheduleScriptUpdate, ScheduleSpec, ScriptFollowUp, SessionPolicy,
             UpdateScheduleRequest,
         };
         use swage_storage::{
@@ -2529,7 +2529,12 @@ mod tests {
         let stop_params = json!({"action": "stop_script", "schedule_id": created.id.to_string()});
         let stop_ctx = ctx.clone().with_call_admission(Admission::default());
         let paused = dispatcher
-            .dispatch("schedule", stop_params.clone(), &stop_ctx, &gateway.agent_id)
+            .dispatch(
+                "schedule",
+                stop_params.clone(),
+                &stop_ctx,
+                &gateway.agent_id,
+            )
             .await
             .unwrap_err();
         let swage_core::ToolError::RequiresApproval { call } = paused else {

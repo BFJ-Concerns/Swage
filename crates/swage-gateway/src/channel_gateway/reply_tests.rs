@@ -844,7 +844,9 @@ async fn a_pending_chat_reply_survives_reopening_a_file_backed_store() {
     let state = AppState::for_test(
         storage.clone(),
         storage.clone(),
-        Arc::new(MultiRoundMockProvider::new(vec![says("Saved across restart")])),
+        Arc::new(MultiRoundMockProvider::new(vec![says(
+            "Saved across restart",
+        )])),
         Default::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
