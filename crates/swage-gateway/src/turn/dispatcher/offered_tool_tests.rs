@@ -47,6 +47,17 @@ async fn an_approval_gated_tool_is_offered_on_either_runtime() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_plugin_tool_discloses_its_action_scope_before_it_is_offered() {
+    for (selector, alternatives) in [
+        ("operation", "oneOf"),
+        ("mode", "oneOf"),
+        ("action", "anyOf"),
+    ] {
+        check_plugin_scope_and_help(selector, alternatives).await;
+    }
+}
+
+async fn check_plugin_scope_and_help(selector: &str, alternatives: &str) {
+    use serde_json::json;
     use swage_storage::store::Storage;
 
     let root = tempfile::tempdir().unwrap();
@@ -88,17 +99,20 @@ action_argument = "operation"
 [provides.tools.parameters]
 type = "object"
 required = ["operation"]
-properties = { operation = { enum = ["read", "clear"] }, item = { type = "string" } }
+properties = { operation = { enum = ["read", "clear"] }, item = { type = "string", description = "LONG" }, verbose = { type = "boolean" } }
 oneOf = [
     { properties = { operation = { const = "read" } } },
-    { properties = { operation = { const = "clear" } }, required = ["item"] },
+    { properties = { operation = { enum = ["clear"] } }, required = ["item"] },
 ]
 
 [[provides.tools]]
 name = "whole_demo"
 description = "Reads an item."
 parameters = { type = "object" }
-"#,
+"#
+            .replace("operation", selector)
+            .replace("oneOf", alternatives)
+            .replace("LONG", &"An item. ".repeat(400)),
     )
     .unwrap();
     std::fs::write(
@@ -161,7 +175,7 @@ swage.provide.tool("whole_demo", () => null);
     let subject = |operation: &str| {
         swage_tool::approval_subject::approval_subject(
             tool.as_ref(),
-            &serde_json::json!({"operation": operation}),
+            &json!({(selector): operation}),
         )
     };
     assert!(!answers.cover(&subject("read")));
@@ -170,19 +184,66 @@ swage.provide.tool("whole_demo", () => null);
     let dispatcher = swage_tool::dispatch::ToolDispatcher::allow_all([Arc::clone(&tool)]);
     let ctx = swage_tool::context::MockToolContext::new("gateway", session.id.to_string());
     let missing = dispatcher
-        .dispatch(
-            "scoped_demo",
-            serde_json::json!({"operation": "clear"}),
-            &ctx,
-            "gateway",
-        )
+        .dispatch("scoped_demo", json!({(selector): "clear"}), &ctx, "gateway")
         .await
         .expect_err("clear needs an item");
+    if alternatives == "oneOf" {
+        assert!(
+            missing
+                .to_string()
+                .contains("\"item\" is a required property"),
+            "{missing}"
+        );
+    }
+
+    let mut registry = dispatcher.registry().withholding(&[]);
+    crate::turn::discovery::register(&mut registry, Arc::new(dispatcher)).unwrap();
+    let help = registry.called("tool_help").unwrap();
+    let ctx = crate::tool_executor::GatewayToolContext::new(
+        &ctx,
+        mpsc::unbounded_channel().0,
+        state.storage.clone(),
+    )
+    .with_app_state(Some(state));
+    let overview = help
+        .execute(json!({"tool":"scoped_demo"}), &ctx)
+        .await
+        .unwrap();
+    assert!(overview.get("arguments_schema").is_none());
+    assert_eq!(
+        overview["operations"],
+        json!([{"name":"read"}, {"name":"clear"}])
+    );
+    for operation in ["read", "clear"] {
+        let result = help
+            .execute(json!({"tool":"scoped_demo", "operation":operation}), &ctx)
+            .await
+            .unwrap();
+        let schema = &result["arguments_schema"];
+        let fields = &schema["properties"];
+        assert_eq!(fields[selector]["enum"], json!([operation]));
+        assert!(fields.get("verbose").is_some());
+        assert_eq!(fields.get("item").is_some(), operation == "clear");
+        let validator = jsonschema::validator_for(schema).unwrap();
+        assert_eq!(
+            validator.is_valid(&json!({(selector):"read", "verbose": true})),
+            operation == "read"
+        );
+        assert_eq!(
+            validator.is_valid(&json!({(selector):"clear", "item":"a"})),
+            operation == "clear"
+        );
+        assert!(!validator.is_valid(&json!({(selector):"clear"})));
+    }
+    let whole = help
+        .execute(json!({"tool":"scoped_demo", "whole":true}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(whole["arguments_schema"], tool.parameters());
     assert!(
-        missing
-            .to_string()
-            .contains("\"item\" is a required property"),
-        "{missing}"
+        help.execute(json!({"tool":"scoped_demo","operation":"unknown"}), &ctx)
+            .await
+            .is_err()
     );
 }
 
