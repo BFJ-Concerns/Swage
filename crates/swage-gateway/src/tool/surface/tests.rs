@@ -16,7 +16,11 @@ use swage_protocol::client::surface::{CreateSurfaceRequest, WriteSurfaceModuleRe
 /// A session of its own in a fresh topic, with a tool context speaking
 /// for an agent in it.
 async fn session_ctx() -> (GatewayToolContext, AppState, Uuid) {
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    context_with(SqliteStorage::in_memory().unwrap()).await
+}
+
+async fn context_with(storage: SqliteStorage) -> (GatewayToolContext, AppState, Uuid) {
+    let storage = Arc::new(storage);
     let topic = TopicStore::create(
         storage.as_ref(),
         NewTopic {
@@ -1051,4 +1055,84 @@ async fn a_catalogue_reader_can_copy_but_cannot_open_or_change_a_saved_entry() {
     assert_eq!(update["tags"], json!(["planning"]));
     call(json!({"action":"remove","entry_id":entry})).await;
     assert_eq!(call(json!({"action":"list"})).await["entries"], json!([]));
+}
+
+tokio::task_local! {
+    pub(super) static AFTER_READING: Arc<tokio::sync::Barrier>;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_racing_writer_keeps_their_revision_and_history_even_if_it_was_predicted() {
+    for action in ["edit", "rewrite"] {
+        for expected in [1, 0] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("store");
+            let (ctx, state, session) = context_with(SqliteStorage::open(&path).unwrap()).await;
+            let (page, modules) = surface_with(&ctx, &["Draft"]).await;
+            let module = modules[0];
+            let d = dispatcher(&[WRITE_TOOL], &[]);
+            let mut args = match action {
+                "edit" => json!({"action":"edit","old_text":"Draft","new_text":"Edited"}),
+                _ => json!({"action":"rewrite","source":"Rewritten"}),
+            };
+            args["surface_id"] = json!(page);
+            args["module_id"] = json!(module);
+            args["expected_revision"] = json!(expected);
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let first = AFTER_READING.scope(
+                barrier.clone(),
+                d.dispatch(WRITE_TOOL, args, &ctx, "gateway"),
+            );
+            let other = async {
+                barrier.wait().await;
+                surface::write_surface_module(
+                    &state,
+                    page,
+                    WriteSurfaceModuleRequest {
+                        module_id: Some(module),
+                        kind: None,
+                        source: "Their change".into(),
+                        expected_revision: Some(0),
+                    },
+                    "user",
+                    None,
+                )
+                .await
+                .unwrap();
+                barrier.wait().await;
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(first, other)
+            })
+            .await
+            .expect("the competing write ran after the read");
+            let result = result.unwrap().result;
+            assert_eq!(
+                result["outcome"], "stale",
+                "{action} expecting {expected}: {result}"
+            );
+            assert_eq!(
+                result["current"]["source"],
+                if expected == 1 {
+                    "Draft"
+                } else {
+                    "Their change"
+                }
+            );
+            drop(ctx);
+            drop(state);
+            let reopened = SqliteStorage::open(&path).unwrap();
+            let storage: &dyn Storage = &reopened;
+            let row = storage.get_surface_module(module).await.unwrap().unwrap();
+            assert_eq!((row.source.as_str(), row.revision), ("Their change", 1));
+            let history = storage.list_audit_events_by_session(session).await.unwrap();
+            let writes: Vec<_> = history
+                .iter()
+                .filter(|e| e.event_kind == "surface_module_written")
+                .collect();
+            assert_eq!(writes.len(), 2);
+            assert!(writes.iter().any(|e| e.metadata["prior_source"] == "Draft"
+                && e.metadata["new_source"] == "Their change"));
+        }
+    }
 }

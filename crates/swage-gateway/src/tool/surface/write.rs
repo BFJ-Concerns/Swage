@@ -293,13 +293,21 @@ async fn replace(
         .map_err(|e| failed(WRITE_TOOL, e))?
         .filter(|m| m.surface_id == surface_id)
         .ok_or_else(|| invalid(WRITE_TOOL, "No such module on this surface"))?;
-    // Let the guarded write report a stale revision even when the old
-    // passage no longer exists in the source.
-    let source = if revision == prior.revision {
-        edit(&prior.source)?
-    } else {
-        prior.source.clone()
-    };
+    #[cfg(test)]
+    if let Ok(barrier) = super::tests::AFTER_READING.try_with(Clone::clone) {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
+    // A newer revision could arrive after this read. Never submit the
+    // source of this revision under a different revision's guard.
+    if revision != prior.revision {
+        return Ok(json!(
+            surface::stale_module(state, prior)
+                .await
+                .map_err(|e| failed(WRITE_TOOL, e))?
+        ));
+    }
+    let source = edit(&prior.source)?;
     let before = prior.source.chars().count();
     let after = source.chars().count();
     let response = surface::write_surface_module(

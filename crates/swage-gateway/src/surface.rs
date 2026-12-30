@@ -820,10 +820,7 @@ pub async fn write_surface_module(
                 ModuleSourceReplacement::Stale(current) => {
                     // Nothing landed, so nothing is recorded or signalled: the
                     // refusal is the writer's to act on.
-                    let annotations = annotations_of(state, surface.id, current.id).await?;
-                    return Ok(WriteSurfaceModuleResponse::Stale {
-                        current: module_view(current, annotations),
-                    });
+                    return stale_module(state, current).await;
                 }
             }
         }
@@ -878,6 +875,16 @@ pub async fn write_surface_module(
     let annotations = annotations_of(state, surface.id, module.id).await?;
     Ok(WriteSurfaceModuleResponse::Written {
         module: module_view(module, annotations),
+    })
+}
+
+pub(crate) async fn stale_module(
+    state: &AppState,
+    current: SurfaceModule,
+) -> Result<WriteSurfaceModuleResponse, GatewayError> {
+    let annotations = annotations_of(state, current.surface_id, current.id).await?;
+    Ok(WriteSurfaceModuleResponse::Stale {
+        current: module_view(current, annotations),
     })
 }
 
