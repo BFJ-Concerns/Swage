@@ -44,7 +44,7 @@ impl Tool for SkillActivateTool {
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "The name from the available skills list, without a slash.",
+                    "description": "The skill's name as this session lists or finds it, without a slash.",
                     "pattern": "^[a-z0-9-]+$"
                 }
             },
