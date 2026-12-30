@@ -39,6 +39,10 @@ pub enum TextCut {
     /// A page from anywhere in a text. A value its edges are inside is part
     /// of it as the marker, and the next page begins behind that value.
     Page {
+        /// For a shell read, where the page ends in output, before any
+        /// newline and labelled stderr appended by the shell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_bytes: Option<usize>,
         before: String,
         after: String,
         /// Whether the text goes on behind `after`.

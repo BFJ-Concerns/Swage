@@ -1429,3 +1429,46 @@ async fn listing_a_workflow_read_during_the_turn_withholds_it_from_the_start() {
     assert!(run.get("questions").is_none(), "{run}");
     working.end().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joined_reader_keeps_the_next_page_but_asks_again_after_one_yes() {
+    let Some(turn) = turn_with(
+        PermissionPreset::TakesWhatItNeeds,
+        ATTENDED,
+        None,
+        |config| {
+            config.runtime.tools.permissions.allow = vec!["material_read".into()];
+            config.runtime.tools.permissions.require_approval =
+                vec![serde_json::from_value(json!("docs_read")).unwrap()];
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let working = turn
+        .at_work([(Approved, AnswerScope::Once), (Rejected, AnswerScope::Once)])
+        .await;
+    let first = working
+        .call(
+            "reference_read",
+            json!({"reference":"first-session","max_output_bytes":32}),
+        )
+        .await;
+    assert!(!first.is_error, "{}", first.content);
+    // The answer about the call precedes the result.
+    let first: Value = first
+        .content
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("{}", first.content));
+    let next = &first["follow_up"];
+    assert_eq!(next["tool"], "reference_read", "{first}");
+    assert_eq!(next["arguments"]["offset_bytes"], 32);
+    let refused = working
+        .call("reference_read", next["arguments"].clone())
+        .await;
+    assert!(refused.is_error);
+    assert_eq!(working.asked().len(), 2);
+    working.end().await;
+}

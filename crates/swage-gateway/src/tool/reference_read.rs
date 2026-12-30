@@ -326,6 +326,11 @@ mod tests {
                 }
             );
         }
+        assert!(matches!(
+            d.review_subject("material_read", &json!({"id":"first-session"}), &ctx)
+                .await,
+            Err(ToolError::InvalidParameters { .. })
+        ));
         assert!(
             d.dispatch(
                 "material_read",

@@ -641,11 +641,7 @@ impl SessionAnswers {
         tool_name: &str,
         tools: &swage_tool::registry::ToolRegistry,
     ) -> bool {
-        tools.get(tool_name).is_some_and(|tool| {
-            !swage_tool::approval_subject::asked_about_by_action(tool.as_ref())
-                && tool.version_review().is_none()
-                && self.cover_whole_tool(tool_name)
-        })
+        self.cover_whole_tool(tool_name) && tools.reviewed_as_a_whole(tool_name)
     }
 
     pub(crate) fn cover_whole_tool(&self, tool_name: &str) -> bool {
