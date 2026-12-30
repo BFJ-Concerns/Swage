@@ -413,7 +413,11 @@ async fn worktree_provisioning_journal_replays_lists_and_rejects_changed_argumen
     );
     drop(changed_tx);
     changed_task.await.unwrap();
-    state.worktree_host.shutdown().await;
+    storage
+        .update_workflow_run_state(run.id, "failed", None, None, Some("replay failed"))
+        .await
+        .unwrap();
+    state.worktree_host.shutdown(state.storage.as_ref()).await;
     assert!(
         !fixture
             .path()
@@ -915,7 +919,7 @@ async fn assert_live_workflow_workers_write_only_inside_their_own_worktrees() {
         .expect("provision a worktree no account names");
     assert!(unclaimed_path.path.exists());
 
-    state.worktree_host.shutdown().await;
+    state.worktree_host.shutdown(state.storage.as_ref()).await;
     assert!(
         !unclaimed_path.path.exists(),
         "shutdown must still reclaim a worktree no terminal account names"

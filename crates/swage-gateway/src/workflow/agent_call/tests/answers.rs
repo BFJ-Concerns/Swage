@@ -248,15 +248,20 @@ async fn two_questions_survive_restart_and_leave_room_for_other_work() {
         wait_for_provider_requests, wait_for_run_state,
     };
     use crate::workflow::{
-        resumption::resume_owed_workflow_runs, test_support::wait_for_active_workflow_run_release,
+        resumption::resume_owed_workflow_runs,
+        test_support::{grant_workspace, seed_git_repo, wait_for_active_workflow_run_release},
     };
     use swage_storage::ApprovalStore;
 
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("work.db");
-    let (id, questions) = {
+    let repo = root.path().join("repo");
+    seed_git_repo(&repo);
+    let workers = root.path().join("workers");
+    let (id, questions, edit) = {
         let storage = Arc::new(SqliteStorage::open(&db).unwrap());
         let topic = storage.general_scope().await.unwrap();
+        grant_workspace(&storage, topic.id, &repo).await;
         let (state, provider) = with_echo(
             &storage,
             vec![
@@ -267,15 +272,18 @@ async fn two_questions_survive_restart_and_leave_room_for_other_work() {
                 scripted_text_output("Independent result"),
             ],
         );
+        let state = state.with_worktree_root(&workers);
         let Json(started) = start_inline_run(
             State(state.clone()),
             Path(topic.id),
             Json(StartInlineWorkflowRunRequest {
                 source: r#"const replies = await Promise.all(["First", "Second", "Other"].map(
-                prompt => agent(prompt, {agent:"gateway"})));
+                (prompt, index) => agent(prompt, index === 0
+                    ? {agent:"gateway", cwd:args.repo, isolation:"worktree"}
+                    : {agent:"gateway"})));
                 return replies.sort();"#
                     .into(),
-                args: serde_json::Value::Null,
+                args: serde_json::json!({"repo":repo}),
                 budget: Some(WorkflowBudget {
                     max_concurrent_agent_calls: Some(1),
                     ..Default::default()
@@ -302,9 +310,15 @@ async fn two_questions_survive_restart_and_leave_room_for_other_work() {
         let questions = storage.list_all_pending().await.unwrap();
         assert_eq!(questions.len(), 2);
         assert_eq!(provider.requests.lock().unwrap().len(), 5);
+        let checkouts = state.worktree_host.list_owner(started.id).await;
+        assert_eq!(checkouts.len(), 1);
+        let edit = checkouts[0].path.join("seed");
+        std::fs::write(&edit, "unfinished draft").unwrap();
         crate::shutdown::shutdown_active_turns(&state).await;
         wait_for_active_workflow_run_release(&state, started.id).await;
-        (started.id, questions)
+        state.worktree_host.shutdown(state.storage.as_ref()).await;
+        assert_eq!(std::fs::read_to_string(&edit).unwrap(), "unfinished draft");
+        (started.id, questions, edit)
     };
 
     let storage = Arc::new(SqliteStorage::open(&db).unwrap());
@@ -322,6 +336,9 @@ async fn two_questions_survive_restart_and_leave_room_for_other_work() {
             scripted_text_output("Second answer"),
         ],
     );
+    let state = state.with_worktree_root(&workers);
+    let claims = state.worktree_recovery_claims().await.unwrap();
+    state.worktree_host.recover(&claims).await.unwrap();
     assert_eq!(resume_owed_workflow_runs(&state).await, 1);
     let pending = storage.list_all_pending().await.unwrap();
     assert_eq!(pending.len(), 2);
@@ -343,6 +360,7 @@ async fn two_questions_survive_restart_and_leave_room_for_other_work() {
     );
     assert_eq!(provider.requests.lock().unwrap().len(), 2);
     assert!(storage.list_all_pending().await.unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(edit).unwrap(), "unfinished draft");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -923,7 +923,7 @@ async fn run_admitted(
     }
     state.plugins.shutdown().await;
     state.browser_runtime.shutdown().await;
-    state.worktree_host.shutdown().await;
+    state.worktree_host.shutdown(state.storage.as_ref()).await;
     // A completion that ended as the gateway stopped keeps its record.
     crate::completion_record::completion_records_written(std::time::Duration::from_secs(5)).await;
 
@@ -3344,7 +3344,7 @@ mod tests {
             "completed-run registration must survive startup recovery"
         );
 
-        state.worktree_host.shutdown().await;
+        state.worktree_host.shutdown(state.storage.as_ref()).await;
     }
 
     #[test]

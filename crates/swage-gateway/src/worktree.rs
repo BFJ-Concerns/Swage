@@ -487,7 +487,10 @@ impl WorktreeHost {
         let _ = tokio::fs::remove_dir(self.config.root.join(owner_id.to_string())).await;
     }
 
-    pub async fn shutdown(&self) {
+    /// A workflow interrupted by shutdown still reads as running until
+    /// the next startup. Its journal can restore the checkout's base commit,
+    /// but only the checkout itself has the worker's uncommitted edits.
+    pub async fn shutdown(&self, storage: &dyn swage_storage::WorkflowStore) {
         let owner_ids = self
             .inner
             .lock()
@@ -496,7 +499,13 @@ impl WorktreeHost {
             .map(|item| item.owner_id)
             .collect::<std::collections::HashSet<_>>();
         for owner_id in owner_ids {
-            self.cleanup_owner(owner_id).await;
+            match storage.get_workflow_run(owner_id).await {
+                Ok(Some(run)) if !crate::tool::workflow_run_status::never_goes_on(&run) => {}
+                Ok(_) => self.cleanup_owner(owner_id).await,
+                Err(error) => {
+                    tracing::warn!(%owner_id, %error, "could not check worktree ownership at shutdown; leaving it for startup recovery");
+                }
+            }
         }
     }
 }
@@ -747,7 +756,9 @@ mod tests {
         assert!(!removed.changed && removed.removed);
         assert!(first.path.exists(), "changed worktree remains for merging");
         assert!(!second.path.exists(), "unchanged worktree is removed");
-        resumed_host.shutdown().await;
+        resumed_host
+            .shutdown(&crate::test_support::MockStorage::new())
+            .await;
         host.cleanup_owner(owner_id).await;
         assert!(!first.path.exists() && !second.path.exists());
         assert!(
@@ -893,7 +904,8 @@ mod tests {
         let terminal_run = Uuid::new_v4();
         host.retain(terminal_run, &[claimed.path.to_string_lossy().into_owned()])
             .await;
-        host.shutdown().await;
+        host.shutdown(&crate::test_support::MockStorage::new())
+            .await;
 
         assert!(
             claimed.path.exists(),
