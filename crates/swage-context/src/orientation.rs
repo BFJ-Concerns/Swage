@@ -1077,14 +1077,14 @@ mod tests {
         assert!(!text.contains("operator can load"));
     }
 
-    /// A session reads one account of which tools are its own. Sent every
-    /// tool whole, it is told they are the ones listed with the request, and
-    /// its skills are listed as they were. Sent a short list, it is told of
-    /// the two groups and of each tool that reaches the second one, and the
-    /// list stands where the skills were.
+    /// A session reads of its tools the way they were sent. Sent every tool
+    /// whole, it reads its skills, and nothing of the tools that find, read
+    /// up and call the rest, which it was not given. Given a list of the
+    /// rest, it reads that list as it was handed over, and its skills are
+    /// not written out a second time beside the list that holds them.
     #[test]
     fn a_session_is_told_of_its_tools_the_way_they_were_sent() {
-        use crate::tool_discovery::{CALL_TOOL, HELP_TOOL, LISTING_LABEL, SEARCH_TOOL};
+        use crate::tool_discovery::{CALL_TOOL, HELP_TOOL, SEARCH_TOOL};
         let skills = || {
             vec![AvailableSkill {
                 name: "release-notes".into(),
@@ -1096,30 +1096,18 @@ mod tests {
         let whole =
             OrientationElement::new(bare_environment(), skills(), offered(), BTreeMap::new());
         let text = whole.content()[0].text_content();
-        assert!(text.contains(TOOLS_SENT_WHOLE), "{text}");
-        assert!(text.contains("## Skills available in this session"));
+        assert!(text.contains("release-notes"), "{text}");
         for name in [SEARCH_TOOL, HELP_TOOL, CALL_TOOL] {
             assert!(!text.contains(name), "{name}: {text}");
         }
 
-        let listing = format!("## {LISTING_LABEL}\n- schedule — Runs work on a clock.");
+        let listing = "schedule, which runs work on a clock, and 4 more".to_string();
         let found =
             OrientationElement::new(bare_environment(), skills(), offered(), BTreeMap::new())
                 .with_tool_listing(listing.clone());
         let text = found.content()[0].text_content();
-        assert!(!text.contains(TOOLS_SENT_WHOLE), "{text}");
-        assert!(!text.contains("## Skills available in this session"));
         assert!(text.contains(&listing), "{text}");
-        assert!(text.contains(CALLS_DECIDED), "{text}");
-        // A renamed tool, or a renamed list, fails here and does not leave
-        // the paragraph sending a model to something that is not there.
-        for name in [SEARCH_TOOL, HELP_TOOL, CALL_TOOL] {
-            assert!(
-                TOOLS_FOUND_WHEN_NEEDED.contains(&format!("`{name}`")),
-                "{name}"
-            );
-        }
-        assert!(TOOLS_FOUND_WHEN_NEEDED.contains(&format!("\"{LISTING_LABEL}\"")));
+        assert!(!text.contains("release-notes"), "{text}");
     }
 
     #[test]

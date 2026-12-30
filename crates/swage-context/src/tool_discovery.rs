@@ -378,9 +378,14 @@ mod tests {
     use super::*;
 
     /// Whatever the list had room for, a model can tell from it what it may
-    /// use: every entry it holds is there by name, and what it leaves out is
-    /// counted beside the tool that finds it. With nothing to list there is
-    /// no list.
+    /// use: every entry it was given is there, by name and with what it is
+    /// for where that was given, and what it leaves out is counted. Each
+    /// count goes with its own kind, and a kind the list had room for none
+    /// of still has its count, since the count is then all that tells a
+    /// model there is more to find. A kind with nothing to list sends a
+    /// model to no tool for it, so a session that cannot load a skill,
+    /// whose list holds none, is not told to load one. With nothing of
+    /// either kind there is no list.
     #[test]
     fn the_list_names_what_it_holds_and_counts_what_it_leaves_out() {
         assert_eq!(listing(&Listed::default(), &Listed::default()), None);
@@ -391,37 +396,72 @@ mod tests {
             omitted: 12,
         };
         let skills = Listed {
-            omitted: 3,
+            described: &[("release-notes", "drafting release notes for a tagged build")],
+            omitted: 37,
             ..Listed::default()
         };
         let text = listing(&tools, &skills).unwrap();
-        for said in ["schedule", "model_list", "plugin_package", "12", "3"] {
+        for said in [
+            "schedule",
+            "Create and manage standing schedules.",
+            "model_list",
+            "plugin_package",
+            "12",
+            "release-notes",
+            "drafting release notes for a tagged build",
+            "37",
+        ] {
             assert!(text.contains(said), "{said}: {text}");
         }
-        assert_eq!(text.matches(SEARCH_TOOL).count(), 2, "{text}");
-        assert!(text.contains(&format!("## {LISTING_LABEL}")), "{text}");
 
+        let tools_alone = listing(&tools, &Listed::default()).unwrap();
+        assert!(tools_alone.contains("12"), "{tools_alone}");
+        assert!(!tools_alone.contains("37"), "{tools_alone}");
+        assert!(!tools_alone.contains("skill_activate"), "{tools_alone}");
         let skills_alone = listing(&Listed::default(), &skills).unwrap();
+        assert!(skills_alone.contains("37"), "{skills_alone}");
+        assert!(!skills_alone.contains("12"), "{skills_alone}");
         assert!(!skills_alone.contains(CALL_TOOL), "{skills_alone}");
+
+        let counted_alone = Listed {
+            omitted: 64,
+            ..Listed::default()
+        };
+        for text in [
+            listing(&counted_alone, &Listed::default()),
+            listing(&Listed::default(), &counted_alone),
+            listing(&counted_alone, &skills),
+            listing(&tools, &counted_alone),
+        ] {
+            let text = text.expect("a count alone is something to list");
+            assert!(text.contains("64"), "{text}");
+        }
     }
 
-    /// A search held to one kind that matched nothing names the argument to
-    /// leave out to search the other kind too. A search of both has nothing
-    /// to widen and does not name it.
+    /// A search that matched nothing is answered for the search that was
+    /// made: the note gives the words searched for, and a search held to
+    /// tools, one held to skills and one of both each read differently,
+    /// since what a search of one kind missed says nothing of the other.
     #[test]
-    fn a_search_of_one_kind_that_matched_nothing_says_how_to_widen_it() {
-        let tools_alone = no_matches("send a fax", Some(Kind::Tool));
-        assert!(tools_alone.contains("`kind`"), "{tools_alone}");
-
-        let both = no_matches("send a fax", None);
-        assert!(!both.contains("`kind`"), "{both}");
+    fn a_search_that_matched_nothing_is_answered_for_the_kind_it_was_held_to() {
+        let notes = [None, Some(Kind::Tool), Some(Kind::Skill)].map(|kind| {
+            let note = no_matches("send a fax", kind);
+            assert!(note.contains("send a fax"), "{note}");
+            note
+        });
+        assert_ne!(notes[0], notes[1]);
+        assert_ne!(notes[0], notes[2]);
+        assert_ne!(notes[1], notes[2]);
     }
 
-    /// The description of the search loses its sentence on loading a skill
-    /// where the session cannot load one, so the sentence has to be in it as
-    /// the stretch that is taken out.
+    /// The description of the search loses its stretch on loading a skill
+    /// where the session cannot load one. The stretch has to be in the
+    /// description to be taken out, and what is left has to send a model to
+    /// no tool that such a session lacks.
     #[test]
     fn the_search_description_holds_its_stretch_on_loading_skills() {
-        assert!(SEARCH_DESCRIPTION.ends_with(SEARCH_LOADS_SKILLS));
+        assert!(SEARCH_DESCRIPTION.contains(SEARCH_LOADS_SKILLS));
+        let without = SEARCH_DESCRIPTION.replacen(SEARCH_LOADS_SKILLS, "", 1);
+        assert!(!without.contains("skill_activate"), "{without}");
     }
 }
