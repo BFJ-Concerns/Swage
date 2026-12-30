@@ -944,6 +944,17 @@ pub(crate) fn apply_task_definition(
     Ok(config)
 }
 
+/// What a turn may be told it can call, including when a denial narrows
+/// a wildcard or bundle. An approval rule still leaves the tool available.
+pub(crate) fn permits_tool(rules: &swage_config::ToolPermissionConfig, tool: &str) -> bool {
+    swage_tool::permission::permits(&rules.allow, &rules.deny, tool, |entry, name| {
+        rules
+            .bundles
+            .get(entry)
+            .is_some_and(|members| members.iter().any(|member| member == name))
+    })
+}
+
 /// Whether the allow list grants a tool: by its name, by a bundle that holds
 /// it, by a wildcard, or with a tool that brings it.
 fn grants_tool(permissions: &swage_config::model::ToolPermissionConfig, tool: &str) -> bool {
@@ -1383,14 +1394,6 @@ fn narrow_permissions(
     // Decide each looking shell once from what both sides actually permit:
     // keep what both sides still allow after combined denials, and withhold
     // what either side withholds (for instance `*` denying `file_read`).
-    let side_permits = |rules: &swage_config::model::ToolPermissionConfig, tool: &str| {
-        swage_tool::permission::permits(&rules.allow, &rules.deny, tool, |entry, name| {
-            rules
-                .bundles
-                .get(entry)
-                .is_some_and(|members| members.iter().any(|member| member == name))
-        })
-    };
     let side_withholds = |rules: &swage_config::model::ToolPermissionConfig, tool: &str| {
         swage_tool::permission::withholds(&rules.allow, &rules.deny, tool, |entry, name| {
             rules
@@ -1400,7 +1403,7 @@ fn narrow_permissions(
         })
     };
     for shell in swage_tool::permission::LOOKING_SHELLS {
-        let both_permit = side_permits(worker, shell) && side_permits(bound, shell);
+        let both_permit = permits_tool(worker, shell) && permits_tool(bound, shell);
         let narrowed_permits =
             swage_tool::permission::permits(&allow, &denied, shell, |_, _| false);
         if both_permit && !narrowed_permits {

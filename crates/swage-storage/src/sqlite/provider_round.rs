@@ -125,15 +125,20 @@ impl ProviderRoundStore for SqliteStorage {
         outcome: serde_json::Value,
     ) -> Result<(), StorageError> {
         let now = Utc::now();
+        let responded = outcome["outcome"] == "responded";
         let outcome = serde_json::to_string(&outcome)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         self.with_conn(move |conn| {
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 "UPDATE provider_rounds SET completed_at=?3, outcome_json=?4
                  WHERE turn_id=?1 AND round=?2",
                 params![turn_id.to_string(), round, now.to_rfc3339(), outcome],
             )?;
-            Ok(())
+            if responded {
+                super::workflow::record_deliveries(&tx, &turn_id.to_string(), None, Some(round))?;
+            }
+            tx.commit()
         })
         .await
     }
