@@ -9,6 +9,7 @@ pub mod agent_definition;
 pub mod browser;
 mod call_limits;
 pub(crate) mod cut_edges;
+pub mod delegate_control;
 pub mod docs_read;
 mod exact_text_replacement;
 pub mod file_edit;

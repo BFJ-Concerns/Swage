@@ -794,7 +794,10 @@ fn joined_workflow_and_surface_tools_and_order_sensitive_reads_declare_overlap_e
     // so it overlaps neighbouring calls while still waiting for approval when asked.
     let workflow_run_args = json!({"source": "1"});
     let workflow_run_tool = dispatcher.registry().get(WORKFLOW_RUN).unwrap();
-    assert_eq!(workflow_run_tool.effect(&workflow_run_args), CallEffect::Act);
+    assert_eq!(
+        workflow_run_tool.effect(&workflow_run_args),
+        CallEffect::Act
+    );
     assert!(dispatcher.always_concurrent(WORKFLOW_RUN));
     assert!(
         dispatcher
@@ -849,7 +852,10 @@ fn joined_workflow_and_surface_tools_and_order_sensitive_reads_declare_overlap_e
         let tool = dispatcher.registry().get(name).unwrap();
         assert_eq!(tool.effect(&args), CallEffect::Observe, "{name}");
         assert!(!dispatcher.always_concurrent(name), "{name}");
-        assert!(dispatcher.call_concurrency(&call(name, args)).is_serial(), "{name}");
+        assert!(
+            dispatcher.call_concurrency(&call(name, args)).is_serial(),
+            "{name}"
+        );
     }
 }
 

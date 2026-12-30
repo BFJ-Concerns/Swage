@@ -266,6 +266,7 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
                 arguments: serde_json::json!({
                     "target_agent": "agent-c",
                     "task": "Try a file write",
+                    "completion_mode": "wait",
                 }),
             },
             StreamChunk::Done {
@@ -444,6 +445,7 @@ async fn placed_delegate_keeps_exact_read_only_authority_when_delegating_again()
                 arguments: serde_json::json!({
                     "target_agent": "agent-c",
                     "task": "Try to write without choosing another cwd",
+                    "completion_mode": "wait",
                 }),
             },
             StreamChunk::Done {

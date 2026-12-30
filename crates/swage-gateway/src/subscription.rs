@@ -164,6 +164,7 @@ impl SubscriptionState {
             // A recorded message joining the conversation is primary UI,
             // never observability: always delivered.
             ServerEvent::MessageAppended { .. }
+            | ServerEvent::ActiveHelpersUpdated { .. }
             | ServerEvent::MessageQueued { .. }
             | ServerEvent::QueuedMessageSent { .. }
             | ServerEvent::RequestRecorded { .. }

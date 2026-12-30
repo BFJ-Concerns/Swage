@@ -2387,6 +2387,54 @@ describe("authorship of platform-written messages", () => {
     ).toHaveLength(1);
     expect(document.body.querySelectorAll(".message.platform")).toHaveLength(3);
   });
+
+  it("shows when a helper result arrived mid-turn versus started a new turn by itself", () => {
+    const store = makeConversationStore([
+      {
+        ...makeUserRoleMessage("user", "Run two helpers"),
+        turn_id: "turn-1",
+      },
+      {
+        ...makeUserRoleMessage("delegation", "Delegated agent scout completed:\nFirst result"),
+        turn_id: "turn-1",
+      },
+      {
+        id: "a-1",
+        role: "assistant",
+        origin: "assistant",
+        turn_id: "turn-1",
+        content: "Handled the first result.",
+        timestamp: "2026-03-20T10:01:00Z",
+        turn_state: "completed",
+      },
+      {
+        ...makeUserRoleMessage("delegation", "Delegated agent reviewer completed:\nSecond result"),
+        turn_id: "turn-2",
+      },
+      {
+        id: "a-2",
+        role: "assistant",
+        origin: "assistant",
+        turn_id: "turn-2",
+        content: "Picked up the second result automatically.",
+        timestamp: "2026-03-20T10:02:00Z",
+        turn_state: "completed",
+      },
+    ]);
+
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+
+    const notes = [...document.body.querySelectorAll(".waiting-note")].map((node) =>
+      node.textContent?.trim(),
+    );
+    expect(notes).toEqual([
+      "Arrived while this turn was running.",
+      "Started a new turn from this helper’s result.",
+    ]);
+  });
 });
 
 

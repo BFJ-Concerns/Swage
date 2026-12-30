@@ -13,6 +13,7 @@ import type {
   MessageView,
   ToolCallView,
 } from "../types";
+import type { ActiveHelperView as WireActiveHelperView } from "../protocol/ActiveHelperView";
 import type { MessageView as WireMessageView } from "../protocol/MessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "../protocol/QueuedMessageView";
 import type { ConversationDeletionResponse } from "../protocol/ConversationDeletionResponse";
@@ -123,6 +124,8 @@ export interface ConversationStore {
   restoreQueuedMessages?(inputs: WireQueuedMessageView[], conversationId: string): void;
   /** Drop the held messages a drain took, by id; later arrivals stay held. */
   clearQueuedMessages(conversationId: string, queuedIds: string[]): void;
+  /** Update the running detached helpers shown for the active conversation. */
+  setActiveHelpers?(conversationId: string, helpers: WireActiveHelperView[]): void;
   /**
    * Settle the person's request as a turn that ended without a reply, with
    * its terminal state and the tool calls it issued: the request the turn
@@ -964,6 +967,12 @@ export function createConversationStore(
       if (messages.length !== activeConversation.messages.length || queued.length !== waiting.length) {
         activeConversationStore.set({ ...activeConversation, messages, queued });
       }
+    },
+
+    setActiveHelpers(conversationId, helpers) {
+      const activeConversation = get(activeConversationStore);
+      if (!activeConversation || activeConversation.id !== conversationId) return;
+      activeConversationStore.set({ ...activeConversation, active_helpers: helpers });
     },
 
     adoptRecordedRequest(message, conversationId) {

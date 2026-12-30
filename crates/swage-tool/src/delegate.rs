@@ -19,6 +19,12 @@ use crate::tool::Tool;
 /// Tool name used for delegation — reserved in the protected namespace.
 pub const DELEGATE_TOOL_NAME: &str = "delegate";
 
+/// Tool name used to wait for detached helpers launched by this conversation.
+pub const DELEGATE_WAIT_TOOL_NAME: &str = "delegate_wait";
+
+/// Tool name used to stop one detached helper launched by this conversation.
+pub const DELEGATE_STOP_TOOL_NAME: &str = "delegate_stop";
+
 /// Built-in tool that triggers inter-agent delegation.
 ///
 /// The tool's `execute()` never produces a result directly — it always
@@ -82,8 +88,8 @@ impl Tool for DelegateTool {
                 "completion_mode": {
                     "type": "string",
                     "enum": ["wait", "detach"],
-                    "default": "wait",
-                    "description": "`wait`, the default, when the next step needs the child's answer: this turn stops until the child finishes, and the call returns what it answered, with an `incomplete_reason` where the child was cut short. `detach` for work that can go on beside this turn: the call returns at once with references to the child's work (`delegate_message_id`, `child_session_id`, `child_thread_id`), and the child's result reaches this conversation when it is ready."
+                    "default": "detach",
+                    "description": "`detach`, the default, for work that can go on beside this turn: the call returns at once with references to the child's work (`delegate_message_id`, `child_session_id`, `child_thread_id`), and the child's result reaches this conversation when it is ready. `wait` when the next step needs the child's answer: this turn stops until the child finishes, and the call returns what it answered, with an `incomplete_reason` where the child was cut short."
                 },
                 "cwd": {
                     "type": "string",
@@ -235,7 +241,7 @@ impl Tool for DelegateTool {
 }
 
 fn parse_completion_mode(value: Option<&Value>) -> Result<DelegateCompletionMode, ToolError> {
-    match value.and_then(Value::as_str).unwrap_or("wait") {
+    match value.and_then(Value::as_str).unwrap_or("detach") {
         "wait" => Ok(DelegateCompletionMode::Wait),
         "detach" => Ok(DelegateCompletionMode::Detach),
         other => Err(ToolError::InvalidParameters {
@@ -273,7 +279,7 @@ mod tests {
             ToolError::RequiresDelegation { request } => {
                 assert_eq!(request.target_agent_id, "reviewer");
                 assert_eq!(request.task, "Review this code for correctness");
-                assert_eq!(request.completion_mode, DelegateCompletionMode::Wait);
+                assert_eq!(request.completion_mode, DelegateCompletionMode::Detach);
                 assert!(!request.light_work, "work is not light unless marked");
             }
             other => panic!("expected RequiresDelegation, got: {other:?}"),
@@ -308,9 +314,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delegate_tool_accepts_detached_completion_mode() {
+    async fn delegate_tool_accepts_wait_and_detached_completion_modes() {
         let tool = DelegateTool;
         let ctx = MockToolContext::new("test-agent", "session-1");
+        let wait_params = json!({
+            "target_agent": "reviewer",
+            "task": "Review synchronously",
+            "completion_mode": "wait"
+        });
+        match tool.execute(wait_params, &ctx).await.unwrap_err() {
+            ToolError::RequiresDelegation { request } => {
+                assert_eq!(request.completion_mode, DelegateCompletionMode::Wait);
+            }
+            other => panic!("expected RequiresDelegation, got: {other:?}"),
+        }
+
         let params = json!({
             "target_agent": "reviewer",
             "task": "Review independently",

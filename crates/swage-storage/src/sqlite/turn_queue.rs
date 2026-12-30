@@ -377,6 +377,25 @@ impl TurnQueueStore for SqliteStorage {
         .await
     }
 
+    async fn offer_delegation_results(
+        &self,
+        offers: Vec<crate::request_input::DelegationOffer>,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            for offer in offers {
+                steering::offer_delegation(&tx, &offer)?;
+            }
+            tx.commit()
+        })
+        .await
+    }
+
+    async fn clear_delegation_offers(&self, agent_message_id: Uuid) -> Result<(), StorageError> {
+        self.with_conn(move |conn| steering::clear_delegation_offers(conn, agent_message_id))
+            .await
+    }
+
     async fn confirm_program_steering(
         &self,
         receipt: crate::request_input::InputReceipt,
@@ -685,10 +704,14 @@ impl TurnQueueStore for SqliteStorage {
                     |row| row.get(0),
                 )?;
                 let message_id = Uuid::new_v4();
+                let delivered = item
+                    .turn_options
+                    .as_ref()
+                    .is_some_and(|options| options.delivered);
                 tx.execute(
                     "INSERT INTO messages
-                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, transcript_only, client_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, 1, ?11)",
+                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, 1, ?12)",
                     params![
                         message_id.to_string(),
                         thread_id.to_string(),
@@ -700,6 +723,7 @@ impl TurnQueueStore for SqliteStorage {
                         recorded_at.to_rfc3339(),
                         encode_attachments(&item.attachments)?,
                         item.origin.as_str(),
+                        delivered,
                         item.client_id.map(|id| id.to_string()),
                     ],
                 )?;
@@ -722,7 +746,7 @@ impl TurnQueueStore for SqliteStorage {
                     turn_id: Some(turn_id),
                     role: Role::User,
                     origin: item.origin,
-                    delivered: false,
+                    delivered,
                     history: crate::model::MessageHistory::TranscriptOnly,
                     content: item.content.clone(),
                     position,

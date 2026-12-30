@@ -40,8 +40,8 @@ pub(crate) async fn places(
         .iter()
         .filter(|message| {
             message.role == Role::User
-                && message.origin == MessageOrigin::User
-                && !message.delivered
+                && ((message.origin == MessageOrigin::User && !message.delivered)
+                    || (message.origin == MessageOrigin::Delegation && message.delivered))
         })
         .filter_map(|message| Some((message.id, message.turn_id?)))
         .collect();

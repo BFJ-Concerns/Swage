@@ -485,6 +485,9 @@ async fn run_external_delegate(
         stopped: Some(stopped.clone()),
         // The sender is told by the completion delivered below.
         result_written: None,
+        concurrency_slot: None,
+        request_inputs: Vec::new(),
+        pending_helpers: None,
         session_preset,
         limits_handed_on: limits.stored(),
     };

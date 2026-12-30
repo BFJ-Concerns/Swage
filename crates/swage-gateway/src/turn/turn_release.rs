@@ -136,24 +136,51 @@ async fn finish_handoff(
     end: Option<EarlyTurnEnd>,
 ) -> Option<DrainPermission> {
     let session_id = owner.session_id();
+    let owner_turn_id = owner.id();
     let settlement = owner.take_settlement();
-    // Whatever ended while this turn held the conversation was left to it.
-    await_ending(
-        session_id,
-        owner.id(),
-        "delivering what waited for the turn",
-        super::detached_delivery::deliver_as_turn_lets_go(
-            state,
-            session_id,
-            recorded.as_ref().map(|turn| turn.thread_id),
-        ),
-    )
-    .await;
     let final_state = recorded.as_ref().map(|turn| turn.state.clone());
     let ending = match &final_state {
         Some(ending) => ending.clone(),
         None => owner.conclude(TurnState::Failed).await,
     };
+    let stopped = matches!(ending, TurnState::Cancelled | TurnState::Interrupted)
+        || state
+            .turn_ownership
+            .session(session_id)
+            .is_stopping(owner_turn_id)
+            .await;
+    // Non-interactive turns (schedules, workflow workers, delegated children)
+    // and cancelled turns must not leave orphaned sub-helpers running behind
+    // an already-ended turn.
+    let session_is_direct = state
+        .storage
+        .get_session(session_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|session| matches!(session.origin, swage_storage::SessionOrigin::Direct));
+    if (stopped || !session_is_direct) && state.active_helpers.cancel_for_turn(owner_turn_id) > 0 {
+        super::announce_active_helpers(state, session_id);
+    }
+    state
+        .active_helpers
+        .forget_turn_wake_generation(owner_turn_id);
+    // Whatever ended while this turn held the conversation was left to it.
+    await_ending(
+        session_id,
+        owner_turn_id,
+        "delivering what waited for the turn",
+        crate::heap_future::build(|| {
+            super::detached_delivery::deliver_as_turn_lets_go(
+                state,
+                session_id,
+                recorded.as_ref().map(|turn| turn.thread_id),
+                Some(owner_turn_id),
+                stopped,
+            )
+        }),
+    )
+    .await;
     let permission = release_recorded(state, owner, ending, error).await;
     if let Some(settlement) = settlement {
         let _ = settlement.send(recorded);

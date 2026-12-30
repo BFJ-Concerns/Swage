@@ -732,6 +732,7 @@ mod approval_tests {
             approval_registrar: Some(registrar),
             request_judge: None,
             request_inputs: Vec::new(),
+            pending_helpers: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -1315,7 +1316,11 @@ mod approval_tests {
                 StreamChunk::ToolUse {
                     call_id: "call-worker".into(),
                     name: "delegate".into(),
-                    arguments: serde_json::json!({"target_agent": "worker", "task": "survey"}),
+                    arguments: serde_json::json!({
+                        "target_agent": "worker",
+                        "task": "survey",
+                        "completion_mode": "wait",
+                    }),
                 },
                 StreamChunk::Done {
                     finish_reason: Some(swage_core::FinishReason::ToolUse),
@@ -1428,6 +1433,7 @@ mod approval_tests {
                 approval_registrar: None,
                 request_judge: None,
                 request_inputs: Vec::new(),
+                pending_helpers: None,
                 model_call_steps: None,
                 required_step_failure: None,
                 interruption: None,
@@ -1802,6 +1808,7 @@ mod compaction_caller_tests {
             approval_registrar: None,
             request_judge: None,
             request_inputs: Vec::new(),
+            pending_helpers: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -2258,6 +2265,8 @@ pub struct Agent {
 
     pub(crate) request_inputs: Vec<Arc<dyn crate::request_input::RequestInputs>>,
 
+    pub(crate) pending_helpers: Option<Arc<dyn crate::delegation::PendingHelpers>>,
+
     /// The steps around each model call of the turn (crate::model_call):
     /// those before it settle the messages a round sends, those after it
     /// the round's reply. While any is served after the call, a round's
@@ -2649,6 +2658,37 @@ impl Agent {
                 break 'outer;
             }
             if round_tool_calls.is_empty() {
+                if let Some(pending_helpers) = &self.pending_helpers {
+                    match pending_helpers
+                        .wait_for_pending(&execution, &cancel_token)
+                        .await
+                    {
+                        Ok(true) => {
+                            if !round_text.is_empty() {
+                                llm_request
+                                    .messages
+                                    .push(ChatMessage::new(Role::Assistant, round_text));
+                            }
+                            continue 'outer;
+                        }
+                        Ok(false) => {}
+                        Err(AgentError::Cancelled) => {
+                            return Err(self
+                                .settle_stopped_turn(
+                                    execution.thread_id,
+                                    execution.turn_id,
+                                    &accumulated,
+                                    &mut reply_events,
+                                )
+                                .await);
+                        }
+                        Err(error) => {
+                            self.fail_reply(&execution, &accumulated, &mut reply_events, &error)
+                                .await;
+                            return Err(error);
+                        }
+                    }
+                }
                 if crate::closing_account::closing_account_due(
                     &round_text,
                     round,
@@ -4120,6 +4160,7 @@ fn tool_dispatch_result(
             )
                 .into();
             result.execution = output.execution;
+            result.delivered = output.delivered;
             Ok(result)
         }
         Err(error) => {
@@ -5700,15 +5741,15 @@ impl Agent {
             serde_json::to_value(&transferred.messages).ok()
         };
 
-        // Suspend the parent turn — durable state so restart recovery
-        // can find it and resume it. The mark is what selects the
-        // turn for resumption, so a delegation whose wait cannot be
-        // recorded is not started: the model is told, and the turn
-        // goes on as it was.
-        if let Err(error) = self
-            .storage
-            .update_turn_state(execution.turn_id, TurnState::Delegating)
-            .await
+        // Suspend the parent turn only when waiting for the helper — a
+        // detached launch returns immediately while the turn keeps running.
+        // The mark is what selects a waiting turn for restart resumption, so a
+        // waited delegation whose wait cannot be recorded is not started.
+        if matches!(completion_mode, swage_core::DelegateCompletionMode::Wait)
+            && let Err(error) = self
+                .storage
+                .update_turn_state(execution.turn_id, TurnState::Delegating)
+                .await
         {
             return Ok(ToolDispatchResult {
                 outputs: None,
@@ -5751,7 +5792,9 @@ impl Agent {
             )
             .await;
 
-        if !cancel_token.is_cancelled() {
+        if matches!(completion_mode, swage_core::DelegateCompletionMode::Wait)
+            && !cancel_token.is_cancelled()
+        {
             self.storage
                 .update_turn_state(execution.turn_id, TurnState::Processing)
                 .await?;
@@ -7113,6 +7156,7 @@ mod judge_seam_tests {
             approval_registrar: None,
             request_judge: judge,
             request_inputs: Vec::new(),
+            pending_helpers: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,

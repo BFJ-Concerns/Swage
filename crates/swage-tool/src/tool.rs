@@ -303,6 +303,13 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether this tool's output carries material produced elsewhere — such as
+    /// a delegated helper's answer — that must be wrapped in the
+    /// delivered-material frame before reaching the model.
+    fn returns_delivered_material(&self, _result: &Value) -> bool {
+        false
+    }
+
     /// Classify a structured response whose transport succeeded.
     fn execution_outcome(
         &self,

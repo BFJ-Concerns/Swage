@@ -2025,6 +2025,7 @@ async fn a_failed_call_keeps_the_result_its_tool_returned() {
                         cost: None,
                         duration: std::time::Duration::ZERO,
                         raw: None,
+                        delivered: false,
                     })
                 }
             },
@@ -2097,6 +2098,7 @@ async fn a_stopped_action_keeps_what_its_call_answered() {
                         cost: None,
                         duration: std::time::Duration::ZERO,
                         raw: None,
+                        delivered: false,
                     })
                 }
             },
@@ -2261,6 +2263,7 @@ async fn a_call_dropped_while_its_settlement_is_written_keeps_its_outcome() {
                 cost: None,
                 duration: std::time::Duration::ZERO,
                 raw: None,
+                delivered: false,
             })
         },
     ));

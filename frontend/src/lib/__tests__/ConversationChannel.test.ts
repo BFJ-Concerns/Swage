@@ -1053,3 +1053,66 @@ describe("ConversationChannel draft permissions", () => {
     expect(confirmation()).toBeNull();
   });
 });
+
+describe("ConversationChannel active helpers", () => {
+  let component: MountedComponent | undefined;
+
+  afterEach(() => {
+    if (component) unmount(component);
+    component = undefined;
+    document.body.replaceChildren();
+    vi.restoreAllMocks();
+  });
+
+  it("shows running helpers with links to inspect them and controls to stop one or all", async () => {
+    const onNavigate = vi.fn();
+    const stopSpy = vi.spyOn(conversations, "stopConversationTurn").mockResolvedValue();
+    const store = makeConversationStore([], null);
+    store.activeConversation!.active_helpers = [
+      {
+        delegate_message_id: "del-1",
+        child_session_id: "child-session-1",
+        child_thread_id: "child-thread-1",
+        child_turn_id: "child-turn-1",
+        target_agent_id: "researcher",
+        target_agent_display_name: "Researcher",
+        child_name: "scout",
+        task_preview: "Compare API designs",
+        started_at: "2026-12-30T17:00:00Z",
+      },
+      {
+        delegate_message_id: "del-2",
+        child_session_id: "child-session-2",
+        child_thread_id: "child-thread-2",
+        child_turn_id: "child-turn-2",
+        target_agent_id: "reviewer",
+        target_agent_display_name: "Reviewer",
+        child_name: null,
+        task_preview: "Check edge cases",
+        started_at: "2026-12-30T17:00:05Z",
+      },
+    ];
+    component = mountChannel(store, undefined, { onNavigate });
+
+    const strip = document.querySelector('[aria-label="Running helpers"]');
+    expect(strip?.textContent).toContain("2 helpers running");
+    expect(strip?.textContent).toContain("scout (Researcher)");
+    expect(strip?.textContent).toContain("Compare API designs");
+    expect(strip?.textContent).toContain("Reviewer");
+
+    const link = strip?.querySelector<HTMLAnchorElement>('a[href="/conversations/child-session-1"]');
+    expect(link).not.toBeNull();
+    flushSync(() => link!.click());
+    expect(onNavigate).toHaveBeenCalledWith("/conversations/child-session-1");
+
+    const stopOne = strip?.querySelector<HTMLButtonElement>('button[aria-label="Stop scout (Researcher)"]');
+    expect(stopOne).not.toBeNull();
+    flushSync(() => stopOne!.click());
+    await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledWith("child-session-1"));
+
+    const stopAll = buttonWithText("Stop all");
+    expect(stopAll).not.toBeNull();
+    flushSync(() => stopAll!.click());
+    await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledWith("conv-1"));
+  });
+});

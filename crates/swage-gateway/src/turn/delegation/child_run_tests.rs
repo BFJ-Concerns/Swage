@@ -548,6 +548,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
                 "elements": ["delegated-brief"],
                 "variables": {"owner": "delegating parent"},
                 "assembly": "delegated-focus",
+                "completion_mode": "wait",
             }),
         },
         StreamChunk::Done {
@@ -1266,6 +1267,7 @@ async fn delegated_child_snapshot_records_exact_non_empty_effective_tool_grant()
                 arguments: serde_json::json!({
                     "target_agent": "agent-b",
                     "task": "Read safely",
+                    "completion_mode": "wait",
                 }),
             },
             StreamChunk::Done {

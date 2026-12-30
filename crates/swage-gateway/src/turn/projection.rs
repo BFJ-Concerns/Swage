@@ -26,6 +26,7 @@ use swage_protocol::client::conversation::ProviderFailure;
 /// loop for the turn's life.
 pub(super) struct TurnProjection<'a> {
     pub(super) corrections: Option<std::sync::Arc<super::steering::Corrections>>,
+    pub(super) helper_results: Option<std::sync::Arc<super::steering::HelperResults>>,
     pub(super) session_id: Uuid,
     pub(super) workflow_run_id: Option<Uuid>,
     /// The turn row the coordinator prepared; the parent of any delegation
@@ -236,6 +237,7 @@ pub(super) async fn project_agent_events<T>(
     let mut announced = std::collections::HashSet::new();
     let TurnProjection {
         corrections,
+        helper_results,
         session_id,
         workflow_run_id,
         prepared_turn_id,
@@ -495,6 +497,13 @@ pub(super) async fn project_agent_events<T>(
                 .await;
                 super::steering::announce(
                     corrections.as_deref(),
+                    session_id,
+                    prepared_turn_id,
+                    &mut announced,
+                )
+                .await;
+                super::steering::announce_helpers(
+                    helper_results.as_deref(),
                     session_id,
                     prepared_turn_id,
                     &mut announced,
@@ -803,6 +812,13 @@ pub(super) async fn project_agent_events<T>(
     .await;
     super::steering::announce(
         corrections.as_deref(),
+        session_id,
+        prepared_turn_id,
+        &mut announced,
+    )
+    .await;
+    super::steering::announce_helpers(
+        helper_results.as_deref(),
         session_id,
         prepared_turn_id,
         &mut announced,

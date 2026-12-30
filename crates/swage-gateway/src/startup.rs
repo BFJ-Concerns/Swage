@@ -1722,6 +1722,8 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     base_tools.extend::<Vec<Arc<dyn Tool>>>(vec![
         Arc::new(WebSearchTool::for_config(config)),
         Arc::new(swage_tool::delegate::DelegateTool),
+        Arc::new(crate::tool::delegate_control::DelegateWaitTool),
+        Arc::new(crate::tool::delegate_control::DelegateStopTool),
         Arc::new(SurfaceReadTool),
         Arc::new(SurfaceWriteTool),
         Arc::new(SurfaceLibraryTool),

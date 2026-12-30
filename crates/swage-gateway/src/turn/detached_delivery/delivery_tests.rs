@@ -662,9 +662,10 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
         notices.first().copied()
     };
 
-    // The early child ends while the first turn runs; that reply goes out
-    // without its result, and follow-ups start on both threads before the
-    // result arrives: the child's own follow-up does not move its ending.
+    // While a turn (`follow_up`) is running on the parent thread, `deliver_on_arrival`
+    // leaves pending Results in the mailbox so the running turn's RequestInputs
+    // delivers them before its next model request rather than silently attaching
+    // them to an older ended turn.
     end(early_turn).await;
     end(first_turn).await;
     let follow_up = new_turn(parent_thread, "lead").await;
@@ -675,15 +676,17 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
     deliver_on_arrival(&state, parent_thread).await.unwrap();
     assert_eq!(
         notice_of("Early answer.").await,
-        Some(Some(first_turn)),
-        "the early child goes with the reply it ended before, at once"
+        None,
+        "a running turn keeps pending results in the mailbox for its next request"
     );
     assert_eq!(
         notice_of("During answer.").await,
         None,
-        "a child that ended during the follow-up waits for its end"
+        "a child that ended during the follow-up waits for the turn"
     );
 
+    // Explicitly delivering at `DeliveryPoint::Turn(follow_up)` attaches each
+    // pending result to the first reply that ended after its child.
     end(follow_up).await;
     deliver_detached_results(
         &state,
@@ -694,10 +697,13 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
     )
     .await
     .unwrap();
+    assert_eq!(notice_of("Early answer.").await, Some(Some(first_turn)));
     assert_eq!(notice_of("During answer.").await, Some(Some(follow_up)));
 
-    // A child that ends after every reply, with nothing running, stands on
-    // its own.
+    // On an idle direct conversation, an arriving result queues a wake-up
+    // turn rather than standing orphaned without waking the agent. On a
+    // person-stopped session, it records a passive notice without waking.
+    state.active_helpers.cancel_for_session(parent_session);
     end(after_turn).await;
     result_of((after_thread, after_turn), "After answer.").await;
     deliver_on_arrival(&state, parent_thread).await.unwrap();

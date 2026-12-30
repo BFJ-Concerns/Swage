@@ -212,7 +212,7 @@ async fn fresh_child_invalid_prompt_pin_returns_readable_tool_error() {
             StreamChunk::ToolUse {
                 call_id: "invalid-pin".into(),
                 name: "delegate".into(),
-                arguments: serde_json::json!({"target_agent": "b", "task": "work", "task_definition": "retained"}),
+                arguments: serde_json::json!({"target_agent": "b", "task": "work", "task_definition": "retained", "completion_mode": "wait"}),
             },
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::ToolUse),

@@ -157,6 +157,17 @@ pub struct DelegationExecutor {
     /// hooks are: a caller that does not wait for the child tells the parent
     /// here, however long those hooks take.
     pub result_written: Option<ObserveWrittenResult>,
+    /// Acquires a concurrency slot after the child turn is registered and
+    /// before context assembly or model calls begin, holding it until the
+    /// child finishes. When the slot limit is full, the child waits instead
+    /// of being refused.
+    pub concurrency_slot: Option<AcquireDelegationSlot>,
+    /// Mid-turn input sources attached to the child agent (for example,
+    /// results arriving from sub-helpers the child itself launched).
+    pub request_inputs: Vec<Arc<dyn crate::request_input::RequestInputs>>,
+    /// Holds the child's turn open while any detached sub-helpers it launched
+    /// are still working, so its own Result does not go out before they finish.
+    pub pending_helpers: Option<Arc<dyn PendingHelpers>>,
     /// How freely the child's own conversation runs, which its session keeps.
     /// The turn itself runs under `target_config`, which the limits its work
     /// came with may hold to less.
@@ -169,6 +180,32 @@ pub struct DelegationExecutor {
 /// Runs once a child's Result is written.
 pub type ObserveWrittenResult =
     Arc<dyn Fn(&AgentMessage) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// Acquires a concurrency slot for a child turn after registration.
+pub type AcquireDelegationSlot = Arc<
+    dyn Fn(
+            CancellationToken,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<Box<dyn std::any::Any + Send + Sync>, AgentError>,
+        > + Send
+        + Sync,
+>;
+
+/// Coordinates a turn whose final answer must wait for any detached helpers
+/// that turn launched (schedules, workflow workers, delegated helpers).
+#[async_trait::async_trait]
+pub trait PendingHelpers: Send + Sync {
+    /// If this turn still has active detached helpers or unclaimed helper
+    /// results waiting for it, wait until they finish (respecting `cancel`)
+    /// and return `Ok(true)` so the agent loop runs another round to
+    /// incorporate them. Return `Ok(false)` when no helpers remain.
+    async fn wait_for_pending(
+        &self,
+        execution: &TurnExecutionContext,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AgentError>;
+}
 
 /// Opaque admission held for the child turn and available to its tool dispatcher.
 pub type DelegationAdmission = Arc<dyn std::any::Any + Send + Sync>;
@@ -548,16 +585,20 @@ impl DelegationExecutor {
 
         // Everything from here to the agent's own run can fail before the
         // child does any work — its context, its assembly, an output schema
-        // that does not compile. Such a failure settles as a failed run does:
-        // the turn records why before it is marked failed and the sender gets
-        // that failure as its Result.
+        // that does not compile, or cancellation while waiting for a
+        // concurrency slot. Such a failure settles as a failed or cancelled
+        // run does: the turn records why and the sender gets that Result.
         let message_lifetime_secs = target_config.message_lifetime_secs;
         let model = target_config.model_id.clone();
         let wording = self.context_assembler.failure_explanation();
         // Whatever ends the child after its assembly began, the observers the
         // assembly resolved are told of the ending the turn settles in.
         let mut observe_end = None;
+        let mut _concurrency_permit: Option<Box<dyn std::any::Any + Send + Sync>> = None;
         let prepared = async {
+            if let Some(acquire) = &self.concurrency_slot {
+                _concurrency_permit = Some(acquire(cancel_token.clone()).await?);
+            }
             // The child's own thread records everything this turn was told, so
             // a later delegation that returns to it rebuilds the original
             // inherited background as well as both halves of every task
@@ -653,6 +694,12 @@ impl DelegationExecutor {
             }
             if let Some(ref delegation_handler) = self.delegation_handler {
                 builder = builder.delegation_handler(delegation_handler.clone());
+            }
+            for inputs in &self.request_inputs {
+                builder = builder.request_inputs(Arc::clone(inputs));
+            }
+            if let Some(ref pending_helpers) = self.pending_helpers {
+                builder = builder.pending_helpers(Arc::clone(pending_helpers));
             }
 
             if let Some(ref interruption) = self.interruption {
@@ -802,6 +849,12 @@ impl DelegationExecutor {
                     if let Some(thread_id) = delegate_msg.payload.get("parent_thread_id") {
                         payload["parent_thread_id"] = thread_id.clone();
                     }
+                }
+                if let Some(generation) = delegate_msg.payload.get("parent_wake_generation") {
+                    payload["parent_wake_generation"] = generation.clone();
+                }
+                if let Some(child_name) = delegate_msg.payload.get("child_name") {
+                    payload["child_name"] = child_name.clone();
                 }
                 payload
             },
@@ -1351,6 +1404,9 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            concurrency_slot: None,
+            request_inputs: Vec::new(),
+            pending_helpers: None,
             session_preset: Default::default(),
             limits_handed_on: None,
         };
@@ -1517,6 +1573,9 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            concurrency_slot: None,
+            request_inputs: Vec::new(),
+            pending_helpers: None,
             session_preset: Default::default(),
             limits_handed_on: None,
         };
@@ -1613,6 +1672,9 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            concurrency_slot: None,
+            request_inputs: Vec::new(),
+            pending_helpers: None,
             session_preset: Default::default(),
             limits_handed_on: None,
         };
@@ -1751,6 +1813,9 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            concurrency_slot: None,
+            request_inputs: Vec::new(),
+            pending_helpers: None,
             session_preset: Default::default(),
             limits_handed_on: None,
         };
@@ -1874,6 +1939,9 @@ mod tests {
             interruption: None,
             stopped: Some(stopped.clone()),
             result_written: None,
+            concurrency_slot: None,
+            request_inputs: Vec::new(),
+            pending_helpers: None,
             session_preset: Default::default(),
             limits_handed_on: None,
         };

@@ -33,6 +33,10 @@ pub enum InputOrigin {
         author_id: Uuid,
         source: WorkflowRunEventSource,
     },
+    /// A detached helper's completed Result arriving during a running turn.
+    Delegation {
+        message_id: Uuid,
+    },
 }
 
 impl InputOrigin {
@@ -42,8 +46,20 @@ impl InputOrigin {
         match self {
             Self::Person { queued_id } => *queued_id,
             Self::Board { post_id, .. } => *post_id,
+            Self::Delegation { message_id } => *message_id,
         }
     }
+}
+
+/// A candidate helper result offered to a running turn before dispatch.
+/// Stores both the clean rendered transcript text and the framed wire text
+/// sent to the provider so settlement can verify provider evidence and
+/// insert the transcript row atomically with claiming the mailbox Result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DelegationOffer {
+    pub offer: InputOffer,
+    pub rendered_content: String,
+    pub framed_content: String,
 }
 
 /// A candidate for receipt. No message body or attachment is copied here.

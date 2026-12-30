@@ -135,6 +135,12 @@ pub struct ToolOutput {
     /// Enables post-hoc inspection of what was redacted without re-running the tool.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<Value>,
+
+    /// Whether `result` carries delivered material produced outside the calling
+    /// agent (such as a delegated helper's output) and must be framed before
+    /// reaching the model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivered: bool,
 }
 
 #[cfg(test)]
@@ -153,6 +159,7 @@ mod tests {
             cost: Some(0.01),
             duration: Duration::from_millis(150),
             raw: None,
+            delivered: false,
         };
         assert_eq!(output.cost, Some(0.01));
         assert_eq!(output.duration, Duration::from_millis(150));
@@ -168,6 +175,7 @@ mod tests {
             cost: None,
             duration: Duration::from_secs(0),
             raw: None,
+            delivered: false,
         };
         assert!(output.raw.is_none());
     }
@@ -180,6 +188,7 @@ mod tests {
             cost: Some(0.05),
             duration: Duration::from_millis(250),
             raw: None,
+            delivered: false,
         };
         let json_str = serde_json::to_string(&output).unwrap();
         let decoded: ToolOutput = serde_json::from_str(&json_str).unwrap();
@@ -197,6 +206,7 @@ mod tests {
             cost: None,
             duration: Duration::from_millis(100),
             raw: Some(json!({"secret": "sk-12345"})),
+            delivered: false,
         };
         let json_str = serde_json::to_string(&output).unwrap();
         let decoded: ToolOutput = serde_json::from_str(&json_str).unwrap();
@@ -214,6 +224,7 @@ mod tests {
             cost: None,
             duration: Duration::from_millis(1234),
             raw: None,
+            delivered: false,
         };
         let json_val: serde_json::Value = serde_json::to_value(&output).unwrap();
         // The serialised duration must be recoverable as 1234 millis.

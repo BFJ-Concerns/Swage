@@ -1,3 +1,9 @@
+pub(crate) mod active_helpers;
+pub(crate) use active_helpers::{
+    ActiveHelper, ActiveHelperGuard, ActiveHelperSnapshot, ActiveHelpers,
+    MAX_HELPER_WAKE_GENERATIONS, announce_active_helpers,
+};
+
 use super::{
     AgentError, AppState, Arc, AssemblySettings, BuildAuditOwner, CancellationToken,
     ContextProgram, DELEGATED_CHILDREN_METADATA_KEY, DelegationExecutor, DelegationHandler,
@@ -1307,19 +1313,64 @@ pub(crate) async fn track_delegated_session(
     }
 }
 
+/// Coordinates registration and release of an active detached helper between
+/// the spawning parent call and the child's completion callback so an
+/// instant-finishing child can never leave a stale entry registered.
+#[derive(Default)]
+struct HelperSlot {
+    guard: Option<ActiveHelperGuard>,
+    finished: bool,
+}
+
+impl HelperSlot {
+    fn arm(
+        slot: &Arc<std::sync::Mutex<Self>>,
+        registry: &Arc<ActiveHelpers>,
+        helper: ActiveHelper,
+    ) -> bool {
+        let mut locked = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if locked.finished {
+            return false;
+        }
+        locked.guard = Some(registry.register(helper));
+        true
+    }
+
+    fn finish(slot: &Arc<std::sync::Mutex<Self>>) {
+        let guard = {
+            let mut locked = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            locked.finished = true;
+            locked.guard.take()
+        };
+        if let Some(guard) = guard {
+            guard.finish();
+        }
+    }
+}
+
 /// Deliver a detached child's Result to its parent's thread as it is written,
-/// attached to the first of the parent's replies that ended after the child
-/// did; a child that ended while the parent's running turn ran is left for
-/// that turn's end (turn/detached_delivery.rs).
-fn deliver_written_result(state: AppState) -> swage_agent::ObserveWrittenResult {
+/// releasing its `ActiveHelperGuard` first so any waiter (`delegate_wait` or
+/// `PendingTurnHelpers`) wakes only after the durable Result row is readable.
+fn deliver_written_result(
+    state: AppState,
+    helper_slot: Arc<std::sync::Mutex<HelperSlot>>,
+    parent_session_id: Uuid,
+) -> swage_agent::ObserveWrittenResult {
     Arc::new(move |result| {
         let state = state.clone();
+        let helper_slot = Arc::clone(&helper_slot);
         let parent_thread = result
             .payload
             .get("parent_thread_id")
             .and_then(|value| value.as_str())
             .and_then(|value| Uuid::parse_str(value).ok());
         Box::pin(async move {
+            HelperSlot::finish(&helper_slot);
+            announce_active_helpers(&state, parent_session_id);
             if let Some(parent_thread) = parent_thread
                 && let Err(error) =
                     super::detached_delivery::deliver_on_arrival(&state, parent_thread).await
@@ -2307,13 +2358,43 @@ impl DelegationHandler for GatewayDelegationHandler {
         };
 
         let router = Arc::new(self.state.message_router());
-        // Told apart from whatever else cancels the sender's turn.
+        // Told apart from whatever else cancels the sender's turn. Use a
+        // per-child token so stopping one helper (e.g. via `delegate_stop`)
+        // never cancels the parent turn's own stop token or sibling helpers,
+        // while stopping the parent turn still cascades to every child.
         let stopped = self
             .state
             .turn_ownership
             .session(sender_session_id)
             .stopped_with(sender_turn_id)
-            .await;
+            .await
+            .child_token();
+        let parent_wake_generation = self
+            .state
+            .active_helpers
+            .turn_wake_generation(sender_turn_id);
+        let child_helper_results = super::steering::HelperResults::for_turn(
+            &self.state,
+            target_agent_id.to_string(),
+            target_agent_config.delivered_material_frame.clone(),
+            None,
+        );
+        let child_pending_helpers =
+            super::steering::PendingTurnHelpers::new(&self.state, target_agent_id.to_string());
+        let slot_state = self.state.clone();
+        let concurrency_slot: swage_agent::delegation::AcquireDelegationSlot =
+            Arc::new(move |cancel| {
+                let state = slot_state.clone();
+                Box::pin(async move {
+                    let permit = state
+                        .active_helpers
+                        .acquire_slot(sender_session_id, &cancel)
+                        .await?;
+                    Ok(Box::new(permit) as Box<dyn std::any::Any + Send + Sync>)
+                })
+            });
+        let detached_helper_slot: Arc<std::sync::Mutex<HelperSlot>> =
+            Arc::new(std::sync::Mutex::new(HelperSlot::default()));
         let executor = DelegationExecutor {
             admission: Some(admit_delegation(
                 self.state.clone(),
@@ -2366,8 +2447,16 @@ impl DelegationHandler for GatewayDelegationHandler {
             interruption: Some(Arc::clone(&self.state.turn_interruption)),
             stopped: Some(stopped.clone()),
             // A waiting parent has the Result as its tool call's answer.
-            result_written: matches!(completion_mode, DelegateCompletionMode::Detach)
-                .then(|| deliver_written_result(self.state.clone())),
+            result_written: matches!(completion_mode, DelegateCompletionMode::Detach).then(|| {
+                deliver_written_result(
+                    self.state.clone(),
+                    Arc::clone(&detached_helper_slot),
+                    sender_session_id,
+                )
+            }),
+            concurrency_slot: Some(concurrency_slot),
+            request_inputs: vec![child_helper_results],
+            pending_helpers: Some(child_pending_helpers),
             session_preset,
             limits_handed_on,
         };
@@ -2385,6 +2474,10 @@ impl DelegationHandler for GatewayDelegationHandler {
             payload["context"] = context;
         }
         payload["parent_thread_id"] = serde_json::json!(sender_filesystem_authority.thread_id);
+        payload["parent_wake_generation"] = serde_json::json!(parent_wake_generation);
+        if let Some(name) = child {
+            payload["child_name"] = serde_json::json!(name);
+        }
 
         let delegate_msg = match router
             .send_message(NewAgentMessage {
@@ -2557,6 +2650,19 @@ impl DelegationHandler for GatewayDelegationHandler {
                 let detached_router = router.clone();
                 let worktree_host = Arc::clone(&self.state.worktree_host);
                 let retain_worktree = child.is_some();
+                let register_cancel = child_cancel_token.clone();
+                let register_stopped = stopped.clone();
+                let task_preview = ActiveHelpers::preview_task(task);
+                let target_display_name = crate::workflow::session_agent_display_name(
+                    self.state.storage.as_ref(),
+                    target_agent_id,
+                    topic_id,
+                )
+                .await
+                .unwrap_or_else(|_| target_agent_id.to_owned());
+                let child_name_owned = child.map(str::to_owned);
+                let parent_thread_id = sender_filesystem_authority.thread_id;
+                let slot_for_task = Arc::clone(&detached_helper_slot);
 
                 tokio::spawn(LiveWork::current().unwrap_or_default().within(
                     swage_provider::withdrawal::within(child_withdrawal.clone(), async move {
@@ -2588,6 +2694,11 @@ impl DelegationHandler for GatewayDelegationHandler {
                             execution,
                         ))
                         .await;
+
+                        // Release the active-helper registration if `result_written`
+                        // did not already do so (e.g. startup error before Result).
+                        HelperSlot::finish(&slot_for_task);
+                        announce_active_helpers(&tracking_state, sender_session_id);
 
                         shutdown_sandbox_guard(
                             &target_sandbox_guard,
@@ -2623,6 +2734,34 @@ impl DelegationHandler for GatewayDelegationHandler {
                         "detached delegation stopped before child turn startup".to_string(),
                     )
                 })?;
+                // Register in ActiveHelpers before returning so `delegate_wait`,
+                // `delegate_stop`, Stop, and `PendingTurnHelpers` see the helper
+                // immediately. `HelperSlot::arm` is a no-op if the child already finished.
+                if HelperSlot::arm(
+                    &detached_helper_slot,
+                    &self.state.active_helpers,
+                    ActiveHelper {
+                        delegate_message_id: detached.delegate_message_id,
+                        parent_session_id: sender_session_id,
+                        parent_thread_id,
+                        parent_turn_id: sender_turn_id,
+                        child_session_id: detached.child_session_id,
+                        child_thread_id: detached.child_thread_id,
+                        child_turn_id: detached.child_turn_id,
+                        target_agent_id: target_agent_id.to_owned(),
+                        target_agent_display_name: target_display_name,
+                        child_name: child_name_owned,
+                        task_preview,
+                        started_at: chrono::Utc::now(),
+                        cancel_token: register_cancel,
+                        stopped_token: register_stopped,
+                        stopped_by_parent_agent: Arc::new(std::sync::atomic::AtomicBool::new(
+                            false,
+                        )),
+                    },
+                ) {
+                    announce_active_helpers(&self.state, sender_session_id);
+                }
                 if let Some(name) = child
                     && let Err(error) = record_named_child(
                         &self.state,

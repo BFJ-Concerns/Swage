@@ -49,7 +49,9 @@ use swage_provider::live_work::LiveWork;
 
 use crate::{state::AppState, turn_queue::TurnEventReader, websocket::ServerEvent};
 
-pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
+pub(crate) use delegation::{
+    ActiveHelperSnapshot, ActiveHelpers, ChildTurnEnds, admit_delegation, announce_active_helpers,
+};
 
 pub(crate) mod access;
 pub(crate) mod changes;
@@ -59,7 +61,9 @@ mod context_selection;
 mod delegated_model;
 mod delegation;
 mod detached_delivery;
-pub(crate) use detached_delivery::{deliver_workflow_arrivals, retry_workflow_notices};
+pub(crate) use detached_delivery::{
+    ClaimedHelperResult, claim_results_for_wait, deliver_workflow_arrivals, retry_workflow_notices,
+};
 pub(crate) mod discovery;
 mod dispatcher;
 mod dispatcher_settlement;
@@ -2464,11 +2468,18 @@ async fn coordinate_turn(
             .as_deref()
             .unwrap_or(&agent_config.working_directory),
     );
+    // A person sending a message resumes automatic helper follow-ups if an
+    // earlier Stop had paused them.
+    if origin == swage_storage::MessageOrigin::User {
+        state.active_helpers.clear_person_stop(session_id);
+    }
     // A new task for a worker, a channel or a schedule must not inherit a
     // person's correction. A plugin that admits messages at turn opening
     // also needs that boundary for vetoes, rewrites and their audit.
+    let is_direct_conversation = matches!(session.origin, swage_storage::SessionOrigin::Direct);
     let corrections = if attendance == TurnAttendance::Attended
-        && origin == swage_storage::MessageOrigin::User
+        && (origin == swage_storage::MessageOrigin::User
+            || (origin == swage_storage::MessageOrigin::Delegation && is_direct_conversation))
         && workflow_run_id.is_none()
         && inbound_plugin_hooks.is_empty()
     {
@@ -2476,11 +2487,27 @@ async fn coordinate_turn(
     } else {
         None
     };
+    let helper_results = steering::HelperResults::for_turn(
+        state,
+        session.agent_id.clone(),
+        agent_config.delivered_material_frame.clone(),
+        Some(ws_tx.clone()),
+    );
+    // Schedules, workflow workers, and delegated children return one answer to
+    // their caller; hold the turn open until any helpers they launched finish.
+    let settles_own_helpers = !is_direct_conversation
+        || origin == swage_storage::MessageOrigin::Schedule
+        || workflow_run_id.is_some();
+    let pending_helpers: Option<Arc<dyn swage_agent::delegation::PendingHelpers>> =
+        settles_own_helpers
+            .then(|| steering::PendingTurnHelpers::new(state, session.agent_id.clone()) as _);
     let agent_handle = heap_future::build(|| {
         launch_turn_runtime(
             state,
             RuntimeLaunch {
                 corrections: corrections.clone(),
+                helper_results: Arc::clone(&helper_results),
+                pending_helpers,
                 config: &config,
                 session_id,
                 thread_id,
@@ -2525,6 +2552,7 @@ async fn coordinate_turn(
             state,
             TurnProjection {
                 corrections,
+                helper_results: Some(helper_results),
                 session_id,
                 workflow_run_id,
                 prepared_turn_id,
@@ -2719,25 +2747,27 @@ async fn coordinate_turn(
             .get_or_insert(format!("terminal account could not be persisted: {error}"));
     }
 
-    // A detached child that ended while this turn ran is reported with its
-    // reply: the reply could give only the state the child had at launch.
-    // A failed delivery leaves the result pending in the mailbox, where the
-    // thread's next turn delivers it as it begins.
-    if let Err(error) = turn_release::await_ending(
-        session_id,
-        final_turn_id,
-        "delivering detached results",
-        heap_future::build(|| {
-            deliver_detached_results(
-                state,
-                session_id,
-                &session.agent_id,
-                thread_id,
-                DeliveryPoint::Turn(final_turn_id),
-            )
-        }),
-    )
-    .await
+    // For non-direct sessions (schedules, workflow workers, delegated
+    // children), attach any still-unclaimed detached results to this turn's
+    // reply. For direct conversations, leave any result that arrived after the
+    // last model request for `turn_release::finish_handoff` to wake a new turn
+    // (or record quietly if the turn was stopped).
+    if !is_direct_conversation
+        && let Err(error) = turn_release::await_ending(
+            session_id,
+            final_turn_id,
+            "delivering detached results",
+            heap_future::build(|| {
+                deliver_detached_results(
+                    state,
+                    session_id,
+                    &session.agent_id,
+                    thread_id,
+                    DeliveryPoint::Turn(final_turn_id),
+                )
+            }),
+        )
+        .await
     {
         tracing::warn!(%error, %session_id, "detached results that ended during the turn could not be delivered with its reply; the next turn delivers them");
     }
@@ -2942,9 +2972,18 @@ pub(crate) async fn cancel_turn_for(
 ) -> Result<Uuid, GatewayError> {
     let state = state.clone();
     let stopped = tokio::spawn(async move {
-        let turn_id = stop_turn(&state, session_id, None, reason).await?;
-        crate::resumption::stop_what_follows(&state, turn_id, None).await;
-        Some(turn_id)
+        let child_sessions = state.active_helpers.cancel_for_session(session_id);
+        for child_session in &child_sessions {
+            let _ = stop_turn(&state, *child_session, None, reason.clone()).await;
+        }
+        if !child_sessions.is_empty() {
+            announce_active_helpers(&state, session_id);
+        }
+        if let Some(turn_id) = stop_turn(&state, session_id, None, reason).await {
+            crate::resumption::stop_what_follows(&state, turn_id, None).await;
+            return Some(turn_id);
+        }
+        (!child_sessions.is_empty()).then_some(Uuid::nil())
     })
     .await
     .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;

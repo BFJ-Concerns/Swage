@@ -220,12 +220,18 @@ async fn rebuild_thread_history(
     for message in stored_history.extract_if(.., |message| places.contains_key(&message.id)) {
         let turn_id = message.turn_id.expect("receipt matched by turn");
         let attachments = super::message_attachments(&message.attachments)?;
+        let content = if message.delivered {
+            frame.wrap(&message.content)
+        } else {
+            message.content
+        };
         let input = ChatMessage::recorded_parts(
             message.id,
             message.created_at,
             message.role,
-            super::content_parts(message.content, &attachments),
-        );
+            super::content_parts(content, &attachments),
+        )
+        .with_delivered(message.delivered);
         replay
             .steers
             .entry(turn_id)

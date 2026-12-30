@@ -1880,6 +1880,21 @@ CREATE TABLE steering_receipts (
 );
 CREATE INDEX idx_steering_receipts_turn ON steering_receipts(turn_id, round, position);
 
+-- Candidate detached helper results offered to a running turn before dispatch.
+-- Settled atomically with claiming the agent_messages row when provider
+-- evidence proves the result reached the model.
+CREATE TABLE delegation_offers (
+    agent_message_id TEXT NOT NULL REFERENCES agent_messages(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL CHECK (round > 0),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    rendered_content TEXT NOT NULL,
+    framed_content TEXT NOT NULL,
+    preview_count INTEGER,
+    PRIMARY KEY (agent_message_id, turn_id, round)
+);
+CREATE INDEX idx_delegation_offers_turn ON delegation_offers(turn_id, round, position);
+
 -- The reasoning each provider round returned, in the provider's own form, so
 -- that later requests can send it back to the model that produced it. Kept
 -- apart from provider_rounds: the agent writes it as part of the

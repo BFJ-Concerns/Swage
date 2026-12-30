@@ -1064,7 +1064,7 @@ async fn output_limit_marks_a_delegated_reply_and_parent_event_incomplete() {
             StreamChunk::ToolUse {
                 call_id: "child-call".into(),
                 name: "delegate".into(),
-                arguments: json!({"target_agent":"researcher", "task":"Compare"}),
+                arguments: json!({"target_agent":"researcher", "task":"Compare", "completion_mode":"wait"}),
             },
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::ToolUse),
@@ -1440,7 +1440,7 @@ async fn default_delegated_child_discovers_topic_workflows() {
         StreamChunk::ToolUse {
             call_id: "discover-child".into(),
             name: "delegate".into(),
-            arguments: json!({"target_agent": "gateway", "task": "Check workflows"}),
+            arguments: json!({"target_agent": "gateway", "task": "Check workflows", "completion_mode": "wait"}),
         },
         StreamChunk::Done {
             finish_reason: Some(FinishReason::ToolUse),

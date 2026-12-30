@@ -64,6 +64,57 @@
       ],
       "type": "object"
     },
+    "ActiveHelperView": {
+      "description": "A detached helper currently running for a conversation.",
+      "properties": {
+        "child_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "child_session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "child_thread_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "child_turn_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "delegate_message_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "started_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "target_agent_display_name": {
+          "type": "string"
+        },
+        "target_agent_id": {
+          "type": "string"
+        },
+        "task_preview": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "delegate_message_id",
+        "child_session_id",
+        "child_thread_id",
+        "child_turn_id",
+        "target_agent_id",
+        "target_agent_display_name",
+        "task_preview",
+        "started_at"
+      ],
+      "type": "object"
+    },
     "AddressedTurns": {
       "enum": [
         "next_turn",
@@ -3520,6 +3571,13 @@
     },
     "ConversationDetail": {
       "properties": {
+        "active_helpers": {
+          "description": "Detached helpers currently running for this conversation.",
+          "items": {
+            "$ref": "#/$defs/ActiveHelperView"
+          },
+          "type": "array"
+        },
         "agent_display_name": {
           "description": "The display name resolved in the session's topic scope.",
           "type": "string"
@@ -15106,6 +15164,31 @@
             "type",
             "session_id",
             "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The set of detached helpers currently running for `session_id` changed.",
+          "properties": {
+            "helpers": {
+              "items": {
+                "$ref": "#/$defs/ActiveHelperView"
+              },
+              "type": "array"
+            },
+            "session_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "active_helpers_updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "session_id",
+            "helpers"
           ],
           "type": "object"
         },

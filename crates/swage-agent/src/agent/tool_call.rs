@@ -113,7 +113,8 @@ fn reason_for_ending(tool: &str, times: u32, all_refused: bool, last: &str) -> S
 #[derive(Default)]
 pub(super) struct CallOrder {
     barrier: tokio::sync::RwLock<()>,
-    scopes: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    scopes:
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl CallOrder {

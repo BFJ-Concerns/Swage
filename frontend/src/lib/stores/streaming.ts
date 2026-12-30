@@ -340,6 +340,7 @@ export interface StreamingStoreOptions {
     restoreQueuedMessages?: ConversationStore["restoreQueuedMessages"];
     /** The held messages became the next turn's input. */
     clearQueuedMessages?(conversationId: string, queuedIds: string[]): void;
+    setActiveHelpers?: ConversationStore["setActiveHelpers"];
   };
   /**
    * Stops a conversation's running turn through the gateway's HTTP route,
@@ -1617,6 +1618,10 @@ export function createStreamingStore(
             }
             adoptEndingRow(stream, event.message, event.session_id, () =>
               options?.conversationStore?.appendRecordedMessage?.(event.message, event.session_id));
+            break;
+
+          case "active_helpers_updated":
+            options?.conversationStore?.setActiveHelpers?.(event.session_id, event.helpers);
             break;
 
           case "turn_started":

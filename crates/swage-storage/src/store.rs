@@ -624,6 +624,22 @@ pub trait TurnQueueStore: Send + Sync {
         Err(StorageError::QueryFailed("steering is unsupported".into()))
     }
 
+    /// Record candidate helper results offered to a running turn before
+    /// dispatch. Until provider evidence settles a receipt, the underlying
+    /// mailbox Result remains pending.
+    async fn offer_delegation_results(
+        &self,
+        _offers: Vec<crate::request_input::DelegationOffer>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Remove any unsettled mid-turn offers for a helper Result once another
+    /// path (such as `delegate_wait`) has claimed it.
+    async fn clear_delegation_offers(&self, _agent_message_id: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Settle an offer when a hosted program confirms its inclusion in a request.
     async fn confirm_program_steering(
         &self,

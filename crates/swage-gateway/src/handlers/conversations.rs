@@ -131,9 +131,11 @@ pub async fn get_conversation(
     // begins is met in at least one of the three.
     let view = state.view_holds.view_of(id);
     let arriving = state.arrivals.of(id);
+    let active_helpers = state.active_helpers.views_for_session(id);
     let detail = ConversationDetail {
         view,
         arriving,
+        active_helpers,
         ..svc.get_conversation(id).await?
     };
     Ok(typed_response(

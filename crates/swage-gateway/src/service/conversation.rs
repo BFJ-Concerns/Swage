@@ -1051,6 +1051,7 @@ impl ConversationService {
             // What the gateway's sockets know, which its route adds.
             arriving: Vec::new(),
             view: None,
+            active_helpers: Vec::new(),
         })
     }
 

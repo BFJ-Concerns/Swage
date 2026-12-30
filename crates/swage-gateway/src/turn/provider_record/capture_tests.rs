@@ -993,6 +993,7 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
         &state,
         crate::turn::projection::TurnProjection {
             corrections: None,
+            helper_results: None,
             session_id,
             workflow_run_id: None,
             prepared_turn_id: turn_id,

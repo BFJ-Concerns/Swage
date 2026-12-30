@@ -76,6 +76,8 @@ const PROTECTED_NAMES: &[&str] = &[
     "python_execute",
     "workspace",
     "delegate",
+    "delegate_wait",
+    "delegate_stop",
     "wake_me_later",
     "model_list",
     "login",

@@ -30,8 +30,15 @@ impl Arrival {
     pub fn new(origin: InputOrigin, created_at: DateTime<Utc>, content: Vec<ContentPart>) -> Self {
         let message =
             ChatMessage::recorded_parts(origin.message_id(), created_at, Role::User, content)
-                .with_delivered(matches!(origin, InputOrigin::Board { .. }));
+                .with_delivered(matches!(
+                    origin,
+                    InputOrigin::Board { .. } | InputOrigin::Delegation { .. }
+                ));
         Self { origin, message }
+    }
+
+    pub fn origin(&self) -> &InputOrigin {
+        &self.origin
     }
 
     pub fn message(&self) -> &ChatMessage {

@@ -10,7 +10,7 @@ use futures::future::BoxFuture;
 use futures::{Stream, stream};
 use serde_json::{Value, json};
 use swage_agent::HostedTurn;
-use swage_agent::request_input::InputOffer;
+use swage_agent::request_input::{InputOffer, InputOrigin};
 use swage_codex::{AppServerClient, ServerEvent};
 use swage_core::ContentPart;
 use uuid::Uuid;
@@ -48,7 +48,9 @@ pub(super) fn offers(
             for arrival in arrivals {
                 let message = arrival.message();
                 // Board posts have a different source and settlement.
-                if message.is_delivered() || !sent.insert(message.id()) {
+                if matches!(arrival.origin(), InputOrigin::Board { .. })
+                    || !sent.insert(message.id())
+                {
                     continue;
                 }
                 let input = message

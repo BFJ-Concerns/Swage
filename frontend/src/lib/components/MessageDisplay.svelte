@@ -940,6 +940,13 @@
             {/if}
           {/if}
         {:else}
+          {#if message.origin === "delegation" && message.role === "user" && row > 0 && message.turn_id}
+            <p class="waiting-note" role="status">
+              {beganItsTurn(message)
+                ? "Started a new turn from this helper’s result."
+                : "Arrived while this turn was running."}
+            </p>
+          {/if}
           <!-- A reply is drawn as it happened: each passage, and between
                passages the calls made there, folded into one line. What a
                call left to open stands under its run, never inside it. -->

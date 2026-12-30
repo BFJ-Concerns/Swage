@@ -3790,6 +3790,14 @@ pub struct QueuedTurnOptions {
     /// Only this turn may take the input before an ordinary queue drain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_turn_id: Option<Uuid>,
+    /// Delivered material (such as a helper's Result waking an idle
+    /// conversation) rather than instructions written by the person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivered: bool,
+    /// Autonomous helper wake-up generation for this turn (absent/0 for a
+    /// person's turn).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_generation: Option<u32>,
     /// A retry must reach admission as its own request, even if it had to wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<Uuid>,

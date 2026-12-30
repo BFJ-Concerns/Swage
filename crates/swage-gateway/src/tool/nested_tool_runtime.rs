@@ -341,6 +341,7 @@ impl NestedToolRuntime {
                 cost: None,
                 duration: std::time::Duration::ZERO,
                 raw: None,
+                delivered: false,
             }),
         };
         let duration_ms = start.elapsed().as_millis() as u64;

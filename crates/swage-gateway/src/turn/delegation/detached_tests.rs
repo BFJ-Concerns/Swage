@@ -11,7 +11,8 @@ use swage_provider::LlmProvider;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewThread, NewTurn, NewWorkspaceAttachment, TurnState};
 use swage_storage::store::{
-    AgentMessageStore, SessionStore, ThreadStore, TopicStore, TurnStore, WorkspaceAttachmentStore,
+    AgentMessageStore, MessageStore, SessionStore, ThreadStore, TopicStore, TurnStore,
+    WorkspaceAttachmentStore,
 };
 use swage_tool::tool::Tool;
 use tokio::sync::{Mutex, Notify};
@@ -349,18 +350,23 @@ async fn completed_detached_result_reaches_parent_next_turn() {
     assert_eq!(result_message.payload["response"], child_marker);
     let pre_turn_result_status = result_message.status.clone();
 
-    let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
-        &state,
-        session_id,
-        None,
-        "Continue after the detached child completed".to_string(),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
+    // On an idle direct conversation, the finished helper wakes a new turn
+    // automatically without the person having to write.
+    let wake_turn = observe_until(async || {
+        if state.turn_ownership.session(session_id).is_held().await {
+            return None;
+        }
+        state
+            .storage
+            .list_turns_by_thread(root_thread.id)
+            .await
+            .expect("list root turns")
+            .into_iter()
+            .find(|turn| turn.id != root_turn.id && turn.state.is_terminal())
+    })
     .await
-    .expect("parent next turn should complete");
+    .expect("an idle parent should automatically wake a follow-up turn for the helper result");
+    assert_eq!(wake_turn.state, TurnState::Completed);
 
     let child_turns = state
         .storage
@@ -375,22 +381,51 @@ async fn completed_detached_result_reaches_parent_next_turn() {
         let captured = captured_requests.lock().unwrap();
         assert!(
             captured.len() >= 4,
-            "expected initial parent, detached child, resumed parent, and next-turn requests: {captured:?}"
+            "expected initial parent, detached child, resumed parent, and wake-turn requests: {captured:?}"
         );
-        let next_turn_request = captured.last().expect("next-turn provider request");
+        let wake_turn_request = captured.last().expect("wake-turn provider request");
         assert!(
-            next_turn_request.contains(&child_marker),
-            "completed detached result marker {child_marker} absent from parent next turn while result row status was {pre_turn_result_status:?}; request: {next_turn_request}"
+            wake_turn_request.contains(&child_marker),
+            "completed detached result marker {child_marker} absent from parent wake turn while result row status was {pre_turn_result_status:?}; request: {wake_turn_request}"
         );
     }
     let delivered_result = state
         .storage
         .get_agent_message(result_message.id)
         .await
-        .expect("get result after parent next turn")
+        .expect("get result after parent wake turn")
         .expect("result should still exist");
     assert_eq!(delivered_result.status, MessageStatus::Delivered);
     assert!(delivered_result.delivered_at.is_some());
+
+    // A later person message runs cleanly and never duplicates the notice.
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Follow up after the wake turn".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("later user turn should complete");
+    let delegation_notices = state
+        .storage
+        .list_messages_by_thread(root_thread.id)
+        .await
+        .expect("list root messages")
+        .into_iter()
+        .filter(|message| {
+            message.origin == swage_storage::MessageOrigin::Delegation
+                && message.content.contains(&child_marker)
+        })
+        .count();
+    assert_eq!(
+        delegation_notices, 1,
+        "the helper result should be recorded once"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1220,10 +1255,24 @@ async fn a_detached_child_that_ends_while_its_parent_works_is_reported_with_the_
         matches!(launch["status"].as_str(), Some("pending" | "processing")),
         "{launch}"
     );
-    // ... so the ending is attached to the reply's turn as a notice.
+    // The reply's final request was already in flight when the child ended, so
+    // releasing the turn starts an automatic follow-up turn with the child's
+    // result once and drains the mailbox.
+    let wake_turn = observe_until(async || {
+        fixture
+            .state
+            .storage
+            .list_turns_by_thread(fixture.thread_id)
+            .await
+            .expect("list turns")
+            .into_iter()
+            .find(|turn| turn.id != parent_turn.id && turn.state.is_terminal())
+    })
+    .await
+    .expect("follow-up turn completes for the helper result");
     let notices = fixture.delegation_notices().await;
     assert_eq!(notices.len(), 1, "{notices:?}");
-    assert_eq!(notices[0].0, Some(parent_turn.id));
+    assert_eq!(notices[0].0, Some(wake_turn.id));
     assert!(
         notices[0].1.contains(&child_marker(task)) && notices[0].1.contains("completed"),
         "{}",
@@ -1248,8 +1297,8 @@ async fn two_detached_children_that_end_apart_are_each_reported_once_as_soon_as_
     let late = "Write the late heading";
     let fixture = detach_fixture(vec![early, late]).await;
 
-    // The early child ends while the parent works; the late one is still
-    // running when the parent's reply is delivered.
+    // The early child ends while the parent is writing its closing reply; the
+    // late one is still running when the parent finishes.
     let turn = fixture.start_turn("Delegate two headings");
     fixture.await_parent_closing().await;
     fixture.end_child(early).await;
@@ -1260,25 +1309,53 @@ async fn two_detached_children_that_end_apart_are_each_reported_once_as_soon_as_
         .expect("the parent turn task")
         .expect("the parent turn completes");
     let first = fixture.turn_for("Delegate two headings").await;
+    let first_wake = observe_until(async || {
+        fixture
+            .state
+            .storage
+            .list_turns_by_thread(fixture.thread_id)
+            .await
+            .expect("list turns")
+            .into_iter()
+            .find(|turn| turn.id != first.id && turn.state.is_terminal())
+    })
+    .await
+    .expect("early child triggers its wake-up turn");
     let notices = fixture.delegation_notices().await;
     assert_eq!(notices.len(), 1, "{notices:?}");
-    assert_eq!(notices[0].0, Some(first.id));
+    assert_eq!(notices[0].0, Some(first_wake.id));
     assert!(notices[0].1.contains(&child_marker(early)), "{notices:?}");
 
     // The late child ends after that reply, while nothing runs on the
-    // parent's thread: it is reported as it ends, standing on its own, and
-    // the next turn reports nothing again.
-    // A pending result suffices to release a waiting parent, but here
-    // delivery on arrival must finish without help from another turn.
+    // parent's thread: it wakes a new turn on its own, and a subsequent
+    // person turn reports nothing again.
     fixture.child_gates[late].notify_one();
-    let notices = observe_until(async || {
-        let notices = fixture.delegation_notices().await;
-        (notices.len() >= 2).then_some(notices)
+    let second_wake = observe_until(async || {
+        if fixture
+            .state
+            .turn_ownership
+            .session(fixture.session_id)
+            .is_held()
+            .await
+        {
+            return None;
+        }
+        fixture
+            .state
+            .storage
+            .list_turns_by_thread(fixture.thread_id)
+            .await
+            .expect("list turns")
+            .into_iter()
+            .find(|turn| {
+                turn.id != first.id && turn.id != first_wake.id && turn.state.is_terminal()
+            })
     })
     .await
-    .expect("the late child is reported before the next turn");
+    .expect("late child wakes its own follow-up turn");
+    let notices = fixture.delegation_notices().await;
     assert_eq!(notices.len(), 2, "{notices:?}");
-    assert_eq!(notices[1].0, None);
+    assert_eq!(notices[1].0, Some(second_wake.id));
     assert!(notices[1].1.contains(&child_marker(late)), "{notices:?}");
     let next = fixture.start_turn("What came back?");
     tokio::time::timeout(HANG_BOUND, next)
@@ -1357,8 +1434,8 @@ impl LlmProvider for NestedDetachProvider {
             request_text.contains(&format!("Delegated Task\n\n{MIDDLE_TASK}")),
             "only the middle child and its helper call the model: {request_text}"
         );
-        if self.middle_round.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Box::pin(stream::iter(vec![
+        match self.middle_round.fetch_add(1, Ordering::SeqCst) {
+            0 => Box::pin(stream::iter(vec![
                 StreamChunk::ToolUse {
                     call_id: "delegate-grandchild".into(),
                     name: "delegate".into(),
@@ -1371,13 +1448,29 @@ impl LlmProvider for NestedDetachProvider {
                 StreamChunk::Done {
                     finish_reason: None,
                 },
-            ]));
+            ])),
+            1 => {
+                self.middle_closing.notify_one();
+                answer_after(
+                    self.middle_release.clone(),
+                    "The helper is under way.".into(),
+                )
+            }
+            _ => {
+                assert!(
+                    request_text.contains(&child_marker(GRAND_TASK)),
+                    "held delegated turn must receive its grandchild's result before answering: {request_text}"
+                );
+                Box::pin(stream::iter(vec![
+                    StreamChunk::Delta {
+                        content: format!("Combined with grandchild: {}", child_marker(GRAND_TASK)),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ]))
+            }
         }
-        self.middle_closing.notify_one();
-        answer_after(
-            self.middle_release.clone(),
-            "The helper is under way.".into(),
-        )
     }
 }
 
@@ -1555,7 +1648,10 @@ async fn a_child_whose_end_hooks_are_slow_is_reported_with_the_reply_that_follow
 
     let parent_turn = fixture.turn_for("Delegate a heading and answer me").await;
     let notice = fixture.notice_of(task).await;
-    assert_eq!(notice.turn_id, Some(parent_turn.id));
+    assert!(
+        notice.turn_id.is_some() && notice.turn_id != Some(parent_turn.id),
+        "child ending while final reply was in flight wakes a follow-up turn"
+    );
     fixture
         .assert_told_before_the_end_hook_finished(&notice)
         .await;
@@ -1577,11 +1673,858 @@ async fn a_child_whose_end_hooks_are_slow_is_reported_at_once_to_a_parent_that_h
         .expect("the parent turn ends once released")
         .expect("the parent turn task")
         .expect("the parent turn completes");
+    let parent_turn = fixture.turn_for("Delegate a heading and answer me").await;
     fixture.end_child(task).await;
 
     let notice = fixture.notice_of(task).await;
-    assert_eq!(notice.turn_id, None, "the child ended after the reply");
+    assert!(
+        notice.turn_id.is_some() && notice.turn_id != Some(parent_turn.id),
+        "the child ended after the reply and woke a follow-up turn"
+    );
     fixture
         .assert_told_before_the_end_hook_finished(&notice)
         .await;
+}
+
+// -----------------------------------------------------------------------
+// Mid-turn arrival, person Stop, concurrency limit, wake cap, and controls
+// -----------------------------------------------------------------------
+
+struct GatedHoldTool {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Tool for GatedHoldTool {
+    fn name(&self) -> &str {
+        "gated_hold"
+    }
+
+    fn description(&self) -> &str {
+        "Wait until released by the test."
+    }
+
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, swage_core::ToolError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(serde_json::json!({"done": true}))
+    }
+}
+
+/// A helper launched with the default `delegate` (no `completion_mode`) runs
+/// beside the agent; if it finishes before the parent's next model request,
+/// its result enters that request wrapped in the delivered-material frame, is
+/// recorded once on that turn, and triggers no duplicate wake-up turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_result_arriving_mid_turn_reaches_next_model_request_once() {
+    struct MidTurnProvider {
+        parent_round: AtomicUsize,
+        captured_parent: Arc<std::sync::Mutex<Vec<String>>>,
+        child_marker: String,
+    }
+
+    #[async_trait]
+    impl LlmProvider for MidTurnProvider {
+        fn model_id(&self) -> &str {
+            "mock-mid-turn"
+        }
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unimplemented!()
+        }
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unimplemented!()
+        }
+        fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+            let text = request
+                .messages
+                .iter()
+                .map(ChatMessage::text_content)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if text.contains("Delegated Task\n\nFetch background summary") {
+                return Box::pin(stream::iter(vec![
+                    StreamChunk::Delta {
+                        content: self.child_marker.clone(),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ]));
+            }
+            self.captured_parent
+                .lock()
+                .unwrap()
+                .push(format!("{:?}", request.messages));
+            match self.parent_round.fetch_add(1, Ordering::SeqCst) {
+                0 => Box::pin(stream::iter(vec![
+                    // Omit `completion_mode`: default must detach.
+                    StreamChunk::ToolUse {
+                        call_id: "del-default".into(),
+                        name: "delegate".into(),
+                        arguments: serde_json::json!({
+                            "target_agent": "agent-b",
+                            "task": "Fetch background summary",
+                        }),
+                    },
+                    StreamChunk::ToolUse {
+                        call_id: "hold-1".into(),
+                        name: "gated_hold".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ])),
+                _ => Box::pin(stream::iter(vec![
+                    StreamChunk::Delta {
+                        content: "Incorporated helper result in same turn.".into(),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ])),
+            }
+        }
+    }
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let hold_entered = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+    let captured_parent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let marker = format!("MID-TURN-{}", Uuid::new_v4());
+    let provider = MidTurnProvider {
+        parent_round: AtomicUsize::new(0),
+        captured_parent: captured_parent.clone(),
+        child_marker: marker.clone(),
+    };
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(provider),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>,
+            Arc::new(GatedHoldTool {
+                entered: hold_entered.clone(),
+                release: hold_release.clone(),
+            }) as Arc<dyn Tool>,
+        ]),
+        None,
+    );
+
+    let turn_task = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            process_turn(
+                &state,
+                session.id,
+                None,
+                "Launch helper and work beside it",
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+        })
+    };
+
+    tokio::time::timeout(HANG_BOUND, hold_entered.notified())
+        .await
+        .expect("sibling tool entered concurrently with default-detached delegate");
+    // Wait until the helper finishes and writes its Result while gated_hold is still running.
+    observe_until(async || {
+        storage
+            .list_pending_for_agent("gateway")
+            .await
+            .unwrap()
+            .iter()
+            .any(|msg| msg.payload["response"] == marker.as_str())
+            .then_some(())
+    })
+    .await
+    .expect("helper finished while sibling tool was still running");
+    hold_release.notify_one();
+
+    tokio::time::timeout(HANG_BOUND, turn_task)
+        .await
+        .expect("parent turn finishes")
+        .unwrap()
+        .unwrap();
+
+    let requests = captured_parent.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        2,
+        "expected 2 rounds in a single turn: {requests:?}"
+    );
+    let frame = swage_core::DeliveredMaterialFrame::authored();
+    assert!(
+        requests[1].contains(&marker) && requests[1].contains(&frame.opening),
+        "second round must carry the helper result inside the delivered-material frame: {}",
+        requests[1]
+    );
+    assert!(
+        storage
+            .list_pending_for_agent("gateway")
+            .await
+            .unwrap()
+            .is_empty(),
+        "mailbox Result must be claimed on provider evidence"
+    );
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns.len(), 1, "no redundant wake-up turn should start");
+    let notices: Vec<_> = storage
+        .list_messages_by_thread(thread.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| {
+            m.origin == swage_storage::MessageOrigin::Delegation && m.content.contains(&marker)
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "helper result recorded once: {notices:?}");
+    assert_eq!(notices[0].turn_id, Some(turns[0].id));
+}
+
+/// Pressing Stop on an idle conversation that still has a running helper
+/// cancels the helper and suppresses automatic wake-up until the person sends
+/// another message.
+#[tokio::test(flavor = "multi_thread")]
+async fn person_stop_cancels_active_helpers_and_suppresses_auto_wake_until_next_user_message() {
+    let task = "Long helper work";
+    let fixture = detach_fixture(vec![task]).await;
+
+    let turn = fixture.start_turn("Start a helper");
+    fixture.await_parent_closing().await;
+    fixture.parent_release.notify_one();
+    tokio::time::timeout(HANG_BOUND, turn)
+        .await
+        .expect("launching turn ends")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        fixture
+            .state
+            .active_helpers
+            .list_for_session(fixture.session_id)
+            .len(),
+        1,
+        "helper stays active after launching turn ends"
+    );
+
+    crate::turn::cancel_turn(&fixture.state, fixture.session_id)
+        .await
+        .expect("Stop reaches running helpers even when parent conversation is idle");
+
+    observe_until(async || {
+        fixture
+            .state
+            .active_helpers
+            .list_for_session(fixture.session_id)
+            .is_empty()
+            .then_some(())
+    })
+    .await
+    .expect("stopped helper unregisters");
+
+    // Wait for the cancelled helper's notice to be recorded without starting a wake turn.
+    observe_until(async || (!fixture.delegation_notices().await.is_empty()).then_some(()))
+        .await
+        .expect("stopped helper notice recorded");
+
+    let turns = fixture
+        .state
+        .storage
+        .list_turns_by_thread(fixture.thread_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        turns.len(),
+        1,
+        "person Stop must prevent cancelled helper from waking a new turn"
+    );
+    assert!(
+        fixture
+            .state
+            .active_helpers
+            .is_person_stopped(fixture.session_id)
+    );
+
+    // Sending a new person message clears the person-stop guard.
+    let next = fixture.start_turn("Resume work");
+    tokio::time::timeout(HANG_BOUND, next)
+        .await
+        .expect("next user turn completes")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !fixture
+            .state
+            .active_helpers
+            .is_person_stopped(fixture.session_id)
+    );
+}
+
+/// When more helpers are launched than the per-session concurrency limit,
+/// extra helpers wait for an open slot and are never refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrency_limit_queues_excess_helpers_without_refusing() {
+    struct ConcurrencyProvider {
+        parent_round: AtomicUsize,
+        in_flight: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+        completed: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ConcurrencyProvider {
+        fn model_id(&self) -> &str {
+            "mock-concurrency"
+        }
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unimplemented!()
+        }
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unimplemented!()
+        }
+        fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+            let text = request
+                .messages
+                .iter()
+                .map(ChatMessage::text_content)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if text.contains("Delegated Task\n\nBatch item") {
+                let in_flight = self.in_flight.clone();
+                let peak = self.peak.clone();
+                let completed = self.completed.clone();
+                return Box::pin(
+                    stream::once(async move {
+                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        completed.fetch_add(1, Ordering::SeqCst);
+                        stream::iter(vec![
+                            StreamChunk::Delta {
+                                content: "item done".into(),
+                            },
+                            StreamChunk::Done {
+                                finish_reason: None,
+                            },
+                        ])
+                    })
+                    .flatten(),
+                );
+            }
+            if self.parent_round.fetch_add(1, Ordering::SeqCst) == 0 {
+                let mut chunks: Vec<_> = (0..4)
+                    .map(|idx| StreamChunk::ToolUse {
+                        call_id: format!("batch-{idx}"),
+                        name: "delegate".into(),
+                        arguments: serde_json::json!({
+                            "target_agent": "agent-b",
+                            "task": format!("Batch item {idx}"),
+                        }),
+                    })
+                    .collect();
+                chunks.push(StreamChunk::Done {
+                    finish_reason: None,
+                });
+                return Box::pin(stream::iter(chunks));
+            }
+            Box::pin(stream::iter(vec![
+                StreamChunk::Delta {
+                    content: "Launched all 4.".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]))
+        }
+    }
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let _thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let provider = ConcurrencyProvider {
+        parent_round: AtomicUsize::new(0),
+        in_flight: in_flight.clone(),
+        peak: peak.clone(),
+        completed: completed.clone(),
+    };
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(provider),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>
+        ]),
+        None,
+    );
+    state.active_helpers.set_limit(2);
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        "Run 4 helpers",
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("parent launches all 4 without refusing any");
+
+    observe_until(async || (completed.load(Ordering::SeqCst) == 4).then_some(()))
+        .await
+        .expect("all 4 queued helpers finish");
+    assert!(
+        peak.load(Ordering::SeqCst) <= 2,
+        "concurrency cap must hold peak <= 2, observed {}",
+        peak.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        2,
+        "two helpers should actually run concurrently"
+    );
+}
+
+/// Autonomous wake-ups stop once `MAX_HELPER_WAKE_GENERATIONS` is exceeded,
+/// preventing an unbounded loop of helpers waking their parent indefinitely.
+#[tokio::test(flavor = "multi_thread")]
+async fn wake_loop_limit_pauses_automatic_follow_ups() {
+    struct LoopProvider {
+        launches: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for LoopProvider {
+        fn model_id(&self) -> &str {
+            "mock-wake-loop"
+        }
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unimplemented!()
+        }
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unimplemented!()
+        }
+        fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+            let text = request
+                .messages
+                .iter()
+                .map(ChatMessage::text_content)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if text.contains("Delegated Task\n\nPing parent") {
+                return Box::pin(
+                    stream::once(async move {
+                        // Brief delay so the parent finishes its turn before we report back.
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        stream::iter(vec![
+                            StreamChunk::Delta {
+                                content: "pong".into(),
+                            },
+                            StreamChunk::Done {
+                                finish_reason: None,
+                            },
+                        ])
+                    })
+                    .flatten(),
+                );
+            }
+            // If this request already carries a tool replay for this turn, reply to end the turn.
+            let last_is_tool = request
+                .messages
+                .last()
+                .is_some_and(|m| m.tool_replay().is_some());
+            if last_is_tool {
+                return Box::pin(stream::iter(vec![
+                    StreamChunk::Delta {
+                        content: "Sent helper.".into(),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ]));
+            }
+            let n = self.launches.fetch_add(1, Ordering::SeqCst);
+            Box::pin(stream::iter(vec![
+                StreamChunk::ToolUse {
+                    call_id: format!("loop-{n}"),
+                    name: "delegate".into(),
+                    arguments: serde_json::json!({
+                        "target_agent": "agent-b",
+                        "task": "Ping parent",
+                    }),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]))
+        }
+    }
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let launches = Arc::new(AtomicUsize::new(0));
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(LoopProvider {
+            launches: launches.clone(),
+        }),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>
+        ]),
+        None,
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        "Start loop",
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("initial turn completes");
+
+    // Wait until the pause notice appears in the thread.
+    observe_until(async || {
+        storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .any(|m| m.content.contains("Automatic follow-up paused"))
+            .then_some(())
+    })
+    .await
+    .expect("wake loop should pause after reaching MAX_HELPER_WAKE_GENERATIONS");
+
+    let total_turns = storage.list_turns_by_thread(thread.id).await.unwrap().len();
+    assert!(
+        total_turns <= (MAX_HELPER_WAKE_GENERATIONS as usize) + 1,
+        "expected at most {} turns, got {total_turns}",
+        MAX_HELPER_WAKE_GENERATIONS + 1
+    );
+}
+
+/// `delegate_wait` waits for helpers (`any` / `all`), claims their results once
+/// without duplicate delivery, reports `already_delivered` and `not_found`,
+/// and `delegate_stop` stops one named helper without stopping its sibling or
+/// waking a redundant follow-up turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn delegate_wait_and_delegate_stop_control_detached_helpers() {
+    struct ControlProvider {
+        parent_round: AtomicUsize,
+        fast_release: Arc<Notify>,
+        slow_release: Arc<Notify>,
+        captured_parent: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ControlProvider {
+        fn model_id(&self) -> &str {
+            "mock-control"
+        }
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unimplemented!()
+        }
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unimplemented!()
+        }
+        fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+            let text = request
+                .messages
+                .iter()
+                .map(ChatMessage::text_content)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if text.contains("Delegated Task\n\nFast helper job") {
+                let release = self.fast_release.clone();
+                return Box::pin(
+                    stream::once(async move {
+                        release.notified().await;
+                        stream::iter(vec![
+                            StreamChunk::Delta {
+                                content: "FAST-ANSWER-42".into(),
+                            },
+                            StreamChunk::Done {
+                                finish_reason: None,
+                            },
+                        ])
+                    })
+                    .flatten(),
+                );
+            }
+            if text.contains("Delegated Task\n\nSlow helper job") {
+                let release = self.slow_release.clone();
+                return Box::pin(
+                    stream::once(async move {
+                        release.notified().await;
+                        stream::iter(vec![
+                            StreamChunk::Delta {
+                                content: "SLOW-NEVER-FINISHED".into(),
+                            },
+                            StreamChunk::Done {
+                                finish_reason: None,
+                            },
+                        ])
+                    })
+                    .flatten(),
+                );
+            }
+            self.captured_parent
+                .lock()
+                .unwrap()
+                .push(format!("{:?}", request.messages));
+            match self.parent_round.fetch_add(1, Ordering::SeqCst) {
+                0 => Box::pin(stream::iter(vec![
+                    StreamChunk::ToolUse {
+                        call_id: "del-fast".into(),
+                        name: "delegate".into(),
+                        arguments: serde_json::json!({
+                            "target_agent": "agent-b",
+                            "task": "Fast helper job",
+                            "child": "fast-scout",
+                        }),
+                    },
+                    StreamChunk::ToolUse {
+                        call_id: "del-slow".into(),
+                        name: "delegate".into(),
+                        arguments: serde_json::json!({
+                            "target_agent": "agent-b",
+                            "task": "Slow helper job",
+                            "child": "slow-scout",
+                        }),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ])),
+                1 => {
+                    // Release fast helper now, then wait for any helper to finish.
+                    self.fast_release.notify_one();
+                    Box::pin(stream::iter(vec![
+                        StreamChunk::ToolUse {
+                            call_id: "wait-any".into(),
+                            name: "delegate_wait".into(),
+                            arguments: serde_json::json!({
+                                "wait_for": "any",
+                                "timeout_ms": 5000,
+                            }),
+                        },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ]))
+                }
+                2 => Box::pin(stream::iter(vec![
+                    StreamChunk::ToolUse {
+                        call_id: "stop-slow".into(),
+                        name: "delegate_stop".into(),
+                        arguments: serde_json::json!({
+                            "id": "slow-scout",
+                        }),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ])),
+                _ => Box::pin(stream::iter(vec![
+                    StreamChunk::Delta {
+                        content: "Got fast result and stopped slow helper.".into(),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ])),
+            }
+        }
+    }
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let fast_release = Arc::new(Notify::new());
+    let slow_release = Arc::new(Notify::new());
+    let captured_parent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(ControlProvider {
+            parent_round: AtomicUsize::new(0),
+            fast_release,
+            slow_release,
+            captured_parent: captured_parent.clone(),
+        }),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>,
+            Arc::new(crate::tool::delegate_control::DelegateWaitTool) as Arc<dyn Tool>,
+            Arc::new(crate::tool::delegate_control::DelegateStopTool) as Arc<dyn Tool>,
+        ]),
+        None,
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        "Run fast and slow helpers",
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("parent turn completes");
+
+    // Verify `delegate_wait` returned FAST-ANSWER-42 framed as delivered material.
+    let requests = captured_parent.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4, "expected 4 parent rounds: {requests:?}");
+    let frame = swage_core::DeliveredMaterialFrame::authored();
+    assert!(
+        requests[2].contains("FAST-ANSWER-42") && requests[2].contains(&frame.opening),
+        "delegate_wait output must carry helper answer inside delivered-material frame: {}",
+        requests[2]
+    );
+
+    // Wait for slow helper to unregister cleanly after delegate_stop.
+    observe_until(async || {
+        state
+            .active_helpers
+            .list_for_session(session.id)
+            .is_empty()
+            .then_some(())
+    })
+    .await
+    .expect("stopped helper unregisters");
+
+    // Neither the waited helper nor the agent-stopped helper should spawn a
+    // redundant follow-up wake turn or leave pending mailbox entries.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        storage.list_turns_by_thread(thread.id).await.unwrap().len(),
+        1,
+        "no redundant wake-up turn after delegate_wait + delegate_stop"
+    );
+    assert!(
+        storage
+            .list_pending_for_agent("gateway")
+            .await
+            .unwrap()
+            .is_empty(),
+        "no unclaimed results left in mailbox"
+    );
 }

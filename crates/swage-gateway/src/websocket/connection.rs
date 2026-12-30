@@ -494,6 +494,9 @@ pub(super) fn broadcast_event_matches_session(session_id: Uuid, event: &ServerEv
         ServerEvent::MessageAppended {
             session_id: target, ..
         }
+        | ServerEvent::ActiveHelpersUpdated {
+            session_id: target, ..
+        }
         | ServerEvent::MessageQueued {
             session_id: target, ..
         }

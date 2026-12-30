@@ -1,0 +1,505 @@
+//! In-memory tracking and concurrency queueing for detached helpers.
+//!
+//! Tracks live helpers launched by a session or turn so that:
+//! - a per-parent concurrency limit queues extra helpers instead of refusing them;
+//! - `delegate_wait` and non-interactive turns (schedules, workflow workers,
+//!   delegated helpers) can wait for helpers without missed-wakeup races;
+//! - `delegate_stop` and the person's Stop cancel the exact helpers owned by
+//!   that conversation and prevent stopped helpers from waking a new turn;
+//! - open conversation views can show which helpers are currently running.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use swage_agent::AgentError;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+/// Default maximum number of helpers a single parent session runs concurrently.
+/// Additional helpers wait for an open slot and are never refused.
+pub(crate) const DEFAULT_MAX_CONCURRENT_HELPERS_PER_SESSION: usize = 8;
+
+/// Maximum autonomous wake-up generations (helper finishes -> wakes idle parent
+/// -> parent launches helper -> ...) allowed without a person's message.
+pub(crate) const MAX_HELPER_WAKE_GENERATIONS: u32 = 8;
+
+/// Maximum number of agent-stopped helper IDs retained for wake suppression.
+const MAX_REMEMBERED_AGENT_STOPS: usize = 256;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveHelper {
+    pub(crate) delegate_message_id: Uuid,
+    pub(crate) parent_session_id: Uuid,
+    pub(crate) parent_thread_id: Uuid,
+    pub(crate) parent_turn_id: Uuid,
+    pub(crate) child_session_id: Uuid,
+    pub(crate) child_thread_id: Uuid,
+    pub(crate) child_turn_id: Uuid,
+    pub(crate) target_agent_id: String,
+    pub(crate) target_agent_display_name: String,
+    pub(crate) child_name: Option<String>,
+    pub(crate) task_preview: String,
+    pub(crate) started_at: DateTime<Utc>,
+    pub(crate) cancel_token: CancellationToken,
+    pub(crate) stopped_token: CancellationToken,
+    pub(crate) stopped_by_parent_agent: Arc<AtomicBool>,
+}
+
+/// Public snapshot of a live helper for UI projections and tool results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveHelperSnapshot {
+    pub(crate) delegate_message_id: Uuid,
+    pub(crate) parent_session_id: Uuid,
+    pub(crate) parent_thread_id: Uuid,
+    pub(crate) parent_turn_id: Uuid,
+    pub(crate) child_session_id: Uuid,
+    pub(crate) child_thread_id: Uuid,
+    pub(crate) child_turn_id: Uuid,
+    pub(crate) target_agent_id: String,
+    pub(crate) target_agent_display_name: String,
+    pub(crate) child_name: Option<String>,
+    pub(crate) task_preview: String,
+    pub(crate) started_at: DateTime<Utc>,
+}
+
+impl From<&ActiveHelper> for ActiveHelperSnapshot {
+    fn from(helper: &ActiveHelper) -> Self {
+        Self {
+            delegate_message_id: helper.delegate_message_id,
+            parent_session_id: helper.parent_session_id,
+            parent_thread_id: helper.parent_thread_id,
+            parent_turn_id: helper.parent_turn_id,
+            child_session_id: helper.child_session_id,
+            child_thread_id: helper.child_thread_id,
+            child_turn_id: helper.child_turn_id,
+            target_agent_id: helper.target_agent_id.clone(),
+            target_agent_display_name: helper.target_agent_display_name.clone(),
+            child_name: helper.child_name.clone(),
+            task_preview: helper.task_preview.clone(),
+            started_at: helper.started_at,
+        }
+    }
+}
+
+impl From<ActiveHelperSnapshot> for swage_protocol::client::conversation::ActiveHelperView {
+    fn from(helper: ActiveHelperSnapshot) -> Self {
+        Self {
+            delegate_message_id: helper.delegate_message_id,
+            child_session_id: helper.child_session_id,
+            child_thread_id: helper.child_thread_id,
+            child_turn_id: helper.child_turn_id,
+            target_agent_id: helper.target_agent_id,
+            target_agent_display_name: helper.target_agent_display_name,
+            child_name: helper.child_name,
+            task_preview: helper.task_preview,
+            started_at: helper.started_at,
+        }
+    }
+}
+
+/// Broadcast the current active helpers for `parent_session_id` to any open
+/// view of that conversation, alongside `SessionUpdated` for Activity/session
+/// lists.
+pub(crate) fn announce_active_helpers(state: &crate::state::AppState, parent_session_id: Uuid) {
+    let helpers = state.active_helpers.views_for_session(parent_session_id);
+    let _ = state.broadcast.send(
+        swage_protocol::client::websocket::ServerEvent::ActiveHelpersUpdated {
+            session_id: parent_session_id,
+            helpers,
+        },
+    );
+    crate::service::announce_session_updated(&state.broadcast, parent_session_id);
+}
+
+struct State {
+    helpers: HashMap<Uuid, ActiveHelper>,
+    /// Per-parent-session concurrency semaphores. Separate per parent session
+    /// so nested helpers never deadlock against their parent's permit.
+    semaphores: HashMap<Uuid, Arc<Semaphore>>,
+    /// Sessions where the person pressed Stop: results from helpers do not
+    /// auto-start a new turn until the person writes again.
+    person_stopped_sessions: HashSet<Uuid>,
+    /// `delegate_message_id`s explicitly stopped via `delegate_stop`.
+    agent_stopped_helpers: Vec<Uuid>,
+    /// Per-turn wake generation (0 for a person's turn, g+1 for an autonomous
+    /// wake-up turn started by a helper launched at generation g).
+    turn_wake_generations: HashMap<Uuid, u32>,
+    max_concurrent_per_session: usize,
+}
+
+/// Shared registry of active detached helpers owned by `AppState`.
+pub(crate) struct ActiveHelpers {
+    state: Mutex<State>,
+    changes: watch::Sender<u64>,
+}
+
+impl Default for ActiveHelpers {
+    fn default() -> Self {
+        Self::with_limit(DEFAULT_MAX_CONCURRENT_HELPERS_PER_SESSION)
+    }
+}
+
+impl ActiveHelpers {
+    pub(crate) fn with_limit(max_concurrent_per_session: usize) -> Self {
+        let (changes, _) = watch::channel(0);
+        Self {
+            state: Mutex::new(State {
+                helpers: HashMap::new(),
+                semaphores: HashMap::new(),
+                person_stopped_sessions: HashSet::new(),
+                agent_stopped_helpers: Vec::new(),
+                turn_wake_generations: HashMap::new(),
+                max_concurrent_per_session: max_concurrent_per_session.max(1),
+            }),
+            changes,
+        }
+    }
+
+    /// Change the per-session concurrency cap (used in tests).
+    #[cfg(test)]
+    pub(crate) fn set_limit(&self, limit: usize) {
+        let mut state = self.lock();
+        state.max_concurrent_per_session = limit.max(1);
+        state.semaphores.clear();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn bump(&self) {
+        self.changes.send_modify(|version| {
+            *version = version.wrapping_add(1);
+        });
+    }
+
+    /// Acquire one concurrency slot for a helper launched by `parent_session_id`.
+    /// Never refuses a helper when the limit is full; waits until a slot opens
+    /// or `cancel` fires.
+    pub(crate) async fn acquire_slot(
+        &self,
+        parent_session_id: Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<OwnedSemaphorePermit, AgentError> {
+        let semaphore = {
+            let mut state = self.lock();
+            let limit = state.max_concurrent_per_session;
+            Arc::clone(
+                state
+                    .semaphores
+                    .entry(parent_session_id)
+                    .or_insert_with(|| Arc::new(Semaphore::new(limit))),
+            )
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(AgentError::Cancelled),
+            permit = semaphore.acquire_owned() => {
+                permit.map_err(|_| AgentError::Cancelled)
+            }
+        }
+    }
+
+    /// Register a live helper. The returned guard unregisters it on finish or drop.
+    pub(crate) fn register(self: &Arc<Self>, helper: ActiveHelper) -> ActiveHelperGuard {
+        let id = helper.delegate_message_id;
+        {
+            let mut state = self.lock();
+            state.helpers.insert(id, helper);
+        }
+        self.bump();
+        ActiveHelperGuard {
+            registry: Arc::clone(self),
+            delegate_message_id: id,
+            released: false,
+        }
+    }
+
+    fn unregister(&self, delegate_message_id: Uuid) {
+        let removed = {
+            let mut state = self.lock();
+            state.helpers.remove(&delegate_message_id).is_some()
+        };
+        if removed {
+            self.bump();
+        }
+    }
+
+    pub(crate) fn record_turn_wake_generation(&self, turn_id: Uuid, generation: u32) {
+        self.lock()
+            .turn_wake_generations
+            .insert(turn_id, generation);
+    }
+
+    pub(crate) fn turn_wake_generation(&self, turn_id: Uuid) -> u32 {
+        self.lock()
+            .turn_wake_generations
+            .get(&turn_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn forget_turn_wake_generation(&self, turn_id: Uuid) {
+        self.lock().turn_wake_generations.remove(&turn_id);
+    }
+
+    /// List currently running helpers belonging to `parent_session_id`, oldest first.
+    pub(crate) fn list_for_session(&self, parent_session_id: Uuid) -> Vec<ActiveHelperSnapshot> {
+        let state = self.lock();
+        let mut list: Vec<ActiveHelperSnapshot> = state
+            .helpers
+            .values()
+            .filter(|helper| helper.parent_session_id == parent_session_id)
+            .map(ActiveHelperSnapshot::from)
+            .collect();
+        list.sort_by_key(|helper| (helper.started_at, helper.delegate_message_id));
+        list
+    }
+
+    /// Wire views of currently running helpers belonging to `parent_session_id`.
+    pub(crate) fn views_for_session(
+        &self,
+        parent_session_id: Uuid,
+    ) -> Vec<swage_protocol::client::conversation::ActiveHelperView> {
+        self.list_for_session(parent_session_id)
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    /// Whether `parent_turn_id` currently has any live helpers of its own.
+    pub(crate) fn has_active_for_turn(&self, parent_turn_id: Uuid) -> bool {
+        self.lock()
+            .helpers
+            .values()
+            .any(|helper| helper.parent_turn_id == parent_turn_id)
+    }
+
+    /// Cancel every active helper owned by `parent_session_id` (when the person
+    /// presses Stop on that conversation) and suppress auto-wake turns until
+    /// the person writes again. Returns the child session IDs that were stopped.
+    pub(crate) fn cancel_for_session(&self, parent_session_id: Uuid) -> Vec<Uuid> {
+        let targets: Vec<(Uuid, CancellationToken, CancellationToken)> = {
+            let mut state = self.lock();
+            state.person_stopped_sessions.insert(parent_session_id);
+            state
+                .helpers
+                .values()
+                .filter(|helper| helper.parent_session_id == parent_session_id)
+                .map(|helper| {
+                    (
+                        helper.child_session_id,
+                        helper.stopped_token.clone(),
+                        helper.cancel_token.clone(),
+                    )
+                })
+                .collect()
+        };
+        for (_, stopped, cancel) in &targets {
+            stopped.cancel();
+            cancel.cancel();
+        }
+        targets
+            .into_iter()
+            .map(|(session_id, _, _)| session_id)
+            .collect()
+    }
+
+    /// Clear person-stop wake suppression when the person starts a new turn.
+    pub(crate) fn clear_person_stop(&self, session_id: Uuid) {
+        self.lock().person_stopped_sessions.remove(&session_id);
+    }
+
+    /// Whether the person stopped this session and has not written since.
+    pub(crate) fn is_person_stopped(&self, session_id: Uuid) -> bool {
+        self.lock().person_stopped_sessions.contains(&session_id)
+    }
+
+    /// Cancel every active helper launched by `parent_turn_id` (for a
+    /// non-interactive turn ending abnormally or cancelled).
+    pub(crate) fn cancel_for_turn(&self, parent_turn_id: Uuid) -> usize {
+        let tokens: Vec<CancellationToken> = self
+            .lock()
+            .helpers
+            .values()
+            .filter(|helper| helper.parent_turn_id == parent_turn_id)
+            .map(|helper| helper.cancel_token.clone())
+            .collect();
+        let count = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        count
+    }
+
+    /// Stop one helper owned by `parent_session_id`, matched by
+    /// `delegate_message_id` (UUID) or `child_name`.
+    pub(crate) fn stop_helper(
+        &self,
+        parent_session_id: Uuid,
+        id_or_name: &str,
+    ) -> Option<ActiveHelperSnapshot> {
+        let parsed_uuid = Uuid::parse_str(id_or_name).ok();
+        let (snapshot, stopped_token, cancel_token) = {
+            let mut state = self.lock();
+            let found_id = state
+                .helpers
+                .values()
+                .find(|helper| {
+                    helper.parent_session_id == parent_session_id
+                        && (parsed_uuid == Some(helper.delegate_message_id)
+                            || parsed_uuid == Some(helper.child_session_id)
+                            || helper.child_name.as_deref() == Some(id_or_name))
+                })
+                .map(|helper| helper.delegate_message_id)?;
+            let helper = state.helpers.get(&found_id)?;
+            helper
+                .stopped_by_parent_agent
+                .store(true, Ordering::Release);
+            let snapshot = ActiveHelperSnapshot::from(helper);
+            let stopped_token = helper.stopped_token.clone();
+            let cancel_token = helper.cancel_token.clone();
+            if !state.agent_stopped_helpers.contains(&found_id) {
+                if state.agent_stopped_helpers.len() >= MAX_REMEMBERED_AGENT_STOPS {
+                    state.agent_stopped_helpers.remove(0);
+                }
+                state.agent_stopped_helpers.push(found_id);
+            }
+            (snapshot, stopped_token, cancel_token)
+        };
+        stopped_token.cancel();
+        cancel_token.cancel();
+        Some(snapshot)
+    }
+
+    /// Whether `delegate_message_id` was explicitly stopped by its parent agent
+    /// via `delegate_stop`.
+    pub(crate) fn is_stopped_by_parent_agent(&self, delegate_message_id: Uuid) -> bool {
+        let state = self.lock();
+        state
+            .helpers
+            .get(&delegate_message_id)
+            .is_some_and(|helper| helper.stopped_by_parent_agent.load(Ordering::Acquire))
+            || state.agent_stopped_helpers.contains(&delegate_message_id)
+    }
+
+    /// Wait until `predicate` returns `true` over the active helper map, or
+    /// until `timeout` elapses, or until `cancel` fires.
+    pub(crate) async fn wait_until<F>(
+        &self,
+        cancel: &CancellationToken,
+        timeout: Option<Duration>,
+        mut predicate: F,
+    ) -> Result<bool, AgentError>
+    where
+        F: FnMut(&HashMap<Uuid, ActiveHelper>) -> bool,
+    {
+        let mut rx = self.changes.subscribe();
+        let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
+        loop {
+            // Mark current watch value as seen BEFORE checking the predicate
+            // so any change racing after our check wakes `rx.changed()`.
+            let _ = *rx.borrow_and_update();
+            if predicate(&self.lock().helpers) {
+                return Ok(true);
+            }
+            if cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+            match deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(AgentError::Cancelled),
+                        () = tokio::time::sleep_until(deadline) => {
+                            return Ok(predicate(&self.lock().helpers));
+                        }
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                return Ok(predicate(&self.lock().helpers));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(AgentError::Cancelled),
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                return Ok(predicate(&self.lock().helpers));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wait until every live helper launched by `parent_turn_id` has finished.
+    pub(crate) async fn wait_for_turn_helpers(
+        &self,
+        parent_turn_id: Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AgentError> {
+        let had_active = self.has_active_for_turn(parent_turn_id);
+        if !had_active {
+            return Ok(false);
+        }
+        self.wait_until(cancel, None, |helpers| {
+            !helpers
+                .values()
+                .any(|helper| helper.parent_turn_id == parent_turn_id)
+        })
+        .await?;
+        Ok(true)
+    }
+
+    /// Short one-line preview of a helper's task for UI display.
+    pub(crate) fn preview_task(task: &str) -> String {
+        let line = task
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        let trimmed = line.trim();
+        let mut chars = trimmed.chars();
+        let preview: String = chars.by_ref().take(120).collect();
+        if chars.next().is_some() {
+            format!("{preview}…")
+        } else {
+            preview
+        }
+    }
+}
+
+/// RAII guard that removes a helper from [`ActiveHelpers`] when dropped or
+/// explicitly released.
+pub(crate) struct ActiveHelperGuard {
+    registry: Arc<ActiveHelpers>,
+    delegate_message_id: Uuid,
+    released: bool,
+}
+
+impl ActiveHelperGuard {
+    pub(crate) fn finish(mut self) {
+        if !self.released {
+            self.released = true;
+            self.registry.unregister(self.delegate_message_id);
+        }
+    }
+}
+
+impl Drop for ActiveHelperGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.registry.unregister(self.delegate_message_id);
+        }
+    }
+}

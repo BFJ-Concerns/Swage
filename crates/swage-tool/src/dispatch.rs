@@ -1607,6 +1607,7 @@ impl ToolDispatcher {
         };
 
         // Step 7: Assemble ToolOutput.
+        let delivered = tool.returns_delivered_material(&result);
         let output = ToolOutput {
             execution,
             result,
@@ -1614,6 +1615,7 @@ impl ToolDispatcher {
             duration,
             // Raw output preserved only in debug mode for post-hoc inspection.
             raw,
+            delivered,
         };
         Ok(self.after_run(tool_name, output, ctx).await)
     }

@@ -231,6 +231,8 @@ pub(super) fn installed_program(
 /// runtime takes it over.
 pub(super) struct RuntimeLaunch<'a> {
     pub(super) corrections: Option<Arc<super::steering::Corrections>>,
+    pub(super) helper_results: Arc<super::steering::HelperResults>,
+    pub(super) pending_helpers: Option<Arc<dyn swage_agent::delegation::PendingHelpers>>,
     pub(super) config: &'a swage_config::ResolvedConfig,
     pub(super) session_id: Uuid,
     pub(super) thread_id: Uuid,
@@ -281,6 +283,8 @@ pub(super) async fn launch_turn_runtime(
 ) -> Result<JoinHandle<Result<OutboundMessage, AgentError>>, GatewayError> {
     let RuntimeLaunch {
         corrections,
+        helper_results,
+        pending_helpers,
         config,
         session_id,
         thread_id,
@@ -338,6 +342,10 @@ pub(super) async fn launch_turn_runtime(
         .context_transfer_config(config.runtime.communication.context_transfer.clone());
     if let Some(inputs) = corrections {
         agent_builder = agent_builder.request_inputs(inputs);
+    }
+    agent_builder = agent_builder.request_inputs(helper_results);
+    if let Some(helpers) = pending_helpers {
+        agent_builder = agent_builder.pending_helpers(helpers);
     }
     if let Some(hook_registry) = state.hook_registry.clone() {
         agent_builder = agent_builder.hook_registry(hook_registry);
