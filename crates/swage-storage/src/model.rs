@@ -4343,7 +4343,8 @@ pub type BoardResult<T> = Result<T, BoardRefusal>;
 /// The part of one board post that came with a worker's task.
 pub struct BoardPrefix {
     pub turn_id: Uuid,
-    pub shown_chars: usize,
+    pub shown_body: String,
+    pub whole: bool,
 }
 
 /// One attributed send. Resolve recipients from this intent in the same

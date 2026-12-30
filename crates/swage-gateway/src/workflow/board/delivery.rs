@@ -80,10 +80,10 @@ pub(super) fn worker_posts(
             BoardDestination::Discussion { discussion_id } => *discussion_id,
             BoardDestination::Direct => continue,
         };
-        let (turn, shown) = if waiting.contains(&post.id) {
-            (None, room)
+        let (turn, prefix) = if waiting.contains(&post.id) {
+            (None, None)
         } else if let Some(prefix) = earlier.get(&post.id) {
-            (Some(prefix.turn_id), prefix.shown_chars)
+            (Some(prefix.turn_id), Some(prefix))
         } else {
             continue;
         };
@@ -100,22 +100,38 @@ pub(super) fn worker_posts(
             });
         }
         let author = members[&post.author_id];
-        let text = &post.post.body;
-        let chars = text.chars().count();
-        let body = if chars <= shown {
-            PostBody::Whole(text)
-        } else if shown == 0 {
-            PostBody::Withheld { chars }
-        } else {
-            let end = text.char_indices().nth(shown).expect("more than room").0;
-            PostBody::Beginning {
-                shown: &text[..end],
-                of_chars: chars,
+        let body = match prefix {
+            None => {
+                let text = &post.post.body;
+                let chars = text.chars().count();
+                let body = if chars <= room {
+                    PostBody::Whole(text)
+                } else if room == 0 {
+                    PostBody::Withheld { chars }
+                } else {
+                    let end = text.char_indices().nth(room).expect("more than room").0;
+                    PostBody::Beginning {
+                        shown: &text[..end],
+                        of_chars: chars,
+                    }
+                };
+                room = room.saturating_sub(chars);
+                body
+            }
+            Some(prefix) => {
+                let chars = post.post.body.chars().count();
+                if prefix.whole {
+                    PostBody::Whole(&post.post.body)
+                } else if prefix.shown_body.is_empty() {
+                    PostBody::Withheld { chars }
+                } else {
+                    PostBody::Beginning {
+                        shown: &prefix.shown_body,
+                        of_chars: chars.max(prefix.shown_body.chars().count()),
+                    }
+                }
             }
         };
-        if turn.is_none() {
-            room = room.saturating_sub(chars);
-        }
         discussions
             .last_mut()
             .expect("discussion")

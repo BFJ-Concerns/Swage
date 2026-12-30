@@ -4797,3 +4797,259 @@ async fn board_delivery_uses_the_serving_models_tools_and_counts_its_request_onc
         board.deliveries
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reasoning_only_primary_failure_leaves_board_post_for_fallback() {
+    use crate::tool::workflows::{CONTROL, INSPECT};
+    use swage_protocol::client::workflow::board::BoardDeliveryState;
+    use swage_provider::retry::{RetryConfig, RetryProvider};
+
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let mut config = fallback_test_config();
+    config.runtime.tools.permissions.allow =
+        vec!["workflow_board_read".into(), "workflow_board_post".into()];
+    let inner = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(
+            [
+                vec![
+                    swage_core::StreamChunk::Reasoning {
+                        content: "Considering the cover margins...".into(),
+                        details: None,
+                    },
+                    swage_core::StreamChunk::Error {
+                        message: "primary dropped after reasoning".into(),
+                    },
+                ],
+                scripted_text_output("acknowledged by fallback"),
+                scripted_text_output("finished"),
+            ]
+            .into(),
+        ),
+        requests: Default::default(),
+    });
+    struct ArcProvider(Arc<ScriptedRecordingProvider>);
+    #[async_trait::async_trait]
+    impl swage_provider::LlmProvider for ArcProvider {
+        fn model_id(&self) -> &str {
+            self.0.model_id()
+        }
+        async fn complete(
+            &self,
+            request: swage_core::CompletionRequest,
+        ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+            self.0.complete(request).await
+        }
+        async fn complete_with_tools(
+            &self,
+            request: swage_core::ToolCompletionRequest,
+        ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+            self.0.complete_with_tools(request).await
+        }
+        fn stream(
+            &self,
+            request: swage_core::CompletionRequest,
+        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>>
+        {
+            self.0.stream(request)
+        }
+    }
+    let provider = Arc::new(RetryProvider::new(
+        ArcProvider(inner.clone()),
+        RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        },
+    ));
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        provider,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(INSPECT) as Arc<dyn crate::tool::Tool>,
+            Arc::new(CONTROL),
+        ]),
+        None,
+    );
+    let source = r#"
+        const writer = await session({model:"pinned", fallbackModel:"fallback", tools:["workflow_board_read", "workflow_board_post"]});
+        await openBoard({workers:[{worker_id:writer.workerId, address:"writer", responsibility:"Copy"}]});
+        await openDiscussion({title:"Cover", body:"Print on cotton rag.", followers:["writer"]});
+        await send(writer, "Draft the cover");
+        await send(writer, "Check the trim");
+        await close(writer);
+    "#;
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: source.into(),
+            args: serde_json::json!({}),
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_terminal(&state, run.id).await;
+    let board = storage.board_snapshot(run.id).await.unwrap();
+    let requests = inner.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let latest_input = |i: usize| {
+        requests[i]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.is_from_person())
+            .unwrap()
+            .text_content()
+    };
+    assert!(latest_input(0).contains("Print on cotton rag."));
+    assert!(
+        latest_input(1).contains("Print on cotton rag.")
+            && latest_input(1).contains("workflow_inspect"),
+        "fallback must receive the board post as waiting with its own board tool offers: {}",
+        latest_input(1)
+    );
+    assert!(!latest_input(2).contains("Print on cotton rag."));
+    let BoardDeliveryState::Sent {
+        turn_id,
+        notice_only: false,
+    } = board.deliveries[0].delivery
+    else {
+        panic!("expected full delivery, got {:?}", board.deliveries[0]);
+    };
+    let delivered_turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(
+        delivered_turn.state,
+        swage_storage::TurnState::Completed,
+        "delivery must point to the completed fallback turn, not the failed primary turn"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_registered_later_does_not_shift_replayed_board_excerpt() {
+    use crate::tool::workflows::{CONTROL, INSPECT};
+
+    let _env = crate::secret::tests::with_secret_env().await;
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let mut config = fallback_test_config();
+    config.runtime.tools.permissions.allow =
+        vec!["workflow_board_read".into(), "workflow_board_post".into()];
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(
+            [
+                scripted_text_output("first reply"),
+                scripted_text_output("second reply"),
+            ]
+            .into(),
+        ),
+        requests: Default::default(),
+    });
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        provider.clone(),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(INSPECT) as Arc<dyn crate::tool::Tool>,
+            Arc::new(CONTROL),
+        ]),
+        None,
+    );
+    let secret = "SECRET_VALUE_THAT_IS_FORTY_CHARS_LONG_01";
+    let before_marker = "END_OF_SHOWN_EXCERPT";
+    let after_marker = "WITHHELD_AFTER_CUT";
+    let pad_len = 16_384 - secret.len() - before_marker.len() - 2;
+    let body = format!(
+        "{secret} {} {before_marker}{after_marker}",
+        "x".repeat(pad_len)
+    );
+    assert_eq!(body.find(after_marker), Some(16_384));
+
+    let source = r#"
+        const writer = await session({model:"pinned", tools:["workflow_board_read", "workflow_board_post"]});
+        await openBoard({workers:[{worker_id:writer.workerId, address:"writer", responsibility:"Copy"}]});
+        await openDiscussion({title:"Cover", body:args.copy, followers:["writer"]});
+        await send(writer, "First task");
+        await awaitEvent({kinds:["test.continue"]});
+        await send(writer, "Second task");
+        await close(writer);
+    "#;
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: source.into(),
+            args: serde_json::json!({"copy": body}),
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_run_state(&storage, run.id, "parked").await;
+    {
+        let requests = provider.requests.lock().unwrap();
+        let first_input = requests[0]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.is_from_person())
+            .unwrap()
+            .text_content();
+        assert!(first_input.contains(before_marker));
+        assert!(!first_input.contains(after_marker));
+    }
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "board_test_secret".into(),
+            material_kind: "password".into(),
+            owner_kind: "operator".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+            details: Default::default(),
+        })
+        .await
+        .unwrap();
+    crate::workflow::post_external_run_event(
+        &state,
+        run.id,
+        swage_protocol::client::workflow::PostWorkflowRunEventRequest {
+            kind: "test.continue".into(),
+            payload: serde_json::json!({}),
+        },
+        crate::workflow::RunEventSource {
+            surface: "operator",
+            agent_id: None,
+            session_id: None,
+            turn_id: None,
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    wait_for_terminal(&state, run.id).await;
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let replayed = requests[1]
+        .messages
+        .iter()
+        .filter(|m| m.is_from_person())
+        .map(|m| m.text_content())
+        .find(|text| text.contains("First task"))
+        .expect("replayed first task");
+    assert!(!replayed.contains(secret));
+    assert!(replayed.contains(swage_core::secret_masking::REDACTED_SECRET));
+    assert!(replayed.contains(before_marker));
+    assert!(
+        !replayed.contains(after_marker),
+        "registering a secret must not shift the saved excerpt into withheld text"
+    );
+}

@@ -552,7 +552,8 @@ impl WorkflowStore for SqliteStorage {
     ) -> Result<std::collections::HashMap<Uuid, crate::BoardPrefix>, StorageError> {
         self.with_conn(move |conn| {
             conn.prepare_cached(
-                "SELECT post_id, prefix_turn_id, prefix_chars FROM workflow_board_deliveries
+                "SELECT post_id, prefix_turn_id, swage_mask(prefix_body), prefix_whole
+                 FROM workflow_board_deliveries
                  WHERE run_id=?1 AND member_id=?2 AND prefix_turn_id IS NOT NULL",
             )?
             .query_map(params![run_id.to_string(), member_id.to_string()], |row| {
@@ -560,7 +561,8 @@ impl WorkflowStore for SqliteStorage {
                     uuid(row.get(0)?)?,
                     crate::BoardPrefix {
                         turn_id: uuid(row.get(1)?)?,
-                        shown_chars: row.get::<_, i64>(2)? as usize,
+                        shown_body: row.get(2)?,
+                        whole: row.get(3)?,
                     },
                 ))
             })?

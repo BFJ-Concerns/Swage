@@ -369,8 +369,18 @@ impl MessageStore for SqliteStorage {
         history: MessageHistory,
     ) -> Result<Message, StorageError> {
         self.mask(&mut message.content);
-        self.with_conn(|conn| append_message_row(conn, message, history))
-            .await
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let saved = append_message_row(&tx, message, history)?;
+            if saved.role == Role::Assistant
+                && let Some(turn_id) = saved.turn_id
+            {
+                super::workflow::record_deliveries(&tx, &turn_id.to_string(), None, None)?;
+            }
+            tx.commit()?;
+            Ok(saved)
+        })
+        .await
     }
 
     async fn settle_queued_input(

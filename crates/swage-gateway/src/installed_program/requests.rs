@@ -179,6 +179,10 @@ pub(super) struct TakenUp {
     pub(super) any: AtomicBool,
     /// How many were calls of the session's tools.
     pub(super) calls: AtomicU32,
+    /// Tool results that were delivered back to the running program during
+    /// this round, recorded on the attempt so the audit trail and board
+    /// delivery evidence see what reached the program's model.
+    pub(super) tool_results: std::sync::Mutex<Vec<Value>>,
 }
 
 /// Serve the turn's requests one at a time in the order they were made,
@@ -208,7 +212,24 @@ pub(super) async fn serve(
             Asked::Call { call, mut answer } => {
                 taken_up.calls.fetch_add(1, Ordering::Relaxed);
                 let result = turn.call_tool(&call, round, answer.closed()).await?;
-                let _ = answer.send(result);
+                let delivered = (!result.is_error).then(|| {
+                    let output = serde_json::from_str::<Value>(&result.content)
+                        .unwrap_or_else(|_| Value::String(result.content.clone()));
+                    json!({
+                        "call_id": call.call_id,
+                        "tool": call.name,
+                        "output": output,
+                    })
+                });
+                if answer.send(result).is_ok()
+                    && let Some(entry) = delivered
+                {
+                    taken_up
+                        .tool_results
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(entry);
+                }
             }
             Asked::Action { action, mut answer } => {
                 let gone = CancellationToken::new();

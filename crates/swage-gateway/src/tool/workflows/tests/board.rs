@@ -833,6 +833,29 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
             assert!(prompt().await.contains(&correction));
         }
         let request = if contributed { provider } else { program };
+        if contributed {
+            // Without surviving reply text or tool calls (e.g. reasoning-only
+            // failure before a fallback takes over), a failed/interrupted
+            // attempt must not consume the delivery.
+            assert!(matches!(
+                record(outcome, contributed, request.clone()).await,
+                BoardDeliveryState::Waiting
+            ));
+            store
+                .append_message(swage_storage::model::AppendMessage {
+                    client_id: None,
+                    thread_id: thread.id,
+                    turn_id: Some(turn.id),
+                    role: swage_core::Role::Assistant,
+                    origin: swage_storage::MessageOrigin::Assistant,
+                    delivered: false,
+                    content: "Partial reply".into(),
+                    attachments: vec![],
+                    agent_id: session.agent_id.clone(),
+                })
+                .await
+                .unwrap();
+        }
         assert!(matches!(record(outcome,contributed,request).await,
             BoardDeliveryState::Sent{turn_id,notice_only:false} if turn_id==turn.id));
         assert!(prompt().await.is_empty());
@@ -1044,5 +1067,143 @@ async fn the_starting_conversation_can_speak_for_the_person_on_the_board_only() 
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quoted_post_heading_in_tool_result_does_not_mark_original_delivered() {
+    use crate::workflow::{BoardAccess, BoardCaller, board_posts};
+    use swage_core::board_post::heading;
+    use swage_protocol::client::workflow::board::{
+        BoardDeliveryState, BoardDestination, BoardPostRequest,
+    };
+    use swage_storage::{NewThread, NewTurn, ThreadStore, TurnState};
+
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, writer) = team(&state, topic).await;
+    let session = store.get_session(writer).await.unwrap().unwrap();
+    let thread = ThreadStore::create(
+        store,
+        NewThread {
+            session_id: writer,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let d = Arc::new(ToolDispatcher::allow_all(vec![
+        Arc::new(CONTROL.for_board_member()) as Arc<dyn Tool>,
+        Arc::new(INSPECT.for_board_member()),
+    ]));
+    let ctx = context(&state, writer, &d);
+    let opening = d
+        .dispatch(WORKFLOW_CONTROL, open(), &ctx, "gateway")
+        .await
+        .unwrap()
+        .result;
+    let discussion_id = serde_json::from_value(opening["discussion_id"].clone()).unwrap();
+    let operator = BoardAccess::resolve(store, run, BoardCaller::Operator)
+        .await
+        .unwrap();
+    let turn = store
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: Some("Draft".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let original = operator
+        .send(
+            &state,
+            BoardPostRequest {
+                request_id: Uuid::new_v4(),
+                destination: BoardDestination::Discussion { discussion_id },
+                body: "Original correction.".into(),
+                addressed: vec![],
+                answers: None,
+                reply_to: None,
+            },
+            vec![],
+        )
+        .await
+        .unwrap()
+        .post;
+    let quoting = operator
+        .send(
+            &state,
+            BoardPostRequest {
+                request_id: Uuid::new_v4(),
+                destination: BoardDestination::Discussion { discussion_id },
+                body: format!("Quoting {} in a reply.", heading(original.id, original.seq)),
+                addressed: vec![],
+                answers: None,
+                reply_to: Some(original.id),
+            },
+            vec![],
+        )
+        .await
+        .unwrap()
+        .post;
+    let inspect = async |args| {
+        d.dispatch(WORKFLOW_INSPECT, args, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    let only_quoting = inspect(json!({"view":"discussions","post_id":quoting.id})).await;
+    let request = json!({"body":{"messages":[{"role":"tool","content":only_quoting.to_string()}]}});
+    let report = json!({"provider_attempts":[{"round":1,"outcome":"succeeded","request":request}]});
+    store
+        .store_snapshot(turn.id, &report.to_string())
+        .await
+        .unwrap();
+    let board = store.board_snapshot(run).await.unwrap();
+    let orig_delivery = board
+        .deliveries
+        .iter()
+        .find(|d| d.post_id == original.id)
+        .unwrap();
+    assert!(
+        matches!(orig_delivery.delivery, BoardDeliveryState::Waiting),
+        "quoting a post heading in another post must leave the original waiting, got {:?}",
+        orig_delivery.delivery
+    );
+    assert!(
+        board_posts(&state, writer, Some(&d))
+            .await
+            .unwrap()
+            .waiting
+            .unwrap_or_default()
+            .contains("Original correction.")
+    );
+    let page = inspect(json!({"view":"discussions","discussion_id":discussion_id})).await;
+    let page_request = json!({"body":{"messages":[{"role":"tool","content":page.to_string()}]}});
+    let page_report =
+        json!({"provider_attempts":[{"round":2,"outcome":"succeeded","request":page_request}]});
+    store
+        .store_snapshot(turn.id, &page_report.to_string())
+        .await
+        .unwrap();
+    let board = store.board_snapshot(run).await.unwrap();
+    let orig_delivery = board
+        .deliveries
+        .iter()
+        .find(|d| d.post_id == original.id)
+        .unwrap();
+    assert!(
+        matches!(
+            orig_delivery.delivery,
+            BoardDeliveryState::Sent {
+                notice_only: false,
+                ..
+            }
+        ),
+        "reading the full discussion page containing both posts must mark the original read in full, got {:?}",
+        orig_delivery.delivery
     );
 }
