@@ -201,15 +201,8 @@ pub(super) async fn complete_workflow_call_entry(
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "child workflow run disappeared".to_string())?;
-        // A parked child, or one interrupted and owed a resume, has not
-        // ended: the parent waits for it as for a running one. An interrupted
-        // child with an account of its ending can never resume.
-        let goes_on = match record.state.as_str() {
-            "running" | "parked" => true,
-            "interrupted" => record.terminal_account.is_none(),
-            _ => false,
-        };
-        if !goes_on {
+        // A child waiting for a wake can have lost its script too.
+        if crate::tool::workflow_run_status::never_goes_on(&record) {
             break record;
         }
         tokio::select! {
@@ -357,7 +350,7 @@ async fn unfinished_children(
                 .storage
                 .find_child_workflow_run(run_id, call.seq)
                 .await?
-            && !crate::tool::workflow_run_status::is_terminal_run_state(&child.state)
+            && !crate::tool::workflow_run_status::never_goes_on(&child)
         {
             children.push(child.id);
         }

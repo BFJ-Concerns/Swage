@@ -208,7 +208,7 @@ async fn cancel_detached(
             .await
             .map_err(internal)?
             .ok_or_else(|| ApiError::not_found("workflow run", id))?;
-        if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
+        if crate::tool::workflow_run_status::never_goes_on(&run) {
             return run_wire(run);
         }
         match run.state.as_str() {

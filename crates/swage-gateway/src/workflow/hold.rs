@@ -239,7 +239,12 @@ pub(crate) async fn answer_run_hold(
     if caller_topic.is_some_and(|topic_id| topic_id != run.topic_id) {
         return Err(ApiError::not_found("workflow run hold", request.hold_id));
     }
-    if matches!(run.state.as_str(), "completed" | "failed" | "cancelled") {
+    if crate::tool::workflow_run_status::never_goes_on(&run) {
+        if matches!(run.state.as_str(), "parked" | "interrupted") {
+            return Err(ApiError::conflict(
+                "This workflow cannot resume. Start a new run to continue.".into(),
+            ));
+        }
         return Err(ApiError::conflict(format!(
             "The run is already {}, so it takes no answer.",
             run.state

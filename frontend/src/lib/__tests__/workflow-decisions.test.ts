@@ -129,6 +129,7 @@ describe("runTakesAnswers", () => {
   it("takes none for an interrupted run that cannot go on", () => {
     const terminal_account = { ending: { ending: "interrupted_without_resume" } } as unknown as WorkflowRun["terminal_account"];
     expect(runTakesAnswers({ state: "interrupted", terminal_account })).toBe(false);
+    expect(runTakesAnswers({ state: "parked", terminal_account })).toBe(false);
   });
 });
 

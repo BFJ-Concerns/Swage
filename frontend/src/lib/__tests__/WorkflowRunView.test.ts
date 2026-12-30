@@ -1102,6 +1102,17 @@ describe("a run that is still going", () => {
     expect(document.querySelector(".decisions")!.compareDocumentPosition(workers) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("distinguishes interrupted work from a call refused before dispatch", () => {
+    const interrupted = waitingOnADecision();
+    interrupted.run.state = "interrupted";
+    interrupted.journal.push(worker("refused", "never started", { status: "failed", agent_call: null }));
+    page = mount(WorkflowRunView, { target: document.body, props: { detail: interrupted, loadState: "loaded", errorMessage: "" } });
+    const workers = document.querySelector(".workers")!.textContent;
+    expect(workers).toContain("interrupted");
+    expect(workers).not.toContain("still working");
+    expect(workers).not.toContain("never started");
+  });
+
   it("lists no workers where the run has dispatched none", () => {
     page = mount(WorkflowRunView, { target: document.body, props: { detail: detail(run(null)), loadState: "loaded", errorMessage: "" } });
     expect(document.querySelector(".workers")).toBeNull();
@@ -1115,6 +1126,28 @@ describe("a run the gateway stopped under", () => {
     page = undefined;
     document.body.replaceChildren();
     vi.unstubAllGlobals();
+  });
+
+  it.each(["parked", "interrupted"] as const)("offers no way to resume or cancel a %s run without its script", (state) => {
+    page = render({ ...run(emptyAccount({ ending: "interrupted_without_resume", reason: "Missing script" })), state });
+    expect(document.querySelector("header button")).toBeNull();
+    expect(document.body.textContent).toContain("Missing script");
+  });
+
+  it("lets the person try again after a later wake fails without a gateway restart", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
+    const interrupted = detail({ ...run(null), state: "interrupted" });
+    const shown = writable(interrupted);
+    const current = fromStore(shown);
+    page = mount(WorkflowRunView, { target: document.body, props: {
+      get detail() { return current.current; }, loadState: "loaded", errorMessage: "",
+    } });
+    const buttons = () => Array.from(document.querySelectorAll<HTMLButtonElement>("header button"));
+    flushSync(() => buttons().find((button) => button.textContent === "Resume run")!.click());
+    await vi.waitFor(() => expect(buttons().every((button) => button.disabled)).toBe(true));
+    flushSync(() => shown.set(detail(run(null))));
+    flushSync(() => shown.set(interrupted));
+    expect(buttons().filter((button) => !button.disabled)).toHaveLength(2);
   });
 
   it("is resumed from its page", async () => {

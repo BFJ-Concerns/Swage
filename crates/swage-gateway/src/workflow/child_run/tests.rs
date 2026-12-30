@@ -1464,3 +1464,58 @@ async fn a_wake_pass_finds_a_working_child_its_parent_never_rejoined() {
         &storage.list_workflow_journal(child.id).await.unwrap(),
     );
 }
+
+#[tokio::test]
+async fn a_parent_stops_waiting_when_a_parked_child_cannot_resume() {
+    let (state, storage) = workflow_test_state();
+    let (parent, child) = recorded_parent_and_child(&storage, "running").await;
+    storage
+        .set_workflow_run_parked(child.id, chrono::Utc::now() + chrono::Duration::days(1))
+        .await
+        .unwrap();
+    storage
+        .set_workflow_run_terminal_account(
+            child.id,
+            serde_json::json!({
+                "ending": {"ending":"interrupted_without_resume", "reason":"source is missing"}
+            }),
+        )
+        .await
+        .unwrap();
+    let call = storage
+        .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+            run_id: parent.id,
+            seq: 0,
+            kind: "workflow_call".into(),
+            args_hash: "child".into(),
+            request: serde_json::json!({}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        crate::test_support::HANG_BOUND,
+        super::complete_workflow_call_entry(
+            &state,
+            parent.id,
+            parent.topic_id,
+            call.id,
+            0,
+            swage_workflow::WorkflowCallRequest {
+                name: "child".into(),
+                args: serde_json::json!({}),
+            },
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        ),
+    )
+    .await
+    .expect("the call ends without waiting for the wake")
+    .expect_err("the child cannot return a result");
+    assert_eq!(
+        storage.list_workflow_journal(parent.id).await.unwrap()[0].status,
+        "failed"
+    );
+}

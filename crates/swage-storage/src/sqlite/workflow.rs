@@ -467,7 +467,7 @@ const ANSWERED_QUESTION: &str = "EXISTS (
 /// account says it cannot resume. It keeps the state it was interrupted in,
 /// and wants no answer.
 const NEVER_GOES_ON: &str =
-    "(r.state IN ('completed','failed','cancelled') OR (r.state = 'interrupted' AND
+    "(r.state IN ('completed','failed','cancelled') OR (r.state IN ('parked','interrupted') AND
     json_extract(r.terminal_account_json,'$.ending.ending') IS 'interrupted_without_resume'))";
 
 /// Withdraw permission questions in the same transaction as the worker
@@ -1111,11 +1111,19 @@ impl WorkflowStore for SqliteStorage {
         let account = serde_json::to_string(&account)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE workflow_runs SET terminal_account_json=?2 \
-                 WHERE id=?1 AND (terminal_account_json IS NULL OR state='running')",
-                params![id.to_string(), account],
+            let tx = conn.unchecked_transaction()?;
+            let run_id = id.to_string();
+            let changed = tx.execute(
+                "UPDATE workflow_runs SET terminal_account_json=?2
+                 WHERE id=?1 AND (terminal_account_json IS NULL OR state='running')
+                   AND (json_extract(?2,'$.ending.ending') IS NOT 'interrupted_without_resume'
+                        OR state IN ('parked', 'interrupted'))",
+                params![run_id, account],
             )?;
+            if changed == 1 {
+                close_finished_worker_questions(&tx, Some(&run_id))?;
+            }
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -1297,7 +1305,9 @@ impl WorkflowStore for SqliteStorage {
             let id = event.run_id.to_string();
             let state: Option<String> = tx
                 .query_row(
-                    "SELECT state FROM workflow_runs WHERE id=?1",
+                    &format!(
+                        "SELECT r.state FROM workflow_runs r WHERE r.id=?1 AND NOT {NEVER_GOES_ON}"
+                    ),
                     [&id],
                     |row| row.get(0),
                 )
@@ -1505,15 +1515,17 @@ impl WorkflowStore for SqliteStorage {
             // run went terminal, so cancellation and answer have one winner
             // rather than a verdict attributed to a run that cannot take it.
             let changed = tx.execute(
-                "UPDATE workflow_run_holds \
+                &format!(
+                    "UPDATE workflow_run_holds \
                  SET state = 'answered', verdict = ?2, answer_surface = ?3, answer_agent_id = ?4, \
                      answer_session_id = ?5, answer_turn_id = ?6, answered_at = ?7, \
                      answer_note = ?8 \
                  WHERE id = ?1 AND state = 'open' AND EXISTS (\
-                     SELECT 1 FROM workflow_runs \
-                     WHERE workflow_runs.id = workflow_run_holds.run_id \
-                       AND workflow_runs.state NOT IN ('completed', 'failed', 'cancelled')\
-                 )",
+                     SELECT 1 FROM workflow_runs r \
+                     WHERE r.id = workflow_run_holds.run_id \
+                       AND NOT {NEVER_GOES_ON}\
+                 )"
+                ),
                 params![
                     id.to_string(),
                     answer.verdict,
@@ -1555,15 +1567,15 @@ impl WorkflowStore for SqliteStorage {
         let now = Utc::now();
         self.with_conn(move |conn| {
             let inserted = conn.execute(
-                "INSERT INTO workflow_run_hold_rejections (id, hold_id, attempted_verdict, feedback, source_surface, source_agent_id, source_session_id, source_turn_id, rejected_at) \
+                &format!("INSERT INTO workflow_run_hold_rejections (id, hold_id, attempted_verdict, feedback, source_surface, source_agent_id, source_session_id, source_turn_id, rejected_at) \
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
                  WHERE EXISTS (\
                      SELECT 1 FROM workflow_run_holds \
-                     JOIN workflow_runs ON workflow_runs.id = workflow_run_holds.run_id \
+                     JOIN workflow_runs r ON r.id = workflow_run_holds.run_id \
                      WHERE workflow_run_holds.id = ?2 \
                        AND workflow_run_holds.state = 'open' \
-                       AND workflow_runs.state NOT IN ('completed', 'failed', 'cancelled')\
-                 )",
+                       AND NOT {NEVER_GOES_ON}\
+                 )"),
                 params![
                     id.to_string(),
                     rejection.hold_id.to_string(),

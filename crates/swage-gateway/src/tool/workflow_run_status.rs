@@ -27,7 +27,11 @@ pub fn is_terminal_run_state(state: &str) -> bool {
 /// and its account says it cannot resume.
 pub(crate) fn never_goes_on(run: &WorkflowRunRecord) -> bool {
     is_terminal_run_state(&run.state)
-        || (run.state == "interrupted" && run.terminal_account.is_some())
+        || (matches!(run.state.as_str(), "parked" | "interrupted")
+            && run
+                .terminal_account
+                .as_ref()
+                .is_some_and(|account| account["ending"]["ending"] == "interrupted_without_resume"))
 }
 
 const PAGE_SIZE: usize = 5;

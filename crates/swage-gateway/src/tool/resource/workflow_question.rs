@@ -69,7 +69,7 @@ pub(super) async fn what_is_answered(state: &AppState, params: &Value) -> Option
         .await
         .ok()??;
     let name = RunName::of(state, &run);
-    if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
+    if crate::tool::workflow_run_status::never_goes_on(&run) {
         return Some(format!(
             "This goes to the workflow run “{name}”, which has ended and takes nothing more."
         ));

@@ -49,11 +49,12 @@ export interface RunDecision {
 const ENDED: ReadonlySet<WorkflowRunState> = new Set(["completed", "failed", "cancelled"]);
 
 /**
- * Whether a run can still take an answer. An interrupted run with an account
- * of its ending can never go on.
+ * Whether a run can still take an answer. A parked or interrupted run
+ * whose script is missing can never go on.
  */
 export function runTakesAnswers({state, terminal_account: account}: Pick<WorkflowRun, "state" | "terminal_account">): boolean {
-  return !ENDED.has(state) && !(state === "interrupted" && account);
+  return !ENDED.has(state) && !((state === "interrupted" || state === "parked") &&
+    account?.ending.ending === "interrupted_without_resume");
 }
 
 function record(value: unknown): Record<string, unknown> | null {

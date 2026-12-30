@@ -84,16 +84,21 @@
   }
 
   const run = $derived(detail?.run ?? null);
-  const cancellable = $derived(run?.state === "running" || run?.state === "parked" || run?.state === "interrupted");
+  const cancellable = $derived(run ? runTakesAnswers(run) : false);
+  // A failed wake can put this run back in the interrupted state
+  // without a second gateway interruption.
+  $effect(() => {
+    if (run?.state !== "interrupted") resumingFrom = null;
+  });
   const cancelling = $derived(cancellingRunId === run?.id && cancellable);
   const resuming = $derived(resumingFrom === interruption && run?.state === "interrupted");
   const account = $derived(run?.terminal_account ?? null);
-  const parked = $derived(run?.state === "parked");
+  const parked = $derived(run?.state === "parked" && cancellable);
 
   // ---- Decisions --------------------------------------------------------------
 
   const decisions = $derived(detail ? runDecisions(detail) : []);
-  const takesAnswers = $derived(run ? runTakesAnswers(run) : false);
+  const takesAnswers = $derived(cancellable);
   // The questions still to answer come first; the rest are the record.
   const orderedDecisions = $derived([
     ...decisions.filter((decision) => decision.state === "open"),
@@ -336,7 +341,8 @@
   );
   // The run's calls to its workers, in the order it made them. Once the run
   // has ended its account sorts them by how each stood.
-  const workersSoFar = $derived((detail?.journal ?? []).filter((entry) => entry.kind === "agent_call"));
+  const workersSoFar = $derived((detail?.journal ?? []).filter((entry) => entry.kind === "agent_call" &&
+    (entry.agent_call || entry.result?.kind === "agent_call")));
   const waits = $derived((detail?.journal ?? []).filter((entry) =>
     entry.status === "started" && entry.kind === "await_event",
   ));
@@ -396,18 +402,18 @@
   {:else if run}
     <header>
       <h2>{run.script_name ?? "Inline workflow"}</h2>
-      <p class="state">{cancelling ? "Cancelling…" : resuming ? "Resuming…" : run.state}</p>
+      <p class="state">{cancelling ? "Cancelling…" : resuming ? "Resuming…" : account?.ending.ending === "interrupted_without_resume" ? "Cannot resume" : run.state}</p>
       <p class="identity">Run {run.id}</p>
       {#if cancellable}
         <button type="button" class="btn small" onclick={cancel} disabled={cancelling || resuming}>{cancelling ? "Cancelling…" : "Cancel run"}</button>
       {/if}
       {#if cancelError}<p class="notice error" role="alert"><span>{cancelError}</span></p>{/if}
-      {#if run.state === "interrupted"}
+      {#if run.state === "interrupted" && cancellable}
         <p class="detail">Swage stopped before this run finished.</p>
         <button type="button" class="btn small" onclick={resume} disabled={resuming || cancelling}>{resuming ? "Resuming…" : "Resume run"}</button>
         <p class="detail">Swage will repeat any work that was interrupted.</p>
       {/if}
-      {#if resumeError && run.state === "interrupted"}<p class="notice error" role="alert"><span>{resumeError}</span></p>{/if}
+      {#if resumeError && cancellable && run.state === "interrupted"}<p class="notice error" role="alert"><span>{resumeError}</span></p>{/if}
       <p>Started {@render recordedTime(run.created_at)}{#if run.completed_at} · Ended {@render recordedTime(run.completed_at)}{/if}</p>
       {#if run.dispatching_session_id}
         <a href={conversationPath(run.dispatching_session_id)} onclick={(event) => navigate(event, conversationPath(run.dispatching_session_id!))}>Parent session</a>
@@ -547,6 +553,8 @@
                   {@render workerOutput(entry.result.output)}
                 {:else if entry.status === "failed"}
                   <span class="detail">{entry.error_message ?? "failed"}</span>
+                {:else if run.state === "interrupted" && !entry.agent_call?.waiting_for_permission}
+                  <span class="detail">interrupted</span>
                 {:else}
                   <span class="detail">{entry.agent_call?.waiting_for_permission ? "waiting for your permission in Activity" : "still working"}</span>
                 {/if}

@@ -4,3 +4,6 @@
 - Stopping a workflow during checkout interrupts Git and its checkout hook.
   A run that hits a script limit stops its outstanding work and reports the
   limit even when a child run is waiting for an answer.
+- If a waiting run has lost its script, its questions close and its parent
+  can finish. The run page distinguishes interrupted workers from calls that
+  never started, and offers Resume again after a later wake fails.
