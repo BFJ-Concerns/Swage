@@ -960,15 +960,18 @@ impl OpenAiProvider {
                 ProviderError::InvalidResponse("no choices in response".to_string())
             })?;
 
-        let tool_calls = choice
-            .message
-            .tool_calls
-            .as_deref()
-            .map(Self::parse_tool_calls)
-            .transpose()?
-            .unwrap_or_default();
-
         let (content, finish_reason) = Self::message_outcome(&choice, report);
+        let calls = choice.message.tool_calls.as_deref().unwrap_or_default();
+        let tool_calls = match finish_reason {
+            FinishReason::Refusal => Vec::new(),
+            FinishReason::Length | FinishReason::ContentFilter => calls
+                .iter()
+                .filter_map(|call| {
+                    complete_object(&call.id, &call.function.name, &call.function.arguments)
+                })
+                .collect(),
+            _ => Self::parse_tool_calls(calls)?,
+        };
         Ok(ToolCompletionResponse {
             content,
             usage: response.reported,
@@ -1805,11 +1808,12 @@ impl OpenAiProvider {
                 };
 
                 // A limit or filter can cut off a call mid-arguments.
-                let calls = if matches!(finish, FinishReason::Length | FinishReason::ContentFilter)
-                {
-                    Ok(tool_acc.take_finished())
-                } else {
-                    tool_acc.take()
+                let calls = match finish {
+                    FinishReason::Refusal => Ok(Vec::new()),
+                    FinishReason::Length | FinishReason::ContentFilter => {
+                        Ok(tool_acc.take_finished())
+                    }
+                    _ => tool_acc.take(),
                 };
                 let terminal = match calls {
                     Ok(calls) => {
@@ -2083,23 +2087,15 @@ impl ToolCallAccumulator {
     /// could still be the opening fragment and waits for the finish.
     fn send_ready(&mut self, chunks: &mut Vec<StreamChunk>) {
         while let Some(call) = self.calls.get_mut(self.sent) {
-            if call.name.is_empty()
-                || call.id.is_empty()
-                || !call.arguments.trim_end().ends_with('}')
-            {
-                break;
-            }
-            let Ok(arguments @ serde_json::Value::Object(_)) =
-                serde_json::from_str(&call.arguments)
-            else {
+            let Some(ready) = complete_object(&call.id, &call.name, &call.arguments) else {
                 break;
             };
-            let call = std::mem::take(call);
+            *call = AccumulatingToolCall::default();
             self.sent += 1;
             chunks.push(StreamChunk::ToolUse {
-                call_id: call.id,
-                name: call.name,
-                arguments,
+                call_id: ready.call_id,
+                name: ready.name,
+                arguments: ready.arguments,
             });
         }
     }
@@ -2118,9 +2114,25 @@ impl ToolCallAccumulator {
         self.calls
             .drain(..)
             .skip(std::mem::take(&mut self.sent))
-            .filter_map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments).ok())
+            .filter_map(|acc| complete_object(&acc.id, &acc.name, &acc.arguments))
             .collect()
     }
+}
+
+/// Before a normal finish an empty string is indistinguishable from
+/// the opening fragment of a call. Only an explicit object is complete.
+fn complete_object(id: &str, name: &str, json: &str) -> Option<ToolCall> {
+    if id.trim().is_empty() || name.trim().is_empty() || !json.trim_end().ends_with('}') {
+        return None;
+    }
+    let arguments @ serde_json::Value::Object(_) = serde_json::from_str(json).ok()? else {
+        return None;
+    };
+    Some(ToolCall {
+        call_id: id.to_owned(),
+        name: name.to_owned(),
+        arguments,
+    })
 }
 
 fn parse_tool_call(call_id: String, name: String, json: &str) -> Result<ToolCall, ProviderError> {

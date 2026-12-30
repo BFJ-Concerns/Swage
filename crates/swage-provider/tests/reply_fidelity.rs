@@ -712,6 +712,64 @@ fn assert_cut_short_at_the_output_limit(chunks: &[StreamChunk]) {
 }
 
 #[tokio::test]
+async fn a_cut_off_call_needs_explicit_arguments_even_for_a_tool_with_no_required_fields() {
+    for (reason, expected) in [
+        ("length", FinishReason::Length),
+        ("content_filter", FinishReason::ContentFilter),
+    ] {
+        let calls = json!([
+            {"index":0,"type":"function","id":"whole","function":{"name":"knowledge_orient","arguments":"{}"}},
+            {"index":1,"type":"function","id":"partial","function":{"name":"knowledge_orient","arguments":""}}
+        ]);
+        let body = events(
+            &[
+                json!({"choices":[{"delta":{"tool_calls":calls}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":reason}]}),
+            ],
+            false,
+        ) + "data: [DONE]\n\n";
+        let (config, task) = server("text/event-stream", body);
+        let chunks = reply_chunks(OpenAiProvider::from_config(config).stream(request())).await;
+        task.join().unwrap();
+        assert_eq!(
+            chunks.last(),
+            Some(&StreamChunk::Done {
+                finish_reason: Some(expected.clone())
+            })
+        );
+        assert_eq!(
+            chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::ToolUse { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            ["whole"]
+        );
+
+        let body = json!({"choices":[{"message":{"role":"assistant","tool_calls":calls},"finish_reason":reason}]}).to_string();
+        let (config, task) = server("application/json", body);
+        let result = OpenAiProvider::from_config(config)
+            .complete_with_tools(swage_core::ToolCompletionRequest {
+                messages: request().messages,
+                model: None,
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            })
+            .await
+            .unwrap();
+        task.join().unwrap();
+        assert_eq!(result.finish_reason, expected);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].call_id, "whole");
+    }
+}
+
+#[tokio::test]
 async fn chat_completions_reports_a_tool_call_cut_by_the_output_limit_as_cut_short() {
     let body = events(
         &[
