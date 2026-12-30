@@ -1112,13 +1112,13 @@ mod tests {
         assert_eq!(answer["accepts_supplied_reasoning"]["answer"], true);
         assert_eq!(
             answer["accepts_supplied_reasoning"]["why"],
-            "This model's settings say so."
+            "Set on this model."
         );
         assert_eq!(answer["drops_earlier_reasoning"]["answer"], false);
         assert_eq!(answer["reads_images"]["answer"], false);
         assert_eq!(
             answer["reads_images"]["why"],
-            "This model's settings say so."
+            "Set on this model."
         );
 
         let refused = strategy(None)

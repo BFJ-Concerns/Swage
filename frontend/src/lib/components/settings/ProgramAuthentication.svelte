@@ -33,13 +33,13 @@
 </script>
 
 <div class="setting">
-  <div class="setting-text">{program.account}<small>This provider uses the sign-in its program holds in place of a key. Swage asks the program whether you are signed in{#if program.mayUseOwnSetup && ownSetup}. It also reads the part of your {program.name} settings described below, which can hold an address or a key.{:else} and which models it offers, and reads nothing else of it.{/if}</small></div>
+  <div class="setting-text">{program.account}<small>Uses {program.name}'s own sign-in instead of an API key. Swage checks your sign-in status{#if program.mayUseOwnSetup && ownSetup} and reads the {program.name} settings described below.{:else} and available models, and reads nothing else from {program.name}.{/if}</small></div>
   <div class="setting-control stack">
     {#if state?.status === "not_on_plan"}
-      <p class="sign-in-guidance">{program.name} is signed in, but not with your {program.account}, so its turns would be billed another way and Swage runs none in it.{worksOn}{#if program.mayUseOwnSetup && startedBy} Swage starts it with <code>{startedBy}</code>, which may be what sets it up that way. If so, empty “{commandLabel}” below and check again.{/if} To use that account, run <code>{signInCommand}</code> in a terminal on the computer Swage runs on, then check again.{#if program.mayUseOwnSetup} To run turns on what it is set up with, turn on “{ownSetupLabel}”.{/if}</p>
+      <p class="sign-in-guidance">{program.name} is signed in, but not with your {program.account}, so Swage will not run turns until this is resolved.{worksOn}{#if program.mayUseOwnSetup && startedBy} Swage starts it with <code>{startedBy}</code>; if that overrides your account, clear “{commandLabel}” below and check again.{/if} To use your {program.account}, run <code>{signInCommand}</code> in a terminal on the gateway machine, then check again.{#if program.mayUseOwnSetup} To use its current setup instead, turn on “{ownSetupLabel}”.{/if}</p>
     {:else if state?.status !== "signed_in"}
-      <p class="sign-in-guidance">To sign in, run <code>{signInCommand}</code> in a terminal on the computer Swage runs on, then check again.</p>
-      {#if !saved}<small class="setting-note">The sign-in can be checked once this provider has been saved, which takes a moment.</small>{/if}
+      <p class="sign-in-guidance">Run <code>{signInCommand}</code> in a terminal on the gateway machine, then click Check now.</p>
+      {#if !saved}<small class="setting-note">Sign-in can be checked once this provider finishes saving.</small>{/if}
     {/if}
     <div class="opt-row">
       {#if state?.status === "signed_in"}
@@ -55,7 +55,7 @@
   <div class="setting">
     <div class="setting-text">
       <label for={`provider-${providerId}-own-setup`}>{ownSetupLabel}</label>
-      <small id={`provider-${providerId}-own-setup-help`}>Turn this on if your {program.name} goes through a gateway or uses an API key. Turns then run on whatever it is set up with and are billed there. Each time Swage starts it, it hands over part of your {program.name} settings: the commands that sign it in, which {program.name} then runs, your choice of models, and the variables they set, such as an address or key, except those that would change how it works in a session. Your hooks, plugins, permissions and instructions stay out. While it is off, turns run on your subscription or not at all.</small>
+      <small id={`provider-${providerId}-own-setup-help`}>Enable if {program.name} uses a gateway or API key instead of a subscription. Turns then use and are billed to that setup. Swage passes your {program.name} auth commands, model choices, and environment variables (such as API URLs or keys), excluding session-behaviour overrides, hooks, plugins, permissions, and instructions. When off, turns run only on your subscription.</small>
     </div>
     <div class="setting-control">
       <input id={`provider-${providerId}-own-setup`} type="checkbox" aria-describedby={`provider-${providerId}-own-setup-help`} bind:checked={ownSetup} />
@@ -64,7 +64,7 @@
   <div class="setting">
     <div class="setting-text">
       <label for={`provider-${providerId}-command`}>{commandLabel}</label>
-      <small id={`provider-${providerId}-command-help`}>What Swage starts for {program.name}, whether “{ownSetupLabel}” is on or off. Leave it empty to start {program.name} itself. Swage does not read shell aliases or profiles, so if yours gives {program.name} its address or key, put that in a script that starts it and enter the script's full path here.</small>
+      <small id={`provider-${providerId}-command-help`}>Executable Swage runs for {program.name} (applies whether “{ownSetupLabel}” is on or off). Leave empty to run {program.command}. Swage does not load shell aliases or profiles; if you rely on them for environment setup, wrap {program.name} in a script and enter its full path here.</small>
     </div>
     <div class="setting-control">
       <input

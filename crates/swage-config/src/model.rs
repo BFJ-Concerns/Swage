@@ -1260,16 +1260,15 @@ impl SettledAnswer {
     /// person reading the model's row reads.
     pub fn why(&self) -> String {
         match self.source {
-            CapabilitySource::Model => "This model's settings say so.".to_owned(),
-            CapabilitySource::Provider => "Its provider's settings say so.".to_owned(),
-            CapabilitySource::Listing => "Its provider's model listing says so.".to_owned(),
-            CapabilitySource::Check => "A check of the model on its provider found so.".to_owned(),
+            CapabilitySource::Model => "Set on this model.".to_owned(),
+            CapabilitySource::Provider => "Set on this provider.".to_owned(),
+            CapabilitySource::Listing => "Declared in the provider's model listing.".to_owned(),
+            CapabilitySource::Check => "Detected by checking this model.".to_owned(),
             CapabilitySource::ProtocolDefault => {
-                format!("The default for its provider's protocol: {}.", self.grounds)
+                format!("Protocol default: {}.", self.grounds)
             }
             CapabilitySource::NotKnown => format!(
-                "Not known: a check of the model on its provider could not tell. Until one \
-                 can, Swage goes by the default for its provider's protocol: {}.",
+                "Could not be determined by check; using protocol default: {}.",
                 self.grounds
             ),
         }
@@ -1374,16 +1373,13 @@ impl Protocol {
     /// Anthropic's whichever endpoint relays the request; where Swage knows
     /// of no such loss, it answers that the cache is kept.
     pub fn effort_change_costs_cache(&self, model: &str) -> (bool, &'static str) {
-        const CLAUDE: &str = "Anthropic's prompt cache, which a Claude model reads wherever it \
-                              is served, keeps no message across a change to a request's \
-                              thinking settings";
+        const CLAUDE: &str = "Anthropic's prompt cache is invalidated when thinking settings change";
         if *self == Self::Anthropic || names_a_claude_model(model) {
             return (true, CLAUDE);
         }
         (
             false,
-            "Swage knows of nothing that ties this provider's prompt cache to the effort \
-             asked for",
+            "no known cache penalty for changing effort on this provider",
         )
     }
 
@@ -1420,8 +1416,7 @@ impl Protocol {
             ),
             Self::Codex | Self::Antigravity | Self::ClaudeSubscription | Self::Plugin => (
                 true,
-                "Swage cannot tell what this provider keeps, so it takes the reasoning \
-                 as dropped",
+                "provider behaviour is unknown, so earlier reasoning is assumed dropped",
             ),
         }
     }
@@ -2258,7 +2253,7 @@ mod tests {
             );
             let set = model("gpt-5", Some(true)).asks_for_short_replies(&elsewhere);
             assert!(set.answer);
-            assert_eq!(set.why(), "This model's settings say so.");
+            assert_eq!(set.why(), "Set on this model.");
         }
         let openai_with_port = responses(Some("https://user@api.openai.com:443/v1"));
         assert!(
@@ -2415,7 +2410,7 @@ mod tests {
         assert_eq!(found.source, CapabilitySource::Check);
         assert_eq!(
             found.why(),
-            "A check of the model on its provider found so."
+            "Detected by checking this model."
         );
 
         let could_not_tell = checked(None).drops_earlier_reasoning(&chat);
@@ -2569,7 +2564,7 @@ mod tests {
             assert!(
                 accepted
                     .why()
-                    .starts_with("The default for its provider's protocol: "),
+                    .starts_with("Protocol default: "),
                 "{protocol:?}: {}",
                 accepted.why()
             );
@@ -2586,7 +2581,7 @@ mod tests {
         for protocol in [Protocol::Anthropic, Protocol::Plugin] {
             let accepted = set.accepts_supplied_reasoning(&protocol);
             assert!(accepted.answer, "{protocol:?}");
-            assert_eq!(accepted.why(), "This model's settings say so.");
+            assert_eq!(accepted.why(), "Set on this model.");
             assert!(
                 !set.drops_earlier_reasoning(&protocol).answer,
                 "{protocol:?}"
@@ -2619,7 +2614,7 @@ mod tests {
         assert!(
             unset_answer
                 .why
-                .starts_with("The default for its provider's protocol: "),
+                .starts_with("Protocol default: "),
             "{}",
             unset_answer.why
         );
@@ -2633,7 +2628,7 @@ mod tests {
         };
         let text_only = set(false).reads_images(&Protocol::OpenAi);
         assert!(!text_only.answer);
-        assert_eq!(text_only.why, "This model's settings say so.");
+        assert_eq!(text_only.why, "Set on this model.");
 
         let beyond_the_adapter = set(true).reads_images(&Protocol::Plugin);
         assert!(!beyond_the_adapter.answer);
@@ -2819,7 +2814,7 @@ mod tests {
         let images = model.reads_images(&chat);
         assert!(!images.answer);
         assert_eq!(images.source, CapabilitySource::Listing);
-        assert_eq!(images.why, "Its provider's model listing says so.");
+        assert_eq!(images.why, "Declared in the provider's model listing.");
         let tools = model.supports_tools(&chat);
         assert!(!tools.answer);
         assert_eq!(tools.source, CapabilitySource::Listing);

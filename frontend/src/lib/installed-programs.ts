@@ -38,17 +38,17 @@ export function turnsBilledTo(program: InstalledProgram, account: ProviderAccoun
   switch (account.kind) {
     case "subscription": {
       const tier = account.plan && account.plan !== "unknown" ? ` (${account.plan})` : "";
-      return `Turns are billed to your ${program.plan} plan${tier}${account.named ? `, in the workspace ${account.named}` : ""}.`;
+      return `Billed to your ${program.plan} plan${tier}${account.named ? ` (${account.named})` : ""}.`;
     }
     case "account":
-      return `Turns are billed to the ${program.account} ${program.name} is signed in with: to its plan where it has one, and otherwise by what they use.`;
+      return `Billed to the ${program.account} signed in to ${program.name} (plan if available, otherwise pay-as-you-go).`;
     case "api_key":
-      return `Turns are billed to the API key ${program.name} is signed in with, by what they use, and not to a ${program.plan} plan.`;
+      return `Billed to the API key configured in ${program.name}, not a ${program.plan} plan.`;
     case "amazon_bedrock":
-      return `Turns are billed to the Amazon Web Services account ${program.name} is set up with, and not to a ${program.plan} plan.`;
+      return `Billed to the AWS account configured in ${program.name}, not a ${program.plan} plan.`;
     case "google_cloud":
-      return `Turns are billed to the Google Cloud account ${program.name} is set up with, and not to a ${program.plan} plan.`;
+      return `Billed to the Google Cloud account configured in ${program.name}, not a ${program.plan} plan.`;
     case "own_setup":
-      return `Turns are billed to what ${program.name} is set up with${account.named ? `: ${account.named}` : ""}.`;
+      return `Billed to ${program.name}'s configured setup${account.named ? ` (${account.named})` : ""}.`;
   }
 }

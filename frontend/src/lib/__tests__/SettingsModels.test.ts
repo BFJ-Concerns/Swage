@@ -305,14 +305,14 @@ describe("SettingsPage: models", () => {
     expect(modelSetting(key, "Instruction layout")).toBeNull();
     await flushUi();
     expect(document.body.textContent).toContain("Checked through Upstream A");
-    expect(document.body.textContent).toContain("Tools No (Found by a check)");
+    expect(document.body.textContent).toContain("Tools No (Detected by check)");
     if (field === "address") type(document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!, "https://new.example");
     else choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "chat_completions");
     await flushUi();
     expect(document.body.textContent).toContain("Results from the saved connection are hidden");
     expect(document.body.textContent).not.toContain("Only Responses answered.");
     expect(document.body.textContent).not.toContain("Upstream A");
-    expect(document.body.textContent).not.toContain("Found by a check");
+    expect(document.body.textContent).not.toContain("Detected by check");
     expect(modelSetting(key, "Instruction layout")).toBeTruthy();
     expect(vi.mocked(settingsApi.describeProviderCapabilities).mock.calls.at(-1)![0].models[key].api)
       .toBe(field === "address" ? null : "chat_completions");
@@ -382,7 +382,7 @@ describe("SettingsPage: models", () => {
     await flushUi();
     await openProvider();
     const earlier = modelSetting("proxy:MixedCase-Model", "Reasoning before the last message");
-    expect(earlier.options[0].textContent).toBe("Found by a check (Kept)");
+    expect(earlier.options[0].textContent).toBe("Detected by check (Kept)");
     expect(descriptionOf(earlier)).toContain("A check of the model on its provider found so.");
   });
 
@@ -395,7 +395,7 @@ describe("SettingsPage: models", () => {
     await flushUi();
     await openProvider();
     const earlier = modelSetting("proxy:MixedCase-Model", "Reasoning before the last message");
-    expect(earlier.options[0].textContent).toBe("Not known (taken as Dropped)");
+    expect(earlier.options[0].textContent).toBe("Unknown (assumed Dropped)");
   });
 
   it("says which API a model is used over, checks it again when asked, and says how that went", async () => {
@@ -412,7 +412,7 @@ describe("SettingsPage: models", () => {
     openModelSettings("proxy:MixedCase-Model");
     await flushUi();
     expect(document.body.textContent).toContain("Uses OpenAI's Responses API. Swage asked the model, and this API answered.");
-    expect(document.body.textContent).toContain("Multiple calls per reply Yes (Found by a check)");
+    expect(document.body.textContent).toContain("Multiple calls per reply Yes (Detected by check)");
 
     const again = () => document.querySelector<HTMLButtonElement>('button[aria-label="Check proxy:MixedCase-Model again"]')!;
     let answer!: (checked: ModelCheckResponse) => void;
@@ -431,7 +431,7 @@ describe("SettingsPage: models", () => {
 
     vi.mocked(settingsApi.checkProviderModel).mockResolvedValueOnce({ requests: 1, failed: "the provider did not accept the API key" });
     again().click();
-    await vi.waitFor(() => expect(document.body.textContent).toContain("The model could not be checked: the provider did not accept the API key. 1 request sent."));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Check failed: the provider did not accept the API key. 1 request sent."));
   });
 
   it("keeps a check with the saved address while a new address is being edited", async () => {
@@ -543,8 +543,8 @@ describe("SettingsPage: models", () => {
     await vi.waitFor(() => expect(tools.options[0].textContent).toBe("From listing (No tools)"));
     const reads = modelSetting("proxy:MixedCase-Model", "Reads images");
     expect(reads.options[0].textContent).toBe("From listing (Reads images)");
-    expect(document.body.textContent).toContain("65,536 tokens of context");
-    expect(document.body.textContent).toContain("Not in the provider's listing");
+    expect(document.body.textContent).toContain("65,536 token context");
+    expect(document.body.textContent).toContain("Not in listing");
 
     choose(tools, "true");
     await waitForSaveCall();
@@ -687,8 +687,8 @@ describe("SettingsPage: models", () => {
     await flushUi();
     await openProvider();
     expect(offerSwitch("proxy/listed-34")).toBeNull();
-    const on = switchTogether("Switch on all 36 of Homelab proxy's models");
-    const off = switchTogether("Switch off all 36 of Homelab proxy's models");
+    const on = switchTogether("Switch on all 36 models for Homelab proxy");
+    const off = switchTogether("Switch off all 36 models for Homelab proxy");
     expect(off.parentElement?.textContent).toContain("All 36 models");
     expect(on.disabled).toBe(true);
 
@@ -715,7 +715,7 @@ describe("SettingsPage: models", () => {
     await openProvider();
     type(document.querySelector<HTMLInputElement>('input[aria-label="Search Homelab proxy\'s models"]')!, "listed-3");
     await flushUi();
-    const off = switchTogether("Switch off the 5 of Homelab proxy's models the search found");
+    const off = switchTogether("Switch off 5 matching models for Homelab proxy");
     expect(off.parentElement?.textContent).toContain("5 models found");
 
     off.click();
@@ -891,7 +891,7 @@ describe("SettingsPage: models", () => {
     await openProvider();
 
     expect(document.querySelector(".listing-note")?.textContent).toBe(
-      "The provider's listing names 2 models.",
+      "Provider lists 2 models.",
     );
   });
 
@@ -922,7 +922,7 @@ describe("SettingsPage: models", () => {
     await flushUi();
     await openProvider();
     const note = () => document.querySelector(".listing-note")?.textContent ?? null;
-    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 1 model."));
+    await vi.waitFor(() => expect(note()).toBe("Provider lists 1 model."));
     vi.mocked(settingsApi.discoverModels).mockResolvedValue({ provider_id: "proxy", models: [] });
     choose(document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!, "ledger-provider/ledger");
     await flushUi();

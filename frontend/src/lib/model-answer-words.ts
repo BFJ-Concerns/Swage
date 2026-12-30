@@ -10,11 +10,11 @@ export interface AnswerWords {
 /** Where an answer came from, as a model's row names it. */
 export const answerSourceWords: Record<CapabilitySource, string> = {
   model: "Set on this model",
-  provider: "Set on its provider",
+  provider: "Set on provider",
   listing: "From listing",
-  check: "Found by a check",
+  check: "Detected by check",
   protocol_default: "Protocol default",
-  not_known: "Not known",
+  not_known: "Unknown",
 };
 
 /**
@@ -24,6 +24,6 @@ export const answerSourceWords: Record<CapabilitySource, string> = {
  */
 export function statedAnswer(answer: ModelAnswer, words: AnswerWords): string {
   const said = answer.answer ? words.yes : words.no;
-  if (answer.source === "not_known") return `${answerSourceWords.not_known} (taken as ${said})`;
+  if (answer.source === "not_known") return `${answerSourceWords.not_known} (assumed ${said})`;
   return `${answerSourceWords[answer.source]} (${said})`;
 }
