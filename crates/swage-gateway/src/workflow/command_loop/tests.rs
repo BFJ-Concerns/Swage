@@ -54,7 +54,7 @@ async fn script_discussions_keep_their_links_and_a_follower_who_left_stays_out_o
                     { worker_id: writer.workerId, address: "writer", responsibility: "Draft copy" }
                 ] });
                 const draft = { title: "Draft", body: "Read the opening." };
-                const first = await openDiscussion({ ...draft, followers: ["writer", "operator"] });
+                const first = await openDiscussion({ ...draft, followers: ["@writer", "operator"] });
                 const second = await openDiscussion(draft);
                 await awaitEvent({ kinds: ["operator.continue"] });
                 return { board, first, second };

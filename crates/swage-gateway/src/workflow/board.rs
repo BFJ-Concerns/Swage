@@ -27,6 +27,10 @@ use swage_core::secret_masking::mask_record_text;
 mod delivery;
 pub use delivery::{WorkerAvailability, WorkerDelivery};
 
+fn member_address(address: &str) -> &str {
+    address.trim().trim_start_matches('@')
+}
+
 pub(super) fn opening_directory(
     run_id: Uuid,
     setup: BoardSetup,
@@ -56,7 +60,7 @@ pub(super) fn opening_directory(
         if !workers.insert(worker_id) {
             return Err(format!("Worker {worker_id} already has an address."));
         }
-        let address = worker.address.trim().trim_start_matches('@');
+        let address = member_address(&worker.address);
         if address.is_empty()
             || address.contains(char::is_whitespace)
             || !addresses.insert(address.to_ascii_lowercase())
@@ -224,6 +228,10 @@ impl BoardAccess {
             source: self.source(state).await?,
             request,
         };
+        let followers = followers
+            .iter()
+            .map(|a| member_address(a).to_owned())
+            .collect();
         let mut receipt = state
             .storage
             .send_board_post(post, followers)
