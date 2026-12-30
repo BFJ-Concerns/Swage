@@ -92,6 +92,12 @@ impl Tool for SkillActivateTool {
         }
     }
 
+    fn requires_call_order(&self) -> bool {
+        // Activating a skill opens its bundled directory for reads that follow
+        // in the same reply, so later calls must wait even while arguments arrive.
+        true
+    }
+
     fn fixed_effect(&self) -> CallEffect {
         // Loading the instructions and reading their files need no write access.
         CallEffect::Observe

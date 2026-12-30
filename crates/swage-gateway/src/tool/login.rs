@@ -48,6 +48,12 @@ impl Tool for LoginTool {
         TOOL
     }
 
+    fn requires_call_order(&self) -> bool {
+        // A second `ask` under the same name corrects the first request, so
+        // login calls must keep their reply order even while arguments arrive.
+        true
+    }
+
     fn fixed_effect(&self) -> CallEffect {
         CallEffect::Observe
     }

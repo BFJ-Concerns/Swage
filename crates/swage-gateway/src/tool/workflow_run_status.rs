@@ -367,8 +367,12 @@ pub struct WorkflowRunStatusTool;
 
 #[async_trait]
 impl Tool for WorkflowRunStatusTool {
-    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
-        swage_tool::session_policy::CallEffect::Observe
+    fn effect(&self, params: &Value) -> swage_tool::session_policy::CallEffect {
+        if params["acknowledge_run_ids"].is_null() {
+            swage_tool::session_policy::CallEffect::Observe
+        } else {
+            swage_tool::session_policy::CallEffect::Act
+        }
     }
 
     fn name(&self) -> &str {
