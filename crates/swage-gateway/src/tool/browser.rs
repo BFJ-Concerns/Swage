@@ -82,7 +82,7 @@ impl BrowserNavigateTool {
 #[async_trait]
 impl Tool for BrowserNavigateTool {
     /// Browsing is reading: the site itself is decided by its allowance.
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 
@@ -502,7 +502,7 @@ impl BrowserSnapshotTool {
 
 #[async_trait]
 impl Tool for BrowserSnapshotTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 
@@ -714,7 +714,7 @@ struct BrowserHandOverTool {
 #[async_trait]
 impl Tool for BrowserHandOverTool {
     /// The agent reads the page. What is done on it is done by the person.
-    fn effect(&self, _params: &Value) -> CallEffect {
+    fn fixed_effect(&self) -> CallEffect {
         CallEffect::Observe
     }
 

@@ -2381,6 +2381,14 @@ mod tests {
                 content: "working".into(),
                 details: None,
             },
+            StreamChunk::ToolUseAhead {
+                earlier: vec!["lookup".into()],
+                call: swage_core::ToolCall {
+                    call_id: "second".into(),
+                    name: "lookup".into(),
+                    arguments: serde_json::json!({"query":"second"}),
+                },
+            },
             StreamChunk::ToolUse {
                 call_id: "call-1".into(),
                 name: "lookup".into(),

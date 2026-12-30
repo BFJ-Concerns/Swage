@@ -543,6 +543,20 @@ impl ToolDispatcher {
         &self.registry
     }
 
+    /// An unfinished call is a barrier unless its name alone guarantees
+    /// an observation. In particular, never guess an action from {}.
+    pub fn always_observes(&self, name: &str) -> bool {
+        self.call_hook
+            .as_ref()
+            .is_none_or(|hook| !hook.may_rewrite(None, name))
+            && self.registry.get(name).is_some_and(|tool| {
+                operation::operations(name).map_or_else(
+                    || tool.fixed_effect() == CallEffect::Observe,
+                    |ops| !ops.is_empty() && ops.iter().all(|op| op.effect == CallEffect::Observe),
+                )
+            })
+    }
+
     /// Classify the resolved call the same way the permission check will.
     /// A hook that can still change the call needs exclusive access.
     pub fn only_observes(&self, call: &swage_core::ToolCall) -> bool {

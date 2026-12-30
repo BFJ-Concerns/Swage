@@ -495,6 +495,7 @@ impl OutputPositions {
 /// fragments of one paragraph, while each new part starts a fresh passage.
 #[derive(Default)]
 struct SeenOutput {
+    tools: crate::provider::ToolBlocks,
     tool_call: bool,
     error: Option<Value>,
     positions: OutputPositions,
@@ -1059,13 +1060,7 @@ impl ResponsesProvider {
                     Ok(payload) => payload,
                     Err(error) => return vec![Self::parse_error(error)],
                 };
-                seen.positions.position(&payload, false);
-                let Some(index) = payload["output_index"]
-                    .as_u64()
-                    .and_then(|i| u32::try_from(i).ok())
-                else {
-                    return vec![];
-                };
+                let position = seen.positions.position(&payload, false);
                 let (name, arguments) = if kind == "response.output_item.added" {
                     let item = &payload["item"];
                     let Some(name) = item["name"]
@@ -1074,12 +1069,21 @@ impl ResponsesProvider {
                     else {
                         return vec![];
                     };
+                    seen.tools.opened(position, name);
                     (
                         Some(name.to_owned()),
                         item["arguments"].as_str().unwrap_or_default(),
                     )
                 } else {
                     (None, payload["delta"].as_str().unwrap_or_default())
+                };
+                // Progress fragments need the server's index. The order
+                // of calls above can also be recovered from item ids.
+                let Some(index) = payload["output_index"]
+                    .as_u64()
+                    .and_then(|i| u32::try_from(i).ok())
+                else {
+                    return vec![];
                 };
                 vec![StreamChunk::ToolPreparing {
                     index,
@@ -1104,11 +1108,7 @@ impl ResponsesProvider {
                     match Self::parse_function_call_item(item) {
                         Ok(call) => {
                             seen.tool_call = true;
-                            vec![StreamChunk::ToolUse {
-                                call_id: call.call_id,
-                                name: call.name,
-                                arguments: call.arguments,
-                            }]
+                            vec![seen.tools.finished(index, call)]
                         }
                         Err(message) => vec![StreamChunk::Error { message }],
                     }

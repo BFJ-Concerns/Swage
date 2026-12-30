@@ -543,15 +543,25 @@ impl CompletionAccount {
             StreamChunk::ProviderAnomaly { message } => {
                 self.error = Some(format!("provider response anomaly: {message}"));
             }
+            StreamChunk::ToolUseAhead { earlier, call } => {
+                let index = earlier.len();
+                if index >= self.tool_calls.len() {
+                    self.tool_calls.resize(index + 1, Value::Null);
+                }
+                self.tool_calls[index] = json!(call);
+            }
             StreamChunk::ToolUse {
                 call_id,
                 name,
                 arguments,
-            } => self.tool_calls.push(json!({
-                "call_id": call_id,
-                "name": name,
-                "arguments": arguments,
-            })),
+            } => {
+                let call = json!({ "call_id": call_id, "name": name, "arguments": arguments });
+                if let Some(slot) = self.tool_calls.iter_mut().find(|slot| slot.is_null()) {
+                    *slot = call;
+                } else {
+                    self.tool_calls.push(call);
+                }
+            }
             // Taken above.
             StreamChunk::Usage(_)
             | StreamChunk::ProviderRequestRefused { .. }
@@ -722,7 +732,7 @@ impl CompletionAccount {
             "provider_witness": self.provider_witness,
             "content": self.content,
             "reasoning": self.reasoning,
-            "tool_calls": self.tool_calls,
+            "tool_calls": self.tool_calls.iter().filter(|call| !call.is_null()).collect::<Vec<_>>(),
             "error": self.error,
         });
         let content_omitted = match secret_values {
@@ -988,6 +998,7 @@ fn shows_a_reply(chunk: &StreamChunk) -> bool {
             | StreamChunk::Reasoning { .. }
             | StreamChunk::NativeReasoning(_)
             | StreamChunk::ToolPreparing { .. }
+            | StreamChunk::ToolUseAhead { .. }
             | StreamChunk::ToolUse { .. }
             | StreamChunk::Usage(_)
             | StreamChunk::Upstream(_)
@@ -1024,6 +1035,7 @@ impl RecordingStream {
             }
             StreamChunk::Delta { .. }
             | StreamChunk::Reasoning { .. }
+            | StreamChunk::ToolUseAhead { .. }
             | StreamChunk::ToolUse { .. }
             | StreamChunk::Done { .. }
                 if !self.answered

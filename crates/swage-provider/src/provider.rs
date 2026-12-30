@@ -13,6 +13,36 @@ use swage_protocol::client::settings::InstructionLayout;
 
 use crate::corrections::Corrections;
 
+/// Providers with numbered content blocks can finish one call while
+/// earlier blocks are open. Only tool blocks occupy reply positions.
+/// Keep the positions of finished calls even when their ids repeat.
+#[derive(Default)]
+pub(crate) struct ToolBlocks(std::collections::BTreeMap<u64, Option<String>>);
+
+impl ToolBlocks {
+    pub fn opened(&mut self, index: u64, name: &str) {
+        self.0.insert(index, Some(name.to_owned()));
+    }
+
+    pub fn finished(&mut self, index: u64, call: swage_core::ToolCall) -> StreamChunk {
+        self.0.insert(index, None);
+        if self.0.range(..index).any(|(_, name)| name.is_some()) {
+            let earlier = self
+                .0
+                .range(..index)
+                .map(|(_, name)| name.clone().unwrap_or_default())
+                .collect();
+            StreamChunk::ToolUseAhead { earlier, call }
+        } else {
+            StreamChunk::ToolUse {
+                call_id: call.call_id,
+                name: call.name,
+                arguments: call.arguments,
+            }
+        }
+    }
+}
+
 /// Whether a stream chunk commits the current provider attempt because response
 /// content the user could observe has escaped the reliability wrappers.
 ///
@@ -22,7 +52,9 @@ use crate::corrections::Corrections;
 pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     match chunk {
         StreamChunk::Delta { content } => !content.trim().is_empty(),
-        StreamChunk::Reasoning { .. } | StreamChunk::ToolUse { .. } => true,
+        StreamChunk::Reasoning { .. }
+        | StreamChunk::ToolUseAhead { .. }
+        | StreamChunk::ToolUse { .. } => true,
         // Held back and never shown: an attempt that fails holding it is
         // tried again, and the wrapper lets the text go.
         StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => false,
@@ -112,6 +144,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         StreamChunk::Delta { content } => !content.trim().is_empty(),
         StreamChunk::Reasoning { .. }
         | StreamChunk::ToolPreparing { .. }
+        | StreamChunk::ToolUseAhead { .. }
         | StreamChunk::ToolUse { .. }
         | StreamChunk::ProviderRetryStarted { .. }
         | StreamChunk::ProviderRetrySettled { .. }

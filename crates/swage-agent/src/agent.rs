@@ -3028,7 +3028,6 @@ impl Agent {
             turn_calls,
             cancel_token,
         );
-        let mut tool_calls = Vec::new();
         let route = self
             .tool_dispatcher
             .as_ref()
@@ -3484,17 +3483,12 @@ impl Agent {
                                 let _ = event_tx.send(AgentEvent::ToolPreparing { index, name, arguments });
                             }
                         }
-                        Some(StreamChunk::ToolUse { call_id, name, arguments }) if collect_tool_calls => {
-                            let mut call = ToolCall { call_id, name, arguments };
-                            if steps_after.is_none() {
-                                if let Some(target) = self.resolve_call(&call) {
-                                    call = target;
-                                }
-                                calls.start(call.clone());
-                            }
-                            tool_calls.push(call);
+                        Some(StreamChunk::ToolUse { call_id, name, arguments }) => {
+                            calls.receive(Vec::new(), ToolCall { call_id, name, arguments }, steps_after.is_some());
                         }
-                        Some(StreamChunk::ToolUse { .. }) => {}
+                        Some(StreamChunk::ToolUseAhead { earlier, call }) => {
+                            calls.receive(earlier, call, steps_after.is_some());
+                        }
                     }
                 }
             }
@@ -3520,6 +3514,7 @@ impl Agent {
                 )
                 .await);
         }
+        let mut tool_calls = calls.take_calls(steps_after.is_some());
         let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
             turn_id: execution.turn_id,
             round,
@@ -3527,13 +3522,6 @@ impl Agent {
                 tool_calls: tool_calls.len() as u32,
             },
         });
-        if steps_after.is_some() && incomplete_reason.is_none() {
-            for call in &mut tool_calls {
-                if let Some(target) = self.resolve_call(call) {
-                    *call = target;
-                }
-            }
-        }
         // The round is settled as the provider answered it. The steps after
         // the model call now settle the reply the turn goes on with, and the
         // person is shown the text they return.
@@ -3588,8 +3576,8 @@ impl Agent {
             text = reply.text;
             tool_calls = reply.tool_calls;
             reply_events.show(&text);
-            for call in &tool_calls {
-                calls.start(call.clone());
+            for (index, call) in tool_calls.iter().enumerate() {
+                calls.start(index, call.clone());
             }
         }
         if let Err(error) = calls.finish().await {

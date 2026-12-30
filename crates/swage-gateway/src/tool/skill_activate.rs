@@ -59,7 +59,7 @@ impl Tool for SkillActivateTool {
         }
     }
 
-    fn effect(&self, _params: &Value) -> CallEffect {
+    fn fixed_effect(&self) -> CallEffect {
         // Loading the instructions and reading their files need no write access.
         CallEffect::Observe
     }

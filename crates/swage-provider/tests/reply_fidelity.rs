@@ -698,7 +698,9 @@ fn assert_cut_short_at_the_output_limit(chunks: &[StreamChunk]) {
     assert!(
         !chunks.iter().any(|chunk| matches!(
             chunk,
-            StreamChunk::ToolUse { .. } | StreamChunk::Error { .. }
+            StreamChunk::ToolUse { .. }
+                | StreamChunk::ToolUseAhead { .. }
+                | StreamChunk::Error { .. }
         )),
         "{chunks:?}"
     );
@@ -718,8 +720,9 @@ async fn a_cut_off_call_needs_explicit_arguments_even_for_a_tool_with_no_require
         ("content_filter", FinishReason::ContentFilter),
     ] {
         let calls = json!([
-            {"index":0,"type":"function","id":"whole","function":{"name":"knowledge_orient","arguments":"{}"}},
-            {"index":1,"type":"function","id":"partial","function":{"name":"knowledge_orient","arguments":""}}
+            {"index":0,"type":"function","id":"opening","function":{"name":"knowledge_orient","arguments":""}},
+            {"index":1,"type":"function","id":"whole","function":{"name":"knowledge_orient","arguments":"{}"}},
+            {"index":2,"type":"function","id":"partial","function":{"name":"knowledge_orient","arguments":""}}
         ]);
         let body = events(
             &[
@@ -741,6 +744,7 @@ async fn a_cut_off_call_needs_explicit_arguments_even_for_a_tool_with_no_require
             chunks
                 .iter()
                 .filter_map(|chunk| match chunk {
+                    StreamChunk::ToolUseAhead { call, .. } => Some(call.call_id.as_str()),
                     StreamChunk::ToolUse { call_id, .. } => Some(call_id.as_str()),
                     _ => None,
                 })
@@ -1344,7 +1348,7 @@ async fn a_complete_call_reaches_the_turn_while_the_provider_holds_the_next_back
 }
 
 #[tokio::test]
-async fn interleaved_chat_calls_arrive_once_in_order_even_when_the_second_finishes_first() {
+async fn interleaved_chat_calls_arrive_once_as_each_finishes() {
     let body = events(
         &[
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"search","arguments":"{\"q\":"}}]}}]}),
@@ -1360,11 +1364,59 @@ async fn interleaved_chat_calls_arrive_once_in_order_even_when_the_second_finish
     let calls: Vec<_> = chunks
         .iter()
         .filter_map(|chunk| match chunk {
+            StreamChunk::ToolUseAhead { call, .. } => {
+                Some((call.call_id.as_str(), call.arguments.clone()))
+            }
             StreamChunk::ToolUse {
                 call_id, arguments, ..
             } => Some((call_id.as_str(), arguments.clone())),
             _ => None,
         })
         .collect();
-    assert_eq!(calls, [("first", json!({"q":"a"})), ("second", json!({}))]);
+    assert_eq!(calls, [("second", json!({})), ("first", json!({"q":"a"}))]);
+}
+
+#[tokio::test]
+async fn a_search_finishing_first_is_delivered_while_the_earlier_search_stays_open() {
+    async fn check<P: LlmProvider>(provider: fn(ProviderConfig) -> P, frames: String) {
+        let (config, release, server) = held_open_server(frames);
+        let mut stream = provider(config).stream(request());
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    StreamChunk::ToolUseAhead { earlier, call } => return Some((earlier, call)),
+                    StreamChunk::ToolUse { .. } | StreamChunk::Error { .. } => return None,
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await;
+        drop(stream);
+        release.send(()).unwrap();
+        server.join().unwrap();
+        let (earlier, call) = first.unwrap().unwrap();
+        assert_eq!(earlier, ["knowledge_search"]);
+        assert_eq!(call.call_id, "second");
+        assert_eq!(call.arguments, json!({"query":"second"}));
+    }
+    check(OpenAiProvider::from_config, events(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"knowledge_search","arguments":"{\"query\":"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"second","function":{"name":"knowledge_search","arguments":"{\"query\":\"second\"}"}}]}}]}),
+    ], false)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"first","name":"knowledge_search"}}),
+        json!({"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","call_id":"second","name":"knowledge_search","arguments":"{\"query\":\"second\"}"}}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.added","item":{"type":"function_call","id":"item-1","call_id":"first","name":"knowledge_search"}}),
+        json!({"type":"response.output_item.done","item":{"type":"function_call","id":"item-2","call_id":"second","name":"knowledge_search","arguments":"{\"query\":\"second\"}"}}),
+    ], true)).await;
+    check(AnthropicProvider::from_config, events(&[
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"first","name":"knowledge_search","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"second","name":"knowledge_search","input":{}}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"second\"}"}}),
+        json!({"type":"content_block_stop","index":2}),
+    ], true)).await;
 }

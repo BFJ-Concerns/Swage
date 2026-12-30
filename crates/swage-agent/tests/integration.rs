@@ -4812,7 +4812,7 @@ mod concurrent_calls {
         fn parameters(&self) -> serde_json::Value {
             json!({"type":"object"})
         }
-        fn effect(&self, _: &serde_json::Value) -> CallEffect {
+        fn fixed_effect(&self) -> CallEffect {
             CallEffect::Observe
         }
 
@@ -4832,6 +4832,35 @@ mod concurrent_calls {
                 _ = stop.raised() => return Ok(json!({"stopped": number})),
             }
             Ok(json!({"page":number}))
+        }
+    }
+
+    struct LabelResults;
+
+    #[async_trait]
+    impl swage_tool::dispatch::ToolCallHook for LabelResults {
+        fn may_rewrite(&self, _: Option<&str>, _: &str) -> bool {
+            false
+        }
+
+        async fn before_dispatch(
+            &self,
+            _: &str,
+            params: serde_json::Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> swage_tool::dispatch::CallHookDecision {
+            swage_tool::dispatch::CallHookDecision::Continue(params)
+        }
+
+        async fn after_dispatch(
+            &self,
+            _: &str,
+            mut output: swage_tool::output::ToolOutput,
+            ctx: &dyn swage_tool::context::ToolContext,
+            _: Option<&dyn swage_tool::dispatch::ToolExecutionStrategy>,
+        ) -> swage_tool::output::ToolOutput {
+            output.result["source"] = json!(ctx.call_id());
+            output
         }
     }
 
@@ -4872,6 +4901,64 @@ mod concurrent_calls {
         .expect("tool did not settle")
     }
 
+    fn ahead(earlier: &[&str], chunk: StreamChunk) -> StreamChunk {
+        let StreamChunk::ToolUse {
+            call_id,
+            name,
+            arguments,
+        } = chunk
+        else {
+            unreachable!()
+        };
+        StreamChunk::ToolUseAhead {
+            earlier: earlier.iter().map(|name| (*name).into()).collect(),
+            call: swage_core::ToolCall {
+                call_id,
+                name,
+                arguments,
+            },
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_fetch_can_finish_while_the_first_is_still_being_written() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let changes = Arc::new(CountingTool::new());
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(HeldOpenProvider {
+                chunks: vec![
+                    ahead(&["fetch"], fetch(2)),
+                    ahead(&["fetch", "fetch"], change()),
+                    ahead(&["fetch", "fetch", "counting"], fetch(3)),
+                    ahead(&["fetch", "fetch", "counting", "fetch"], change()),
+                ],
+            }))
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                changes.clone(),
+            ]))
+            .build()
+            .unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Fetch pages", None);
+        let stop = request.cancellation_token.clone();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let page = next_page(&mut pages).await;
+        assert_eq!(page.number, 2);
+        page.release.send(()).unwrap();
+        assert_eq!(ended(&mut events).await, "page-2");
+        stop.cancel();
+        assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+        let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+        let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].call_id, "page-2");
+        assert_eq!(changes.call_count(), 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pages_overlap_but_a_change_and_the_read_after_it_keep_their_places() {
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
@@ -4879,11 +4966,11 @@ mod concurrent_calls {
         let changes = Arc::new(CountingTool::new());
         let provider = Arc::new(StreamingProvider::new(vec![
             vec![
+                ahead(&["fetch", "fetch"], fetch(3)),
+                ahead(&["fetch", "fetch", "fetch", "counting"], fetch(4)),
+                ahead(&["fetch", "fetch", "fetch"], change()),
+                ahead(&["fetch"], fetch(2)),
                 fetch(1),
-                fetch(2),
-                fetch(3),
-                change(),
-                fetch(4),
                 StreamChunk::Done {
                     finish_reason: Some(FinishReason::ToolUse),
                 },
@@ -4901,10 +4988,13 @@ mod concurrent_calls {
             .config(resolved_config("agent-a"))
             .provider(provider.clone())
             .storage(storage.clone())
-            .tool_dispatcher(ToolDispatcher::allow_all([
-                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
-                changes.clone(),
-            ]))
+            .tool_dispatcher(
+                ToolDispatcher::allow_all([
+                    Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                    changes.clone(),
+                ])
+                .with_call_hook(Arc::new(LabelResults)),
+            )
             .build()
             .unwrap();
         let (tx, mut events) = mpsc::unbounded_channel();
@@ -4947,11 +5037,11 @@ mod concurrent_calls {
         assert_eq!(
             results,
             [
-                json!({"page":1}),
-                json!({"page":2}),
-                json!({"page":3}),
-                json!({"call":1}),
-                json!({"page":4})
+                json!({"page":1,"source":"page-1"}),
+                json!({"page":2,"source":"page-2"}),
+                json!({"page":3,"source":"page-3"}),
+                json!({"call":1,"source":"change"}),
+                json!({"page":4,"source":"page-4"})
             ]
         );
     }

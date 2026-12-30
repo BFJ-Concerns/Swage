@@ -356,6 +356,15 @@ pub enum StreamChunk {
         name: Option<String>,
         arguments: String,
     },
+    /// A complete call that overtook unfinished calls. The names before
+    /// it are in the model's order, with an empty name where still unknown.
+    /// Its position is earlier.len(). An ordinary ToolUse fills the first
+    /// remaining gap. Call ids alone cannot give the order or be assumed
+    /// unique. Like ToolUse, this commits the provider attempt.
+    ToolUseAhead {
+        earlier: Vec<String>,
+        call: ToolCall,
+    },
     /// The model is invoking a tool. The turn processor uses this to trigger
     /// execution.
     ToolUse {
@@ -413,6 +422,7 @@ impl ReportedHeldText {
             | StreamChunk::ProviderRedirected { .. }
             | StreamChunk::ProviderAnomaly { .. }
             | StreamChunk::ToolPreparing { .. }
+            | StreamChunk::ToolUseAhead { .. }
             | StreamChunk::ToolUse { .. } => {}
         }
     }

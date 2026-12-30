@@ -25,6 +25,11 @@ struct Finished {
     ending: Vec<ToolCallSettlement>,
 }
 
+enum Slot {
+    Preparing { observes: bool },
+    Complete { call: ToolCall, started: bool },
+}
+
 pub(super) struct RoundCalls<'a> {
     agent: &'a Agent,
     execution: &'a TurnExecutionContext,
@@ -34,6 +39,7 @@ pub(super) struct RoundCalls<'a> {
     turn: Option<&'a mut TurnCalls>,
     stop: CancellationToken,
     order: std::sync::Arc<RwLock<()>>,
+    slots: Vec<Slot>,
     running: FuturesUnordered<BoxFuture<'a, Finished>>,
     results: Vec<(usize, SettledCall)>,
 }
@@ -57,18 +63,88 @@ impl<'a> RoundCalls<'a> {
             turn,
             stop: cancel.child_token(),
             order: Default::default(),
+            slots: Vec::new(),
             running: FuturesUnordered::new(),
             results: Vec::new(),
         }
     }
 
-    pub fn start(&mut self, call: ToolCall) {
+    /// The source order belongs to the reply, even if another call
+    /// finishes writing first. A reply step sees that order too.
+    pub fn receive(&mut self, earlier: Vec<String>, call: ToolCall, held: bool) {
+        if self.turn.is_none() {
+            return;
+        }
+        let call = self.agent.resolve_call(&call).unwrap_or(call);
+        let index = if earlier.is_empty() {
+            self.slots
+                .iter()
+                .position(|slot| matches!(slot, Slot::Preparing { .. }))
+                .unwrap_or(self.slots.len())
+        } else {
+            earlier.len()
+        };
+        if index >= self.slots.len() {
+            self.slots
+                .resize_with(index + 1, || Slot::Preparing { observes: false });
+        }
+        for (slot, name) in self.slots.iter_mut().zip(earlier) {
+            if let Slot::Preparing { observes } = slot {
+                *observes = self
+                    .agent
+                    .tool_dispatcher
+                    .as_ref()
+                    .is_some_and(|dispatcher| dispatcher.always_observes(&name));
+            }
+        }
+        self.slots[index] = Slot::Complete {
+            call,
+            started: false,
+        };
+        if held {
+            return;
+        }
+        // A completed observation may pass an unfinished observation.
+        // Nothing passes an unknown effect, nor can a change pass a gap.
+        let mut gap = false;
+        for index in 0..self.slots.len() {
+            match &mut self.slots[index] {
+                Slot::Complete { started: true, .. } => continue,
+                Slot::Preparing { observes: false } => break,
+                Slot::Preparing { observes: true } => gap = true,
+                Slot::Complete { call, started } => {
+                    if gap
+                        && !self
+                            .agent
+                            .tool_dispatcher
+                            .as_ref()
+                            .is_some_and(|dispatcher| dispatcher.only_observes(call))
+                    {
+                        break;
+                    }
+                    *started = true;
+                    let call = call.clone();
+                    self.start(index, call);
+                }
+            }
+        }
+    }
+
+    pub fn take_calls(&mut self, held: bool) -> Vec<ToolCall> {
+        self.slots
+            .drain(..)
+            .filter_map(|slot| match slot {
+                Slot::Complete { call, started } if held || started => Some(call),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn start(&mut self, index: usize, call: ToolCall) {
         let Some(turn) = self.turn.as_deref_mut() else {
             return;
         };
-        let position = turn.position;
-        turn.position += 1;
-        let index = self.running.len() + self.results.len();
+        let position = turn.position + index as i32;
         let mut scope = turn.approval.for_call();
         let stop = self.stop.clone();
         let order = self.order.clone();
@@ -128,6 +204,9 @@ impl<'a> RoundCalls<'a> {
     }
 
     pub fn ordered(mut self) -> Vec<SettledCall> {
+        if let Some(turn) = self.turn {
+            turn.position += self.results.len() as i32;
+        }
         self.results.sort_unstable_by_key(|(index, _)| *index);
         self.results.into_iter().map(|(_, result)| result).collect()
     }

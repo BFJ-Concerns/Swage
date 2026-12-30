@@ -1777,7 +1777,7 @@ impl OpenAiProvider {
             chunks.extend(refusal);
 
             for tc in choice.delta.tool_calls.iter().flatten() {
-                if tc.index < tool_acc.sent {
+                if tool_acc.calls.get(tc.index).is_some_and(|call| call.sent) {
                     // Trailing whitespace can arrive after the closing brace.
                     if tc
                         .function
@@ -1797,7 +1797,7 @@ impl OpenAiProvider {
                     chunks.push(progress);
                 }
             }
-            if !*refused && choice.finish_reason.is_none() {
+            if !*refused {
                 tool_acc.send_ready(&mut chunks);
             }
             if let Some(ref reason) = choice.finish_reason {
@@ -1809,9 +1809,8 @@ impl OpenAiProvider {
 
                 // A limit or filter can cut off a call mid-arguments.
                 let calls = match finish {
-                    FinishReason::Refusal => Ok(Vec::new()),
-                    FinishReason::Length | FinishReason::ContentFilter => {
-                        Ok(tool_acc.take_finished())
+                    FinishReason::Refusal | FinishReason::Length | FinishReason::ContentFilter => {
+                        Ok(Vec::new())
                     }
                     _ => tool_acc.take(),
                 };
@@ -2028,7 +2027,6 @@ fn reply_pieces(pieces: Vec<ReplyPiece>) -> impl Iterator<Item = StreamChunk> {
 /// arguments string. This accumulator gathers them into complete ToolCalls.
 struct ToolCallAccumulator {
     calls: Vec<AccumulatingToolCall>,
-    sent: usize,
 }
 
 #[derive(Default)]
@@ -2036,14 +2034,12 @@ struct AccumulatingToolCall {
     id: String,
     name: String,
     arguments: String,
+    sent: bool,
 }
 
 impl ToolCallAccumulator {
     fn new() -> Self {
-        Self {
-            calls: Vec::new(),
-            sent: 0,
-        }
+        Self { calls: Vec::new() }
     }
 
     /// Report the name once, even if the provider repeats it on every fragment.
@@ -2081,21 +2077,33 @@ impl ToolCallAccumulator {
         })
     }
 
-    /// Chat Completions has no end-of-call frame. An argument object
-    /// closed by its own brace is whole. Fragments can be interleaved,
-    /// so keep later calls behind any unfinished one. An empty string
-    /// could still be the opening fragment and waits for the finish.
+    /// A closed argument object can finish before an earlier one. In
+    /// that case tell the turn which names are still ahead of the call,
+    /// so it can decide whether running it now preserves effect order.
     fn send_ready(&mut self, chunks: &mut Vec<StreamChunk>) {
-        while let Some(call) = self.calls.get_mut(self.sent) {
-            let Some(ready) = complete_object(&call.id, &call.name, &call.arguments) else {
-                break;
+        let mut gap = false;
+        for index in 0..self.calls.len() {
+            let entry = &mut self.calls[index];
+            if entry.sent {
+                continue;
+            }
+            let Some(call) = complete_object(&entry.id, &entry.name, &entry.arguments) else {
+                gap = true;
+                continue;
             };
-            *call = AccumulatingToolCall::default();
-            self.sent += 1;
-            chunks.push(StreamChunk::ToolUse {
-                call_id: ready.call_id,
-                name: ready.name,
-                arguments: ready.arguments,
+            entry.sent = true;
+            entry.arguments.clear();
+            chunks.push(if gap {
+                StreamChunk::ToolUseAhead {
+                    earlier: self.calls[..index].iter().map(|c| c.name.clone()).collect(),
+                    call,
+                }
+            } else {
+                StreamChunk::ToolUse {
+                    call_id: call.call_id,
+                    name: call.name,
+                    arguments: call.arguments,
+                }
             });
         }
     }
@@ -2104,17 +2112,8 @@ impl ToolCallAccumulator {
     fn take(&mut self) -> Result<Vec<ToolCall>, ProviderError> {
         self.calls
             .drain(..)
-            .skip(std::mem::take(&mut self.sent))
+            .filter(|call| !call.sent)
             .map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments))
-            .collect()
-    }
-
-    /// Drain the accumulated tool calls whose arguments arrived whole.
-    fn take_finished(&mut self) -> Vec<ToolCall> {
-        self.calls
-            .drain(..)
-            .skip(std::mem::take(&mut self.sent))
-            .filter_map(|acc| complete_object(&acc.id, &acc.name, &acc.arguments))
             .collect()
     }
 }

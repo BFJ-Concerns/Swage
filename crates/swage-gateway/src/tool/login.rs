@@ -48,7 +48,7 @@ impl Tool for LoginTool {
         TOOL
     }
 
-    fn effect(&self, _params: &Value) -> CallEffect {
+    fn fixed_effect(&self) -> CallEffect {
         CallEffect::Observe
     }
 
