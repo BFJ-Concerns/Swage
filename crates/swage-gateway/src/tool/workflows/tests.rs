@@ -455,3 +455,89 @@ async fn a_decision_outside_the_question_format_remains_an_event() {
     let detail = inspect(json!({"event_seq":small["seq"]})).await;
     assert_eq!(detail["pending_events"][0]["payload"], small["payload"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_topic_listing_reaches_every_ending_independently_of_session_notices() {
+    use swage_storage::{NewTopic, NewWorkflowRun, fixtures};
+
+    let (state, session) = sqlite_state_with_session().await;
+    let other = state
+        .topic_store
+        .create(NewTopic {
+            name: "Releases".into(),
+            slug: "releases".parse().unwrap(),
+        })
+        .await
+        .unwrap()
+        .id;
+    let finish = async |task: &str| {
+        let run = state
+            .storage
+            .create_workflow_run(NewWorkflowRun {
+                task: Some(task.into()),
+                ..fixtures::new_workflow_run(other)
+            })
+            .await
+            .unwrap();
+        state
+            .storage
+            .update_workflow_run_state(run.id, "completed", None, None, None)
+            .await
+            .unwrap();
+        json!(run.id)
+    };
+    let mut releases = Vec::new();
+    for _ in 0..101 {
+        releases.push(finish("release").await);
+    }
+    let docs = finish("docs").await;
+
+    let d = dispatcher(&["workflow", "workflow_run_status"]);
+    let inspect = async |session, args| {
+        d.dispatch(
+            WORKFLOW_INSPECT,
+            args,
+            &context(&state, session, &d),
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result
+    };
+    let listed = inspect(session, json!({"topic_id":other,"task":"release"})).await;
+    let ended = listed["ended_runs"].as_array().unwrap();
+    assert_eq!(ended.len(), releases.len());
+    assert!(
+        releases
+            .iter()
+            .all(|id| ended.iter().any(|e| e["run_id"] == *id))
+    );
+    assert_eq!(listed["more_ended_runs"], false);
+    let detail = inspect(session, json!({"any_topic":true,"run_id":releases[0]})).await;
+    assert_eq!(detail["runs"][0]["state"], "completed");
+    let here = inspect(session, json!({"topic_id":"current"})).await;
+    assert_eq!(here["ended_runs"], json!([]));
+
+    let local = state
+        .storage
+        .create_session(fixtures::new_session(other))
+        .await
+        .unwrap()
+        .id;
+    let notices = inspect(local, json!({})).await;
+    let ids: Vec<_> = notices["ended_runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["run_id"])
+        .collect();
+    assert_eq!(ids.len(), 100);
+    assert_eq!(notices["more_ended_runs"], true);
+    let rest = inspect(local, json!({"acknowledge_run_ids":ids})).await;
+    assert_eq!(rest["ended_runs"].as_array().unwrap().len(), 2);
+    assert_eq!(rest["more_ended_runs"], false);
+    let all = inspect(local, json!({"topic_id":"current"})).await;
+    let ended = all["ended_runs"].as_array().unwrap();
+    assert_eq!(ended.len(), 102);
+    assert!(ended.iter().any(|e| e["run_id"] == docs));
+}

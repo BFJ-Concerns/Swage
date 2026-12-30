@@ -134,7 +134,7 @@ pub(super) async fn execute(
     let anywhere = op.grant.name == "workflow";
     let request = request(&p)?;
     let error = |e| failed(NAME, e);
-    let mut recent = Vec::new();
+    let mut ended = Vec::new();
     let mut runs = Vec::new();
     if let Some(run_id) = request.run_id {
         let run = state
@@ -181,7 +181,7 @@ pub(super) async fn execute(
             }
             if never_goes_on(&run) {
                 if anywhere {
-                    recent.push(run);
+                    ended.push(run);
                 }
             } else {
                 runs.push(read(state, ctx, &run, run.topic_id == own, &request, None).await?);
@@ -189,15 +189,15 @@ pub(super) async fn execute(
         }
     }
     let (ended_runs, more) = if anywhere {
-        recent.sort_by_key(|r| std::cmp::Reverse(r.completed_at.unwrap_or(r.created_at)));
-        let more = recent.len() > 100;
-        let notices = recent
+        // A topic listing has no acknowledgement cursor. Include every
+        // matching ending, even those this session has already seen.
+        ended.sort_by_key(|r| std::cmp::Reverse(r.completed_at.unwrap_or(r.created_at)));
+        let notices = ended
             .into_iter()
-            .take(100)
             .map(crate::workflow::ending_notice)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| failed(NAME, e.message()))?;
-        (notices, more)
+        (notices, false)
     } else {
         let session = ctx.session_id().parse().map_err(|e| invalid(NAME, e))?;
         if let Some(ids) = request.acknowledge_run_ids {
