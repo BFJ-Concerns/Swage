@@ -1633,3 +1633,181 @@ async fn an_ordinary_completed_chat_reply_stops_sending_when_shutdown_begins() {
         "stopped row must be reset to sending=false so the next startup sends it cleanly"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_conversation_while_sending_a_prepared_reply_still_reaches_every_chat_without_keeping_its_text()
+ {
+    // Part A: two chats, first request held open while the conversation is
+    // deleted -> both chats receive the prepared reply once, and no copy of
+    // its text stays in the store once settled.
+    let first_received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let holding = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let first_app = axum::Router::new().fallback({
+        let (received, holding, release) = (
+            Arc::clone(&first_received),
+            Arc::clone(&holding),
+            Arc::clone(&release),
+        );
+        move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let (received, holding, release) = (
+                Arc::clone(&received),
+                Arc::clone(&holding),
+                Arc::clone(&release),
+            );
+            async move {
+                received
+                    .lock()
+                    .unwrap()
+                    .push(body["content"].as_str().unwrap_or_default().to_owned());
+                holding.notify_one();
+                release.notified().await;
+                axum::http::StatusCode::OK
+            }
+        }
+    });
+    let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_target = DeliveryTarget::Webhook {
+        url: format!("http://{}", first_listener.local_addr().unwrap()),
+    };
+    tokio::spawn(async move { axum::serve(first_listener, first_app).await.unwrap() });
+    let second_chat = Chat::open().await;
+    let second_target = second_chat.target();
+
+    let state = gateway(vec![]);
+    let session_id = chats_session(&state).await;
+    let secret_reply = "Prepared reply text that must not remain stored";
+    let turn = recorded_pending_turn(&state, session_id, secret_reply.into()).await;
+
+    let sending = tokio::spawn({
+        let state = state.clone();
+        let turn = turn.clone();
+        async move {
+            pending::answer_batch(
+                &state,
+                session_id,
+                turn.id,
+                vec![(
+                    turn,
+                    ReplyTargets {
+                        replied: vec![first_target, second_target],
+                        output: Vec::new(),
+                        withheld_output: Vec::new(),
+                        unresolved: false,
+                    },
+                )],
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), holding.notified())
+        .await
+        .expect("first chat request should be in flight");
+
+    assert!(state.storage.delete_session(session_id).await.unwrap());
+    release.notify_one();
+    sending.await.unwrap().unwrap();
+
+    assert_eq!(first_received.lock().unwrap().as_slice(), [secret_reply]);
+    assert_eq!(second_chat.received(), [secret_reply]);
+    assert!(
+        state
+            .storage
+            .pending_chat_deliveries()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let records = state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(records.len(), 2);
+    for record in &records {
+        assert_eq!(record.status, "sent");
+        assert!(
+            record.content.is_empty() && !record.content.contains(secret_reply),
+            "no copy of the deleted conversation's reply text may stay in delivery_records: {:?}",
+            record.content
+        );
+    }
+
+    // Part B: restart between deleting the conversation and sending prepared
+    // replies -> both chats still receive the reply once on startup, and no
+    // copy of the reply text remains in the reopened file-backed store.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("swage.db");
+    let chat_a = Chat::open().await;
+    let chat_b = Chat::open().await;
+    let storage = Arc::new(swage_storage::SqliteStorage::open(&db_path).unwrap());
+    let file_state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MultiRoundMockProvider::new(vec![])),
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let file_session = chats_session(&file_state).await;
+    let restart_reply = "Prepared reply surviving deletion and restart";
+    let file_turn = recorded_pending_turn(&file_state, file_session, restart_reply.into()).await;
+    let planned = pending::for_targets(
+        Some((file_session, file_turn.id)),
+        &[chat_a.target(), chat_b.target()],
+        restart_reply,
+    );
+    assert!(
+        file_state
+            .storage
+            .prepare_chat_deliveries(ReplySource::Turn(file_turn.id), &planned)
+            .await
+            .unwrap()
+    );
+    assert!(
+        file_state
+            .storage
+            .delete_session(file_session)
+            .await
+            .unwrap()
+    );
+    drop(file_state);
+    drop(storage);
+
+    let reopened = Arc::new(swage_storage::SqliteStorage::open(&db_path).unwrap());
+    let reopened_state = AppState::for_test(
+        reopened.clone(),
+        reopened.clone(),
+        Arc::new(MultiRoundMockProvider::new(vec![])),
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    for _ in 0..2 {
+        OutstandingReplies::read(&reopened_state)
+            .await
+            .unwrap()
+            .deliver(&reopened_state)
+            .await;
+    }
+    assert_eq!(chat_a.received(), [restart_reply]);
+    assert_eq!(chat_b.received(), [restart_reply]);
+    assert!(
+        reopened_state
+            .storage
+            .pending_chat_deliveries()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let restarted_records = reopened_state
+        .storage
+        .list_delivery_records()
+        .await
+        .unwrap();
+    assert_eq!(restarted_records.len(), 2);
+    for record in &restarted_records {
+        assert_eq!(record.status, "sent");
+        assert!(
+            record.content.is_empty(),
+            "settled record after restart must retain no deleted reply text: {:?}",
+            record.content
+        );
+    }
+}

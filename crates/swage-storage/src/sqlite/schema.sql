@@ -379,10 +379,12 @@ CREATE TABLE discarded_chat_inputs (
 );
 
 -- A reply leaves here in the same transaction that logs the receipt.
+-- Outlives its conversation or turn so a prepared reply still finishes
+-- sending once, while settling with empty text once detached.
 CREATE TABLE pending_chat_deliveries (
     id TEXT PRIMARY KEY NOT NULL,
-    session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
-    turn_id TEXT REFERENCES turns(id) ON DELETE CASCADE,
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
     schedule_id TEXT,
     target_json TEXT NOT NULL,
     content TEXT NOT NULL,
