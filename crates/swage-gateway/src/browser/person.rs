@@ -110,10 +110,12 @@ impl BrowserHost {
             Some(session_id) => session_id.to_string(),
             None => format!("person-{}", Uuid::new_v4()),
         };
-        let until = tokio::time::Instant::now() + LEND_WAIT;
-        // Everybody's pages are found through one lock, so nothing that can
-        // take a while is waited for under it.
-        loop {
+        let (process, slot) = self.slot_for_person(&key, address.is_some()).await?;
+        // A second opener must see the first one's page, even if both arrived
+        // while the previous handover was ending. Only this slot waits for
+        // setup. Closing the previous page needs no opening lock.
+        let _opening = slot.opening().await;
+        {
             let mut pages = self.with_person.lock().await;
             pages.retain(|_, page| !page.browser_closed());
             if let Some(page) = pages
@@ -122,15 +124,22 @@ impl BrowserHost {
             {
                 return Ok((Arc::clone(page), Taken::Already));
             }
-            let (process, slot) = self.slot_for_person(&key, address.is_some()).await?;
+        }
+        let until = tokio::time::Instant::now() + LEND_WAIT;
+        loop {
+            if process.closed.is_cancelled() {
+                return Err(PersonPageError::BrowserStopped);
+            }
             if let Ok(lent) = slot.try_lend_to_person() {
                 let page = self
                     .begin_person_page(session_id, &key, process, slot, lent, address)
                     .await?;
-                pages.insert(page.id, Arc::clone(&page));
+                self.with_person
+                    .lock()
+                    .await
+                    .insert(page.id, Arc::clone(&page));
                 return Ok((page, Taken::Now));
             }
-            drop(pages);
             if tokio::time::timeout_at(until, slot.free()).await.is_err() {
                 return Err(if *slot.with_person().borrow() {
                     PersonPageError::StillClosing

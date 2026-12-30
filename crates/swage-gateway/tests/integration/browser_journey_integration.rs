@@ -7478,11 +7478,14 @@ async fn a_page_taken_again_as_it_goes_back_stays_with_the_person() {
     .await;
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-    let (closed, again, ()) = tokio::join!(
+    let (closed, (again, also), ()) = tokio::join!(
         close_page(&pages.router, &first, true),
         async {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            send_json(&pages.router, "/api/browser-pages", take).await
+            tokio::join!(
+                send_json(&pages.router, "/api/browser-pages", take.clone()),
+                send_json(&pages.router, "/api/browser-pages", take),
+            )
         },
         async {
             tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -7495,6 +7498,8 @@ async fn a_page_taken_again_as_it_goes_back_stays_with_the_person() {
     );
     assert_eq!(closed.0, StatusCode::OK, "{}", closed.1);
     assert_eq!(again.0, StatusCode::OK, "{}", again.1);
+    assert_eq!(also.0, StatusCode::OK, "{}", also.1);
+    assert_eq!(again.1["id"], also.1["id"]);
     let again = again.1["id"].as_str().expect("page id").to_owned();
     assert_ne!(first, again);
     let kept = view_until(&pages.router, &again, |view| fields(view).count() > 0).await;

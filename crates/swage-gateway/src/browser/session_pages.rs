@@ -40,6 +40,8 @@ pub(super) struct PageUse {
     /// Held while the person's leaving of the page is told to whoever asked
     /// them to use it.
     leaving: Arc<Mutex<()>>,
+    /// Serialise requests to take this page through publication in PersonPages.
+    opening: Arc<Mutex<()>>,
     process_closed: CancellationToken,
     /// Whether a call of the session's has said that the browser closed.
     said_closed: Arc<AtomicBool>,
@@ -67,6 +69,7 @@ impl SessionPages {
                 with_person: Arc::default(),
                 page_id: Arc::default(),
                 leaving: Arc::default(),
+                opening: Arc::default(),
                 process_closed: process_closed.clone(),
                 said_closed: Arc::default(),
             })
@@ -148,6 +151,10 @@ impl PageUse {
                 action(&mut in_use.slot.page).await
             } => result,
         }
+    }
+
+    pub(super) async fn opening(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.opening).lock_owned().await
     }
 
     /// Take the page out for the person, or the slot's place for one where
