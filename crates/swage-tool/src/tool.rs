@@ -99,6 +99,12 @@ pub trait Tool: Send + Sync {
     /// Human-readable description shown to the model.
     fn description(&self) -> &str;
 
+    /// Whether this session can use this part of a joined tool if granted.
+    /// Controls the offer only. Execution checks the target afresh.
+    fn offers_grant(&self, _key: &str) -> bool {
+        true
+    }
+
     /// For a joined tool ([`crate::operation`]), build both description
     /// and parameter schema for just these operations. Without a projection
     /// a joined tool is left out. Other tools use their ordinary definition.

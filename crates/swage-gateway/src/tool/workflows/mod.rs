@@ -2,6 +2,7 @@
 //! its input and output contract, but reaches the same permission checks
 //! and underlying services as a call made with the current vocabulary.
 
+mod board;
 mod control;
 mod inspect;
 mod questions;
@@ -23,8 +24,8 @@ use swage_tool::{
 use uuid::Uuid;
 
 use super::workflow_definitions::{
-    Grant, RUN_ID_IS_NOT_AN_ID, SCRIPTS_ABOUT_DOCS_READ, WORKFLOW_CONTROL, WORKFLOW_INSPECT,
-    WORKFLOW_RUN, WORKFLOW_SCRIPTS, definition,
+    BoardUse, Grant, RUN_ID_IS_NOT_AN_ID, SCRIPTS_ABOUT_DOCS_READ, WORKFLOW_CONTROL,
+    WORKFLOW_INSPECT, WORKFLOW_RUN, WORKFLOW_SCRIPTS, definition_on_board,
 };
 use super::{
     hold::WorkflowHoldTool, resource, run_event::RunEventPostTool, workflow_list::WorkflowListTool,
@@ -33,11 +34,30 @@ use super::{
 };
 use crate::{state::AppState, tool_executor::GatewayToolContext};
 
-pub struct WorkflowTool(&'static str);
+pub struct WorkflowTool {
+    name: &'static str,
+    board_member: bool,
+}
 
-pub const SCRIPTS: WorkflowTool = WorkflowTool(WORKFLOW_SCRIPTS);
-pub const INSPECT: WorkflowTool = WorkflowTool(WORKFLOW_INSPECT);
-pub const CONTROL: WorkflowTool = WorkflowTool(WORKFLOW_CONTROL);
+impl WorkflowTool {
+    const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            board_member: false,
+        }
+    }
+
+    pub(crate) fn for_board_member(self) -> Self {
+        Self {
+            board_member: true,
+            ..self
+        }
+    }
+}
+
+pub const SCRIPTS: WorkflowTool = WorkflowTool::new(WORKFLOW_SCRIPTS);
+pub const INSPECT: WorkflowTool = WorkflowTool::new(WORKFLOW_INSPECT);
+pub const CONTROL: WorkflowTool = WorkflowTool::new(WORKFLOW_CONTROL);
 
 pub(super) fn full(name: &str) -> &'static (String, Value) {
     static DEFINITIONS: LazyLock<[(&str, (String, Value)); 4]> = LazyLock::new(|| {
@@ -50,7 +70,7 @@ pub(super) fn full(name: &str) -> &'static (String, Value) {
         .map(|name| {
             (
                 name,
-                definition(name, &Grant::ALL).expect("a workflow tool"),
+                definition_on_board(name, &Grant::ALL, &BoardUse::ALL).expect("a workflow tool"),
             )
         })
     });
@@ -63,14 +83,22 @@ pub(super) fn full(name: &str) -> &'static (String, Value) {
 
 pub(super) fn projected(name: &str, held: &dyn Fn(&str) -> bool) -> Option<(String, Value)> {
     let grants: Vec<_> = Grant::ALL.into_iter().filter(|g| held(g.name())).collect();
-    definition(name, &grants)
+    let board: Vec<_> = BoardUse::ALL
+        .into_iter()
+        .filter(|b| held(b.name()))
+        .collect();
+    definition_on_board(name, &grants, &board)
 }
 
 pub(super) fn has(ctx: &dyn ToolContext, grant: Grant) -> bool {
+    offers(ctx, grant.name())
+}
+
+fn offers(ctx: &dyn ToolContext, key: &str) -> bool {
     ctx.as_any()
         .downcast_ref::<GatewayToolContext>()
         .and_then(GatewayToolContext::session_dispatcher)
-        .is_some_and(|dispatcher| dispatcher.offers_key(grant.name()))
+        .is_some_and(|dispatcher| dispatcher.offers_key(key))
 }
 
 pub(super) fn may_read(ctx: &dyn ToolContext, grant: Grant) -> bool {
@@ -208,7 +236,7 @@ impl VersionReview for WorkflowTool {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Option<ReviewedVersion>, ToolError> {
-        match save_parameters(self.0, params) {
+        match save_parameters(self.name, params) {
             Some(save) => WorkflowSaveTool.inspect(save, ctx).await,
             None => Ok(None),
         }
@@ -218,23 +246,26 @@ impl VersionReview for WorkflowTool {
 #[async_trait]
 impl Tool for WorkflowTool {
     fn version_review(&self) -> Option<&dyn VersionReview> {
-        (self.0 == WORKFLOW_SCRIPTS).then_some(self)
+        (self.name == WORKFLOW_SCRIPTS).then_some(self)
     }
     fn name(&self) -> &str {
-        self.0
+        self.name
     }
     fn description(&self) -> &str {
-        &full(self.0).0
+        &full(self.name).0
+    }
+    fn offers_grant(&self, key: &str) -> bool {
+        self.board_member || ![BoardUse::Read.name(), BoardUse::TakePart.name()].contains(&key)
     }
     fn describe_with_grants(
         &self,
         _: &[&Operation],
         held: &dyn Fn(&str) -> bool,
     ) -> Option<(String, Value)> {
-        projected(self.0, held)
+        projected(self.name, held)
     }
     fn about_other_tools(&self) -> &[AboutOtherTools] {
-        if self.0 == WORKFLOW_SCRIPTS {
+        if self.name == WORKFLOW_SCRIPTS {
             &[AboutOtherTools {
                 tools: &["docs_read"],
                 text: SCRIPTS_ABOUT_DOCS_READ,
@@ -247,7 +278,7 @@ impl Tool for WorkflowTool {
         // Validation accepts the old call form too. Only projected()
         // supplies schemas to the model. The former tool checks its own
         // schema in validate_call, including the resource's route list.
-        json!({"type":"object","anyOf":[full(self.0).1,{
+        json!({"type":"object","anyOf":[full(self.name).1,{
             "type":"object","properties":{"previous":{"type":"string"},"call":{"type":"object"}},
             "required":["previous","call"],"additionalProperties":false
         }]})
@@ -256,44 +287,60 @@ impl Tool for WorkflowTool {
         true
     }
     fn effect(&self, p: &Value) -> CallEffect {
-        operation::select(self.0, p)
+        operation::select(self.name, p)
             .ok()
             .flatten()
             .map_or(CallEffect::Act, |op| op.effect)
     }
     fn validate_call(&self, p: &Value) -> Result<(), ToolError> {
-        operation::select(self.0, p)?;
+        let grant = operation::permission_name(self.name, p)?;
+        if let Some(usage) = board::usage(grant) {
+            return board::Call::parse(usage, p).map(drop);
+        }
         if let Some(old) = p["previous"].as_str() {
             let tool =
-                previous(old).ok_or_else(|| invalid(self.0, "Unknown workflow operation."))?;
+                previous(old).ok_or_else(|| invalid(self.name, "Unknown workflow operation."))?;
             swage_tool::validation::validate_tool_schema(old, &tool.parameters(), &p["call"])?;
             return tool.validate_call(&p["call"]);
         }
-        match self.0 {
+        match self.name {
             WORKFLOW_INSPECT => inspect::validate(p),
             WORKFLOW_CONTROL => control::validate(p),
             _ => Ok(()),
         }
     }
     async fn approval_note(&self, p: &Value, ctx: &dyn ToolContext) -> Option<String> {
-        if self.0 != WORKFLOW_CONTROL {
+        if self.name != WORKFLOW_CONTROL {
             return None;
         }
         let state =
-            super::require_gateway_state(ctx, self.0, "This tool needs a gateway session.").ok()?;
+            super::require_gateway_state(ctx, self.name, "This tool needs a gateway session.")
+                .ok()?;
+        if let Some(usage) = board::usage(operation::permission_name(self.name, p).ok()?) {
+            return if usage == BoardUse::TakePartForPerson {
+                board::approval_note(state, p).await
+            } else {
+                None
+            };
+        }
         let call = control::stand_in_call(state, p).await.ok()??;
         resource::workflow_route("workflow_question")?
             .approval_note(&call, ctx)
             .await
     }
     async fn execute(&self, p: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let op = operation::select(self.0, &p)?.expect("joined workflow tool");
+        let op = operation::select(self.name, &p)?.expect("joined workflow tool");
+        if let Some(usage) = board::usage(op.grant.name) {
+            let state =
+                super::require_gateway_state(ctx, self.name, "This tool needs a gateway session.")?;
+            return board::Call::parse(usage, &p)?.execute(state, ctx).await;
+        }
         if let Some(old) = p["previous"].as_str() {
             let tool =
-                previous(old).ok_or_else(|| invalid(self.0, "Unknown workflow operation."))?;
+                previous(old).ok_or_else(|| invalid(self.name, "Unknown workflow operation."))?;
             return tool.execute(p["call"].clone(), ctx).await;
         }
-        match self.0 {
+        match self.name {
             WORKFLOW_SCRIPTS => scripts(op, p, ctx).await,
             WORKFLOW_INSPECT => inspect::execute(op, p, ctx).await,
             WORKFLOW_CONTROL => control::execute(op, p, ctx).await,
@@ -302,5 +349,21 @@ impl Tool for WorkflowTool {
     }
 }
 
-pub(crate) use control::stand_in_call;
+pub(crate) async fn check_before_review(
+    state: &AppState,
+    name: &str,
+    params: &Value,
+    ctx: &dyn ToolContext,
+) -> Result<(), ToolError> {
+    let grant = operation::permission_name(name, params)?;
+    if let Some(usage) = board::usage(grant) {
+        return board::preflight(state, usage, params, ctx).await;
+    }
+    if name == WORKFLOW_CONTROL
+        && let Some(call) = control::stand_in_call(state, params).await?
+    {
+        resource::refuse_own_work(state, "workflow_question", &call, ctx).await?;
+    }
+    Ok(())
+}
 pub(super) use questions::parked;

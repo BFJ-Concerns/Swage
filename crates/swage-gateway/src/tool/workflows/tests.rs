@@ -1,3 +1,5 @@
+mod board;
+
 use super::*;
 use crate::{
     test_support::sqlite_state_with_session,
