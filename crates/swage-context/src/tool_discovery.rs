@@ -379,10 +379,13 @@ mod tests {
 
     /// Whatever the list had room for, a model can tell from it what it may
     /// use: every entry it was given is there, by name and with what it is
-    /// for where that was given, and what it leaves out is counted. A kind
-    /// with nothing to list sends a model to no tool for it, so a session
-    /// that cannot load a skill, whose list holds none, is not told to load
-    /// one. With nothing of either kind there is no list.
+    /// for where that was given, and what it leaves out is counted. Each
+    /// count goes with its own kind, and a kind the list had room for none
+    /// of still has its count, since the count is then all that tells a
+    /// model there is more to find. A kind with nothing to list sends a
+    /// model to no tool for it, so a session that cannot load a skill,
+    /// whose list holds none, is not told to load one. With nothing of
+    /// either kind there is no list.
     #[test]
     fn the_list_names_what_it_holds_and_counts_what_it_leaves_out() {
         assert_eq!(listing(&Listed::default(), &Listed::default()), None);
@@ -412,9 +415,27 @@ mod tests {
         }
 
         let tools_alone = listing(&tools, &Listed::default()).unwrap();
+        assert!(tools_alone.contains("12"), "{tools_alone}");
+        assert!(!tools_alone.contains("37"), "{tools_alone}");
         assert!(!tools_alone.contains("skill_activate"), "{tools_alone}");
         let skills_alone = listing(&Listed::default(), &skills).unwrap();
+        assert!(skills_alone.contains("37"), "{skills_alone}");
+        assert!(!skills_alone.contains("12"), "{skills_alone}");
         assert!(!skills_alone.contains(CALL_TOOL), "{skills_alone}");
+
+        let counted_alone = Listed {
+            omitted: 64,
+            ..Listed::default()
+        };
+        for text in [
+            listing(&counted_alone, &Listed::default()),
+            listing(&Listed::default(), &counted_alone),
+            listing(&counted_alone, &skills),
+            listing(&tools, &counted_alone),
+        ] {
+            let text = text.expect("a count alone is something to list");
+            assert!(text.contains("64"), "{text}");
+        }
     }
 
     /// A search that matched nothing is answered for the search that was
