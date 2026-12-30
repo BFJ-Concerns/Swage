@@ -47,6 +47,21 @@ pub(super) async fn complete_workflow_call_entry(
         .find_child_workflow_run(parent_run_id, parent_seq)
         .await
         .map_err(|error| error.to_string())?;
+    let generation = state
+        .active_workflow_runs
+        .lock()
+        .await
+        .get(&parent_run_id)
+        .cloned();
+    let halted = || {
+        cancellation.is_cancelled()
+            || generation
+                .as_ref()
+                .is_some_and(ActiveWorkflowRun::dispatch_closed)
+    };
+    if halted() {
+        return Err("WorkflowCancelledError: parent run halted".into());
+    }
     let child = match existing_child {
         Some(child) => match child.state.as_str() {
             "completed" => child,
@@ -129,6 +144,17 @@ pub(super) async fn complete_workflow_call_entry(
                 .as_ref()
                 .map(|parent| parent.budget.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
+            #[cfg(test)]
+            super::staged_pauses::workflow_pause_test_hook::pause(
+                super::staged_pauses::PAUSE_BEFORE_CHILD_CREATION,
+                parent_run_id,
+            )
+            .await;
+            // Resolving the script and its permissions can outlast the
+            // parent. Its intent can be retried on a gateway restart.
+            if halted() {
+                return Err("WorkflowCancelledError: parent run halted".into());
+            }
             let record = state
                 .storage
                 .record_workflow_run(
