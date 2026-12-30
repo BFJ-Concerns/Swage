@@ -11,9 +11,9 @@ use uuid::Uuid;
 use super::{LIBRARY_TOOL, failed, invalid, naming_surface_page};
 use crate::{config_change::RouteCaller, state::AppState, surface};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum Library {
+pub(super) enum Library {
     List {
         tag: Option<String>,
     },

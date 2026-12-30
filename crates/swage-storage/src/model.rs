@@ -647,6 +647,14 @@ pub struct PendingChannelOrigin {
     pub conversation: String,
 }
 
+/// Where a decision came from, including the inbox entry to consume
+/// when the transport queues incoming messages.
+#[derive(Debug, Clone)]
+pub struct ChatAnswerSource {
+    pub chat: PendingChannelOrigin,
+    pub inbox_id: Option<Uuid>,
+}
+
 /// Input for inserting a durable inbound channel message.
 #[derive(Debug, Clone, Default)]
 pub struct NewChannelInboundMessage {

@@ -752,9 +752,16 @@ CREATE TABLE approval_chat_deliveries (
     sent_at      TEXT NOT NULL,
     delivery_status TEXT NOT NULL DEFAULT 'delivered' CHECK (delivery_status IN ('delivered', 'uncertain')),
     external_message_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(external_message_ids)),
+    -- The part awaiting a receipt. A native reply can supply that receipt.
+    pending_part BLOB,
+    pending_part_is_last INTEGER NOT NULL DEFAULT 0,
     answered_here INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (approval_id, integration, account, conversation)
 );
+
+CREATE UNIQUE INDEX idx_approval_chat_pending_part
+    ON approval_chat_deliveries(integration, account, conversation, pending_part)
+    WHERE pending_part IS NOT NULL;
 
 CREATE INDEX idx_approval_chat_deliveries_chat
     ON approval_chat_deliveries(integration, account, conversation, sent_at);

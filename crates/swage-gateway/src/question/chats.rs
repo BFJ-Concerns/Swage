@@ -110,7 +110,8 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
     let (Some(session_id), false) = (question.session_id, chats.is_empty()) else {
         return;
     };
-    let text = text_of(state, question).await;
+    let label = code_of(state, question).await;
+    let text = as_text_with_code(question, &label);
     let attribution = DeliveryAttribution {
         turn_id: question.owner.turn_id(),
         ..Default::default()
@@ -150,17 +151,24 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
             );
             continue;
         }
-        let outcome =
-            deliver_question_to_chat(state, session_id, attribution, &chat.home_target(), &text)
-                .await;
+        let outcome = deliver_question_to_chat(
+            state,
+            session_id,
+            attribution,
+            &chat.home_target(),
+            &text,
+            (question.id, &label),
+        )
+        .await;
         match outcome {
             QuestionChatDelivery::Delivered {
                 external_message_ids,
             } => {
-                // Keep `started_at` alongside the finish timestamp and first
-                // chunk message ID so a reply sent between multipart chunks
-                // still sees this question as overlapping and cannot silently
-                // land on an earlier question.
+                // Transports with receipts have already committed each part,
+                // including completion, before returning from the send.
+                if !external_message_ids.is_empty() {
+                    continue;
+                }
                 let delivered_at = Utc::now();
                 if let Err(error) = state
                     .storage
@@ -260,6 +268,7 @@ fn replies(question: &ApprovalRequest, suffix: &str) -> String {
     }
 }
 
+#[cfg(test)]
 /// The question as a chat shows it, with its stored short speakable code.
 async fn text_of(state: &AppState, question: &ApprovalRequest) -> String {
     let label = code_of(state, question).await;
@@ -445,28 +454,20 @@ impl Reply {
             Self::Notice(text) => Ok(text),
             Self::Answer(reply) => match reply
                 .answer
-                .give_discarding(state, discard_inbox_id)
+                .give_discarding(
+                    state,
+                    Some(swage_storage::model::ChatAnswerSource {
+                        chat: swage_storage::PendingChannelOrigin {
+                            integration: reply.chat.integration.as_metadata_value().to_owned(),
+                            account: reply.chat.account,
+                            conversation: reply.chat.conversation,
+                        },
+                        inbox_id: discard_inbox_id,
+                    }),
+                )
                 .await?
             {
-                Ok(answered) => {
-                    if let Err(error) = state
-                        .storage
-                        .mark_chat_delivery_answered(
-                            answered.question.id,
-                            reply.chat.integration.as_metadata_value(),
-                            &reply.chat.account,
-                            &reply.chat.conversation,
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            approval_id = %answered.question.id,
-                            %error,
-                            "could not mark chat delivery answered"
-                        );
-                    }
-                    Ok(taken(&answered))
-                }
+                Ok(answered) => Ok(taken(&answered)),
                 Err(told) => Ok(told),
             },
         }
@@ -761,6 +762,17 @@ pub(crate) async fn answer_with_origin_meta(
             &chat.conversation,
         )
         .await?;
+    // A reply to an ordinary message belongs to the agent, whatever
+    // words it uses. Check the actual message before filtering for timing
+    // and eligibility: a question that no longer fits is still a question.
+    if let Some(id) = reply_to_message_id
+        && reference.is_none()
+        && !deliveries
+            .iter()
+            .any(|d| d.external_message_ids.contains(&id))
+    {
+        return Ok(None);
+    }
     // Keep every question that had started arriving in this chat before this
     // message was sent, recording both whether it is still meant for this chat
     // and whether it had completely finished arriving before the message.
@@ -775,7 +787,9 @@ pub(crate) async fn answer_with_origin_meta(
         if reply_to_message_id.is_some_and(|id| !delivery.external_message_ids.contains(&id)) {
             continue;
         }
-        if !reply_may_have_seen_delivery(&delivery, received_at, sent_at, external_message_id) {
+        if reply_to_message_id.is_none()
+            && !reply_may_have_seen_delivery(&delivery, received_at, sent_at, external_message_id)
+        {
             continue;
         }
         if delivered
@@ -817,11 +831,6 @@ pub(crate) async fn answer_with_origin_meta(
     let effective_time = sent_at.unwrap_or(received_at);
 
     if reference.is_some() || reply_to_message_id.is_some() {
-        // A conversational yes or no to an ordinary message is still for
-        // the agent, even when there is a question elsewhere in the chat.
-        if delivered.is_empty() && reference.is_none() && said.is_bare() {
-            return Ok(None);
-        }
         let matching: Vec<_> = delivered
             .into_iter()
             .filter(|(d, still_for_chat, _)| {
