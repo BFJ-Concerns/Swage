@@ -22,6 +22,9 @@ pub struct AgentConfig {
     pub max_identical_tool_failures: u32,
     /// Unique identifier for this agent — propagated to all storage records.
     pub agent_id: String,
+    /// Tokens shared by the request and the reply on this turn's model.
+    #[serde(default = "default_context_window")]
+    pub context_window: u64,
     /// When to trigger context compaction.
     pub compaction_threshold: CompactionThreshold,
     /// Arbitrary agent-level metadata.
@@ -130,6 +133,18 @@ pub struct AgentConfig {
     pub reads_images: bool,
 }
 
+/// Window used when neither the model's settings nor its listing gives one.
+pub const fn default_context_window() -> u64 {
+    32_768
+}
+
+/// Reserve room for the reply without letting a large output limit take
+/// more than a fifth of the window. This leaves the reply limit itself alone.
+pub fn input_capacity(window: u64, reply: Option<u32>) -> u64 {
+    let reserve = window / 5;
+    window - reply.map_or(reserve, |limit| u64::from(limit).min(reserve))
+}
+
 const fn default_identical_failure_bound() -> u32 {
     3
 }
@@ -169,13 +184,13 @@ impl AgentConfig {
 
     /// Create a new config with sensible defaults.
     ///
-    /// Defaults `compaction_threshold` to `MessageCount(100)`.
     /// Call [`validate`][Self::validate] before using the config with an agent.
     pub fn new(agent_id: impl Into<String>) -> Self {
         Self {
             max_identical_tool_failures: default_identical_failure_bound(),
             agent_id: agent_id.into(),
-            compaction_threshold: CompactionThreshold::MessageCount(100),
+            context_window: default_context_window(),
+            compaction_threshold: CompactionThreshold::for_window(default_context_window(), None),
             metadata: HashMap::new(),
             output_schema: None,
             max_output_retries: 3,
@@ -286,9 +301,11 @@ mod tests {
     fn new_sets_defaults() {
         let config = AgentConfig::new("test-agent");
         assert_eq!(config.agent_id, "test-agent");
+        assert_eq!(config.context_window, 32_768);
+        assert_eq!(input_capacity(config.context_window, None), 26_215);
         assert_eq!(
             config.compaction_threshold,
-            CompactionThreshold::MessageCount(100)
+            CompactionThreshold::TokenCount(20_972)
         );
         assert!(config.metadata.is_empty());
         assert!(config.working_directory_source.is_none());
@@ -396,9 +413,29 @@ pub enum CompactionThreshold {
     MessageCount(u32),
 }
 
+impl CompactionThreshold {
+    /// Start at 80% of the input capacity, leaving room for tools and
+    /// uncertainty in the token count.
+    pub fn for_window(window: u64, reply: Option<u32>) -> Self {
+        let capacity = input_capacity(window, reply);
+        Self::TokenCount(capacity - capacity.div_ceil(5))
+    }
+}
+
 #[cfg(test)]
 mod compaction_threshold_tests {
     use super::*;
+
+    #[test]
+    fn the_reply_reserve_follows_a_smaller_limit_and_caps_a_large_one() {
+        assert_eq!(input_capacity(10_000, Some(500)), 9_500);
+        assert_eq!(input_capacity(10_000, Some(50_000)), 8_000);
+        assert_eq!(input_capacity(10_000, None), 8_000);
+        assert_eq!(
+            CompactionThreshold::for_window(10_000, Some(501)),
+            CompactionThreshold::TokenCount(7_599)
+        );
+    }
 
     #[test]
     fn equality_same_variant_same_value() {

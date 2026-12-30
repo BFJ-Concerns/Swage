@@ -843,6 +843,9 @@ async fn a_thread_that_keeps_failing_the_same_call_continues_on_a_diagnosed_succ
     .expect("the turn runs on its successor");
 
     let db = storage.db.lock().await;
+    let (report, _) = db.snapshots.values().next().unwrap();
+    let report: serde_json::Value = serde_json::from_str(report).unwrap();
+    assert!(report["turn_graph"]["succession"]["served"].is_null());
     let records = only_snapshot_records(&db);
     assert_eq!(records.len(), 1, "one degradation pass: {records:?}");
     assert_eq!(records[0]["requested_strategy"], "succession-degradation");
@@ -1085,13 +1088,12 @@ async fn a_stalled_935_call_session_is_sent_once_and_shared_by_size() {
 }
 
 /// The same session over an ordinary message-count threshold is sent once
-/// as well: each stored message reaches either the one summary or the
-/// turn's own request, never both.
+/// as well. The writer may need several portions to read the history.
+/// Every original message goes to the writer or the turn once.
 #[tokio::test]
 async fn a_935_call_session_over_its_threshold_is_sent_once() {
     let (asked, streamed, markers, records) = sent_for_a_935_call_session(false).await;
 
-    assert_eq!(asked.len(), 1, "one summary");
     let summarised = super::test_support::times_sent(&asked, &markers);
     let kept = super::test_support::times_sent(std::slice::from_ref(&streamed), &markers);
     assert!(
@@ -1101,7 +1103,13 @@ async fn a_935_call_session_over_its_threshold_is_sent_once() {
             .all(|(summary, turn)| summary + turn == 1),
         "each stored message is sent once, to the summary or the turn: {summarised:?} {kept:?}"
     );
-    assert!(summarised.contains(&1) && kept.contains(&1));
+    assert!(summarised.contains(&1));
+    assert!(
+        streamed
+            .messages
+            .iter()
+            .any(|message| message.text_content() == "continue")
+    );
     assert_eq!(records[0]["actual_strategy"], "succession", "{records:?}");
     assert!(records[0]["duration_ms"].is_u64());
 }

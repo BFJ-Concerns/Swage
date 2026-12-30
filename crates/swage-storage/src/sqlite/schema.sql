@@ -588,6 +588,37 @@ CREATE TABLE workflow_script_versions (
     UNIQUE (script_id, version)
 );
 
+-- A summary stays as written. Its account may finish later, so a cut
+-- through the conversation must be able to keep just the summary.
+CREATE TABLE conversation_stretches (
+    thread_id          TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    sequence           INTEGER NOT NULL CHECK (sequence > 0),
+    turn_id            TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round              INTEGER NOT NULL CHECK (round >= 0),
+    summary            TEXT NOT NULL CHECK (trim(summary) <> ''),
+    reason             TEXT NOT NULL,
+    written_at         TEXT NOT NULL,
+    account            TEXT,
+    account_written_at TEXT,
+    CHECK ((account IS NULL) = (account_written_at IS NULL)),
+    CHECK (account IS NULL OR (sequence > 1 AND trim(account) <> '')),
+    PRIMARY KEY (thread_id, sequence)
+);
+
+CREATE INDEX idx_conversation_stretches_turn ON conversation_stretches(turn_id);
+
+-- A message or tool round can belong to only one stretch in a thread.
+CREATE TABLE conversation_stretch_records (
+    thread_id TEXT NOT NULL,
+    sequence  INTEGER NOT NULL,
+    position  INTEGER NOT NULL,
+    record_id TEXT NOT NULL,
+    PRIMARY KEY (thread_id, sequence, position),
+    UNIQUE (thread_id, record_id),
+    FOREIGN KEY (thread_id, sequence)
+        REFERENCES conversation_stretches(thread_id, sequence) ON DELETE CASCADE
+);
+
 CREATE TABLE context_snapshots (
     turn_id     TEXT NOT NULL PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
     report_json TEXT NOT NULL,

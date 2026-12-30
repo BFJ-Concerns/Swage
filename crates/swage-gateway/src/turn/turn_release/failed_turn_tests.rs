@@ -359,6 +359,7 @@ async fn read_failed_reply(
     }
     let response = crate::handlers::conversations::get_conversation(
         axum::extract::State(state.clone()),
+        crate::config_change::RouteCaller::PERSON,
         crate::error::Path(session_id),
     )
     .await

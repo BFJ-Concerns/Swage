@@ -161,11 +161,27 @@ pub(crate) async fn apply_dispatch_task_bounds(
     Ok(config)
 }
 
-/// The threshold at which a turn's context is succeeded before the model
-/// call (turn/succession.rs) and, failing that, compacted by the agent
-/// runtime. One reader for both, so the two can never disagree about when a
-/// context is too large: `context.compaction_threshold` from the resolved
-/// configuration, or the runtime's default of 100 messages when unset.
+/// Tool discovery and compaction work from the same window, even when
+/// the model is missing from its provider's listing.
+pub(super) fn context_window(config: &swage_config::ResolvedConfig) -> u64 {
+    config
+        .models
+        .default_model()
+        .and_then(|model| model.context_window_in_force())
+        .map_or_else(swage_agent::config::default_context_window, |limit| {
+            u64::from(limit.value)
+        })
+}
+
+fn generation_preset(
+    config: &swage_config::ResolvedConfig,
+) -> Option<&swage_config::GenerationPresetConfig> {
+    let id = config.models.default_model()?.generation_preset.as_ref()?;
+    config.generation.presets.get(id)
+}
+
+/// A configured trigger replaces the automatic one. The request still
+/// has to fit the model's window in either case.
 pub(crate) fn compaction_threshold(
     config: &swage_config::ResolvedConfig,
 ) -> swage_agent::config::CompactionThreshold {
@@ -176,7 +192,14 @@ pub(crate) fn compaction_threshold(
             CompactionThreshold::MessageCount(count)
         }
         Some(CompactionThresholdConfig::Tokens(count)) => CompactionThreshold::TokenCount(count),
-        None => CompactionThreshold::MessageCount(100),
+        None => {
+            let reply = super::model_output_limit(
+                generation_preset(config).and_then(|preset| preset.max_tokens),
+                config.models.default_model(),
+                None,
+            );
+            CompactionThreshold::for_window(context_window(config), reply.map(|limit| limit.tokens))
+        }
     }
 }
 
@@ -189,6 +212,7 @@ pub(crate) fn build_agent_config_with_workspace(
 ) -> AgentConfig {
     let mut agent_config =
         AgentConfig::new(agent_id).with_tool_root(&tool_root.path, allowed_paths, tool_root.source);
+    agent_config.context_window = context_window(config);
     agent_config.compaction_threshold = compaction_threshold(config);
     agent_config.accepts_supplied_reasoning = super::accepts_supplied_reasoning(config);
     agent_config.skip_permissions = config.dangerously_skip_permissions;
@@ -207,9 +231,7 @@ pub(crate) fn build_agent_config_with_workspace(
     agent_config.reads_images = turn_reads_images(config);
     if let Some(model) = config.models.default_model() {
         agent_config.reasoning_replay = turn_reasoning_replay(config, model, None);
-        if let Some(preset_id) = model.generation_preset.as_deref()
-            && let Some(preset) = config.generation.presets.get(preset_id)
-        {
+        if let Some(preset) = generation_preset(config) {
             agent_config.max_tokens = preset.max_tokens;
             agent_config.temperature = preset.temperature;
             agent_config.stop_sequences = if preset.stop_sequences.is_empty() {
@@ -1674,6 +1696,57 @@ pub(crate) fn model_unavailable_reason(
 mod tests {
     use super::*;
     use swage_config::RESERVED_WORKFLOW_AGENT_ID;
+
+    #[test]
+    fn compaction_uses_the_turns_window_and_reply_limit_unless_overridden() {
+        use swage_agent::config::CompactionThreshold::{MessageCount, TokenCount};
+        use swage_protocol::client::settings::CompactionThresholdConfig::{Messages, Tokens};
+
+        let limits = |config: &swage_config::ResolvedConfig| {
+            let agent = build_agent_config_with_workspace(
+                "worker".into(),
+                config,
+                None,
+                &ResolvedToolRoot::worker_placement("work".into()),
+                vec![],
+            );
+            (agent.context_window, agent.compaction_threshold)
+        };
+        let mut config = swage_config::ResolvedConfig::default();
+        assert_eq!(limits(&config), (32_768, TokenCount(20_972)));
+        let mut model = swage_config::ModelEndpointConfig::default();
+        model.listed.context_window = Some(10_000);
+        model.listed.output_limit = Some(500);
+        config.models.default = "small".into();
+        config.models.entries.insert("small".into(), model);
+        assert_eq!(limits(&config), (10_000, TokenCount(7_600)));
+
+        let model = config.models.entries.get_mut("small").unwrap();
+        model.context_window = Some(20_000);
+        model.capabilities.output_limit = Some(1_000);
+        assert_eq!(limits(&config), (20_000, TokenCount(15_200)));
+
+        config
+            .models
+            .entries
+            .get_mut("small")
+            .unwrap()
+            .generation_preset = Some("short".into());
+        config.generation.presets.insert(
+            "short".into(),
+            swage_config::GenerationPresetConfig {
+                max_tokens: Some(100),
+                temperature: None,
+                stop_sequences: vec![],
+                metadata: None,
+            },
+        );
+        assert_eq!(limits(&config), (20_000, TokenCount(15_920)));
+        config.runtime.context.compaction_threshold = Some(Messages(7));
+        assert_eq!(limits(&config), (20_000, MessageCount(7)));
+        config.runtime.context.compaction_threshold = Some(Tokens(50_000));
+        assert_eq!(limits(&config), (20_000, TokenCount(50_000)));
+    }
 
     /// A model that reads no images is sent none; otherwise a configured
     /// count wins over a draw, a draw over the authored count.

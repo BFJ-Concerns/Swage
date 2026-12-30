@@ -167,6 +167,10 @@ class Unanswered(Failed):
     """A request the gateway gave no answer to."""
 
 
+ARCHIVE_RULE = "Use the archive on Birch Street."
+ARCHIVE_HISTORY = "The archive has moved. " + ARCHIVE_RULE + " bundle" * 22000
+
+
 class StubModel(BaseHTTPRequestHandler):
     """An OpenAI-compatible model that makes the call it is asked for, or else
     calls the first tool of `CALLS` it is offered, the plugin's only where
@@ -192,6 +196,13 @@ class StubModel(BaseHTTPRequestHandler):
             return self.send_error(404)
         length = int(self.headers.get("content-length", 0))
         request = json.loads(self.rfile.read(length))
+        if not request.get("stream") and ARCHIVE_RULE in json.dumps(request["messages"]):
+            return self.answer("application/json", json.dumps({
+                "id": "archive-summary", "model": request["model"],
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": ARCHIVE_RULE}}],
+                "usage": {"prompt_tokens": 22000, "completion_tokens": 8, "total_tokens": 22008},
+            }))
         offered = {tool["function"]["name"] for tool in request.get("tools", [])}
         content = [message for message in request["messages"]
                    if message["role"] == "user"][-1]["content"]
@@ -796,11 +807,24 @@ def upgrade(work, old, new):
                 raise Failed(f"the earlier release itself lacks {'; '.join(absent)}")
             # The turns taken in looking are history to be kept too.
             kept["messages"] = messages(gateway, kept["conversation"])
+            # Below the old message threshold, above the new model's token
+            # threshold. Only the upgraded gateway will need a summary.
+            archive = gateway.call("POST", f"/api/topics/{kept['topic']}/sessions", {})["id"]
+            take_turn(gateway, archive, ARCHIVE_HISTORY)
         with Gateway(new, work, "0.0.0.0") as gateway:
             lost = False
             for name, there, why in found(gateway, work, kept, True):
                 print(f"  {'found' if there else 'LOST '}  {name}{why}")
                 lost = lost or not there
+            take_turn(gateway, archive, "Continue the archive work.")
+            take_turn(gateway, archive, "Check the archive.")
+            read = gateway.call("GET", f"/api/conversations/{archive}")
+            summaries = read.get("compactions", [])
+            if ([entry["summary"] for entry in summaries] != [ARCHIVE_RULE]
+                    or summaries[0].get("account") is not None
+                    or not any(message["content"] == ARCHIVE_HISTORY for message in read["messages"])):
+                raise Failed("the long conversation did not retain its history and one summary")
+            print("  found  a long conversation continued twice with one summary")
         if lost:
             raise Failed("the upgrade lost what is named above")
 

@@ -1335,11 +1335,10 @@ async fn a_program_goes_on_through_another_assembly_that_keeps_what_it_was_told_
     }
 }
 
-/// Where a plugin writes the summaries, each turn over the threshold is
-/// summarised again. A program goes on through that while what it was sent
-/// ahead of the conversation stands, an upgrade behind it or not.
+/// A program owns the conversation it resumes. Crossing the native
+/// threshold must not run even a configured summary plugin.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_program_goes_on_where_a_plugin_summarises_what_is_sent() {
+async fn a_program_resumes_without_running_the_native_summary_plugin() {
     // The conversation's own store holds no plugins.
     let plugins_root = tempfile::tempdir().unwrap();
     let store = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
@@ -1412,7 +1411,7 @@ async fn a_program_goes_on_where_a_plugin_summarises_what_is_sent() {
 
         let db = conversation.storage.db.lock().await;
         let report = &db.snapshots[&db.turns_written[3]].0;
-        assert!(report.contains("The gist."), "{report}");
+        assert!(!report.contains("The gist."), "{report}");
         drop(db);
         for run in 2..=5 {
             assert_eq!(

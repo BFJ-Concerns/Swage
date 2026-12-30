@@ -1023,6 +1023,7 @@ impl ConversationService {
         let permission = self.session_permission_choice(&session).await?;
         let effort = crate::conversation_effort::chosen_effort(&session);
         Ok(ConversationDetail {
+            compactions: Vec::new(),
             queued,
             id: session.id,
             topic_id: topic.client_topic_id(),
@@ -1436,6 +1437,7 @@ impl ConversationService {
         };
 
         Ok(ConversationThreadDetail {
+            compactions: Vec::new(),
             queued: waiting
                 .iter()
                 .map(crate::turn_queue::queued_message_view)

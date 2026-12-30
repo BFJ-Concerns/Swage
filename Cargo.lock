@@ -3626,6 +3626,7 @@ dependencies = [
  "serde",
  "serde_json",
  "swage-config",
+ "swage-context",
  "swage-core",
  "swage-hook",
  "swage-protocol",

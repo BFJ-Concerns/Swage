@@ -1,4 +1,5 @@
 pub(super) mod redaction;
+pub(super) mod stretches;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +12,8 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use super::record_content::{self, Record};
-use crate::model::ContextSnapshotRecord;
+use crate::branch_copy::WrittenStretch;
+use crate::model::{ContextSnapshotRecord, ConversationStretch};
 use crate::sqlite::SqliteStorage;
 use crate::store::ContextSnapshotStore;
 
@@ -157,6 +159,73 @@ impl SqliteStorage {
 
 #[async_trait]
 impl ContextSnapshotStore for SqliteStorage {
+    async fn conversation_stretches(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<ConversationStretch>, StorageError> {
+        self.with_conn(|conn| {
+            Ok(stretches::read(conn, thread_id)?
+                .into_iter()
+                .map(|entry| entry.stretch)
+                .collect())
+        })
+        .await
+    }
+
+    async fn save_stretch(&self, mut stretch: ConversationStretch) -> Result<(), StorageError> {
+        let saved = self
+            .with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                stretch.mask(&self.secret_values);
+                if !stretches::append(&tx, &WrittenStretch::new(stretch))? {
+                    return Ok(false);
+                }
+                tx.commit()?;
+                Ok(true)
+            })
+            .await?;
+        if !saved {
+            return Err(StorageError::ConstraintViolation(
+                "The summary does not cover the next stretch of this conversation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn save_stretch_account(
+        &self,
+        thread_id: Uuid,
+        sequence: usize,
+        mut account: String,
+    ) -> Result<(), StorageError> {
+        if account.trim().is_empty() {
+            return Err(StorageError::ConstraintViolation(
+                "The conversation account is empty".into(),
+            ));
+        }
+        let saved = self
+            .with_conn(|conn| {
+                self.mask(&mut account);
+                conn.execute(
+                    "UPDATE conversation_stretches SET account = ?3, account_written_at = ?4
+                 WHERE thread_id = ?1 AND sequence = ?2 AND sequence > 1 AND account IS NULL",
+                    params![
+                        thread_id.to_string(),
+                        sequence as i64,
+                        account,
+                        Utc::now().to_rfc3339()
+                    ],
+                )
+            })
+            .await?;
+        if saved == 0 {
+            return Err(StorageError::ConstraintViolation(
+                "No conversation summary is awaiting that account".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
         let prepared = self.prepare_snapshot(report_json).await?;
         let secret_values = self.secret_values.clone();

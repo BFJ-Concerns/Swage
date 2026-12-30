@@ -270,7 +270,7 @@ export const settingsControls = [
             "type": "null"
           }
         ],
-        "description": "When a turn's context is too large and the turn continues on a\nsuccessor: a message count or a token count. Unset, a turn compacts\nonce its thread holds more than 100 messages."
+        "description": "Compact after a chosen number of messages or tokens. Unset,\nuse 80% of the model's input capacity after allowing for a reply.\nAn unknown context window is taken to be 32,768 tokens."
       },
       "diagnose_failures": {
         "default": true,

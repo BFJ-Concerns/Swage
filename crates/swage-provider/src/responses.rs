@@ -139,15 +139,16 @@ impl ResponsesRequest {
                 None => return false,
             },
         };
-        let parsed =
-            serde_json::from_str::<Value>(body).unwrap_or_else(|_| Value::String(body.into()));
-        self.summary_diagnostic(parsed.get("error").unwrap_or(&parsed), server_error)
+        self.summary_diagnostic(&crate::context_length::diagnostic(body), server_error)
     }
 
     fn summary_diagnostic(&self, error: &Value, server_error: bool) -> bool {
         let Some(reasoning) = self.reasoning.as_ref().filter(|r| r.summary.is_some()) else {
             return false;
         };
+        if crate::context_length::refused(error) {
+            return false;
+        }
         // Dropping the entire object is safe only if we added it solely
         // for the summary. A caller's effort must survive the correction.
         let summary_only = reasoning.effort.is_none();
@@ -180,14 +181,7 @@ impl ResponsesRequest {
             .or_else(|| error["detail"].as_str())
             .or_else(|| error.as_str())
             .unwrap_or_default();
-        // A validator can quote the offending value after its diagnostic.
-        // That value might itself contain field names or even error messages.
-        let text = ["'input':", "\"input\":"]
-            .into_iter()
-            .fold(text, |text, marker| {
-                text.split_once(marker).map_or(text, |(before, _)| before)
-            })
-            .to_ascii_lowercase();
+        let text = crate::context_length::without_input(text).to_ascii_lowercase();
         // Some proxies put a validator's diagnostic in the message,
         // including the parent and child keys as separate quoted words.
         let names = |key: &str| {
@@ -2471,7 +2465,8 @@ impl ResponsesProvider {
                 .unwrap_or("response failed without a message");
             let summary_refused =
                 response.output.is_empty() && body.summary_diagnostic(error, false);
-            return Err((failed(message), summary_refused));
+            let message = crate::context_length::with_reason(error, message.to_owned());
+            return Err((failed(&message), summary_refused));
         }
         if response.status.as_deref() == Some("failed") {
             return Err((failed("response failed without a message"), false));

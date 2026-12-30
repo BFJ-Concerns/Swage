@@ -1174,6 +1174,9 @@ async fn native_count_breach_keeps_its_model_and_survives_a_failed_recount() {
         .config(config)
         .provider(provider.clone())
         .storage(storage)
+        .tool_dispatcher(ToolDispatcher::allow_all([
+            Arc::new(CountingTool::new()) as Arc<dyn Tool>
+        ]))
         .build()
         .expect("agent");
 
@@ -1199,7 +1202,17 @@ async fn native_count_breach_keeps_its_model_and_survives_a_failed_recount() {
     assert_eq!(count_requests[0].model.as_deref(), Some("selected-model"));
     assert_eq!(count_requests[1].model.as_deref(), Some("selected-model"));
     assert_eq!(count_requests[0].messages.len(), 4);
-    assert_eq!(count_requests[1].messages.len(), 3);
+    for counted in &count_requests {
+        assert!(
+            counted
+                .tool_definitions
+                .iter()
+                .any(|tool| tool["name"] == "counting")
+        );
+    }
+    let shortened = swage_core::transcript_for_model_context(&count_requests[1].messages);
+    assert!(shortened.contains("brief") && shortened.contains("third history message"));
+    assert!(!shortened.contains("first history message"));
 
     assert!(
         provider.stream_requests().is_empty(),
@@ -6258,5 +6271,499 @@ mod concurrent_calls {
                 .any(|r| r.round == 1 && r.text == "Checking page one."),
             "completed round text was lost on stop: {rounds:?}"
         );
+    }
+}
+
+mod conversation_compaction {
+    use super::*;
+    use swage_agent::compaction::{CompactionSummariser, SummaryAnswer};
+    use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, RequestInputs};
+    use swage_storage::ContextSnapshotStore;
+
+    #[derive(Default)]
+    struct Notes(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl CompactionSummariser for Notes {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<SummaryAnswer, ProviderError> {
+            let body = swage_core::transcript_for_model_context(&request.messages);
+            let mut requests = self.0.lock().unwrap();
+            requests.push(body);
+            Ok(SummaryAnswer {
+                summary: Ok(format!("Progress {}", requests.len())),
+                calls: vec![],
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct Correction {
+        polled: AtomicUsize,
+        offers: Mutex<Vec<InputOffer>>,
+    }
+
+    #[async_trait]
+    impl RequestInputs for Correction {
+        async fn pending(
+            &self,
+            _: &TurnExecutionContext,
+            _: usize,
+            _: &[ChatMessage],
+        ) -> Result<Vec<Arrival>, AgentError> {
+            if self.polled.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Ok(vec![]);
+            }
+            Ok(vec![Arrival::new(
+                InputOrigin::Person {
+                    queued_id: Uuid::new_v4(),
+                },
+                chrono::Utc::now(),
+                vec![swage_core::ContentPart::Text {
+                    text: "Use violet.".into(),
+                }],
+            )])
+        }
+        async fn offered(&self, offers: Vec<InputOffer>) -> Result<(), AgentError> {
+            self.offers.lock().unwrap().extend(offers);
+            Ok(())
+        }
+    }
+
+    fn done() -> Vec<StreamChunk> {
+        vec![
+            StreamChunk::Delta {
+                content: "Finished.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_length_refusal_compacts_once_without_receiving_the_correction_twice() {
+        for refused_again in [false, true] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let refusal = || {
+                vec![StreamChunk::Error {
+                    message: "maximum context length exceeded".into(),
+                }]
+            };
+            let provider = Arc::new(StreamingProvider::new(vec![
+                refusal(),
+                if refused_again { refusal() } else { done() },
+            ]));
+            let correction = Arc::new(Correction::default());
+            let notes = Arc::new(Notes::default());
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(provider.clone())
+                .storage(storage.clone())
+                .request_inputs(correction.clone())
+                .compaction_summariser(notes.clone())
+                .build()
+                .unwrap();
+            let mut request = test_request(topic.id, session.id, thread.id, "Paint the room", None);
+            request.assembled_context.insert(
+                0,
+                ChatMessage::new(
+                    Role::User,
+                    "First get a sample from the shop and check the lighting.",
+                ),
+            );
+            request.assembled_context.insert(
+                1,
+                ChatMessage::new(Role::Assistant, "The sample looks good."),
+            );
+            let result = agent
+                .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                .await;
+            if refused_again {
+                assert!(matches!(result, Err(AgentError::ContextTooLong)));
+            } else {
+                assert_eq!(result.unwrap().response, "Finished.");
+            }
+            let sent = provider.requests();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(correction.polled.load(Ordering::SeqCst), 1);
+            assert_eq!(notes.0.lock().unwrap().len(), 1);
+            let offers = correction.offers.lock().unwrap();
+            assert_eq!(offers.len(), 2);
+            for (request, offer) in sent.iter().zip(offers.iter()) {
+                assert_eq!(
+                    request.messages[offer.position].text_content(),
+                    "Use violet."
+                );
+                assert_eq!(
+                    request
+                        .messages
+                        .iter()
+                        .filter(|m| m.text_content() == "Use violet.")
+                        .count(),
+                    1
+                );
+            }
+            let retry = swage_core::transcript_for_model_context(&sent[1].messages);
+            assert!(!retry.contains("sample from the shop"));
+            assert!(retry.contains("Progress 1") && retry.contains("Paint the room"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_turn_compacts_repeatedly_without_repeating_or_separating_calls() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let mut steps = (1..=16)
+            .map(|i| {
+                vec![
+                    StreamChunk::ToolUse {
+                        call_id: format!("count-{i}"),
+                        name: "counting".into(),
+                        arguments: json!({}),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::ToolUse),
+                    },
+                ]
+            })
+            .collect::<Vec<_>>();
+        steps.push(done());
+        let provider = Arc::new(StreamingProvider::new(steps));
+        let counting = Arc::new(CountingTool::new());
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(8);
+        config.context_window = 4096;
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                counting.clone() as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(Arc::new(Notes::default()))
+            .build()
+            .unwrap();
+        let result = agent
+            .process_turn_streaming(
+                test_request(topic.id, session.id, thread.id, "Count sixteen times", None),
+                mpsc::unbounded_channel().0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.response, "Finished.");
+        assert_eq!(counting.call_count(), 16);
+        let history = storage.conversation_stretches(thread.id).await.unwrap();
+        assert!(history.len() >= 3);
+        assert!(history[0].account.is_none());
+        assert!(history[1..].iter().all(|s| s.account.is_some()));
+        let calls = storage
+            .list_tool_calls_by_turn(result.turn_id)
+            .await
+            .unwrap();
+        let covered = history
+            .iter()
+            .flat_map(|s| s.covered.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            covered,
+            calls
+                .iter()
+                .take(covered.len())
+                .map(|call| call.id)
+                .collect::<Vec<_>>()
+        );
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 17);
+        for (index, request) in requests.iter().enumerate().skip(1) {
+            assert!(request.messages.len() <= 8);
+            assert!(
+                request
+                    .messages
+                    .iter()
+                    .any(|m| m.text_content() == "Count sixteen times")
+            );
+            let transcript = swage_core::transcript_for_model_context(&request.messages);
+            assert!(
+                transcript.contains(&format!("count-{index}")),
+                "{transcript}"
+            );
+            for (pos, message) in request.messages.iter().enumerate() {
+                if message.carries_tool_result() {
+                    assert!(pos > 0 && request.messages[pos - 1].role() == Role::Assistant);
+                }
+            }
+        }
+    }
+
+    struct Journal {
+        requests: Mutex<Vec<String>>,
+        fail_update: bool,
+    }
+
+    #[async_trait]
+    impl CompactionSummariser for Journal {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<SummaryAnswer, ProviderError> {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(swage_core::transcript_for_model_context(&request.messages));
+            let summary = match requests.len() {
+                1 => Ok("No glue. Chose oak. Offcuts in bin 17."),
+                2 => Ok("The legs were turned and are ready to fit."),
+                3 => Ok("No glue. Chose oak. Fit legs next."),
+                4 => Ok("All four legs are on the table. Still needs oil."),
+                5 if self.fail_update => Err("account unavailable"),
+                5 | 6 => Ok("No glue. Chose oak. Legs fitted. Oil next."),
+                _ => panic!("rewrote a saved stretch"),
+            };
+            Ok(SummaryAnswer {
+                summary: summary.map(str::to_owned).map_err(str::to_owned),
+                calls: vec![],
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_account_uses_the_original_stretches_and_a_later_turn_reuses_it() {
+        for fail_update in [false, true] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let writer = Arc::new(Journal {
+                requests: Mutex::default(),
+                fail_update,
+            });
+            let provider = Arc::new(StreamingProvider::new(vec![done(); 5]));
+            for (index, task) in [
+                "Do not use glue. We decided to use oak. Put the offcuts in bin 17.",
+                "Turn the legs.",
+                "Fit all four legs.",
+                "What remains to do?",
+                "Remind me of the rules.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut config = resolved_config("agent-a");
+                config.context_window = 4096;
+                config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(900);
+                let agent = AgentBuilder::new()
+                    .config(config)
+                    .provider(provider.clone())
+                    .storage(storage.clone())
+                    .compaction_summariser(writer.clone())
+                    .build()
+                    .unwrap();
+                storage
+                    .append_message(swage_storage::fixtures::append_message(
+                        thread.id,
+                        Role::User,
+                        *task,
+                    ))
+                    .await
+                    .unwrap();
+                let mut request = test_request(topic.id, session.id, thread.id, task, None);
+                request.assembled_context = storage
+                    .list_messages_by_thread(thread.id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|m| ChatMessage::new(m.role, m.content).with_record_id(m.id))
+                    .collect();
+                agent
+                    .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                    .await
+                    .unwrap();
+                if index < 3 {
+                    storage
+                        .append_message(swage_storage::fixtures::append_message(
+                            thread.id,
+                            Role::Assistant,
+                            format!("workshop log {index} {}", " board".repeat(1100)),
+                        ))
+                        .await
+                        .unwrap();
+                }
+                let history = storage.conversation_stretches(thread.id).await.unwrap();
+                assert_eq!(history.len(), index.min(3));
+                if index == 3 && fail_update {
+                    assert!(history[2].account.is_none());
+                    let fallback = swage_core::transcript_for_model_context(
+                        &provider.requests()[index].messages,
+                    );
+                    assert!(
+                        fallback.contains("Fit legs next") && fallback.contains("Still needs oil")
+                    );
+                }
+            }
+            let history = storage.conversation_stretches(thread.id).await.unwrap();
+            assert!(history[0].account.is_none());
+            assert!(history[0].summary.contains("bin 17"));
+            assert!(history[1].account.is_some() && history[2].account.is_some());
+            let sent = provider.requests();
+            let last = swage_core::transcript_for_model_context(&sent[4].messages);
+            assert!(last.contains("No glue. Chose oak.") && last.contains("Oil next."));
+            assert!(!last.contains("bin 17") && !last.contains("workshop log"));
+            let requests = writer.requests.lock().unwrap();
+            assert_eq!(requests.len(), if fail_update { 6 } else { 5 });
+            for (index, part) in [0, 1, 3].into_iter().enumerate() {
+                assert!(requests[part].contains(&format!("workshop log {index}")));
+                assert_eq!(requests[part].matches("workshop log").count(), 1);
+            }
+            for update in &requests[4..] {
+                for stretch in &history {
+                    assert!(update.contains(&stretch.summary));
+                }
+                assert!(!update.contains("Fit legs next"));
+            }
+        }
+    }
+
+    struct StopDuringUpdate(CancellationToken, AtomicUsize);
+
+    #[async_trait]
+    impl CompactionSummariser for StopDuringUpdate {
+        async fn summarise(&self, _: CompletionRequest) -> Result<SummaryAnswer, ProviderError> {
+            let call = self.1.fetch_add(1, Ordering::SeqCst);
+            if call == 2 {
+                self.0.cancel();
+                return std::future::pending().await;
+            }
+            Ok(SummaryAnswer {
+                summary: Ok(format!("Recorded step {call}.")),
+                calls: vec![],
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_during_a_mid_turn_account_write_keeps_both_completed_stretches() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let steps = (1..=8)
+            .map(|i| {
+                vec![
+                    StreamChunk::ToolUse {
+                        call_id: format!("step-{i}"),
+                        name: "counting".into(),
+                        arguments: json!({}),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::ToolUse),
+                    },
+                ]
+            })
+            .collect();
+        let provider = Arc::new(StreamingProvider::new(steps));
+        let counting = Arc::new(CountingTool::new());
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(6);
+        let request = test_request(topic.id, session.id, thread.id, "Take eight steps", None);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                counting.clone() as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(Arc::new(StopDuringUpdate(
+                request.cancellation_token.clone(),
+                AtomicUsize::new(0),
+            )))
+            .build()
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            agent.process_turn_streaming(request, mpsc::unbounded_channel().0),
+        )
+        .await
+        .expect("Stop must drop the outstanding call");
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        let saved = storage.conversation_stretches(thread.id).await.unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(|s| s.account.is_none()));
+        assert_eq!(provider.call_count(), counting.call_count());
+        assert!(counting.call_count() < 8);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moving_to_a_small_window_combines_every_part_of_an_interrupted_account() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let prior = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "agent-a".into(),
+                state: TurnState::Completed,
+                user_input: Some("Organise the archive".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        for sequence in 1..=20 {
+            let row = storage
+                .append_message(swage_storage::fixtures::append_message(
+                    thread.id,
+                    Role::Assistant,
+                    format!("Volume {sequence}"),
+                ))
+                .await
+                .unwrap();
+            storage
+                .save_stretch(swage_storage::ConversationStretch {
+                    turn_id: prior.id,
+                    thread_id: thread.id,
+                    sequence,
+                    round: sequence,
+                    covered: vec![row.id],
+                    summary: format!("Volume #{sequence}:{}", " catalogue".repeat(70)),
+                    account: (sequence > 1 && sequence < 20)
+                        .then(|| "Previously catalogued".to_owned()),
+                    reason: "Low space".to_owned(),
+                })
+                .await
+                .unwrap();
+        }
+        let writer = Arc::new(Notes::default());
+        let provider = Arc::new(StreamingProvider::new(vec![done()]));
+        let mut config = resolved_config("agent-a");
+        config.context_window = 1024;
+        config.compaction_threshold = swage_agent::CompactionThreshold::for_window(1024, None);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .compaction_summariser(writer.clone())
+            .build()
+            .unwrap();
+        let request = test_request(topic.id, session.id, thread.id, "Where were we?", None);
+        agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let saved = storage.conversation_stretches(thread.id).await.unwrap();
+        let last = saved.last().unwrap().account.as_deref().unwrap();
+        assert!(
+            provider.requests()[0]
+                .messages
+                .iter()
+                .any(|m| m.text_content().contains(last))
+        );
+        let requests = writer.0.lock().unwrap();
+        assert!(requests.len() > 2);
+        let combined = requests.join(
+            "
+",
+        );
+        for sequence in 1..=20 {
+            assert_eq!(combined.matches(&format!("Volume #{sequence}:")).count(), 1);
+        }
+        for index in 1..requests.len() {
+            assert!(
+                requests
+                    .last()
+                    .unwrap()
+                    .contains(&format!("Progress {index}"))
+            );
+        }
     }
 }
