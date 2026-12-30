@@ -2883,6 +2883,33 @@ pub struct Schedule {
     pub updated_at: DateTime<Utc>,
 }
 
+impl Schedule {
+    /// Advance only the occurrence still due from the version the clock read.
+    pub fn advance_due(
+        &mut self,
+        expected_updated_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        next: Option<DateTime<Utc>>,
+    ) -> Result<(), StorageError> {
+        if self.status != ScheduleStatus::Active || self.next_run_at.is_none_or(|at| at > now) {
+            return Err(StorageError::Superseded {
+                entity: "schedule".into(),
+            });
+        }
+        self.updated_at = UpdateSchedule {
+            expected_updated_at: Some(expected_updated_at),
+            ..Default::default()
+        }
+        .next_revision(self)?;
+        if self.kind == ScheduleKind::OneShot {
+            self.status = ScheduleStatus::Completed;
+        }
+        self.last_run_at = Some(now);
+        self.next_run_at = next;
+        Ok(())
+    }
+}
+
 /// A recorded execution of a schedule.
 ///
 /// Every due occurrence produces one of these — executed, gated out,
@@ -3554,6 +3581,10 @@ pub struct NewSchedule {
 /// Build the configuration record from the two rows inside the write transaction.
 pub type ScheduleChangeAudit = Box<dyn FnOnce(&Schedule, &Schedule) -> NewAuditEvent + Send>;
 
+/// Find the first occurrence still ahead when the store takes the write.
+pub type ScheduleResume =
+    Box<dyn FnOnce(DateTime<Utc>) -> (ScheduleStatus, Option<DateTime<Utc>>) + Send>;
+
 /// Partial update for an existing schedule.
 ///
 /// The session policy is fixed at creation; there is deliberately no way
@@ -3568,6 +3599,7 @@ pub struct UpdateSchedule {
     /// The revision used to validate this change or select this occurrence.
     pub expected_updated_at: Option<DateTime<Utc>>,
     pub audit: Option<ScheduleChangeAudit>,
+    pub resume: Option<ScheduleResume>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
     pub limits_handed_on: Option<LimitsChange<serde_json::Value>>,
@@ -3580,6 +3612,16 @@ pub struct UpdateSchedule {
 }
 
 impl UpdateSchedule {
+    /// Re-arm under the same lock that protects the revision check. A time
+    /// that passed while validating or waiting for the store stays missed.
+    pub fn apply_resume(&mut self) {
+        if let Some(resume) = self.resume.take() {
+            let (status, next) = resume(Utc::now());
+            self.status = Some(status);
+            self.next_run_at = Some(next);
+        }
+    }
+
     /// Check the snapshot while holding the write transaction. The timestamp
     /// doubles as a revision, so advance even on a coarse or corrected clock.
     pub fn next_revision(&self, current: &Schedule) -> Result<DateTime<Utc>, StorageError> {
@@ -3635,6 +3677,21 @@ pub struct NewScheduleRun {
 }
 
 impl NewScheduleRun {
+    pub fn due(schedule_id: Uuid, now: DateTime<Utc>, busy: bool) -> Self {
+        if busy {
+            Self::skipped_overlap(
+                schedule_id,
+                ScheduleRunTrigger::Tick,
+                Some(now),
+                Self::OVERLAP,
+            )
+        } else {
+            Self::pending(schedule_id, ScheduleRunTrigger::Tick, Some(now))
+        }
+    }
+
+    pub const OVERLAP: &str = "a previous run of this schedule was still in flight";
+
     /// A run about to execute: created `Pending`, to be advanced through
     /// [`ScheduleRunUpdate`] as it progresses.
     pub fn pending(
@@ -3688,6 +3745,8 @@ pub struct ScheduleRunUpdate {
     /// it starts and again as it ends.
     pub script: Option<ScriptRun>,
     pub output_text: Option<String>,
+    /// Record why nothing was sent in the same write as the ending.
+    pub no_delivery: Option<String>,
     pub error_message: Option<String>,
 }
 

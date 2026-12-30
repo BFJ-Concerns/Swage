@@ -581,7 +581,7 @@ async fn drain_claimed(
     // schedule run ends on that turn, its inbox rows are attributed to it,
     // and its destinations are sent what came of that turn.
     let mut to_tell: Vec<(Turn, crate::channel_gateway::ReplyTargets)> = Vec::new();
-    for account in state.storage.turn_input_accounts(turn.id).await? {
+    for account in settled_inputs(state, turn.id).await? {
         let input = account.source;
         if account.outcome == swage_storage::turn_input_account::InputOutcome::Requeued {
             continue;
@@ -689,6 +689,29 @@ async fn drain_claimed(
         return Err(error);
     }
     Ok(Some(turn.id))
+}
+
+/// The queue has already given up its inputs and the turn has ended.
+/// Retry the read alone, before any delivery, so that a transient failure
+/// cannot strand its schedules or replay the work.
+async fn settled_inputs(
+    state: &AppState,
+    turn_id: Uuid,
+) -> Result<Vec<swage_storage::turn_input_account::TurnInputAccount>, GatewayError> {
+    let mut delay = tokio::time::Duration::from_millis(100);
+    loop {
+        match state.storage.turn_input_accounts(turn_id).await {
+            Ok(inputs) => return Ok(inputs),
+            Err(error) => {
+                tracing::warn!(%turn_id, %error, "retrying the read of a settled turn's inputs");
+                tokio::select! {
+                    () = state.queue_takes_stopped.cancelled() => return Err(error.into()),
+                    () = tokio::time::sleep(delay) => {}
+                }
+                delay = (delay * 2).min(tokio::time::Duration::from_secs(5));
+            }
+        }
+    }
 }
 
 /// Where each queued input's reply goes, as it stands before its turn runs.

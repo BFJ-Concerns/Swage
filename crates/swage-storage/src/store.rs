@@ -2636,6 +2636,16 @@ pub trait ScheduleStore: Send + Sync {
         self.delete_schedule(id).await
     }
 
+    /// Spend a due occurrence and record its pending run or overlap skip in
+    /// one write. A stale snapshot leaves both the clock and history alone.
+    async fn claim_due_schedule(
+        &self,
+        id: Uuid,
+        expected_updated_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        next: Option<DateTime<Utc>>,
+    ) -> Result<ScheduleRun, StorageError>;
+
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError>;
 
     async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError>;
@@ -5349,6 +5359,15 @@ mod tests {
             unimplemented!()
         }
         async fn delete_schedule(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn claim_due_schedule(
+            &self,
+            _: Uuid,
+            _: chrono::DateTime<chrono::Utc>,
+            _: chrono::DateTime<chrono::Utc>,
+            _: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> Result<ScheduleRun, StorageError> {
             unimplemented!()
         }
         async fn create_schedule_run(
