@@ -5,9 +5,10 @@ use swage_tool::tool::AboutOtherTools;
 pub(super) const DESCRIPTION: &str = "Read or change the reasoning effort of this session: \
      how hard its model is asked to reason on each turn. Use it when the person asks what \
      effort this session is running at, or for more or less reasoning from here on. \
-     Another conversation's effort is `conversation`'s `set_conversation_effort`. The \
-     default every session on a model starts from is an installation setting, which this \
-     tool does not change: `default_effort` in `model_provider` does.\n\n\
+     Another conversation's effort is read and set with `conversation`'s \
+     `get_conversation_effort` and `set_conversation_effort`. The default every session on \
+     a model starts from is an installation setting, which this tool does not change: \
+     `default_effort` in `model_provider` does.\n\n\
      `read` returns `effort`, the level chosen for the session, or null where each turn \
      takes `model_default_effort`; `model`, which its next turn runs on; `effort_levels`, \
      the levels that model serves as asked, lowest first; and `change_costs_cache`. Where \
@@ -24,7 +25,8 @@ pub(super) const DESCRIPTION: &str = "Read or change the reasoning effort of thi
 pub(super) const ABOUT_OTHER_TOOLS: &[AboutOtherTools] = &[
     AboutOtherTools {
         tools: &["conversation"],
-        text: " Another conversation's effort is `conversation`'s `set_conversation_effort`.",
+        text: " Another conversation's effort is read and set with `conversation`'s \
+            `get_conversation_effort` and `set_conversation_effort`.",
     },
     AboutOtherTools {
         tools: &["model_provider"],

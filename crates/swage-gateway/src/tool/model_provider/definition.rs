@@ -178,10 +178,11 @@ pub(super) fn parameters() -> Value {
                 "type": ["boolean", "null"],
                 "description": "Whether a change of effort loses the provider's prompt cache, so \
                     that the next request pays for the whole conversation again. This changes \
-                    nothing that is sent: where it is true, the person is asked before a session's \
-                    effort is changed part-way through, and `session_effort` says so. The default \
-                    is true for a Claude model on any provider and false for others. Set it where \
-                    the person says the listed answer is wrong."
+                    nothing that is sent: where it is true, Swage asks the person before they \
+                    change a session's effort part-way through. An agent's change of one is not \
+                    held for that question, so the agent asks them first. The default is true for \
+                    a Claude model on any provider and false for others. Set it where the person \
+                    says the listed answer is wrong."
             },
             "reads_images": {
                 "type": ["boolean", "null"],

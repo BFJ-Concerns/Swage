@@ -20,8 +20,8 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         plugin `plugin_package`'s, and switching a skill on or off `skill`'s. Where one \
         configured model's settings are all that changes, or one model is made the default \
         or the Light work model, use `model_provider`. Adding, removing and switching \
-        providers and models on or off, and several changes in one call, are done \
-        here.\n\n\
+        providers and models on or off are done here, as are changes to several models, or \
+        to a model and other settings, in one call.\n\n\
         `get_settings` returns every setting under the section and name that \
         `change_settings` takes, with how Swage looks under `display`. `change_settings` \
         merges its `change` into the saved settings, so name only what changes.\n\n\
@@ -41,8 +41,8 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         tools: &["model_provider"],
         text: " Where one configured model's settings are all that changes, or one model is \
             made the default or the Light work model, use `model_provider`. Adding, removing \
-            and switching providers and models on or off, and several changes in one call, \
-            are done here.",
+            and switching providers and models on or off are done here, as are changes to \
+            several models, or to a model and other settings, in one call.",
     }],
     operations: &[
         "get_settings",
