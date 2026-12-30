@@ -555,12 +555,17 @@ def limit(gateway, work):
         raise Failed(f"reading a folder nobody had allowed asked {asked}")
 
     reads = gateway.call("POST", "/api/topics", {"name": "Reads only"})["id"]
-    gateway.call("PUT", f"/api/topics/{reads}/settings/security",
-                 {"permission_preset": READ_ONLY})
+    # From 0.5.0 a topic and a conversation can ask before changes
+    # directly. Earlier releases offered a read-only preset instead.
+    security = f"/api/topics/{reads}/settings/security"
+    asks = "ask_before_changes" in gateway.call("GET", security)["effective"]
+    preset = "workspace" if asks else READ_ONLY
+    changes = {"ask_before_changes": True} if asks else {}
+    gateway.call("PUT", security, {"permission_preset": preset, **changes})
     switched = conversation(topic)
     gateway.call("PUT", f"/api/conversations/{switched}/permission-preset",
-                 {"preset": READ_ONLY})
-    return {"topic": topic, "conversation": held, "reads": reads,
+                 {"preset": preset, **changes})
+    return {"topic": topic, "conversation": held, "reads": reads, "asks": asks,
             "began_reading": conversation(reads), "switched": switched,
             "folders": {name: str(folder) for name, folder in folders.items()}}
 
@@ -569,6 +574,7 @@ def held_back(gateway, work, limits, upgraded):
     """Whether what `limit` left is still in force. What a session under the old
     release's `READ_ONLY` refused to change waits for the person's yes once
     `upgraded`, and is refused as it was where nobody is there to ask."""
+    asks = upgraded or limits["asks"]
     call = gateway.call
     folder = {name: Path(path) for name, path in limits["folders"].items()}
     held = limits["conversation"]
@@ -588,7 +594,7 @@ def held_back(gateway, work, limits, upgraded):
         return True
 
     def tool_under_approval():
-        due, arguments = ((LISTS_WITH_NOW, {"command": "ls"}) if upgraded
+        due, arguments = ((LISTS_WITH_NOW, {"command": "ls"}) if asks
                           else (ASKED_ABOUT, {"path": str(folder["project"])}))
         asked, _ = attended_call(gateway, held, due, arguments)
         expect("asked about", [subject.get("tool") for subject in asked], [due])
@@ -620,7 +626,7 @@ def held_back(gateway, work, limits, upgraded):
 
     def runs_as(shown, preset):
         expect("it runs as", (shown[preset], shown.get("ask_before_changes")),
-               ("workspace", True) if upgraded else (READ_ONLY, None))
+               ("workspace", True) if asks else (READ_ONLY, None))
 
     def changes_nothing_unasked(conversation):
         runs_as(call("GET", f"/api/conversations/{conversation}/permission-preset"), "preset")
@@ -633,7 +639,7 @@ def held_back(gateway, work, limits, upgraded):
         def tools(asked):
             return [subject.get("tool") for subject in asked]
 
-        due = ["file_write"] if upgraded else []
+        due = ["file_write"] if asks else []
         take_turn(gateway, conversation, call_for(*write))
         expect("with nobody there, a file was made", is_made(), False)
         # The question that turn left waits in the same conversation as the
@@ -649,7 +655,7 @@ def held_back(gateway, work, limits, upgraded):
         asked, _ = attended_call(gateway, conversation, *write)
         expect("asked about", tools(asked), due)
         expect("a file was made", is_made(), False)
-        if upgraded:
+        if asks:
             asked, _ = attended_call(gateway, conversation, *write, "approved")
             expect("asked again about", tools(asked), due)
             expect("a file the person allowed was made", is_made(), True)
