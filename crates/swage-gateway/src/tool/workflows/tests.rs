@@ -423,9 +423,10 @@ async fn a_decision_outside_the_question_format_remains_an_event() {
         await postEvent("decision.needed", {stage:"check",content:"x".repeat(2048)});
         for (let i = 0; i < 5; i++) await postEvent("worker.report", {index:i});
         await postEvent("decision.needed", {stage:"publish"});
-        await awaitEvent({kinds:["finish"]});
+        await awaitEvent({kinds:["work.finish"]});
     "#;
     let started = call(WORKFLOW_RUN, json!({"source":source,"wait":true})).await;
+    assert_eq!(started["state"], "parked", "{started}");
     let id = &started["id"];
     let inspect = async |mut args: Value| {
         args["any_topic"] = json!(true);
