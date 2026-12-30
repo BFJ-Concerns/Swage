@@ -2256,6 +2256,7 @@ describe("App", () => {
       type: "send_message",
       client_id: expect.any(String),
       content: "Hello from the app",
+      no_question_shown: true,
     });
     expect(document.querySelector(".message-display")?.textContent).toContain(
       "Hello from the app",
@@ -2376,6 +2377,7 @@ describe("App", () => {
       type: "send_message",
       client_id: expect.any(String),
       content: "Message for B",
+      no_question_shown: true,
     });
     expect(document.querySelector(".action.stop")).not.toBeNull();
 
@@ -3272,6 +3274,7 @@ describe("App", () => {
       type: "send_message",
       client_id: expect.any(String),
       content: "Send with the newly saved model",
+      no_question_shown: true,
     });
     websocketHarness.acknowledgeTurn("first-model-turn");
     websocketHarness.fireEvent({
@@ -3313,6 +3316,7 @@ describe("App", () => {
       type: "send_message",
       client_id: expect.any(String),
       content: "Send after the failed catalogue refresh",
+      no_question_shown: true,
     });
   });
 

@@ -177,21 +177,50 @@ impl RunningScripts {
         }
     }
 
-    /// Stop the schedule's script for `by`, and answer with the run it is
-    /// part of; `None` where the schedule is running no script. The script
-    /// is held as running meanwhile, so one stopped is never one already
-    /// judged.
+    /// The run currently executing a script for `schedule_id`, if any.
+    pub(super) fn running_run_id(&self, schedule_id: Uuid) -> Option<Uuid> {
+        self.entries()
+            .get(&schedule_id)
+            .map(|running| running.run_id)
+    }
+
+    #[cfg(test)]
     pub(super) fn stop(&self, schedule_id: Uuid, by: &RouteCaller) -> Option<Uuid> {
+        self.stop_expecting(schedule_id, None, by).ok()
+    }
+
+    /// Stop the schedule's script for `by`, refusing to cancel if a different
+    /// run is active than `expected_run_id`. Checked atomically under the
+    /// running-scripts lock.
+    pub(super) fn stop_expecting(
+        &self,
+        schedule_id: Uuid,
+        expected_run_id: Option<Uuid>,
+        by: &RouteCaller,
+    ) -> Result<Uuid, StopScriptError> {
         let entries = self.entries();
-        let running = entries.get(&schedule_id)?;
+        let Some(running) = entries.get(&schedule_id) else {
+            return Err(StopScriptError::NotRunning);
+        };
+        if let Some(expected) = expected_run_id
+            && running.run_id != expected
+        {
+            return Err(StopScriptError::DifferentRun);
+        }
         running
             .stopped_by
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get_or_insert_with(|| by.clone());
         running.stop.cancel();
-        Some(running.run_id)
+        Ok(running.run_id)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StopScriptError {
+    NotRunning,
+    DifferentRun,
 }
 
 /// Run the schedule's script for `run_id`, held to the limits of the run's

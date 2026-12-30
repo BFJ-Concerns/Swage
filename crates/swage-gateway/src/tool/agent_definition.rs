@@ -14,6 +14,7 @@ use swage_core::{GatewayError, ToolError};
 use swage_protocol::client::context::ToolWithoutEffect;
 use swage_protocol::client::settings_labels::SETTINGS_DOCUMENT;
 use swage_storage::{AgentDefinition, NewAgentDefinition};
+use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
 use swage_tool::normalisation::IgnoredArguments;
 use swage_tool::tool::ToolDisplayHints;
@@ -203,23 +204,13 @@ fn scope_phrase(topic_id: Option<Uuid>) -> &'static str {
     }
 }
 
-/// What an agent that exists may call once a call with `params`, made in
-/// `session_id`, has added or removed a definition of it, where that is not
-/// what it may call now. A topic's definition stands in front of the general
-/// one of the same id, so adding or removing one can put other tools in the
-/// hands of conversations under way with nothing said about tools. So can
-/// making an agent again under the id of a deleted one, whose conversations
-/// have gone on with what the settings alone allow. An `update` says so
-/// itself ([`Tool::changes_limits`]).
-pub(crate) async fn changed_tools(
+async fn scope_for_session(
+    params: &Value,
     state: &AppState,
     session_id: Uuid,
-    params: &Value,
-) -> Result<Option<DefinedTools>, ToolError> {
-    let Some(id) = params["id"].as_str() else {
-        return Ok(None);
-    };
-    let topic_id = match params["scope"].as_str() {
+) -> Result<Option<Uuid>, ToolError> {
+    match params.get("scope").and_then(Value::as_str) {
+        None | Some("global") => Ok(None),
         Some("topic") => {
             let session = state
                 .storage
@@ -227,18 +218,99 @@ pub(crate) async fn changed_tools(
                 .await
                 .map_err(failed)?
                 .ok_or_else(|| failed("the calling session no longer exists"))?;
-            Some(session.topic_id)
+            Ok(Some(session.topic_id))
         }
-        _ => None,
+        Some(other) => Err(invalid(format!(
+            "unknown scope '{other}'; use one of {}",
+            SCOPES.join(", ")
+        ))),
+    }
+}
+
+/// Look up the stored agent definition addressed by `params` in `session_id`'s
+/// scope (best-effort, for wording/diff rendering).
+pub(crate) async fn stored_for_session(
+    state: &AppState,
+    session_id: Uuid,
+    params: &Value,
+) -> Option<AgentDefinition> {
+    let id = params.get("id").and_then(Value::as_str)?;
+    let topic_id = scope_for_session(params, state, session_id).await.ok()?;
+    stored(state, id, topic_id).await.ok().flatten()
+}
+
+/// Exhaustive snapshot of the stored agent definition fields an approval turns
+/// on; omits only `created_at` and `updated_at` timestamps so restoring an
+/// identical definition still matches while any field change invalidates it.
+fn agent_snapshot(def: &AgentDefinition) -> Value {
+    let AgentDefinition {
+        id,
+        topic_id,
+        display_name,
+        description,
+        instructions,
+        model_id,
+        tool_permissions,
+        skills,
+        output_schema,
+        output_max_retries,
+        light_work,
+        // Timestamps do not change what the agent does.
+        created_at: _,
+        updated_at: _,
+    } = def;
+    json!({
+        "id": id,
+        "topic_id": topic_id,
+        "display_name": display_name,
+        "description": description,
+        "instructions": instructions,
+        "model_id": model_id,
+        "tool_permissions": tool_permissions,
+        "skills": skills,
+        "output_schema": output_schema,
+        "output_max_retries": output_max_retries,
+        "light_work": light_work,
+    })
+}
+
+/// What an agent that exists may call once a call with `params`, made in
+/// `session_id`, has added, updated, or removed a definition of it, where that
+/// is not what it may call now. Uses the exact same identifier and scope
+/// resolution as `execute` so review and save can never disagree.
+pub(crate) async fn changed_tools(
+    state: &AppState,
+    session_id: Uuid,
+    params: &Value,
+) -> Result<Option<DefinedTools>, ToolError> {
+    let action = match params.get("action").and_then(Value::as_str) {
+        Some(action @ ("create" | "update" | "delete")) => action,
+        _ => return Ok(None),
     };
+    let Some(id) = params.get("id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let topic_id = scope_for_session(params, state, session_id).await?;
     let here = stored(state, id, topic_id).await?;
-    let general = match topic_id {
+    let general_def = match topic_id {
         Some(_) => stored(state, id, None).await?,
         None => None,
-    }
-    .map(|definition| definition.tool_permissions);
-    let (now, then) = match (params["action"].as_str(), here) {
-        (Some("create"), None) => {
+    };
+    let general = general_def
+        .as_ref()
+        .map(|definition| definition.tool_permissions.clone());
+    let target = json!({
+        "kind": "agent",
+        "id": id,
+        "scope": topic_id.map(|id| id.to_string()),
+    });
+    let snapshot = json!({
+        "existing": here.as_ref().map(agent_snapshot),
+        "general": general_def.as_ref().map(agent_snapshot),
+        "params": params,
+    });
+    let (now, then, force_review) = match (action, here) {
+        ("create", None) => {
             let now = match general {
                 Some(now) => now,
                 None if left_behind(state, id, topic_id).await? => None,
@@ -246,14 +318,179 @@ pub(crate) async fn changed_tools(
                 // its own there is no agent yet.
                 None => return Ok(None),
             };
-            (now, params.get("tool_permissions").cloned())
+            let then = given_object(params, "tool_permissions")?.into_option();
+            (now, then, false)
+        }
+        ("update", Some(here)) => {
+            let given = given_object(params, "tool_permissions")?;
+            let after = revised(given, here.tool_permissions.clone());
+            (
+                here.tool_permissions,
+                after,
+                params.get("tool_permissions").is_some(),
+            )
         }
         // With none left, the settings alone decide.
-        (Some("delete"), Some(here)) => (here.tool_permissions, general.flatten()),
+        ("delete", Some(here)) => (here.tool_permissions, general.flatten(), false),
         _ => return Ok(None),
     };
-    let then = then.filter(|tools| !tools.is_null());
-    Ok((now != then).then_some(DefinedTools(then)))
+    Ok((force_review || now != then)
+        .then_some(DefinedTools::with_snapshot(target, now, then, snapshot)))
+}
+
+/// Format every field that `params` sets or changes on an agent definition,
+/// with its new value, for the review note and limits-change question.
+pub(crate) fn format_agent_changes(
+    params: &Value,
+    existing: Option<&AgentDefinition>,
+    include_tools: bool,
+) -> String {
+    let mut lines = Vec::new();
+    let json_text =
+        |value: &Value| serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    if let Some(name) = params.get("display_name").and_then(Value::as_str)
+        && existing.is_none_or(|prev| prev.display_name != name)
+    {
+        lines.push(format!("- Display name: “{name}”"));
+    }
+    if let Some(description) = params.get("description").and_then(Value::as_str)
+        && existing.is_none_or(|prev| prev.description != description)
+    {
+        lines.push(format!("- Description: {description}"));
+    }
+    if let Some(instructions) = params.get("instructions").and_then(Value::as_str)
+        && existing.is_none_or(|prev| prev.instructions != instructions)
+    {
+        lines.push(format!("- Instructions:\n\n{instructions}"));
+    }
+    if let Some(model_val) = params.get("model_id") {
+        let new_model = model_val.as_str();
+        if existing.is_none_or(|prev| prev.model_id.as_deref() != new_model) {
+            match new_model {
+                Some(model) => lines.push(format!("- Model: “{model}”")),
+                None => lines.push("- Model: cleared (use default)".to_owned()),
+            }
+        }
+    }
+    if let Some(light_work) = params.get("light_work").and_then(Value::as_bool)
+        && existing.is_none_or(|prev| prev.light_work != light_work)
+    {
+        lines.push(format!(
+            "- Light work: {}",
+            if light_work { "yes" } else { "no" }
+        ));
+    }
+    if include_tools && let Some(tools) = params.get("tool_permissions") {
+        let new_tools = if tools.is_null() {
+            None
+        } else {
+            Some(tools.clone())
+        };
+        if existing.is_none_or(|prev| prev.tool_permissions != new_tools) {
+            match new_tools {
+                Some(tools) => lines.push(format!("- Tool permissions:\n\n{}", json_text(&tools))),
+                None => lines.push(
+                    "- Tool permissions: cleared (every tool your settings allow)".to_owned(),
+                ),
+            }
+        }
+    }
+    if let Some(skills) = params.get("skills") {
+        let new_skills: Vec<String> = if skills.is_null() {
+            Vec::new()
+        } else {
+            serde_json::from_value(skills.clone()).unwrap_or_default()
+        };
+        if existing.is_none_or(|prev| prev.skills != new_skills) {
+            if !new_skills.is_empty() {
+                lines.push(format!("- Skills: {}", new_skills.join(", ")));
+            } else if skills.is_null() {
+                lines.push("- Skills: cleared".to_owned());
+            } else {
+                lines.push("- Skills: none".to_owned());
+            }
+        }
+    }
+    if let Some(schema) = params.get("output_schema") {
+        let new_schema = if schema.is_null() {
+            None
+        } else {
+            Some(schema.clone())
+        };
+        if existing.is_none_or(|prev| prev.output_schema != new_schema) {
+            match new_schema {
+                Some(schema) => lines.push(format!("- Output schema:\n\n{}", json_text(&schema))),
+                None => lines.push("- Output schema: cleared (free-form reply)".to_owned()),
+            }
+        }
+    }
+    if let Some(retries) = params.get("output_max_retries") {
+        let new_retries = retries.as_u64().and_then(|v| u32::try_from(v).ok());
+        if existing.is_none_or(|prev| prev.output_max_retries != new_retries) {
+            match new_retries {
+                Some(n) => lines.push(format!("- Output max retries: {n}")),
+                None => lines.push("- Output max retries: cleared (use default)".to_owned()),
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// Snapshot of a non-limits `agent_definition` mutation for [`VersionReview`],
+/// binding both the stored definition (if any) and the proposed fields.
+async fn version_identity(
+    state: &AppState,
+    params: &Value,
+    ctx: &dyn ToolContext,
+) -> Result<Option<(Value, String)>, ToolError> {
+    let action = match params.get("action").and_then(Value::as_str) {
+        Some(action @ ("create" | "update" | "delete")) => action,
+        _ => return Ok(None),
+    };
+    let id = agent_id(params)?;
+    let topic_id = scope(params, state, ctx).await?;
+    let existing = stored(state, &id, topic_id).await?;
+    let general = match topic_id {
+        Some(_) => stored(state, &id, None).await?,
+        None => None,
+    };
+    let identity = json!({
+        "action": action,
+        "id": id,
+        "topic_id": topic_id,
+        "existing": existing.as_ref().map(agent_snapshot),
+        "general": general.as_ref().map(agent_snapshot),
+        "params": params,
+    });
+    let scope_text = scope_phrase(topic_id);
+    let mut note = match action {
+        "create" => format!("Create agent definition '{id}' {scope_text}."),
+        "update" => format!("Update agent definition '{id}' {scope_text}."),
+        "delete" => format!("Delete agent definition '{id}' {scope_text}."),
+        _ => unreachable!(),
+    };
+    if matches!(action, "create" | "update") {
+        let details = format_agent_changes(params, existing.as_ref(), true);
+        if !details.is_empty() {
+            note.push_str("\n\n");
+            note.push_str(&details);
+        }
+    }
+    Ok(Some((identity, note)))
+}
+
+#[async_trait]
+impl VersionReview for AgentDefinitionTool {
+    async fn inspect(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        let gateway = state(ctx)?;
+        Ok(version_identity(gateway, params, ctx)
+            .await?
+            .map(|(identity, note)| ReviewedVersion::new(&identity, note)))
+    }
 }
 
 /// Whether a session goes on under `id` with no definition of it, which one
@@ -440,6 +677,10 @@ impl Tool for AgentDefinitionTool {
     /// things to allow, so each action is asked about apart.
     fn approval_action_argument(&self) -> Option<&str> {
         Some("action")
+    }
+
+    fn version_review(&self) -> Option<&dyn VersionReview> {
+        Some(self)
     }
 
     fn name(&self) -> &str {
@@ -687,10 +928,23 @@ impl Tool for AgentDefinitionTool {
             }
             "create" => {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
-                tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
+                let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
+                let guard = gateway.config_updates.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
-                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref())?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), &approved, ctx)?;
+                if !approved.is_fresh()
+                    && let Some(reviewed) = ctx.reviewed_version()
+                {
+                    let current = version_identity(gateway, &params, ctx)
+                        .await?
+                        .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
+                    if current.as_deref() != Some(reviewed.as_str()) {
+                        return Err(invalid(
+                            "another change to this definition was saved meanwhile, so nothing was done",
+                        ));
+                    }
+                }
                 let notice =
                     tools_question::notice(gateway, ctx, now.is_some(), NAME, &params).await;
                 let id = agent_id(&params)?;
@@ -716,20 +970,41 @@ impl Tool for AgentDefinitionTool {
                     output_schema: given_object(&params, "output_schema")?.into_option(),
                     output_max_retries: given_u32(&params, "output_max_retries")?.into_option(),
                 };
-                let change =
-                    service::upsert_agent_definition(gateway, definition, NAME, session_id(ctx))
-                        .await
-                        .map_err(map)?;
+                let change = service::upsert_agent_definition_locked(
+                    gateway,
+                    guard,
+                    definition,
+                    NAME,
+                    session_id(ctx),
+                )
+                .await
+                .map_err(map)?;
                 let result = changed(gateway, change).await;
                 drop(write);
                 tools_question::tell(gateway, ctx, notice).await;
                 result
             }
             "update" => {
+                let asked = changed_tools_in(gateway, &params, ctx).await?;
+                let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
+                let guard = gateway.config_updates.lock().await;
+                let now = changed_tools_in(gateway, &params, ctx).await?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), &approved, ctx)?;
+                if !approved.is_fresh()
+                    && let Some(reviewed) = ctx.reviewed_version()
+                {
+                    let current = version_identity(gateway, &params, ctx)
+                        .await?
+                        .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
+                    if current.as_deref() != Some(reviewed.as_str()) {
+                        return Err(invalid(
+                            "another change to this definition was saved meanwhile, so nothing was done",
+                        ));
+                    }
+                }
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
-                let guard = gateway.config_updates.lock().await;
                 let Some(current) = stored(gateway, &id, topic_id).await? else {
                     return Err(invalid(format!(
                         "no agent definition '{id}' exists {}; use action 'create' to add one",
@@ -796,18 +1071,37 @@ impl Tool for AgentDefinitionTool {
             }
             "delete" => {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
-                tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
+                let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let write = gateway.agent_definition_writes.lock().await;
+                let guard = gateway.config_updates.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
-                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref())?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), &approved, ctx)?;
+                if !approved.is_fresh()
+                    && let Some(reviewed) = ctx.reviewed_version()
+                {
+                    let current = version_identity(gateway, &params, ctx)
+                        .await?
+                        .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
+                    if current.as_deref() != Some(reviewed.as_str()) {
+                        return Err(invalid(
+                            "another change to this definition was saved meanwhile, so nothing was done",
+                        ));
+                    }
+                }
                 let notice =
                     tools_question::notice(gateway, ctx, now.is_some(), NAME, &params).await;
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
-                let change =
-                    service::delete_agent_definition(gateway, &id, topic_id, NAME, session_id(ctx))
-                        .await
-                        .map_err(map)?;
+                let change = service::delete_agent_definition_locked(
+                    gateway,
+                    guard,
+                    &id,
+                    topic_id,
+                    NAME,
+                    session_id(ctx),
+                )
+                .await
+                .map_err(map)?;
                 drop(write);
                 tools_question::tell(gateway, ctx, notice).await;
                 let mut answer = json!({

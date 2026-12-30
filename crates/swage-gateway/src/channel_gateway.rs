@@ -215,8 +215,17 @@ async fn handle_inbound(
     let session_id =
         ensure_session_for_origin(state, &origin, SessionResolutionPolicy::AllowDefaultTopic)
             .await?;
-    if let Some(response) =
-        answer_question(state, &origin, session_id, &text, chrono::Utc::now(), None).await?
+    if let Some(response) = answer_question(
+        state,
+        &origin,
+        session_id,
+        &text,
+        chrono::Utc::now(),
+        None,
+        None,
+        None,
+    )
+    .await?
     {
         return Ok(ChannelInboundResponse {
             delivered_to: vec![origin.home_target()],
@@ -272,7 +281,9 @@ async fn handle_inbound(
                 crate::turn::Limits::NONE,
             )
             .await?;
-            crate::question::waiting::let_go(state, session_id, found_holding).await?;
+            if let Some(holding) = found_holding {
+                crate::question::waiting::let_go(state, session_id, holding).await?;
+            }
             Ok(ChannelInboundResponse {
                 queued: Some(queued),
                 ..empty_response(session_id)
@@ -556,14 +567,27 @@ async fn answer_question(
     session_id: Uuid,
     text: &str,
     received_at: chrono::DateTime<chrono::Utc>,
+    sent_at: Option<chrono::DateTime<chrono::Utc>>,
+    external_message_id: Option<i64>,
     kept: Option<Uuid>,
 ) -> Result<Option<String>, GatewayError> {
-    let Some(answer) =
-        crate::question::chats::answer(state, origin, session_id, text, received_at).await?
+    let Some(answer) = crate::question::chats::answer_with_origin_meta(
+        state,
+        origin,
+        session_id,
+        text,
+        received_at,
+        sent_at,
+        external_message_id,
+    )
+    .await?
     else {
         return Ok(None);
     };
-    let mut taken = answer.give(state).await?;
+    let mut taken = answer.give_discarding(state, kept).await?;
+    // For notices or refusals that wrote no approval row, discard the inbox
+    // message now (an approval commit already discarded it atomically in the
+    // same transaction, making this a clean no-op).
     if let Some(message_id) = kept
         && let Err(error) = state
             .storage
@@ -635,6 +659,8 @@ async fn resolve_channel_destination(
         session_id,
         &row.content,
         row.received_at,
+        row.sent_at,
+        row.external_message_id,
         Some(row.id),
     )
     .await?
@@ -695,8 +721,12 @@ async fn queue_channel_rows(
         Err(error) => return Err(error),
     }
     // A turn that waits for an answer goes on, now that they said something
-    // else.
-    crate::question::waiting::let_go(state, session_id, found_holding).await
+    // else — releasing only the exact turn that held the session when this
+    // message was queued.
+    if let Some(holding) = found_holding {
+        crate::question::waiting::let_go(state, session_id, holding).await?;
+    }
+    Ok(())
 }
 
 /// Where the reply to a message goes, as kept with the message.
@@ -1034,6 +1064,51 @@ pub async fn deliver_to_targets(
         .map_or(Ok(()), Err)
 }
 
+/// Result of sending a question card to one linked chat.
+pub(crate) enum QuestionChatDelivery {
+    Delivered {
+        first_external_message_id: Option<i64>,
+        external_message_id: Option<i64>,
+    },
+    Uncertain,
+    Failed(GatewayError),
+}
+
+/// Deliver a question to one linked chat target, distinguishing confirmed
+/// delivery (with its first and final external message IDs where available)
+/// from uncertain outcomes (timeouts, redirects, partial chunk failures) and
+/// clean failures.
+pub(crate) async fn deliver_question_to_chat(
+    state: &AppState,
+    session_id: Uuid,
+    attribution: DeliveryAttribution,
+    target: &DeliveryTarget,
+    content: &str,
+) -> QuestionChatDelivery {
+    let deliveries = send_to_targets(
+        state,
+        Some(session_id),
+        attribution,
+        std::slice::from_ref(target),
+        content,
+    )
+    .await;
+    if !deliveries.uncertain.is_empty() {
+        return QuestionChatDelivery::Uncertain;
+    }
+    if !deliveries.delivered.is_empty() {
+        return QuestionChatDelivery::Delivered {
+            first_external_message_id: deliveries.first_external_message_id,
+            external_message_id: deliveries.last_external_message_id,
+        };
+    }
+    QuestionChatDelivery::Failed(
+        deliveries
+            .error
+            .unwrap_or_else(|| GatewayError::RuntimeError("chat delivery failed".into())),
+    )
+}
+
 #[derive(Default)]
 struct Deliveries {
     // The public list also includes development routes that take no
@@ -1042,6 +1117,8 @@ struct Deliveries {
     delivered: Vec<DeliveryTarget>,
     uncertain: Vec<DeliveryTarget>,
     failed: Vec<DeliveryTarget>,
+    first_external_message_id: Option<i64>,
+    last_external_message_id: Option<i64>,
     error: Option<GatewayError>,
 }
 
@@ -1061,8 +1138,17 @@ async fn send_to_targets(
                 Ok(outcome) => {
                     deliveries.delivered.push(target.clone());
                     match outcome {
-                        DeliveryOutcome::Sent => {
+                        DeliveryOutcome::Sent {
+                            first_external_message_id,
+                            external_message_id,
+                        } => {
                             deliveries.any_sent = true;
+                            if first_external_message_id.is_some() {
+                                deliveries.first_external_message_id = first_external_message_id;
+                            }
+                            if external_message_id.is_some() {
+                                deliveries.last_external_message_id = external_message_id;
+                            }
                             ("sent", None)
                         }
                         DeliveryOutcome::NotSent(why) => ("not_sent", Some(why.to_owned())),
@@ -1237,7 +1323,10 @@ impl<E: Into<GatewayError>> From<E> for DeliveryFailure {
 }
 
 pub(crate) enum DeliveryOutcome {
-    Sent,
+    Sent {
+        first_external_message_id: Option<i64>,
+        external_message_id: Option<i64>,
+    },
     /// The destination takes deliveries and sends none, and why.
     NotSent(&'static str),
 }
@@ -1269,7 +1358,10 @@ pub(crate) async fn deliver_to_target(
         } => Ok(DeliveryOutcome::NotSent(
             "development channel target is a deliberate no-op",
         )),
-        DeliveryTarget::LocalStorage => Ok(DeliveryOutcome::Sent),
+        DeliveryTarget::LocalStorage => Ok(DeliveryOutcome::Sent {
+            first_external_message_id: None,
+            external_message_id: None,
+        }),
         DeliveryTarget::Surface { surface_id } => {
             let session_id = session_id.ok_or_else(|| {
                 GatewayError::ValidationError(format!(
@@ -1303,7 +1395,10 @@ pub(crate) async fn deliver_to_target(
                 attribution.module_delivery(chrono::Utc::now()),
             )
             .await?;
-            Ok(DeliveryOutcome::Sent)
+            Ok(DeliveryOutcome::Sent {
+                first_external_message_id: None,
+                external_message_id: None,
+            })
         }
         DeliveryTarget::Channel {
             integration: ExternalChannelIntegration::Telegram,
@@ -1329,12 +1424,15 @@ pub(crate) async fn deliver_to_target(
             } else {
                 telegram.send_message(conversation, &text).await
             };
-            sent.map_err(|error| DeliveryFailure {
+            let range = sent.map_err(|error| DeliveryFailure {
                 unanswered: error.unanswered,
                 confirmed_parts: error.confirmed_parts,
                 error: error.into(),
             })?;
-            Ok(DeliveryOutcome::Sent)
+            Ok(DeliveryOutcome::Sent {
+                first_external_message_id: range.map(|(first, _)| first),
+                external_message_id: range.map(|(_, last)| last),
+            })
         }
         DeliveryTarget::Webhook { url } => {
             let parsed = reqwest::Url::parse(url).map_err(|error| {
@@ -1401,7 +1499,10 @@ pub(crate) async fn deliver_to_target(
                 .into());
             }
 
-            Ok(DeliveryOutcome::Sent)
+            Ok(DeliveryOutcome::Sent {
+                first_external_message_id: None,
+                external_message_id: None,
+            })
         }
     }
 }
@@ -1793,6 +1894,7 @@ mod tests {
                         external_id: conversation.into(),
                         sender: "person".into(),
                         content: content.into(),
+                        ..Default::default()
                     }],
                     "dev_dm",
                     "account",
@@ -1943,6 +2045,7 @@ mod tests {
                         external_id: conversation.into(),
                         sender: "person".into(),
                         content: conversation.into(),
+                        ..Default::default()
                     }],
                     "dev_dm",
                     "account",
@@ -2059,6 +2162,7 @@ mod tests {
                             external_id: content.into(),
                             sender: "person".into(),
                             content: content.into(),
+                            ..Default::default()
                         },
                     )
                     .collect(),

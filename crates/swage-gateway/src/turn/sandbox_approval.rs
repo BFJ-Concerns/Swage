@@ -28,6 +28,9 @@ pub(super) enum SandboxDegradationApproval {
     /// Nobody answered before the question's timer ran out, and its timeout
     /// policy ends the turn as a refusal would — but nobody refused.
     Expired,
+    /// The person sent another message before answering; the turn ends cleanly
+    /// without running unsandboxed and without interrupting as a timeout.
+    Superseded,
     Interrupted,
     Shutdown,
     Cancelled,
@@ -140,6 +143,7 @@ pub(super) async fn request_sandbox_degradation_approval(
 
     enum ApprovalWait {
         Decision(swage_agent::ApprovalDecision),
+        LetGo,
         Timeout,
         Cancelled,
     }
@@ -149,7 +153,7 @@ pub(super) async fn request_sandbox_degradation_approval(
         _ = cancel_token.cancelled() => ApprovalWait::Cancelled,
         decision = decision_rx => match decision {
             Ok(decision) => ApprovalWait::Decision(decision),
-            Err(_) => ApprovalWait::Timeout,
+            Err(_) => ApprovalWait::LetGo,
         },
         _ = async {
             match &timer {
@@ -159,86 +163,100 @@ pub(super) async fn request_sandbox_degradation_approval(
         } => ApprovalWait::Timeout,
     };
 
-    let outcome = match wait_result {
-        ApprovalWait::Decision(decision) if decision.is_approved() => {
-            state
-                .storage
-                .update_approval_state(
-                    approval.id,
-                    ApprovalState::Approved,
-                    decision.reason.as_deref(),
-                )
-                .await?;
-            let _ = ws_tx.send(ServerEvent::ApprovalConfirmed {
-                approval_id: approval.id,
-                decision: "approved".to_string(),
-                reason: decision.reason,
+    let superseded = matches!(wait_result, ApprovalWait::LetGo | ApprovalWait::Timeout)
+        && state
+            .storage
+            .get_approval(approval.id)
+            .await?
+            .is_some_and(|record| {
+                record.state == ApprovalState::Expired
+                    && record.decision_reason.as_deref()
+                        == Some(swage_agent::approval::SUPERSEDED_BY_MESSAGE)
             });
-            crate::service::announce_session_updated(&state.broadcast, session_id);
-            SandboxDegradationApproval::Approved
-        }
-        ApprovalWait::Decision(decision) => {
-            state
-                .storage
-                .update_approval_state(
-                    approval.id,
-                    ApprovalState::Rejected,
-                    decision.reason.as_deref(),
-                )
-                .await?;
-            let _ = ws_tx.send(ServerEvent::ApprovalConfirmed {
-                approval_id: approval.id,
-                decision: "rejected".to_string(),
-                reason: decision.reason,
-            });
-            crate::service::announce_session_updated(&state.broadcast, session_id);
-            SandboxDegradationApproval::Rejected
-        }
-        ApprovalWait::Timeout => {
-            state
-                .storage
-                .update_approval_state(
-                    approval.id,
-                    ApprovalState::Expired,
-                    Some("approval timed out"),
-                )
-                .await?;
-            let _ = ws_tx.send(ServerEvent::ApprovalExpired {
-                approval_id: approval.id,
-                timeout_policy: timeout_policy.to_string(),
-            });
-            crate::service::announce_session_updated(&state.broadcast, session_id);
-            match timeout_policy {
-                ApprovalTimeoutPolicy::Reject => SandboxDegradationApproval::Expired,
-                ApprovalTimeoutPolicy::Interrupt => SandboxDegradationApproval::Interrupted,
+    let outcome = if superseded {
+        SandboxDegradationApproval::Superseded
+    } else {
+        match wait_result {
+            ApprovalWait::Decision(decision) if decision.is_approved() => {
+                state
+                    .storage
+                    .update_approval_state(
+                        approval.id,
+                        ApprovalState::Approved,
+                        decision.reason.as_deref(),
+                    )
+                    .await?;
+                let _ = ws_tx.send(ServerEvent::ApprovalConfirmed {
+                    approval_id: approval.id,
+                    decision: "approved".to_string(),
+                    reason: decision.reason,
+                });
+                crate::service::announce_session_updated(&state.broadcast, session_id);
+                SandboxDegradationApproval::Approved
             }
-        }
-        ApprovalWait::Cancelled => {
-            let stopped = state
-                .turn_ownership
-                .session(session_id)
-                .stop_reason(turn_id)
-                .await;
-            let shutting_down = stopped.is_none()
-                && state
-                    .turn_shutdown_started
-                    .load(std::sync::atomic::Ordering::Acquire);
-            let (outcome, reason) = if shutting_down {
-                (
-                    SandboxDegradationApproval::Shutdown,
-                    crate::shutdown::TURN_SHUTDOWN_REASON.into(),
-                )
-            } else {
-                (
-                    SandboxDegradationApproval::Cancelled,
-                    stopped.unwrap_or("turn cancelled".into()),
-                )
-            };
-            state
-                .storage
-                .update_approval_state(approval.id, ApprovalState::Expired, Some(&reason))
-                .await?;
-            outcome
+            ApprovalWait::Decision(decision) => {
+                state
+                    .storage
+                    .update_approval_state(
+                        approval.id,
+                        ApprovalState::Rejected,
+                        decision.reason.as_deref(),
+                    )
+                    .await?;
+                let _ = ws_tx.send(ServerEvent::ApprovalConfirmed {
+                    approval_id: approval.id,
+                    decision: "rejected".to_string(),
+                    reason: decision.reason,
+                });
+                crate::service::announce_session_updated(&state.broadcast, session_id);
+                SandboxDegradationApproval::Rejected
+            }
+            ApprovalWait::Timeout | ApprovalWait::LetGo => {
+                state
+                    .storage
+                    .update_approval_state(
+                        approval.id,
+                        ApprovalState::Expired,
+                        Some("approval timed out"),
+                    )
+                    .await?;
+                let _ = ws_tx.send(ServerEvent::ApprovalExpired {
+                    approval_id: approval.id,
+                    timeout_policy: timeout_policy.to_string(),
+                });
+                crate::service::announce_session_updated(&state.broadcast, session_id);
+                match timeout_policy {
+                    ApprovalTimeoutPolicy::Reject => SandboxDegradationApproval::Expired,
+                    ApprovalTimeoutPolicy::Interrupt => SandboxDegradationApproval::Interrupted,
+                }
+            }
+            ApprovalWait::Cancelled => {
+                let stopped = state
+                    .turn_ownership
+                    .session(session_id)
+                    .stop_reason(turn_id)
+                    .await;
+                let shutting_down = stopped.is_none()
+                    && state
+                        .turn_shutdown_started
+                        .load(std::sync::atomic::Ordering::Acquire);
+                let (outcome, reason) = if shutting_down {
+                    (
+                        SandboxDegradationApproval::Shutdown,
+                        crate::shutdown::TURN_SHUTDOWN_REASON.into(),
+                    )
+                } else {
+                    (
+                        SandboxDegradationApproval::Cancelled,
+                        stopped.unwrap_or("turn cancelled".into()),
+                    )
+                };
+                state
+                    .storage
+                    .update_approval_state(approval.id, ApprovalState::Expired, Some(&reason))
+                    .await?;
+                outcome
+            }
         }
     };
 

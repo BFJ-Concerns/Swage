@@ -281,7 +281,11 @@ export function createConnectionStore(
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         ...(threadId ? { thread_id: threadId } : {}),
         ...(selectedModelId ? { selected_model_id: selectedModelId } : {}),
-        ...(answeringApprovalId ? { answering_approval_id: answeringApprovalId } : {}),
+        ...(typeof answeringApprovalId === "string"
+          ? { answering_approval_id: answeringApprovalId }
+          : answeringApprovalId === null
+            ? { no_question_shown: true }
+            : {}),
       });
     },
 

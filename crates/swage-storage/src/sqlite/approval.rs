@@ -328,6 +328,17 @@ fn canonical_json(value: &serde_json::Value) -> String {
     }
 }
 
+fn json_contains_redacted(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains(swage_core::REDACTED_SECRET),
+        serde_json::Value::Array(items) => items.iter().any(json_contains_redacted),
+        serde_json::Value::Object(map) => map.iter().any(|(key, val)| {
+            key.contains(swage_core::REDACTED_SECRET) || json_contains_redacted(val)
+        }),
+        _ => false,
+    }
+}
+
 /// SHA-384 hex digest of the canonical unmasked `(tool_name, tool_arguments)`,
 /// computed before secret values are redacted so two calls differing only in
 /// which stored secret they hold never compare equal.
@@ -655,6 +666,27 @@ pub(super) fn forget_remembered_answer(
     Ok(())
 }
 
+/// Discard a pending channel inbox message inside the active approval
+/// transaction so a crash after committing the decision can never replay
+/// the accepted answer as ordinary input or against another question.
+fn discard_inbox_message_in_tx(
+    conn: &rusqlite::Connection,
+    inbox_message_id: Option<Uuid>,
+) -> rusqlite::Result<()> {
+    let Some(message_id) = inbox_message_id else {
+        return Ok(());
+    };
+    conn.execute(
+        "UPDATE channel_inbound_messages
+         SET state = 'discarded', discard_reason = 'answered_question'
+         WHERE id = ?1
+           AND state = 'pending'
+           AND NOT EXISTS (SELECT 1 FROM turn_queue_channel_messages q WHERE q.message_id = channel_inbound_messages.id)",
+        params![message_id.to_string()],
+    )?;
+    Ok(())
+}
+
 /// Settle the question `id`, where a turn still waits on it. A question
 /// somebody else settled first keeps their answer, and one left to its session
 /// is settled as the session's, with what follows from its answer, however it
@@ -835,6 +867,67 @@ impl ApprovalStore for SqliteStorage {
             .await
     }
 
+    async fn reopen_approval_carrying_digest(
+        &self,
+        approval: NewApprovalRequest,
+        from_approval_id: Uuid,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        let already_redacted = approval
+            .tool_name
+            .as_deref()
+            .is_some_and(|name| name.contains(swage_core::REDACTED_SECRET))
+            || approval
+                .tool_arguments
+                .as_ref()
+                .is_some_and(json_contains_redacted);
+        let fresh_digest = (!already_redacted)
+            .then(|| {
+                call_digest(
+                    approval.tool_name.as_deref(),
+                    approval.tool_arguments.as_ref(),
+                )
+            })
+            .flatten();
+        let mut approval = self.masked_question(approval);
+        self.with_conn(move |conn| {
+            let source: Option<(Option<String>, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT call_digest, tool_name, tool_arguments
+                     FROM approval_requests WHERE id = ?1",
+                    params![from_approval_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let digest = if approval.tool_name.is_some() {
+                match source {
+                    Some((Some(stored_digest), _, _)) => Some(stored_digest),
+                    Some((None, source_tool, source_args))
+                        if source_tool
+                            .as_deref()
+                            .is_some_and(|n| n.contains(swage_core::REDACTED_SECRET))
+                            || source_args
+                                .as_deref()
+                                .is_some_and(|a| a.contains(swage_core::REDACTED_SECRET)) =>
+                    {
+                        // Upgraded masked row whose unmasked call was never
+                        // hashed: never hash the redacted text and never offer
+                        // an unusable one-time scope.
+                        approval.offered.retain(|scope| !scope.is_once());
+                        None
+                    }
+                    _ => fresh_digest,
+                }
+            } else {
+                None
+            };
+            if approval.offered.is_empty() {
+                return Ok(None);
+            }
+            insert_question(conn, Uuid::new_v4(), &approval, digest.as_deref()).map(Some)
+        })
+        .await
+    }
+
     async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError> {
         self.with_conn(move |conn| {
             conn.query_row(
@@ -863,6 +956,17 @@ impl ApprovalStore for SqliteStorage {
         session_id: Uuid,
         id: Uuid,
         decision: crate::model::SessionQuestionDecision,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+        self.decide_session_question_discarding(session_id, id, decision, None)
+            .await
+    }
+
+    async fn decide_session_question_discarding(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+        decision: crate::model::SessionQuestionDecision,
+        discard_inbox_id: Option<Uuid>,
     ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
         use crate::model::SessionQuestionDecision;
 
@@ -895,6 +999,18 @@ impl ApprovalStore for SqliteStorage {
                             for answer in remember {
                                 store_remembered_answer(tx, answer, Some(id))?;
                             }
+                            tx.execute(
+                                "DELETE FROM unsettled_changes WHERE question_id = ?1",
+                                [id.to_string()],
+                            )?;
+                            (ApprovalState::Approved, reason)
+                        }
+                        SessionQuestionDecision::AllowCovered { scope, reason } => {
+                            if !schedule_matches_in_tx(tx, id)? {
+                                return Ok(false);
+                            }
+                            allowed_for = Some(scope_column(scope)?);
+                            used_at = Some(Utc::now());
                             tx.execute(
                                 "DELETE FROM unsettled_changes WHERE question_id = ?1",
                                 [id.to_string()],
@@ -941,6 +1057,7 @@ impl ApprovalStore for SqliteStorage {
                         ],
                     )?;
                     sync_tool_call_status(tx, id, &outcome.to_string())?;
+                    discard_inbox_message_in_tx(tx, discard_inbox_id)?;
                     Ok(true)
                 })
             })
@@ -1042,9 +1159,28 @@ impl ApprovalStore for SqliteStorage {
         state: ApprovalState,
         reason: Option<&str>,
     ) -> Result<bool, StorageError> {
-        let reason = reason.map(|s| s.to_owned());
-        self.with_conn(move |conn| settle(conn, id, state, reason.as_deref(), None))
+        self.update_approval_state_discarding(id, state, reason, None)
             .await
+    }
+
+    async fn update_approval_state_discarding(
+        &self,
+        id: Uuid,
+        state: ApprovalState,
+        reason: Option<&str>,
+        discard_inbox_id: Option<Uuid>,
+    ) -> Result<bool, StorageError> {
+        let reason = reason.map(|s| s.to_owned());
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let settled = settle(&tx, id, state, reason.as_deref(), None)?;
+            if settled {
+                discard_inbox_message_in_tx(&tx, discard_inbox_id)?;
+            }
+            tx.commit()?;
+            Ok(settled)
+        })
+        .await
     }
 
     async fn set_approval_deadline(
@@ -1139,7 +1275,7 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn use_answer(
+    async fn use_answer_for_change(
         &self,
         sessions: Vec<Uuid>,
         turn_id: Option<Uuid>,
@@ -1147,6 +1283,7 @@ impl ApprovalStore for SqliteStorage {
         mut asked: QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<AlsoOpens>,
+        expected_change_digest: Option<String>,
     ) -> Result<Option<ApprovalRequest>, StorageError> {
         // Compute the unmasked call digest before masking so two calls
         // differing only in which stored secret they hold never compare equal.
@@ -1171,7 +1308,7 @@ impl ApprovalStore for SqliteStorage {
                      WHERE state = 'approved' AND used_at IS NULL AND owner_session_id = ?1
                      ORDER BY created_at ASC"
                 ))?;
-                let mut unused = Vec::new();
+                let mut unused: Vec<(ApprovalRequest, Option<String>)> = Vec::new();
                 for session in &sessions {
                     for row in stmt.query_map(params![session.to_string()], |row| {
                         Ok((
@@ -1179,20 +1316,69 @@ impl ApprovalStore for SqliteStorage {
                             row.get::<_, Option<String>>("call_digest")?,
                         ))
                     })? {
-                        unused.push(row?);
+                        let (answer, digest) = row?;
+                        if !unused.iter().any(|(existing, _)| existing.id == answer.id) {
+                            unused.push((answer, digest));
+                        }
+                    }
+                }
+                if let Some(sched_id) = schedule_id {
+                    // A schedule's reopened or left-waiting question may sit in
+                    // its maker, continuation or notice conversation rather than
+                    // a fresh run's own session; match any unused approved answer
+                    // placed for this schedule.
+                    let mut sched_stmt = tx.prepare(&format!(
+                        "SELECT {APPROVAL_COLUMNS}, call_digest FROM session_questions
+                         WHERE state = 'approved' AND used_at IS NULL
+                           AND json_extract(place, '$.schedule_id') = ?1
+                         ORDER BY created_at ASC"
+                    ))?;
+                    for row in sched_stmt.query_map(params![sched_id.to_string()], |row| {
+                        Ok((
+                            row_to_approval(row)?,
+                            row.get::<_, Option<String>>("call_digest")?,
+                        ))
+                    })? {
+                        let (answer, digest) = row?;
+                        if !unused.iter().any(|(existing, _)| existing.id == answer.id) {
+                            unused.push((answer, digest));
+                        }
                     }
                 }
                 unused
             };
-            let Some((mut answer, _)) = unused.into_iter().find(|(answer, stored_digest)| {
-                let digest_matches = match (stored_digest.as_deref(), incoming_digest.as_deref()) {
-                    (Some(stored), Some(incoming)) => stored == incoming,
-                    // Masked arguments alone cannot tell two commands apart.
-                    _ => !masked_command,
-                };
-                digest_matches
-                    && answer.allows_once(&asked, call.as_ref(), &also_opens, schedule_id)
-            }) else {
+            let mut matched = None;
+            for (answer, stored_digest) in unused {
+                let masked_without_digest = stored_digest.is_none()
+                    && (answer
+                        .tool_name
+                        .as_deref()
+                        .is_some_and(|name| name.contains(swage_core::REDACTED_SECRET))
+                        || answer
+                            .tool_arguments
+                            .as_ref()
+                            .is_some_and(json_contains_redacted));
+                let digest_matches = !masked_without_digest
+                    && match (stored_digest.as_deref(), incoming_digest.as_deref()) {
+                        (Some(stored), Some(incoming)) => stored == incoming,
+                        // Masked arguments alone cannot tell two commands apart.
+                        _ => !masked_command,
+                    };
+                if digest_matches
+                    && answer.allows_once(
+                        &asked,
+                        call.as_ref(),
+                        &also_opens,
+                        schedule_id,
+                        expected_change_digest.as_deref(),
+                    )
+                    && schedule_matches_in_tx(&tx, answer.id)?
+                {
+                    matched = Some(answer);
+                    break;
+                }
+            }
+            let Some(mut answer) = matched else {
                 return Ok(None);
             };
             let now = Utc::now();
@@ -1236,24 +1422,172 @@ impl ApprovalStore for SqliteStorage {
         conversation: &str,
         sent_at: DateTime<Utc>,
     ) -> Result<(), StorageError> {
+        self.record_chat_delivery_outcome(
+            approval_id,
+            integration,
+            account,
+            conversation,
+            sent_at,
+            crate::model::ChatDeliveryStatus::Delivered,
+            None,
+        )
+        .await
+    }
+
+    async fn record_chat_delivery_range(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+        started_at: DateTime<Utc>,
+        sent_at: DateTime<Utc>,
+        status: crate::model::ChatDeliveryStatus,
+        first_external_message_id: Option<i64>,
+        external_message_id: Option<i64>,
+    ) -> Result<(), StorageError> {
         let integration = integration.to_owned();
         let account = account.to_owned();
         let conversation = conversation.to_owned();
+        let started_at = started_at.to_rfc3339();
         let sent_at = sent_at.to_rfc3339();
+        let first_id = first_external_message_id.or(external_message_id);
         self.with_conn(move |conn| {
             conn.execute(
-                "INSERT OR IGNORE INTO approval_chat_deliveries
-                 (approval_id, integration, account, conversation, sent_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO approval_chat_deliveries
+                 (approval_id, integration, account, conversation, started_at, sent_at, delivery_status, first_external_message_id, external_message_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(approval_id, integration, account, conversation) DO UPDATE SET
+                   started_at = MIN(COALESCE(approval_chat_deliveries.started_at, excluded.started_at), excluded.started_at),
+                   sent_at = excluded.sent_at,
+                   delivery_status = excluded.delivery_status,
+                   first_external_message_id = COALESCE(excluded.first_external_message_id, approval_chat_deliveries.first_external_message_id),
+                   external_message_id = excluded.external_message_id",
                 params![
                     approval_id.to_string(),
                     integration,
                     account,
                     conversation,
-                    sent_at
+                    started_at,
+                    sent_at,
+                    status.as_str(),
+                    first_id,
+                    external_message_id,
                 ],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn record_chat_delivery_outcome(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+        sent_at: DateTime<Utc>,
+        status: crate::model::ChatDeliveryStatus,
+        external_message_id: Option<i64>,
+    ) -> Result<(), StorageError> {
+        self.record_chat_delivery_range(
+            approval_id,
+            integration,
+            account,
+            conversation,
+            sent_at,
+            sent_at,
+            status,
+            external_message_id,
+            external_message_id,
+        )
+        .await
+    }
+
+    async fn remove_chat_delivery(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+    ) -> Result<(), StorageError> {
+        let integration = integration.to_owned();
+        let account = account.to_owned();
+        let conversation = conversation.to_owned();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM approval_chat_deliveries
+                 WHERE approval_id = ?1 AND integration = ?2 AND account = ?3 AND conversation = ?4",
+                params![approval_id.to_string(), integration, account, conversation],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn mark_chat_delivery_answered(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+    ) -> Result<(), StorageError> {
+        let integration = integration.to_owned();
+        let account = account.to_owned();
+        let conversation = conversation.to_owned();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE approval_chat_deliveries
+                 SET answered_here = 1
+                 WHERE approval_id = ?1 AND integration = ?2 AND account = ?3 AND conversation = ?4",
+                params![approval_id.to_string(), integration, account, conversation],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn chat_delivery_records_for(
+        &self,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+    ) -> Result<Vec<crate::model::ChatQuestionDelivery>, StorageError> {
+        let integration = integration.to_owned();
+        let account = account.to_owned();
+        let conversation = conversation.to_owned();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {APPROVAL_COLUMNS}, q.chat_code, COALESCE(d.started_at, d.sent_at) AS delivery_started_at, d.sent_at, d.delivery_status, d.first_external_message_id, d.external_message_id, d.answered_here
+                 FROM approval_chat_deliveries d
+                 JOIN session_questions q ON q.id = d.approval_id
+                 WHERE d.integration = ?1 AND d.account = ?2 AND d.conversation = ?3
+                 ORDER BY q.created_at ASC"
+            ))?;
+            let rows = stmt.query_map(params![integration, account, conversation], |row| {
+                let question = row_to_approval(row)?;
+                let chat_code = row
+                    .get::<_, Option<i64>>("chat_code")?
+                    .and_then(|c| u64::try_from(c).ok());
+                let started_at = parse_dt(&row.get::<_, String>("delivery_started_at")?)?;
+                let sent_at = parse_dt(&row.get::<_, String>("sent_at")?)?;
+                let status_str: String = row.get("delivery_status")?;
+                let first_external_message_id: Option<i64> =
+                    row.get("first_external_message_id")?;
+                let external_message_id: Option<i64> = row.get("external_message_id")?;
+                let answered_here = row.get::<_, i64>("answered_here")? != 0;
+                Ok(crate::model::ChatQuestionDelivery {
+                    question,
+                    chat_code,
+                    started_at,
+                    sent_at,
+                    status: crate::model::ChatDeliveryStatus::from_column(&status_str),
+                    first_external_message_id,
+                    external_message_id,
+                    answered_here,
+                })
+            })?;
+            rows.collect()
         })
         .await
     }
@@ -1264,28 +1598,13 @@ impl ApprovalStore for SqliteStorage {
         account: &str,
         conversation: &str,
     ) -> Result<Vec<(ApprovalRequest, Option<u64>, DateTime<Utc>)>, StorageError> {
-        let integration = integration.to_owned();
-        let account = account.to_owned();
-        let conversation = conversation.to_owned();
-        self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS}, q.chat_code, d.sent_at
-                 FROM approval_chat_deliveries d
-                 JOIN session_questions q ON q.id = d.approval_id
-                 WHERE d.integration = ?1 AND d.account = ?2 AND d.conversation = ?3
-                 ORDER BY q.created_at ASC"
-            ))?;
-            let rows = stmt.query_map(params![integration, account, conversation], |row| {
-                let question = row_to_approval(row)?;
-                let code = row
-                    .get::<_, Option<i64>>("chat_code")?
-                    .and_then(|c| u64::try_from(c).ok());
-                let sent_at = parse_dt(&row.get::<_, String>("sent_at")?)?;
-                Ok((question, code, sent_at))
-            })?;
-            rows.collect()
-        })
-        .await
+        let records = self
+            .chat_delivery_records_for(integration, account, conversation)
+            .await?;
+        Ok(records
+            .into_iter()
+            .map(|r| (r.question, r.chat_code, r.sent_at))
+            .collect())
     }
 
     async fn answers_not_ended(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
@@ -1585,6 +1904,19 @@ impl ApprovalStore for SqliteStorage {
         answer: RememberedAnswer,
         login: Option<(Uuid, u32)>,
     ) -> Result<Option<bool>, StorageError> {
+        self.approve_and_remember_discarding(id, reason, alternative, answer, login, None)
+            .await
+    }
+
+    async fn approve_and_remember_discarding(
+        &self,
+        id: Uuid,
+        reason: Option<&str>,
+        alternative: Option<u32>,
+        answer: RememberedAnswer,
+        login: Option<(Uuid, u32)>,
+        discard_inbox_id: Option<Uuid>,
+    ) -> Result<Option<bool>, StorageError> {
         let reason = reason.map(str::to_owned);
         self.with_conn(move |conn| {
             let transaction = conn.unchecked_transaction()?;
@@ -1604,6 +1936,7 @@ impl ApprovalStore for SqliteStorage {
             if stands {
                 store_remembered_answer(&transaction, answer, Some(id))?;
             }
+            discard_inbox_message_in_tx(&transaction, discard_inbox_id)?;
             transaction.commit()?;
             Ok(Some(stands))
         })
