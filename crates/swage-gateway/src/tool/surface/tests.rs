@@ -1057,6 +1057,52 @@ async fn a_catalogue_reader_can_copy_but_cannot_open_or_change_a_saved_entry() {
     assert_eq!(call(json!({"action":"list"})).await["entries"], json!([]));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn padded_actions_discard_only_declared_fields_the_action_never_reads() {
+    let (ctx, _, _) = session_ctx().await;
+    let d = dispatcher(&[WRITE_TOOL, LIBRARY_TOOL], &[]);
+    let created = d
+        .dispatch(
+            WRITE_TOOL,
+            json!({"action":"create","title":"Plan","source":"","tags":[],"module_id":null}),
+            &ctx,
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(created["title"], "Plan");
+    let list = d
+        .dispatch(
+            LIBRARY_TOOL,
+            json!({"action":"list","entry_id":"","title":"","tags":[]}),
+            &ctx,
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(list["entries"], json!([]));
+    for (tool, params) in [
+        (WRITE_TOOL, json!({"action":"create","title":42,"tags":[]})),
+        (
+            WRITE_TOOL,
+            json!({"action":"create","title":"Plan","sources":""}),
+        ),
+        (
+            WRITE_TOOL,
+            json!({"action":"create","title":"Plan","session_id":Uuid::new_v4()}),
+        ),
+        (LIBRARY_TOOL, json!({"action":"list","tag":[],"title":""})),
+        (
+            LIBRARY_TOOL,
+            json!({"action":"add","entry_id":"bad","tag":""}),
+        ),
+    ] {
+        assert!(d.dispatch(tool, params, &ctx, "gateway").await.is_err());
+    }
+}
+
 tokio::task_local! {
     pub(super) static AFTER_READING: Arc<tokio::sync::Barrier>;
 }

@@ -17,6 +17,7 @@ use swage_core::ToolError;
 use swage_tool::{
     approval_subject::{ReviewedVersion, VersionReview},
     context::ToolContext,
+    normalisation::retain_action_arguments,
     operation::{self, Operation},
     session_policy::CallEffect,
     tool::{AboutOtherTools, Tool},
@@ -286,6 +287,49 @@ impl Tool for WorkflowTool {
     fn requires_device_execution(&self) -> bool {
         true
     }
+    fn normalise_call(&self, mut params: Value) -> Value {
+        if params.get("previous").is_some() {
+            return params;
+        }
+        // Keep grant selectors, conflicting targets and acknowledgements
+        // for the permission and validation checks, even when padded.
+        let fields: &[&str] = match self.name {
+            WORKFLOW_SCRIPTS => match params["action"].as_str() {
+                Some("list") => &["topic_id"],
+                Some("read") => &["topic_id", "name"],
+                _ => return params,
+            },
+            WORKFLOW_CONTROL => match params["action"].as_str() {
+                Some("answer") => &["question_id", "verdict", "fields", "note"],
+                Some("post_event") => &["kind", "payload"],
+                Some("stop" | "resume") => &[],
+                Some("discussion_open") => &["title", "body", "send_id"],
+                Some("discussion_reply") => &["discussion_id", "body", "send_id", "reply_to"],
+                Some("discussion_follow" | "discussion_leave") => &["discussion_id"],
+                _ => return params,
+            },
+            WORKFLOW_INSPECT => match params["view"].as_str() {
+                Some("questions" | "ending" | "journal") => &[],
+                Some("discussions") => &["discussion_id", "post_id", "after_post_seq"],
+                _ => return params,
+            },
+            _ => return params,
+        };
+        retain_action_arguments(&mut params, &full(self.name).1, |key| {
+            matches!(
+                key,
+                "action"
+                    | "view"
+                    | "run_id"
+                    | "topic_id"
+                    | "any_topic"
+                    | "for_person"
+                    | "acknowledge_run_ids"
+            ) || fields.contains(&key)
+        });
+        params
+    }
+
     fn effect(&self, p: &Value) -> CallEffect {
         operation::select(self.name, p)
             .ok()

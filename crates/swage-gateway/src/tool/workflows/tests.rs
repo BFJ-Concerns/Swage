@@ -184,10 +184,10 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
             .is_err(),
         "cannot stand in on own work"
     );
-    assert_eq!(
-        call(WORKFLOW_CONTROL, reply(first, "yes")).await["answered"],
-        true
-    );
+    let mut padded = reply(first, "yes");
+    padded["title"] = json!("");
+    padded["body"] = json!("");
+    assert_eq!(call(WORKFLOW_CONTROL, padded).await["answered"], true);
     let watch = async |ending: bool| {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
@@ -717,5 +717,39 @@ async fn listing_holds_and_reading_a_run_keep_their_own_approvals() {
         )
         .await
         .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn padded_workflow_actions_keep_their_targets_and_grants() {
+    let (state, session) = sqlite_state_with_session().await;
+    let d = dispatcher(&["workflow_list", "workflow_hold"]);
+    let ctx = context(&state, session, &d);
+    for (tool, args) in [
+        (
+            WORKFLOW_SCRIPTS,
+            json!({"action":"list","source":null,"description":null}),
+        ),
+        (
+            WORKFLOW_INSPECT,
+            json!({"view":"questions","worker_id":"","before_event_seq":0}),
+        ),
+    ] {
+        d.dispatch(tool, args, &ctx, "gateway").await.unwrap();
+    }
+    for (tool, args) in [
+        (
+            WORKFLOW_SCRIPTS,
+            json!({"action":"list","topic_id":"current","source":""}),
+        ),
+        (
+            WORKFLOW_CONTROL,
+            json!({"action":"answer","question_id":format!("hold:{session}:{session}"),"for_person":true,"verdict":"yes","body":""}),
+        ),
+    ] {
+        assert!(matches!(
+            d.dispatch(tool, args, &ctx, "gateway").await,
+            Err(ToolError::PermissionDenied { .. })
+        ));
     }
 }
