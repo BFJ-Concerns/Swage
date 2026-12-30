@@ -97,7 +97,11 @@ async fn a_saved_edit_can_delete_a_passage_at_revision_zero() {
         .await
         .unwrap()
         .result;
-    assert_eq!(edited["module"]["source"], "title");
+    let read = SurfaceReadTool
+        .execute(json!({"surface_id":surface}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(read["modules"][0]["source"], "title");
     assert_eq!(edited["module"]["revision"], 1);
 }
 
@@ -145,7 +149,12 @@ async fn unused_write_fields_do_not_select_operations_or_hide_invalid_arguments(
         .await
         .unwrap()
         .result;
-    assert_eq!(write["module"]["source"], "Text");
+    let read = SurfaceReadTool
+        .execute(json!({"surface_id":created["id"]}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(read["modules"][0]["source"], "Text");
+    assert_eq!(read["modules"][0]["id"], write["module"]["id"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -175,7 +184,7 @@ async fn an_empty_source_through_the_dispatcher_clears_the_module() {
         .unwrap()
         .result;
     assert_eq!(cleared["outcome"], "written");
-    assert_eq!(cleared["module"]["source"], "");
+    assert_eq!(cleared["module"]["id"], json!(ids[0]));
     let stored = state
         .storage
         .get_surface_module(ids[0])
@@ -919,10 +928,11 @@ async fn a_surface_grant_alone_edits_another_page_and_restores_what_was_removed(
     let edit = json!({"action":"edit","session_id":other,"surface_id":id,"module_id":module["id"],
         "expected_revision":module["revision"],"old_text":"First","new_text":"Final"});
     let changed = call(WRITE_TOOL, edit.clone()).await;
-    assert_eq!(changed["module"]["source"], "Final draft");
+    assert_eq!(changed["module"]["revision"], 1);
     let stale = call(WRITE_TOOL, edit).await;
     assert_eq!(stale["outcome"], "stale");
-    assert_eq!(stale["current"], changed["module"]);
+    assert_eq!(stale["current"]["source"], "Final draft");
+    assert_eq!(stale["current"]["revision"], changed["module"]["revision"]);
     let note = call(
         WRITE_TOOL,
         json!({"action":"add_note","session_id":other,"surface_id":id,
@@ -947,14 +957,14 @@ async fn a_surface_grant_alone_edits_another_page_and_restores_what_was_removed(
         "note_id":note["id"],"module_id":module["id"],"note":"Checked"}),
     )
     .await;
-    assert_eq!(edited["body"], "Checked");
+    assert_eq!(edited["id"], note["id"]);
     let removed = call(
         WRITE_TOOL,
         json!({"action":"remove_note","session_id":other,"surface_id":id,"note_id":note["id"]}),
     )
     .await;
     let restored = call(WRITE_TOOL,json!({"action":"restore_note","session_id":other,"surface_id":id,"note_id":removed["note_id"]})).await;
-    assert_eq!(restored["body"], "Checked");
+    assert_eq!(restored["id"], note["id"]);
     call(WRITE_TOOL,json!({"action":"resolve_note","session_id":other,"surface_id":id,"module_id":module["id"],"note_id":note["id"]})).await;
     let removed = call(
         WRITE_TOOL,
@@ -1066,6 +1076,7 @@ async fn a_catalogue_reader_can_copy_but_cannot_open_or_change_a_saved_entry() {
     let update = call(json!({"action":"update","entry_id":entry,"add_tags":["Planning"]})).await;
     assert_eq!(update["id"], *entry);
     assert_eq!(update["tags"], json!(["planning"]));
+    assert!(!update.to_string().contains("Private content"));
     call(json!({"action":"remove","entry_id":entry})).await;
     assert_eq!(call(json!({"action":"list"})).await["entries"], json!([]));
 }
@@ -1193,5 +1204,58 @@ async fn a_racing_writer_keeps_their_revision_and_history_even_if_it_was_predict
             assert!(writes.iter().any(|e| e.metadata["prior_source"] == "Draft"
                 && e.metadata["new_source"] == "Their change"));
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_receipt_names_the_change_without_returning_the_page_or_resolved_notes() {
+    let (ctx, _, session) = session_ctx().await;
+    let d = dispatcher(&[WRITE_TOOL], &[]);
+    let call = async |args| {
+        d.dispatch(WRITE_TOOL, args, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    let (page, _) = surface_with(&ctx, &["First"]).await;
+    let link = format!("/conversations/{session}/surfaces/{page}");
+    let source = "draft ".repeat(2000);
+    let added = call(json!({"action":"append","surface_id":page,"source":source})).await;
+    assert_eq!(added["view_url"], link);
+    assert_eq!(added["module"]["revision"], 0);
+    let module = &added["module"]["id"];
+    let note = call(
+        json!({"action":"add_note","surface_id":page,"module_id":module,"note":"private note"}),
+    )
+    .await;
+    let resolve = json!({"action":"resolve_note","surface_id":page,"note_id":note["id"]});
+    let resolved = call(resolve.clone()).await;
+    let rename = call(json!({"action":"rename","surface_id":page,"title":"Changed"})).await;
+    let moved =
+        call(json!({"action":"move","surface_id":page,"module_id":module,"position":0})).await;
+    let saved = call(
+        json!({"action":"save_to_library","surface_id":page,"name":"Plan","description":"A plan"}),
+    )
+    .await;
+    assert!(saved["id"].is_string());
+    let rewrite = json!({"action":"rewrite","surface_id":page,"module_id":module,"expected_revision":0,"source":"Short"});
+    let written = call(rewrite.clone()).await;
+    assert_eq!(written["module"]["revision"], 1);
+    assert!(written["removed_extent"].is_object());
+    let conflict = call(rewrite).await;
+    assert_eq!(conflict["current"]["source"], "Short");
+    for result in [
+        &rename,
+        &moved,
+        &written,
+        &conflict,
+        &resolved,
+        &call(resolve).await,
+    ] {
+        assert!(!result.to_string().contains("private note"));
+        assert_eq!(result["view_url"], link);
+    }
+    for receipt in [added, rename, moved, saved, written] {
+        assert!(receipt.to_string().len() < 1024);
     }
 }

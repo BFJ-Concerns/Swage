@@ -330,3 +330,51 @@ async fn replace(
     }
     Ok(result)
 }
+
+/// Existing programs use the full rows and their order. A model needs
+/// just the changed item and its revision, except when reconciling a
+/// conflict. The grant of this call governs both forms of the result.
+pub(super) fn result(mut value: Value, module_id: Option<Value>, full: bool, wide: bool) -> Value {
+    let fields = value.as_object_mut().expect("surface change result");
+    if !wide {
+        // Resolving by id is idempotent, including on an already closed
+        // note. Its text must not become readable just by resolving it.
+        if fields.get("resolved_at").is_some_and(|v| !v.is_null()) {
+            fields.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "id" | "module_id" | "resolved_at" | "view_url"
+                )
+            });
+        }
+        let keep_open = |module: &mut Value| {
+            if let Some(notes) = module.get_mut("annotations").and_then(Value::as_array_mut) {
+                notes.retain(|note| note["resolved_at"].is_null());
+            }
+        };
+        if let Some(Value::Array(modules)) = fields.get_mut("modules") {
+            modules.iter_mut().for_each(keep_open);
+        }
+        for name in ["module", "current"] {
+            if let Some(module) = fields.get_mut(name) {
+                keep_open(module);
+            }
+        }
+    }
+    if !full {
+        // A move or restore returns the entire page. Keep the affected
+        // module, including its actual position, even for a clamped move.
+        if let Some(Value::Array(modules)) = fields.remove("modules")
+            && let Some(id) = module_id
+            && let Some(module) = modules.into_iter().find(|m| m["id"] == id)
+        {
+            fields.insert("module".into(), module);
+        }
+        if let Some(Value::Object(module)) = fields.get_mut("module") {
+            module.retain(|key, _| matches!(key.as_str(), "id" | "revision" | "position" | "kind"));
+        }
+        fields.remove("body");
+        fields.remove("description");
+    }
+    value
+}

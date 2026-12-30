@@ -179,8 +179,9 @@ impl Tool for SurfaceTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let tool = self.key();
+        let old_call = params.get("action").is_none();
         // Direct callers include existing automation using the original fields.
-        let params = if params.get("action").is_none() && params.get("operation").is_none() {
+        let params = if old_call && params.get("operation").is_none() {
             match self {
                 Self::Read => params,
                 Self::Write => surfaces::old_write(&params).unwrap_or(params),
@@ -225,10 +226,24 @@ impl Tool for SurfaceTool {
             .map_err(|e| failed(tool, e))?
             .ok_or_else(|| invalid(tool, "No such conversation"))?;
         let caller = RouteCaller::from(caller);
+        let full = old_call || gateway.called_by_program();
+        let module = params.get("module_id").cloned();
+        let receipt = |value| write::result(value, module, full, op.grant.name == ANY);
         let result = match self {
             Self::Read => read(state, &session, &params, offered).await,
-            Self::Write => write::run(state, &session, params, &caller, offered).await,
-            Self::Library => return library::run(state, &session, params, &caller).await,
+            Self::Write => write::run(state, &session, params, &caller, offered)
+                .await
+                .map(receipt),
+            Self::Library => {
+                // Opening or copying an entry is how a caller gets its
+                // contents. Relabelling one need not return them again.
+                let entry = library::run(state, &session, params, &caller).await?;
+                return Ok(if op.id == "update" {
+                    receipt(entry)
+                } else {
+                    entry
+                });
+            }
         };
         session_surface_result(tool, state, &session, result).await
     }

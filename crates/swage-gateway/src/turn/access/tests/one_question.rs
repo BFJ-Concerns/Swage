@@ -1374,6 +1374,37 @@ async fn a_program_sees_the_workflow_answers_its_session_can_give() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_program_gets_full_surface_changes_without_closed_notes() {
+    let Some(turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
+        config.runtime.tools.permissions.allow =
+            ["program", "surface_write"].map(String::from).into();
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work([]).await;
+    let call = async |args: Value| {
+        working
+            .value("program", json!({"tool":"surface_write","args":args}))
+            .await
+    };
+    let created = call(json!({"action":"create","title":"Plan"})).await;
+    let page = &created["id"];
+    let added = call(json!({"action":"append","surface_id":page,"source":"Draft"})).await;
+    assert_eq!(added["module"]["source"], "Draft");
+    let module = &added["module"]["id"];
+    let note =
+        call(json!({"action":"add_note","surface_id":page,"module_id":module,"note":"Settled"}))
+            .await;
+    call(json!({"action":"resolve_note","surface_id":page,"note_id":note["id"]})).await;
+    let changed = call(json!({"action":"rename","surface_id":page,"title":"Changed"})).await;
+    assert_eq!(changed["modules"][0]["source"], "Draft");
+    assert_eq!(changed["modules"][0]["annotations"], json!([]));
+    working.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn listing_a_workflow_read_during_the_turn_withholds_it_from_the_start() {
     let Some(turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
         config.runtime.tools.permissions.allow = ["workflow_run", "workflow_run_status"]
