@@ -27,7 +27,7 @@ pub mod surfaces;
 pub mod workflows;
 
 #[cfg(test)]
-mod example;
+pub(crate) mod example;
 
 fn joins() -> impl Iterator<Item = &'static JoinedTool> {
     const FAMILIES: &[&[JoinedTool]] = &[
@@ -43,7 +43,9 @@ fn joins() -> impl Iterator<Item = &'static JoinedTool> {
 
 /// A rule can name this grant directly or by any of its other names.
 /// Include a fresh tool name in aliases only for the work it gives.
-/// A retained wire name keeps its previous reach.
+/// Aliases are exact selectors, including in bundles. A denial pattern
+/// still sees the grant's own name. A retained wire name keeps its
+/// previous reach.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Grant {
     pub name: &'static str,
