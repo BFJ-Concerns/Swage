@@ -15,10 +15,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::{Effort, ToolError};
-use swage_tool::{
-    configuration, context::ToolContext, normalisation::without_ignored_arguments,
-    session_policy::CallEffect,
-};
+use swage_tool::{configuration, context::ToolContext, session_policy::CallEffect};
 use uuid::Uuid;
 
 use crate::config_change::ConfigChangeCaller;
@@ -113,8 +110,8 @@ impl super::Tool for SessionEffortTool {
         definition::parameters()
     }
 
-    fn normalise_call(&self, params: Value) -> Value {
-        without_ignored_arguments(params, "action", definition::IGNORED)
+    fn ignored_arguments(&self) -> &[swage_tool::normalisation::IgnoredArguments] {
+        definition::IGNORED
     }
 
     fn requires_device_execution(&self) -> bool {

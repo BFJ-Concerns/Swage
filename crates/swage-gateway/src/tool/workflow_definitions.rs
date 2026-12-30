@@ -10,6 +10,14 @@
 //! ([`Grant`]); whatever a grant gives, it gives together, so the text goes by
 //! grants and not by single operations.
 //!
+//! A run whose script opened a board has discussions, which
+//! `workflow_inspect` reads and `workflow_control` takes part in.
+//! [`definition_on_board`] adds that to the two tools for an agent with a use
+//! of a board ([`BoardUse`]). The uses are passed apart from the grants
+//! because holding a name is not enough for the two a member has: they are
+//! offered only to a worker that a run's script put on its board, so that a
+//! run without a board puts nothing about boards in front of its workers.
+//!
 //! # What the text takes the tools to do
 //!
 //! The grant a call needs can be read from its arguments, before anything it
@@ -21,18 +29,32 @@
 //! | `workflow_scripts` | `action` `list`, no `topic_id` | `workflow_list` |
 //! | | `action` `list` with `topic_id`; `action` `read` | `workflow` |
 //! | | `action` `save` or `update` | `workflow_save` |
-//! | `workflow_inspect` | `topic_id` given, or `any_topic` true | `workflow` |
+//! | `workflow_inspect` | `view` `discussions` with `for_person` true | [`BoardUse::ReadForPerson`] |
+//! | | otherwise `view` `discussions` | [`BoardUse::Read`] |
+//! | | otherwise `topic_id` given, or `any_topic` true | `workflow` |
 //! | | otherwise `view` `ending` | `workflow_run_account` |
 //! | | otherwise `view` `questions` | `workflow_hold` |
 //! | | otherwise | `workflow_run_status` |
-//! | `workflow_control` | `action` `stop` or `resume` | `workflow` |
-//! | | `for_person` true | `workflow_question` |
+//! | `workflow_control` | `action` beginning `discussion_`, with `for_person` true | [`BoardUse::TakePartForPerson`] |
+//! | | otherwise `action` beginning `discussion_` | [`BoardUse::TakePart`] |
+//! | | otherwise `action` `stop` or `resume` | `workflow` |
+//! | | otherwise `for_person` true | `workflow_question` |
 //! | | otherwise `action` `answer`, by the form of `question_id` | `workflow_hold` for a hold, `run_event_post` for a question asked by event |
 //! | | otherwise `action` `post_event` | `run_event_post` |
 //!
 //! A `question_id` is a string the gateway makes for each open question, of
 //! which the form alone says whether a hold or an event asked it. The agent
 //! copies it and never reads it.
+//!
+//! `view` `discussions` takes `run_id`, `discussion_id`, `post_id`,
+//! `after_post_seq` and `for_person`, and no other argument. A call made
+//! without `for_person` is the caller's own, and its board is that of the run
+//! the calling worker was admitted to, which the gateway knows from the call
+//! and never takes from an argument: a `run_id` given with it is checked
+//! against that run and otherwise ignored. A call made with `for_person`
+//! names its run in `run_id`. Either way a `discussion_id` or a `post_id` is
+//! looked for on that one board, so an id from another run's board is
+//! refused and never opened.
 //!
 //! # What the results have to carry
 //!
@@ -68,6 +90,17 @@
 //! - **The `ending` view**: `run_id`, `state`, `ended`, `ending`, `workers`
 //!   and `partial_results`, and `final_output` where the call has
 //!   `any_topic` true.
+//! - **The `journal` view**: `run`, with `args` and, for a run started from
+//!   source, `source`; `journal`, each entry with `kind`, `request`, `result`
+//!   and `error_message`; and `has_board` true for a run that has a board.
+//!   The view goes by `workflow`, which reads runs and no board, so for a run
+//!   whose script made any board call the agent is given less: an entry of
+//!   `kind` `board` has only its action in `request` and neither `result` nor
+//!   `error_message`, and `run` has `source` and `args` null, since a script
+//!   and its arguments can hold the addresses and words it posted. The text
+//!   promises no more than that: a worker's request and its answer stay in
+//!   the journal, whatever of a discussion they repeat. A board's contents
+//!   are read only by `view` `discussions`, with a use of the board.
 //! - **`workflow_run`**: what it returns today, and for a run that comes
 //!   back `parked`, `questions`, by which reads would go ahead for the
 //!   caller with no approval of their own. Where a read of the run would
@@ -88,6 +121,53 @@
 //! - **`list`**: `workflows`, each with `name`, `description` and
 //!   `argument_contract`. **`read`**: those and `source` and `version`.
 //!   **`save` and `update`**: `name`, `version` and `created`.
+//! - **A board's listing** (`view` `discussions` alone): `run_id`, `ended`
+//!   (whether the run has), `reading_as` (the address of the member the call
+//!   reads as: the calling worker's, or the person's with `for_person`),
+//!   `members`, each with `address`, `responsibility` and `kind` (`person`,
+//!   `script` or `worker`), `latest_post_seq` (the highest `seq` on the
+//!   board, 0 on an empty one) and `discussions`, the one posted to latest
+//!   first, each with `discussion_id`, `title`, `opened_by`, `opened_at`,
+//!   `post_count`, `last_post_seq`, `last_post_at`, `last_post_by`,
+//!   `followers` (addresses) and `following` (whether the member read as
+//!   follows it). With `after_post_seq` it holds only the discussions that
+//!   have a post after that position, each with `new_post_count`. Every
+//!   author and follower is given by address.
+//! - **One discussion** (`discussion_id`): `run_id`, `ended`, `reading_as`,
+//!   `discussion_id`, `title`, `opened_by`, `post_count`, `followers`,
+//!   `following` and `posts`, oldest first, from the opening post or from
+//!   after `after_post_seq`. Each post is whole, however long: `post_id`,
+//!   `seq`, `author`, `posted_at`, `body`, `reply_to` (a `post_id`, where the
+//!   post answers one) and `sent_by` (the display name of the agent that
+//!   sent it in the person's place, where one did). A read that cannot hold
+//!   every remaining post stops between posts and gives the last `seq` it
+//!   showed in `next_after_post_seq`, which is otherwise null.
+//! - **One post** (`post_id`): `run_id`, `discussion_id`, `title` and the
+//!   post as a discussion gives it.
+//! - **`discussion_open` and `discussion_reply`**: `run_id`, `discussion_id`,
+//!   `post_id`, `seq`, `following` (whether the author follows the
+//!   discussion after the call), `goes_to` (the addresses of the members the
+//!   post was queued for when it was recorded, which for an opening post made
+//!   with these tools is nobody) and `already_sent`, true where the call
+//!   repeated an earlier one and nothing new was recorded. `send_id` is the
+//!   caller's own name for the send. It is good within the calling session,
+//!   so that two agents acting for the person cannot meet on one, and a
+//!   repeat is told by it together with the contents: the same `send_id` with
+//!   other contents is refused ([`SEND_ID_USED_FOR_ANOTHER_POST`]). The text
+//!   therefore promises no more than that a repeat from the same session
+//!   posts once, and tells an agent acting for the person that a send made
+//!   from another conversation is beyond it.
+//! - **`discussion_follow` and `discussion_leave`**: `run_id`,
+//!   `discussion_id` and `following`. Either is safe to repeat.
+//! - **A board call that is refused** says which of these it met, in the
+//!   words given below: no place on a board ([`NOT_ON_A_BOARD`]), a run
+//!   without one ([`RUN_HAS_NO_BOARD`]), an id that is not on the board
+//!   ([`NOT_ON_THIS_BOARD`], followed by [`NOT_ON_THIS_BOARD_CAN_READ`] for a
+//!   caller that can read that board), a run that has ended
+//!   ([`BOARD_HAS_CLOSED`]) or a post without a `send_id`
+//!   ([`SEND_ID_IS_MISSING`]). A `run_id` that names
+//!   a run the caller is not on, in a call made without `for_person`, is
+//!   refused as no place on a board, and says nothing of that run.
 
 use serde_json::{Map, Value, json};
 
@@ -152,6 +232,41 @@ impl Grant {
     }
 }
 
+/// A use of a run's board that an agent can have. Reading and taking part
+/// are apart, so that either can be given without the other, and so are a
+/// member's own use and a use made in the person's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardUse {
+    /// Read, as the member it is, the board of the run a worker is on.
+    Read,
+    /// Open, reply to, follow and leave discussions there, as that member.
+    TakePart,
+    /// Read the board of a run in any topic as the person sees it.
+    ReadForPerson,
+    /// Open, reply to, follow and leave discussions on the board of a run in
+    /// any topic in the person's place, each call with their yes.
+    TakePartForPerson,
+}
+
+impl BoardUse {
+    pub const ALL: [BoardUse; 4] = [
+        BoardUse::Read,
+        BoardUse::TakePart,
+        BoardUse::ReadForPerson,
+        BoardUse::TakePartForPerson,
+    ];
+
+    /// The name a person's rules would use for the use.
+    pub const fn name(self) -> &'static str {
+        match self {
+            BoardUse::Read => "workflow_board_read",
+            BoardUse::TakePart => "workflow_board_post",
+            BoardUse::ReadForPerson => "workflow_board_read_for_person",
+            BoardUse::TakePartForPerson => "workflow_board_post_for_person",
+        }
+    }
+}
+
 pub const WORKFLOW_RUN: &str = "workflow_run";
 pub const WORKFLOW_SCRIPTS: &str = "workflow_scripts";
 pub const WORKFLOW_INSPECT: &str = "workflow_inspect";
@@ -177,26 +292,98 @@ pub const NAME_NOT_FOUND_CAN_LIST: &str = "`workflow_scripts` lists them with `a
 pub const RUN_ID_IS_NOT_AN_ID: &str = "`run_id` is a workflow run's id, as `workflow_run` returns \
      it in `id` and a listing of runs gives it in `run_id`.";
 
+/// The refusal of a board call made as the caller itself by an agent that is
+/// on no board, whether it works in no run, in a run without a board, or in
+/// a run whose script left it off.
+pub const NOT_ON_A_BOARD: &str = "You are on no workflow run's board. A worker is on a board \
+     only where the script of the run it is working in put it there, and reading a run gives \
+     no place on its board.";
+
+/// The refusal of a board call made in the person's place for a run whose
+/// script opened no board.
+pub const RUN_HAS_NO_BOARD: &str = "This run has no board: its script opened none.";
+
+/// The refusal of a `discussion_id` or a `post_id` that the board in
+/// question does not hold.
+pub const NOT_ON_THIS_BOARD: &str = "Nothing on this run's board has that id. A \
+     `discussion_id` or a `post_id` is good only on the board of the run it came from.";
+
+/// What follows [`NOT_ON_THIS_BOARD`] for a caller that can read the board
+/// the call was made on: its own with [`BoardUse::Read`], or the one read in
+/// the person's place with [`BoardUse::ReadForPerson`].
+pub const NOT_ON_THIS_BOARD_CAN_READ: &str =
+    " `workflow_inspect` with `view` `discussions` lists what this board holds.";
+
+/// The refusal of a post or a change of following on the board of a run that
+/// has ended.
+pub const BOARD_HAS_CLOSED: &str = "The run has ended, so its board takes no new post and no \
+     change of following. Nothing was posted or changed. The board can still be read.";
+
+/// The refusal of a `send_id` that an earlier post of the caller's carries
+/// with other contents.
+pub const SEND_ID_USED_FOR_ANOTHER_POST: &str = "An earlier post of yours has this `send_id` \
+     and other contents, and stands as it was sent. Nothing new was posted. Give a new post a \
+     `send_id` of its own.";
+
+/// The refusal of a `discussion_open` or `discussion_reply` without a
+/// `send_id`.
+pub const SEND_ID_IS_MISSING: &str = "Nothing was posted. Give the post a `send_id`: a short \
+     name made up for this one post, so that repeating the call cannot post it twice.";
+
 /// The description and parameters of `tool` for an agent that holds `held`,
 /// or nothing where it holds no part of the tool.
 pub fn definition(tool: &str, held: &[Grant]) -> Option<(String, Value)> {
+    definition_on_board(tool, held, &[])
+}
+
+/// The description and parameters of `tool` for an agent that holds `held`
+/// and has the uses `board` of a run's board, or nothing where neither gives
+/// it a part of the tool.
+pub fn definition_on_board(
+    tool: &str,
+    held: &[Grant],
+    board: &[BoardUse],
+) -> Option<(String, Value)> {
     let has = |grant: Grant| held.contains(&grant);
+    let on_board = |board_use: BoardUse| board.contains(&board_use);
     match tool {
         WORKFLOW_RUN => has(Grant::Run).then(|| run(&has)),
         WORKFLOW_SCRIPTS => {
             (has(Grant::List) || has(Grant::Save) || has(Grant::Workflow)).then(|| scripts(&has))
         }
-        WORKFLOW_INSPECT => {
-            (has(Grant::Status) || has(Grant::Account) || has(Grant::Hold) || has(Grant::Workflow))
-                .then(|| inspect(&has))
-        }
-        WORKFLOW_CONTROL => {
-            (has(Grant::Hold) || has(Grant::Event) || has(Grant::Question) || has(Grant::Workflow))
-                .then(|| control(&has))
-        }
+        WORKFLOW_INSPECT => (has(Grant::Status)
+            || has(Grant::Account)
+            || has(Grant::Hold)
+            || has(Grant::Workflow)
+            || reads_a_board(&on_board))
+        .then(|| inspect(&has, &on_board)),
+        WORKFLOW_CONTROL => (has(Grant::Hold)
+            || has(Grant::Event)
+            || has(Grant::Question)
+            || has(Grant::Workflow)
+            || takes_part(&on_board))
+        .then(|| control(&has, &on_board)),
         _ => None,
     }
 }
+
+/// Whether the agent can read a board, its own or the person's.
+fn reads_a_board(on_board: &dyn Fn(BoardUse) -> bool) -> bool {
+    on_board(BoardUse::Read) || on_board(BoardUse::ReadForPerson)
+}
+
+/// Whether the agent can take part in a board's discussions, as itself or in
+/// the person's place.
+fn takes_part(on_board: &dyn Fn(BoardUse) -> bool) -> bool {
+    on_board(BoardUse::TakePart) || on_board(BoardUse::TakePartForPerson)
+}
+
+/// The runs that take nothing in the person's place from the agent whose own
+/// work they are.
+const RUNS_OF_YOUR_OWN_WORK: &str = "one started by this conversation, by a conversation that \
+     started it, by one it started or opened, or by a turn that your message, your reply \
+     control or a schedule you made, changed, resumed or ran started in another conversation; \
+     nor a run you are working in.";
 
 /// Whether the agent can read runs, and so the questions they wait on.
 fn reads_runs(has: &dyn Fn(Grant) -> bool) -> bool {
@@ -391,16 +578,33 @@ fn scripts(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         text.push_str(SCRIPTS_ABOUT_DOCS_READ);
     }
 
-    let mut actions = Vec::new();
+    let mut branches = Vec::new();
     if lists || reads {
-        actions.push("list");
+        let mut list = json!({"properties":{"action":{"const":"list"}}});
+        if reads {
+            list["properties"]["topic_id"] = json!(true);
+            if !lists {
+                list["required"] = json!(["topic_id"]);
+            }
+        }
+        branches.push(list);
     }
     if reads {
-        actions.push("read");
+        branches.push(
+            json!({"properties":{"action":{"const":"read"},"topic_id":true},"required":["name"]}),
+        );
     }
     if saves {
-        actions.extend(["save", "update"]);
+        branches.push(json!({"properties":{"action":{"const":"save"},"description":true},"required":["name","source"]}));
+        branches.push(
+            json!({"properties":{"action":{"const":"update"}},"required":["name"],
+            "anyOf":[{"required":["source"]},{"required":["description"]}]}),
+        );
     }
+    let actions = branches
+        .iter()
+        .map(|branch| &branch["properties"]["action"]["const"])
+        .collect::<Vec<_>>();
     let mut properties = Map::new();
     properties.insert(
         "action".into(),
@@ -456,16 +660,84 @@ fn scripts(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
             }),
         );
     }
-    (text, object(properties, &["action"]))
+    let mut schema = object(properties, &["action"]);
+    schema["oneOf"] = Value::Array(branches);
+    (text, schema)
 }
 
-fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
+/// What `workflow_inspect` says of reading a board.
+fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
+    let (own, for_person) = (on_board(BoardUse::Read), on_board(BoardUse::ReadForPerson));
+    let mut text = String::from(match (own, for_person) {
+        (true, false) => {
+            "`view` `discussions` reads the board of the workflow run you are working in: the \
+             discussions its team holds beside the work. A run has a board only where its \
+             script opened one, and you are on it only where the script put you there: \
+             reading a run gives no place on its board."
+        }
+        (false, _) => {
+            "`view` `discussions` with `run_id` and `for_person` true reads the board of a \
+             workflow run, in any topic, as the person sees it: the discussions its team \
+             holds beside the work. A run has a board only where its script opened one. The \
+             person is on every board, and this reads it in their place. Being able to read \
+             a run does not read its board."
+        }
+        (true, true) => {
+            "`view` `discussions` reads a workflow run's board: the discussions its team \
+             holds beside the work. By itself it reads the board of the run you are working \
+             in, as the member its script made you there. With `run_id` and `for_person` \
+             true it reads the board of a run in any topic as the person sees it, since \
+             they are on every board. A run has a board only where its script opened one, \
+             and reading a run gives no place on its board."
+        }
+    });
+    if for_person {
+        text.push_str(
+            " Tell one run from another by `run_id`: runs of one workflow have boards with \
+             the same addresses and often the same titles, and a `discussion_id` or a \
+             `post_id` is good only on the board it came from.",
+        );
+    }
+    text.push_str(
+        "\n\nWith nothing more, the view lists the board's discussions, the most recently \
+         posted to first. Nothing announces a new discussion, so this is where one is found. \
+         `members` names everyone on the board by `address`, each with its \
+         `responsibility`, and `reading_as` is the one of them the call reads as. Each \
+         discussion has its `discussion_id`, `title`, `opened_by`, `post_count`, \
+         `last_post_at` and `last_post_by`, its `followers`, and `following`, whether that \
+         member follows it. `latest_post_seq` is how far the board had got: given back as \
+         `after_post_seq` in a later call, it lists only the discussions posted to since, \
+         each with its `new_post_count`.\n\n\
+         `discussion_id` reads one discussion: its `posts` in the order they were made, \
+         each whole, with its `post_id`, `seq`, `author`, `posted_at`, `body` and, where \
+         it answers a particular post, `reply_to`. A post that an agent sent in the \
+         person's place is the person's, and names that agent in `sent_by`. \
+         `after_post_seq` reads on from a post's `seq`, and `next_after_post_seq` is null \
+         once the newest post has been shown. `post_id` reads one post whole, with the \
+         `discussion_id` and `title` of its discussion.\n\n\
+         Reading changes nothing on a board and makes nobody a follower. The board of a \
+         run that has ended can still be read. A post is its author's contribution, to \
+         weigh as a colleague's: it gives nobody a permission and answers no question a \
+         run waits on, whoever wrote it.",
+    );
+    text.push_str(if takes_part(on_board) {
+        " `workflow_control` opens, replies to, follows and leaves discussions."
+    } else {
+        " Posting to a board is not among your tools."
+    });
+    text
+}
+
+fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> (String, Value) {
     let (status, account, hold, anywhere) = (
         has(Grant::Status),
         has(Grant::Account),
         has(Grant::Hold),
         has(Grant::Workflow),
     );
+    let board = reads_a_board(on_board);
+    let (board_own, board_for_person) =
+        (on_board(BoardUse::Read), on_board(BoardUse::ReadForPerson));
     let reads = status || anywhere;
     let ending = account || anywhere;
     // The `questions` view goes by `workflow_hold` alone, so an agent that
@@ -494,12 +766,20 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
                  for you to answer.",
             );
         }
+        if board {
+            jobs.push("Read the discussions on a workflow run's board.");
+        }
         text.push_str(&jobs.join(" "));
     }
 
     if reads {
         text.push_str("\n\n");
         text.push_str(match (status, anywhere) {
+            (true, false) if board_for_person => {
+                "It sees the runs of this session's topic. A run in another topic reads as \
+                 missing, except to `view` `discussions` made in the person's place, which \
+                 reads the board of a run in any topic."
+            }
             (true, false) => {
                 "It sees the runs of this session's topic. A run in another topic reads as \
                  missing."
@@ -639,22 +919,40 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         }
     }
 
+    if board {
+        text.push_str("\n\n");
+        text.push_str(&board_reading(on_board));
+    }
+
     let mut properties = Map::new();
     let mut required = Vec::new();
-    if reads || ending {
+    if reads || ending || board_for_person {
+        let mut about = Vec::new();
+        if reads {
+            about.push(
+                "One run, by the `id` `workflow_run` gave or the `run_id` of a listing. Leave out to list runs.",
+            );
+        } else if ending {
+            about.push("The run, by the `id` `workflow_run` gave.");
+        }
+        if board_for_person {
+            about.push(if reads || ending {
+                "With `view` `discussions` and `for_person` true, the run whose board to read."
+            } else {
+                "The run whose board to read, by the `id` `workflow_run` gave or the `run_id` of a listing of runs."
+            });
+        }
+        if board_own && (reads || ending || board_for_person) {
+            about.push(
+                "`view` `discussions` without `for_person` needs none: it reads the board of the run you are working in.",
+            );
+        }
         properties.insert(
             "run_id".into(),
-            json!({
-                "type": "string",
-                "description": if reads {
-                    "One run, by the `id` `workflow_run` gave or the `run_id` of a listing. Leave out to list runs."
-                } else {
-                    "The run, by the `id` `workflow_run` gave."
-                }
-            }),
+            json!({"type": "string", "description": about.join(" ")}),
         );
     }
-    if ending || hold {
+    if ending || hold || board {
         let mut views = Vec::new();
         let mut about = Vec::new();
         if ending {
@@ -664,12 +962,38 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         if anywhere {
             views.push("journal");
             about.push(
-                "`journal`, with `run_id` and `any_topic` true: the whole run and its journal.",
+                "`journal`, with `run_id` and `any_topic` true: the run's record in `run`, \
+                 with its `args` and the `source` of a run started from source, and in \
+                 `journal` every step its script has taken, each with its `kind`, `request`, \
+                 `result` and any `error_message`. A run whose script used a board gives \
+                 less, because this view does not read a board: a step of `kind` `board` \
+                 has only its action in `request`, and no `result` or `error_message`, and \
+                 `run` has `source` and `args` null, since either can carry what was \
+                 posted. `has_board` true says the run has a board.",
             );
+            // Reading a run never reads its board, so an agent is pointed at
+            // the board's own view only where it is offered that view.
+            about.push(if board {
+                "A board is read with `view` `discussions`, which is permitted separately \
+                 from reading runs."
+            } else {
+                "Reading a board is permitted separately from reading runs, and is not \
+                 among your tools."
+            });
         }
         if hold {
             views.push("questions");
             about.push("`questions`, with no other argument: open questions in this session's topic that are yours to answer as yourself.");
+        }
+        if board {
+            views.push("discussions");
+            // A call in the person's place has to name its run, so only an
+            // agent with a board of its own is told the view works alone.
+            about.push(if board_own {
+                "`discussions`: a run's board. By itself it lists the discussions, and `discussion_id` or `post_id` reads one."
+            } else {
+                "`discussions`, with `run_id` and `for_person` true: a run's board. It lists the discussions, and `discussion_id` or `post_id` reads one."
+            });
         }
         if reads {
             about.push("Left out, the run or the listing is read as it stands.");
@@ -718,6 +1042,38 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
             }),
         );
     }
+    if board {
+        properties.insert(
+            "discussion_id".into(),
+            json!({
+                "type": "string",
+                "description": "With `view` `discussions`, the `discussion_id` of a discussion on the board, to read its posts."
+            }),
+        );
+        properties.insert(
+            "post_id".into(),
+            json!({
+                "type": "string",
+                "description": "With `view` `discussions`, the `post_id` of a post on the board, to read that post alone and whole."
+            }),
+        );
+        properties.insert(
+            "after_post_seq".into(),
+            json!({
+                "type": "integer",
+                "description": "With `view` `discussions`: the `latest_post_seq` of an earlier listing, to list only the discussions posted to since. With `discussion_id` as well: a post's `seq` or the read's `next_after_post_seq`, to read the posts after it."
+            }),
+        );
+    }
+    if board_for_person {
+        properties.insert(
+            "for_person".into(),
+            json!({
+                "type": "boolean",
+                "description": "True with `view` `discussions` and `run_id` reads that run's board in the person's place."
+            }),
+        );
+    }
     if status {
         properties.insert(
             "acknowledge_run_ids".into(),
@@ -759,13 +1115,161 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
     (text, object(properties, &required))
 }
 
-fn control(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
+/// What `workflow_control` says of taking part in a board's discussions.
+/// `answers` is whether the agent is offered `answer`, and `stands_in`
+/// whether it has already been told which runs take nothing in the person's
+/// place.
+fn board_taking_part(
+    on_board: &dyn Fn(BoardUse) -> bool,
+    answers: bool,
+    stands_in: bool,
+) -> String {
+    let (own, for_person) = (
+        on_board(BoardUse::TakePart),
+        on_board(BoardUse::TakePartForPerson),
+    );
+    let mut text = String::from(match (own, for_person) {
+        (true, false) => {
+            "The four `discussion_` actions take part in the discussions on the board of the \
+             workflow run you are working in, as the member its script made you there."
+        }
+        (false, _) => {
+            "The four `discussion_` actions, with `run_id` and `for_person` true, take part \
+             in the person's place in the discussions on a workflow run's board."
+        }
+        (true, true) => {
+            "The four `discussion_` actions take part in the discussions on a workflow run's \
+             board: as yourself on the board of the run you are working in, where its script \
+             made you a member, or with `run_id` and `for_person` true in the person's place \
+             on the board of any run."
+        }
+    });
+    if reads_a_board(on_board) {
+        text.push_str(" `workflow_inspect` reads a board, with `view` `discussions`.");
+    }
+    text.push_str(
+        "\n\n`discussion_open` starts a discussion from a `title` and an opening post, \
+         `body`. A member opens as many as are useful, and whoever opens one follows it. \
+         Opening tells nobody: the other members find the discussion when they look at the \
+         board.\n\n\
+         `discussion_reply` adds the post `body` to the discussion `discussion_id` names, \
+         and `reply_to` names the post it answers, where it answers one in particular. The \
+         reply is sent to the members who follow the discussion at that moment, apart from \
+         the one it is from: a worker reads it as its next turn begins, and the person is \
+         notified.",
+    );
+    // Who a call makes a follower of: the caller, or the person where every
+    // call is made in their place. An agent with both uses is told what a
+    // call in the person's place changes where `for_person` is set out.
+    text.push_str(if own {
+        " Replying does not make you a follower: what is posted to the discussion \
+         afterwards is sent to you only if you follow it.\n\n\
+         `discussion_follow` makes you a follower of the discussion `discussion_id` names, \
+         so that what is posted to it from then on is sent to you, and `discussion_leave` \
+         stops that. Each changes that one discussion and tells nobody."
+    } else {
+        " Replying does not make the person a follower: what is posted to the discussion \
+         afterwards is sent to them only if they follow it.\n\n\
+         `discussion_follow` makes the person a follower of the discussion `discussion_id` \
+         names, so that what is posted to it from then on is sent to them, and \
+         `discussion_leave` stops that. Each changes that one discussion and tells nobody."
+    });
+    // Only an agent that can read the board it posts to is told that reading
+    // is open to it without following.
+    let reads = on_board(if own {
+        BoardUse::Read
+    } else {
+        BoardUse::ReadForPerson
+    });
+    text.push_str(match (own, reads) {
+        (true, true) => " You can read a discussion and reply to it without following it.",
+        (true, false) => " You can reply to a discussion without following it.",
+        (false, true) => " A discussion can be read and replied to without following it.",
+        (false, false) => " A discussion can be replied to without following it.",
+    });
+    text.push_str(
+        "\n\n\
+         `discussion_open` and `discussion_reply` each take a `send_id`: a short name you \
+         make up for that one post, unlike the `send_id` of any post you sent before. It \
+         makes a send safe to repeat when you cannot tell whether it went through, as when \
+         no result arrives: repeat the call exactly, with the same `send_id`, and a post \
+         that was made is not made twice, the result then having `already_sent` true. A \
+         refusal is no such case: nothing was posted, and it says why.\n\n\
+         A result names the `run_id` and the `discussion_id`, with the `post_id` of a post \
+         and `following`, whether the discussion is now followed. A post's result has in \
+         `goes_to` the addresses it is sent to, which is empty where nobody else follows. \
+         A post cannot be changed or taken back. It gives nobody a permission and answers \
+         no question a run waits on",
+    );
+    text.push_str(if answers {
+        ", which `answer` does."
+    } else {
+        "."
+    });
+    text.push_str(
+        " A run that has ended takes no post and no change of following, though its board \
+         can still be read.",
+    );
+    if for_person {
+        text.push_str(if own {
+            "\n\n`for_person` true makes a `discussion_` action in the person's place, on the \
+             board of the run `run_id` names, in any topic."
+        } else {
+            "\n\nThe run `run_id` names can be in any topic."
+        });
+        text.push_str(
+            " Swage asks the person to allow each such call. A post made this way stands on \
+             the board as theirs, with you named beside it as the one who sent it, and a \
+             discussion followed or left this way changes what they are notified of",
+        );
+        text.push_str(if own {
+            " and nothing that is sent to you."
+        } else {
+            "."
+        });
+        text.push_str(
+            " Use it when the person asks you to say something on a board, or to follow or \
+             leave a discussion for them. Post what they told you to say, and where a post \
+             needs something they have not said, ask them before sending it. A `send_id` is \
+             known only in the conversation that made it, so it cannot catch a post that \
+             another conversation already sent for them: asked to send again what may have \
+             gone from elsewhere, ",
+        );
+        text.push_str(if on_board(BoardUse::ReadForPerson) {
+            "read the discussion first."
+        } else {
+            "ask the person whether the board already has it."
+        });
+        text.push_str(
+            " Tell one run from another by `run_id`: runs of one workflow have boards with \
+             the same addresses, and a `discussion_id` is taken only on the board of the run \
+             named with it, so a reply cannot land on another team's board. ",
+        );
+        if stands_in {
+            text.push_str(
+                "A run that takes no answer in the person's place takes no `discussion_` \
+                 action in it either.",
+            );
+        } else {
+            text.push_str(
+                "A run that your own work started takes no `discussion_` action in their \
+                 place: ",
+            );
+            text.push_str(RUNS_OF_YOUR_OWN_WORK);
+        }
+    }
+    text
+}
+
+fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> (String, Value) {
     let (hold, event, stands_in, anywhere) = (
         has(Grant::Hold),
         has(Grant::Event),
         has(Grant::Question),
         has(Grant::Workflow),
     );
+    let board = takes_part(on_board);
+    let board_for_person = on_board(BoardUse::TakePartForPerson);
     let as_itself = hold || event;
     let answer = hold || event || stands_in;
     let post = event || stands_in;
@@ -850,12 +1354,9 @@ fn control(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
              Give only an answer they have told you to give. Where their instructions do \
              not cover the question, leave the run waiting and tell them what it asks. A \
              run that your own work started takes nothing in their place, neither an \
-             answer nor an event: one started \
-             by this conversation, by a conversation that started it, by one it started or \
-             opened, or by a turn that your message, your reply control or a schedule you \
-             made, changed, resumed or ran started in another conversation; nor a run you \
-             are working in.",
+             answer nor an event: ",
         );
+        text.push_str(RUNS_OF_YOUR_OWN_WORK);
         if as_itself {
             text.push_str(
                 " Answering as yourself in this session's topic is no way round a refusal \
@@ -875,22 +1376,102 @@ fn control(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
              other state cannot be resumed.",
         );
     }
+    if board {
+        text.push_str("\n\n");
+        text.push_str(&board_taking_part(on_board, answer, stands_in));
+    }
 
-    let mut actions = Vec::new();
+    let mut branches = Vec::new();
     if answer {
-        actions.push("answer");
+        let mut branch = json!({"properties":{"action":{"const":"answer"},"note":true},
+            "required":["question_id","verdict"]});
+        if takes_fields {
+            branch["properties"]["fields"] = json!(true);
+        }
+        branches.push(branch);
     }
     if post {
-        actions.push("post_event");
+        branches.push(json!({"properties":{"action":{"const":"post_event"}},"required":["run_id","kind","payload"]}));
     }
     if anywhere {
-        actions.extend(["stop", "resume"]);
+        for action in ["stop", "resume"] {
+            branches.push(json!({"properties":{"action":{"const":action}},"required":["run_id"]}));
+        }
     }
+    if stands_in {
+        for branch in &mut branches {
+            if matches!(
+                branch["properties"]["action"]["const"].as_str(),
+                Some("answer" | "post_event")
+            ) {
+                branch["properties"]["for_person"] = json!(true);
+            }
+        }
+    }
+    if board {
+        for (action, required) in [
+            ("discussion_open", &["title", "body", "send_id"][..]),
+            ("discussion_reply", &["discussion_id", "body", "send_id"]),
+            ("discussion_follow", &["discussion_id"]),
+            ("discussion_leave", &["discussion_id"]),
+        ] {
+            let mut branch = json!({"properties":{"action":{"const":action}},"required":required});
+            if action == "discussion_reply" {
+                branch["properties"]["reply_to"] = json!(true);
+            }
+            if board_for_person {
+                branch["properties"]["for_person"] = json!(true);
+                branch["properties"]["run_id"] = json!(true);
+            }
+            branches.push(branch);
+        }
+    }
+    let actions = branches
+        .iter()
+        .map(|branch| &branch["properties"]["action"]["const"])
+        .collect::<Vec<_>>();
     let mut properties = Map::new();
     properties.insert(
         "action".into(),
         json!({"type": "string", "enum": actions, "description": "What to do."}),
     );
+    if board {
+        properties.insert(
+            "title".into(),
+            json!({
+                "type": "string",
+                "description": "For `discussion_open`, what the discussion is about, as the board lists it."
+            }),
+        );
+        properties.insert(
+            "body".into(),
+            json!({
+                "type": "string",
+                "description": "For `discussion_open` and `discussion_reply`, the post, in full. Members read it without this conversation, so it carries what they need to follow it."
+            }),
+        );
+        properties.insert(
+            "discussion_id".into(),
+            json!({
+                "type": "string",
+                "description": "For `discussion_reply`, `discussion_follow` and `discussion_leave`, the discussion, by the `discussion_id` the board gives it."
+            }),
+        );
+        properties.insert(
+            "reply_to".into(),
+            json!({
+                "type": "string",
+                "description": "For `discussion_reply`, the `post_id` of the post in that discussion this one answers. Leave out for a post that answers none in particular."
+            }),
+        );
+        properties.insert(
+            "send_id".into(),
+            json!({
+                "type": "string",
+                "description": "For `discussion_open` and `discussion_reply`, a short name you make up for this one post, unlike that of any post you sent before. Repeat it only to repeat the same call when you cannot tell whether the post was made."
+            }),
+        );
+    }
     if answer {
         properties.insert(
             "question_id".into(),
@@ -923,7 +1504,7 @@ fn control(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
             }),
         );
     }
-    if post || anywhere {
+    if post || anywhere || board_for_person {
         let mut takers = Vec::new();
         if post {
             takers.push("`post_event`");
@@ -937,12 +1518,22 @@ fn control(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
             }
             _ => takers.concat(),
         };
+        let mut about = Vec::new();
+        if !takers.is_empty() {
+            about.push(format!(
+                "For {takers}, the run, by the `id` `workflow_run` gave or the `run_id` of a listing."
+            ));
+        }
+        if board_for_person {
+            about.push(if takers.is_empty() {
+                "For a `discussion_` action with `for_person` true, the run whose board it is, by the `id` `workflow_run` gave or the `run_id` of a listing of runs.".to_owned()
+            } else {
+                "For a `discussion_` action with `for_person` true, the run whose board it is.".to_owned()
+            });
+        }
         properties.insert(
             "run_id".into(),
-            json!({
-                "type": "string",
-                "description": format!("For {takers}, the run, by the `id` `workflow_run` gave or the `run_id` of a listing.")
-            }),
+            json!({"type": "string", "description": about.join(" ")}),
         );
     }
     if post {
@@ -960,23 +1551,34 @@ fn control(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
             }),
         );
     }
-    if stands_in {
+    if stands_in || board_for_person {
         let mut takers = Vec::new();
-        if answer {
+        if stands_in && answer {
             takers.push("`answer`");
         }
-        if post {
+        if stands_in && post {
             takers.push("`post_event`");
         }
+        if board_for_person {
+            takers.push("`discussion_` action");
+        }
+        let takers = match takers.split_last() {
+            Some((last, rest)) if !rest.is_empty() => {
+                format!("{} or {last}", rest.join(", "))
+            }
+            _ => takers.concat(),
+        };
         properties.insert(
             "for_person".into(),
             json!({
                 "type": "boolean",
-                "description": format!("True makes the {} in the person's place, once they allow the call.", takers.join(" or "))
+                "description": format!("True makes the {takers} in the person's place, once they allow the call.")
             }),
         );
     }
-    (text, object(properties, &["action"]))
+    let mut schema = object(properties, &["action"]);
+    schema["oneOf"] = Value::Array(branches);
+    (text, schema)
 }
 
 #[cfg(test)]
@@ -1071,6 +1673,130 @@ mod tests {
                 held.contains(&Grant::Question),
                 "{held:?}"
             );
+        }
+    }
+
+    fn every_set_of_board_uses() -> impl Iterator<Item = Vec<BoardUse>> {
+        (0u32..1 << BoardUse::ALL.len()).map(|bits| {
+            BoardUse::ALL
+                .into_iter()
+                .enumerate()
+                .filter(|(place, _)| bits & (1 << place) != 0)
+                .map(|(_, board_use)| board_use)
+                .collect()
+        })
+    }
+
+    const DISCUSSION_ACTIONS: [&str; 4] = [
+        "discussion_open",
+        "discussion_reply",
+        "discussion_follow",
+        "discussion_leave",
+    ];
+
+    /// Reading a board and taking part in one are offered apart, each only
+    /// with a use that gives it, whatever grants are held beside it, and an
+    /// agent with no use of a board is offered nothing of one.
+    #[test]
+    fn a_board_is_offered_only_with_a_use_of_it() {
+        for held in every_set_of_grants() {
+            for board in every_set_of_board_uses() {
+                let on = |board_use| board.contains(&board_use);
+                let reads = on(BoardUse::Read) || on(BoardUse::ReadForPerson);
+                let takes_part = on(BoardUse::TakePart) || on(BoardUse::TakePartForPerson);
+                let inspect = definition_on_board(WORKFLOW_INSPECT, &held, &board);
+                let control = definition_on_board(WORKFLOW_CONTROL, &held, &board);
+                let takes = |definition: &Option<(String, Value)>, argument: &str| {
+                    definition.as_ref().is_some_and(|(_, parameters)| {
+                        !parameters["properties"][argument].is_null()
+                    })
+                };
+
+                assert_eq!(
+                    offered(&inspect, "view").iter().any(|v| v == "discussions"),
+                    reads,
+                    "{held:?} {board:?}"
+                );
+                for argument in ["discussion_id", "post_id", "after_post_seq"] {
+                    assert_eq!(takes(&inspect, argument), reads, "{held:?} {board:?}");
+                }
+                assert_eq!(
+                    takes(&inspect, "for_person"),
+                    on(BoardUse::ReadForPerson),
+                    "{held:?} {board:?}"
+                );
+                let actions = offered(&control, "action");
+                for action in DISCUSSION_ACTIONS {
+                    assert_eq!(
+                        actions.iter().any(|a| a == action),
+                        takes_part,
+                        "{held:?} {board:?}"
+                    );
+                }
+                for argument in ["title", "body", "send_id", "reply_to", "discussion_id"] {
+                    assert_eq!(takes(&control, argument), takes_part, "{held:?} {board:?}");
+                }
+                assert_eq!(
+                    takes(&control, "for_person"),
+                    held.contains(&Grant::Question) || on(BoardUse::TakePartForPerson),
+                    "{held:?} {board:?}"
+                );
+                if !reads {
+                    assert_eq!(inspect, definition(WORKFLOW_INSPECT, &held));
+                }
+                if !takes_part {
+                    assert_eq!(control, definition(WORKFLOW_CONTROL, &held));
+                }
+            }
+        }
+    }
+
+    /// The `view` argument describes a view only to an agent offered it, so
+    /// that the journal of a run points nobody without a use of a board at
+    /// the board's own view.
+    #[test]
+    fn a_view_is_described_only_where_it_is_offered() {
+        for held in every_set_of_grants() {
+            for board in every_set_of_board_uses() {
+                let inspect = definition_on_board(WORKFLOW_INSPECT, &held, &board);
+                let views = offered(&inspect, "view");
+                let Some((_, parameters)) = &inspect else {
+                    continue;
+                };
+                let about = parameters["properties"]["view"]["description"]
+                    .as_str()
+                    .unwrap_or_default();
+                for view in ["ending", "journal", "questions", "discussions"] {
+                    assert!(
+                        views.iter().any(|v| v == view) || !about.contains(&format!("`{view}`")),
+                        "{view} {held:?} {board:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A call made in the person's place has to name its run, so the
+    /// argument is there for any agent that can make one.
+    #[test]
+    fn a_board_call_for_the_person_can_name_its_run() {
+        for held in every_set_of_grants() {
+            for board in every_set_of_board_uses() {
+                for (tool, board_use) in [
+                    (WORKFLOW_INSPECT, BoardUse::ReadForPerson),
+                    (WORKFLOW_CONTROL, BoardUse::TakePartForPerson),
+                ] {
+                    if !board.contains(&board_use) {
+                        continue;
+                    }
+                    let (_, parameters) =
+                        definition_on_board(tool, &held, &board).expect("the tool is offered");
+                    assert!(
+                        !parameters["properties"]["run_id"].is_null(),
+                        "{tool} {held:?} {board:?}"
+                    );
+                }
+            }
         }
     }
 }

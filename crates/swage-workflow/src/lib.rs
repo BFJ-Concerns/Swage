@@ -15,8 +15,8 @@ pub use engine::{
     parse_workflow, script_meta,
 };
 pub use host::{
-    AgentCallRequest, AgentCallResult, AgentSessionRef, AwaitEventRequest, EffectPayload,
-    EffectReceipt, EventDelivery, GateRequest, HeldWorkerOpen, HoldRequest,
+    AgentCallRequest, AgentCallResult, AgentSessionRef, AwaitEventRequest, DiscussionOpen,
+    EffectPayload, EffectReceipt, EventDelivery, GateRequest, HeldWorkerOpen, HoldRequest,
     ResolvedWorkerPlacement, RunEventPost, WorkerLiveness, WorkflowCallRequest, WorkflowHost,
     WorkflowHostError, WorktreeCompletion,
 };

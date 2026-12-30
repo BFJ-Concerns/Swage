@@ -137,6 +137,13 @@ impl Tool for LoginTool {
                 }
             },
             "additionalProperties": false,
+            "oneOf": [
+                { "properties": { "action": { "const": "list" } } },
+                {
+                    "properties": { "action": { "const": "ask" }, "kind": true, "username": true, "site": true },
+                    "required": ["name", "purpose"]
+                }
+            ],
             "required": ["action"]
         })
     }

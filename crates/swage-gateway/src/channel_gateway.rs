@@ -918,6 +918,7 @@ async fn answer_message(
             },
             targets,
             &reply.text,
+            None,
         )
         .await;
         // A failure response invites a retry of the whole request. Where
@@ -1037,10 +1038,17 @@ pub async fn deliver_to_targets(
     targets: &[DeliveryTarget],
     content: &str,
 ) -> Result<(), GatewayError> {
-    send_to_targets(state, session_id.into(), attribution, targets, content)
-        .await
-        .error
-        .map_or(Ok(()), Err)
+    send_to_targets(
+        state,
+        session_id.into(),
+        attribution,
+        targets,
+        content,
+        None,
+    )
+    .await
+    .error
+    .map_or(Ok(()), Err)
 }
 
 /// Result of sending a question card to one linked chat.
@@ -1060,6 +1068,7 @@ pub(crate) async fn deliver_question_to_chat(
     attribution: DeliveryAttribution,
     target: &DeliveryTarget,
     content: &str,
+    question: (Uuid, &str),
 ) -> QuestionChatDelivery {
     let deliveries = send_to_targets(
         state,
@@ -1067,6 +1076,7 @@ pub(crate) async fn deliver_question_to_chat(
         attribution,
         std::slice::from_ref(target),
         content,
+        Some(question),
     )
     .await;
     if !deliveries.uncertain.is_empty() {
@@ -1102,41 +1112,50 @@ async fn send_to_targets(
     attribution: DeliveryAttribution,
     targets: &[DeliveryTarget],
     content: &str,
+    question: Option<(Uuid, &str)>,
 ) -> Deliveries {
     let mut deliveries = Deliveries::default();
     let mut recording_failure = None;
     for target in targets {
         let mut unconfirmed = None;
-        let (status, delivery_error) =
-            match deliver_to_target(state, session_id, &attribution, target, content).await {
-                Ok(outcome) => {
-                    deliveries.delivered.push(target.clone());
-                    match outcome {
-                        DeliveryOutcome::Sent {
-                            external_message_ids,
-                        } => {
-                            deliveries.any_sent = true;
-                            deliveries.external_message_ids = external_message_ids;
-                            ("sent", None)
-                        }
-                        DeliveryOutcome::NotSent(why) => ("not_sent", Some(why.to_owned())),
+        let (status, delivery_error) = match send_to_target(
+            state,
+            session_id,
+            &attribution,
+            target,
+            content,
+            question,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                deliveries.delivered.push(target.clone());
+                match outcome {
+                    DeliveryOutcome::Sent {
+                        external_message_ids,
+                    } => {
+                        deliveries.any_sent = true;
+                        deliveries.external_message_ids = external_message_ids;
+                        ("sent", None)
                     }
+                    DeliveryOutcome::NotSent(why) => ("not_sent", Some(why.to_owned())),
                 }
-                Err(failure) if failure.unanswered || failure.confirmed_parts > 0 => {
-                    // A retry sends the whole reply, including any parts
-                    // already received before a later request was refused.
-                    deliveries.uncertain.push(target.clone());
-                    let reason = reason_words(&failure.error);
-                    unconfirmed = Some(failure);
-                    ("uncertain", Some(reason))
-                }
-                Err(failure) => {
-                    deliveries.failed.push(target.clone());
-                    let error_text = reason_words(&failure.error);
-                    deliveries.error.get_or_insert(failure.error);
-                    ("failed", Some(error_text))
-                }
-            };
+            }
+            Err(failure) if failure.unanswered || failure.confirmed_parts > 0 => {
+                // A retry sends the whole reply, including any parts
+                // already received before a later request was refused.
+                deliveries.uncertain.push(target.clone());
+                let reason = reason_words(&failure.error);
+                unconfirmed = Some(failure);
+                ("uncertain", Some(reason))
+            }
+            Err(failure) => {
+                deliveries.failed.push(target.clone());
+                let error_text = reason_words(&failure.error);
+                deliveries.error.get_or_insert(failure.error);
+                ("failed", Some(error_text))
+            }
+        };
 
         if let Err(record_error) = record_delivery(
             state,
@@ -1318,6 +1337,17 @@ pub(crate) async fn deliver_to_target(
     target: &DeliveryTarget,
     content: &str,
 ) -> Result<DeliveryOutcome, DeliveryFailure> {
+    send_to_target(state, session_id, attribution, target, content, None).await
+}
+
+async fn send_to_target(
+    state: &AppState,
+    session_id: Option<Uuid>,
+    attribution: &DeliveryAttribution,
+    target: &DeliveryTarget,
+    content: &str,
+    question: Option<(Uuid, &str)>,
+) -> Result<DeliveryOutcome, DeliveryFailure> {
     match target {
         DeliveryTarget::Channel {
             integration: ExternalChannelIntegration::DevDm | ExternalChannelIntegration::DevThread,
@@ -1382,7 +1412,18 @@ pub(crate) async fn deliver_to_target(
             // A schedule or a home address written by hand can name the bot
             // any way its writer liked. Only a chat of a bot Swage has met is
             // known to be out of another's reach.
-            let sent = if names_a_known_bot(state, account).await? {
+            let sent = if let Some((id, label)) = question {
+                telegram
+                    .send_question(
+                        state.storage.as_ref(),
+                        account,
+                        conversation,
+                        &text,
+                        id,
+                        label,
+                    )
+                    .await
+            } else if names_a_known_bot(state, account).await? {
                 telegram
                     .send_message_for_bot(account, conversation, &text)
                     .await

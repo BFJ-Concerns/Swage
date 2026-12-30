@@ -399,10 +399,6 @@ impl Tool for WorkflowSaveTool {
         WORKFLOW_SAVE_TOOL
     }
 
-    fn comes_with_a_skill(&self) -> bool {
-        true
-    }
-
     fn description(&self) -> &str {
         "Keep a workflow script under a name, so that sessions in this topic can start it \
          by that name with `workflow_run`. `save` stores the whole script: under a new name \

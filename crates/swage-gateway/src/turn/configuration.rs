@@ -964,6 +964,14 @@ pub(super) fn in_bundle(
         .is_some_and(|members| members.iter().any(|member| member == name))
 }
 
+/// What a turn may be told it can call, including when a denial narrows
+/// a wildcard or bundle. An approval rule still leaves the tool available.
+pub(crate) fn permits_tool(rules: &swage_config::ToolPermissionConfig, tool: &str) -> bool {
+    swage_tool::permission::permits(&rules.allow, &rules.deny, tool, |entry, name| {
+        in_bundle(rules, entry, name)
+    })
+}
+
 fn withholds_tool(rules: &swage_config::ToolPermissionConfig, tool: &str) -> bool {
     swage_tool::permission::withholds(&rules.allow, &rules.deny, tool, |entry, name| {
         in_bundle(rules, entry, name)

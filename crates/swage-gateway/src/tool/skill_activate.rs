@@ -2,11 +2,12 @@
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use swage_context::skills::CarriedBy;
+use swage_context::{skills::CarriedBy, tool_discovery as words};
 use swage_core::ToolError;
 use swage_tool::{context::ToolContext, session_policy::CallEffect, tool::ToolDisplayHints};
 
 use super::Tool;
+use crate::turn::discovery::{close_names, skill_page};
 
 pub(crate) const SKILL_ACTIVATE_TOOL: &str = "skill_activate";
 
@@ -18,6 +19,30 @@ const ALREADY_ACTIVE_ABOVE: &str = "Already loaded and still in force. Its instr
     earlier in this conversation, in the latest `skill_activate` result or platform note that \
     gives them. Go on from them.";
 
+enum Request<'a> {
+    Load(&'a str),
+    List(usize),
+}
+
+fn request(params: &Value) -> Result<Request<'_>, ToolError> {
+    let invalid = |message: &str| ToolError::InvalidParameters {
+        name: SKILL_ACTIVATE_TOOL.into(),
+        message: message.into(),
+    };
+    match (&params["name"], &params["list_from"]) {
+        (Value::Null, Value::Null) => Err(invalid(words::SKILL_NEEDS_NAME)),
+        (Value::Null, position) => position
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .map(Request::List)
+            .ok_or_else(|| invalid(words::LIST_FROM_IS_A_POSITION)),
+        (Value::String(name), Value::Null) if !name.is_empty() => Ok(Request::Load(name)),
+        (_, Value::Null) => Err(invalid(words::SKILL_NEEDS_NAME)),
+        _ => Err(invalid(words::SKILL_NAME_AND_LIST)),
+    }
+}
+
 pub struct SkillActivateTool;
 
 #[async_trait]
@@ -27,7 +52,8 @@ impl Tool for SkillActivateTool {
     }
 
     fn description(&self) -> &str {
-        "Load a skill: returns its `instructions` to follow and the `directory` its bundled files \
+        static DESCRIPTION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let load = "Load a skill: returns its `instructions` to follow and the `directory` its bundled files \
          are in. A loaded skill stays in force for the rest of the conversation, so one call is \
          enough however many tasks it serves. Text beginning \"Active skill:\" is a skill already \
          loaded for you, which needs no call. While you still have a skill's instructions, a call \
@@ -35,22 +61,29 @@ impl Tool for SkillActivateTool {
          taken their place, or the skill has been edited since, a call returns them whole.\n\n\
          Use the returned directory to read bundled files and run scripts with the session's tools. \
          The directory is read-only. To use a skill approval, run a bundled script in its own \
-         shell call with its absolute path and literal arguments. Sandbox limits still apply."
+         shell call with its absolute path and literal arguments. Sandbox limits still apply.";
+            format!("{load}{}", words::SKILL_ACTIVATE_LISTS)
+        });
+        &DESCRIPTION
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "The name from the available skills list, without a slash.",
-                    "pattern": "^[a-z0-9-]+$"
-                }
-            },
-            "required": ["name"],
-            "additionalProperties": false
-        })
+        words::skill_activate_parameters()
+    }
+
+    fn normalise_call(&self, mut params: Value) -> Value {
+        if let Some(args) = params.as_object_mut() {
+            args.retain(|key, value| match key.as_str() {
+                "name" => !value.is_null() && value != "",
+                "list_from" => !value.is_null() && value != 0,
+                _ => true,
+            });
+        }
+        params
+    }
+
+    fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
+        request(params).map(|_| ())
     }
 
     fn display_hints(&self) -> ToolDisplayHints {
@@ -69,6 +102,7 @@ impl Tool for SkillActivateTool {
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        let request = request(&params)?;
         let tool = self.name();
         let message = "Skill activation requires a gateway session.";
         let gateway = super::require_gateway_context(ctx, tool, message)
@@ -96,7 +130,16 @@ impl Tool for SkillActivateTool {
                 }
                 .before_execution()
             })?;
-        let name = params["name"].as_str().unwrap_or_default();
+        let name = match request {
+            Request::List(from) => {
+                let config = gateway
+                    .plugin_completion_config()
+                    .cloned()
+                    .unwrap_or_else(|| std::sync::Arc::new(state.active_config()));
+                return Ok(skill_page(&available, from, &config));
+            }
+            Request::Load(name) => name,
+        };
         let (skill, _) = crate::skill::SkillManager::activate_definition(
             session_id,
             name,
@@ -107,8 +150,9 @@ impl Tool for SkillActivateTool {
         .map_err(|error| match error {
             crate::skill::SkillError::NotFound(_) => ToolError::InvalidParameters {
                 name: tool.into(),
-                message: format!(
-                    "Skill {name:?} is unavailable. Choose a name from this session's skills."
+                message: words::no_such_skill(
+                    name,
+                    &close_names(name, available.iter().map(|s| s.name.as_str())),
                 ),
             },
             error => {
@@ -142,6 +186,135 @@ mod tests {
     use crate::tool_executor::GatewayToolContext;
     use swage_tool::context::MockToolContext;
     use swage_tool::dispatch::ToolExecutionStrategy;
+
+    #[tokio::test]
+    async fn pages_cover_the_effective_catalogue_without_loading_skills_or_opening_files() {
+        use std::sync::Arc;
+        use swage_context::tokeniser::Tokeniser;
+        use swage_tool::dispatch::ToolDispatcher;
+
+        let root = tempfile::tempdir().unwrap();
+        let (state, session) = crate::test_support::make_state_with_storage_and_root(
+            vec![],
+            Arc::new(crate::test_support::MockStorage::new()),
+            Some(root.path().to_owned()),
+        )
+        .await;
+        let write = |path: &str, description: &str| {
+            let directory = root.path().join(path);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(
+                directory.join("SKILL.md"),
+                format!("---\ndescription: {description}\n---\nPrivate body\n"),
+            )
+            .unwrap();
+        };
+        let names = (0..120)
+            .map(|n| format!("office-{n:03}"))
+            .collect::<Vec<_>>();
+        for name in &names {
+            write(
+                &format!("skills/{name}"),
+                "Filing documents in the correct office",
+            );
+        }
+        write("general/agents/other/skills/office-private", "Other agent");
+        write("skills/office-off", "Disabled");
+        state
+            .skill_switches
+            .switch_unrecorded(&[("office-off", false)]);
+        let base = MockToolContext::new("gateway", session.to_string());
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let context = GatewayToolContext::new(&base, tx, state.storage.clone())
+            .with_app_state(Some(state.clone()));
+        let dispatcher = ToolDispatcher::allow_all([Arc::new(SkillActivateTool) as Arc<dyn Tool>]);
+        let call = |args| dispatcher.dispatch(SKILL_ACTIVATE_TOOL, args, &context, "gateway");
+        let tokeniser = crate::turn::assembly_tokeniser(&state.active_config());
+        let mut seen = Vec::new();
+        let mut args = json!({"name":null, "list_from":1});
+        let mut total = None;
+        loop {
+            let page = call(args).await.unwrap().result;
+            assert!(tokeniser.count_text(&page.to_string()) <= 1500);
+            let entries = page["skills"].as_array().unwrap();
+            assert!(!entries.is_empty());
+            for entry in entries {
+                assert_eq!(entry.as_object().unwrap().len(), 2);
+                assert!(entry["description"].is_string());
+                seen.push(entry["name"].as_str().unwrap().to_owned());
+            }
+            let remaining = page["remaining"].as_u64().unwrap() as usize;
+            let count = seen.len() + remaining;
+            assert_eq!(*total.get_or_insert(count), count);
+            if remaining == 0 {
+                assert!(page.get("next").is_none());
+                break;
+            }
+            assert_eq!(page["next"], json!({"list_from":seen.len()+1}));
+            args = page["next"].clone();
+        }
+        assert_eq!(
+            seen.iter()
+                .filter(|s| s.starts_with("office-"))
+                .collect::<Vec<_>>(),
+            names.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            call(json!({"list_from":seen.len()+1}))
+                .await
+                .unwrap()
+                .result,
+            json!({"skills":[], "remaining":0})
+        );
+        state
+            .skill_switches
+            .switch_unrecorded(&[("office-000", false)]);
+        let page = call(json!({"list_from":1})).await.unwrap().result;
+        assert_eq!(page["skills"][0]["name"], "office-001");
+        for args in [
+            json!({}),
+            json!({"name":"", "list_from":0}),
+            json!({"name":null,"list_from":null}),
+            json!({"name":"office-001","list_from":1}),
+            json!({"name":"office-001","list_from":-1}),
+            json!({"list_from":1.5}),
+            json!({"list_from":"1"}),
+            json!({"list_from":-1}),
+        ] {
+            assert!(
+                matches!(
+                    call(args.clone()).await,
+                    Err(ToolError::InvalidParameters { .. })
+                ),
+                "{args}"
+            );
+        }
+        let error = call(json!({"name":"office-000"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("office-001"), "{error}");
+        assert!(
+            state
+                .storage
+                .list_active_skills(session)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let path = root.path().join("skills/office-001/SKILL.md");
+        assert!(
+            crate::tool::workspace::resolve_context_path(&context, path.to_str().unwrap()).is_err()
+        );
+        let loaded = call(json!({"name":"office-001","list_from":null}))
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(
+            loaded["instructions"].as_str().unwrap().trim(),
+            "Private body"
+        );
+    }
 
     #[tokio::test]
     async fn skill_activation_reads_only_the_effective_definition_and_can_be_repeated() {
