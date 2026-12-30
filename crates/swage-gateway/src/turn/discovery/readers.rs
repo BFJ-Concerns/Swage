@@ -295,6 +295,7 @@ mod tests {
     #[test]
     fn overflowing_the_opening_does_not_lose_a_tool_or_a_skill() {
         let catalogue = Catalogue {
+            sources: Default::default(),
             tools: (0..400)
                 .map(|i| json!({"name":format!("tool_{i}"), "description":"A long description ".repeat(80)}))
                 .collect(),

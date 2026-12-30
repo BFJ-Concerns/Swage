@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use swage_context::orientation::{AvailableSkill, available_skill_list};
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
 use swage_protocol::client::context::ToolDefinitionReport;
-use swage_tool::dispatch::ToolDispatcher;
+use swage_tool::dispatch::{ToolDispatcher, ToolSelection};
 use uuid::Uuid;
 
 use super::opening::StandingOpening;
@@ -60,6 +60,7 @@ pub(crate) enum Entry<'a> {
 }
 
 pub(crate) struct Catalogue {
+    sources: ToolSelection,
     tools: Vec<Value>,
     skills: Vec<AvailableSkill>,
 }
@@ -70,11 +71,16 @@ impl Catalogue {
         dispatcher: &ToolDispatcher,
         mut skills: Vec<AvailableSkill>,
     ) -> Self {
-        let tools = dispatcher.discoverable_definitions().await;
+        let sources = dispatcher.discoverable_tools().await;
+        let tools = sources.definitions();
         if !tools.iter().any(|tool| tool["name"] == SKILL_ACTIVATE_TOOL) {
             skills.clear();
         }
-        Self { tools, skills }
+        Self {
+            sources,
+            tools,
+            skills,
+        }
     }
 
     /// The complete input to search and to lookup by kind and exact name,
@@ -114,20 +120,16 @@ impl Catalogue {
                 )
             });
         whole.extend(controls.map(str::to_owned));
-        let mut definitions = Vec::new();
-        let mut listed = Vec::new();
-        for entry in self.entries() {
-            match entry {
-                Entry::Tool(tool)
-                    if tool["name"]
-                        .as_str()
-                        .is_some_and(|name| whole.contains(name)) =>
-                {
-                    definitions.push(tool);
-                }
-                _ => listed.push(entry),
-            }
-        }
+        let definitions = self.sources.select(|name| whole.contains(name));
+        let listed = self
+            .entries()
+            .filter(|entry| match entry {
+                Entry::Tool(tool) => !tool["name"]
+                    .as_str()
+                    .is_some_and(|name| whole.contains(name)),
+                Entry::Skill(_) => true,
+            })
+            .collect();
         Some(Plan {
             definitions,
             listed,
@@ -145,7 +147,7 @@ pub(super) struct DiscoveryTools<'a> {
 /// can carry the listed tools' schemas separately in its request adapter.
 /// Skills stay local whichever way a provider handles tools.
 pub(super) struct Plan<'a> {
-    pub definitions: Vec<&'a Value>,
+    pub definitions: ToolSelection,
     pub listed: Vec<Entry<'a>>,
 }
 
@@ -168,14 +170,12 @@ impl Plan<'_> {
             .registry()
             .call_route()
             .expect("discovery was installed");
-        let mut definitions: Vec<_> = self.definitions.into_iter().cloned().collect();
-        definitions.push(json!({
+        let route = json!({
             "name": route.name,
             "description": route.description,
             "parameters": route.input_schema,
-        }));
-        definitions.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        dispatcher.with_fixed_definitions(definitions)
+        });
+        dispatcher.with_fixed_definitions(self.definitions, route)
     }
 }
 

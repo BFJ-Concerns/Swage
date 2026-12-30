@@ -27,6 +27,9 @@ use crate::session_policy::{CallEffect, TurnCallPolicy, review_grant};
 use crate::tool::Tool;
 use crate::validation::ValidatorCache;
 
+mod definitions;
+pub use definitions::ToolSelection;
+
 type ToolAdvertisementFilter = dyn Fn(&dyn Tool) -> bool + Send + Sync;
 
 // ---------------------------------------------------------------------------
@@ -373,7 +376,12 @@ enum SentDefinitions {
     /// Include tools the turn takes after opening.
     Kept(Vec<Value>),
     /// Discoveries stay in the conversation, leaving the request prefix alone.
-    Fixed(Vec<Value>),
+    Fixed(FixedDefinitions),
+}
+
+enum FixedDefinitions {
+    Selected(ToolSelection, Value),
+    Settled(Vec<Value>),
 }
 
 /// The review a call of `tool` with `params` meets at dispatch: the session
@@ -951,16 +959,18 @@ impl ToolDispatcher {
     /// a call to a tool that is listed and not offered is refused.
     pub fn with_sent_definitions(mut self, definitions: Vec<Value>) -> Self {
         self.sent_definitions = match self.sent_definitions {
-            SentDefinitions::Fixed(_) => SentDefinitions::Fixed(definitions),
+            SentDefinitions::Fixed(_) => {
+                SentDefinitions::Fixed(FixedDefinitions::Settled(definitions))
+            }
             _ => SentDefinitions::Kept(definitions),
         };
         self
     }
 
-    /// Set the definition list before settling the opening. The opening can
-    /// restore withdrawn definitions without turning growth back on.
-    pub fn with_fixed_definitions(mut self, definitions: Vec<Value>) -> Self {
-        self.sent_definitions = SentDefinitions::Fixed(definitions);
+    /// Keep the selection fixed while the opening settles which other
+    /// definitions it can still send. The call route is always sent verbatim.
+    pub fn with_fixed_definitions(mut self, selected: ToolSelection, route: Value) -> Self {
+        self.sent_definitions = SentDefinitions::Fixed(FixedDefinitions::Selected(selected, route));
         self
     }
 
@@ -1031,10 +1041,18 @@ impl ToolDispatcher {
     /// `also_listed` names, offered or not: what a definition says of other
     /// tools goes by which of them are listed with it.
     pub fn definitions_beside(&self, also_listed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
-        if let SentDefinitions::Fixed(sent) = &self.sent_definitions {
-            return sent.clone();
+        match &self.sent_definitions {
+            SentDefinitions::Fixed(FixedDefinitions::Settled(sent)) => sent.clone(),
+            SentDefinitions::Fixed(FixedDefinitions::Selected(selected, route)) => {
+                let mut definitions = selected.beside(also_listed);
+                definitions.push(route.clone());
+                definitions.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+                definitions
+            }
+            _ => self
+                .selection(|name, key| self.offers_grant(name, key), None)
+                .beside(also_listed),
         }
-        self.definitions_for(|name, key| self.offers_grant(name, key), also_listed, None)
     }
 
     /// Keep a full offer free of controls used only for discovery.
@@ -1048,6 +1066,10 @@ impl ToolDispatcher {
     /// A grant the run may obtain by naming it is discoverable too. Use
     /// that same test to select the tool and to project its operations.
     pub async fn discoverable_definitions(&self) -> Vec<Value> {
+        self.discoverable_tools().await.definitions()
+    }
+
+    pub async fn discoverable_tools(&self) -> ToolSelection {
         self.discover(None).await
     }
 
@@ -1055,17 +1077,18 @@ impl ToolDispatcher {
     pub async fn discover_operation(&self, name: &str, id: &str) -> Option<Value> {
         self.discover(Some((name, id)))
             .await
+            .definitions()
             .into_iter()
             .find(|tool| tool["name"] == name)
     }
 
-    async fn discover(&self, part: Option<(&str, &str)>) -> Vec<Value> {
+    async fn discover(&self, part: Option<(&str, &str)>) -> ToolSelection {
         use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
         let access = match &self.execution_strategy {
             Some(strategy) => strategy.discovery_access().await,
             None => None,
         };
-        self.definitions_for(
+        self.selection(
             |name, key| {
                 let Some(access) = &access else {
                     return self.offers_grant(name, key);
@@ -1085,18 +1108,16 @@ impl ToolDispatcher {
                     Err(_) => false,
                 }
             },
-            |_| false,
             part,
         )
     }
 
-    fn definitions_for(
+    fn selection(
         &self,
         visible: impl Fn(&str, &str) -> bool,
-        also_listed: impl Fn(&str) -> bool,
         part: Option<(&str, &str)>,
-    ) -> Vec<Value> {
-        let offered: Vec<_> = self
+    ) -> ToolSelection {
+        let tools = self
             .registry
             .list()
             .into_iter()
@@ -1111,27 +1132,7 @@ impl ToolDispatcher {
                 Some((tool, description, parameters))
             })
             .collect();
-        let listed =
-            |name: &str| also_listed(name) || offered.iter().any(|(tool, ..)| tool.name() == name);
-        offered
-            .iter()
-            .filter(|(tool, ..)| part.is_none_or(|(name, _)| name == tool.name()))
-            .map(|(tool, description, parameters)| {
-                let mut description = description.clone();
-                let mut parameters = parameters.clone();
-                for stretch in tool.about_other_tools() {
-                    if !stretch.tools.iter().all(|name| listed(name)) {
-                        description = description.replacen(stretch.text, "", 1);
-                    }
-                }
-                crate::run_access::explain_needs_once(tool.as_ref(), &mut parameters, listed);
-                serde_json::json!({
-                    "name": tool.name(),
-                    "description": description,
-                    "parameters": parameters,
-                })
-            })
-            .collect()
+        ToolSelection { tools }
     }
 
     /// Keep a refusal or an execution failure exactly as the tool gave it.
