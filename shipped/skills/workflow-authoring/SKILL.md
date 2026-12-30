@@ -345,7 +345,9 @@ if (decision.verdict !== "proceed") return { stopped: "at the plan" };
 ```
 
 Use a hold for any question with a fixed set of answers. The engine checks
-the answer against the set, which an event would leave to the script.
+every answer to a hold against the set. A script that asks by event has to
+check for itself what it is sent, since any event of the kind it waits for
+reaches it.
 
 ### Events
 
