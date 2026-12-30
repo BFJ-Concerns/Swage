@@ -77,10 +77,16 @@ impl Tool for PythonExecuteTool {
          its time limit (`timed_out`), or stopped before it finished, comes back \
          `partial`, with what it had printed where that could be collected. Whatever it \
          changed stays changed, so read how far it got before you run it again. A printout \
-         too long to return is cut and marked `truncated`, and one that is not UTF-8 shows \
-         the wrong bytes replaced. `stdout_artifact_path` then names a file holding all of \
-         it, and `follow_up`, where there is one, the call that carries on \
-         from the cut: use that, and do not run the program again.\n\n\
+         too long to return shows its beginning and is marked `truncated`, and one that is \
+         not UTF-8 shows the wrong bytes replaced. Where it could be saved, \
+         `stdout_artifact_path` names the file that holds all of it that was collected. \
+         To read on, make the call in `follow_up` as it is given, with the tool and the \
+         arguments it names: it carries on from where `output` stops, and the result of \
+         each part gives the call for the next. Do not \
+         run the program again to see its printout, and do not work out a place to read \
+         from yourself. Where the printout was cut and the result gives no `follow_up`, \
+         it was not kept as text you can read back, so print less if the program is safe \
+         to run again.\n\n\
          The program is held to what a `shell` command is: unless the person has lifted \
          the sandbox, it writes only in the session's own folders and those named in \
          `needs`, and reaches the network as far as the settings allow. A command it \

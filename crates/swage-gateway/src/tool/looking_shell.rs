@@ -100,13 +100,16 @@ const READS: &str = "Look at files with a command that can read and can change n
      `output` holds stdout, then stderr under `stderr:`. Check `success`, and where it \
      is false `diagnostic`, which says what ended the command. One ended at its time \
      limit (`timed_out`), or stopped before it finished, comes back `partial`, with \
-     what it had written where that could be collected. A stream too long to return is \
-     cut in the middle, and one that is not UTF-8 shows the wrong bytes replaced. Its \
-     `stdout_artifact_path` or `stderr_artifact_path` then names a file holding all of \
-     it, and `stdout_follow_up` or `stderr_follow_up`, where there is one, the call that \
-     reads it: use that to see the rest, not the command again. Where that call is a \
-     `tail` and `head` command, it reads one stretch of the file, so move its start on \
-     for the next. Where output was cut and there is no such call, narrow the command.";
+     what it had written where that could be collected. A stream too long to return \
+     shows its beginning and its end, with a line between them that says how much was \
+     left out, and one that is not UTF-8 shows the wrong bytes replaced. Where it \
+     could be saved, `stdout_artifact_path` or `stderr_artifact_path` names the file \
+     that holds all of it that was collected. To read what was left out, make the \
+     call in `stdout_follow_up` or `stderr_follow_up` as it is given, with the tool and \
+     the arguments it names: it starts where the shown beginning stops, and the result \
+     of each part gives the call for the next. Do not run the command again to see its \
+     output, and do not work out a place to read from yourself. Where a stream was cut \
+     and the result gives no such call, narrow the command.";
 
 /// The stretch of [`READS`] about the ordinary shell.
 const BESIDE_A_SHELL: &str = " A `shell` call can have to wait for the person's yes where \
@@ -131,12 +134,16 @@ const LISTS: &str = "Find files by name, with a command that can list the sessio
      `output` holds stdout, then stderr under `stderr:`. Check `success`, and where it \
      is false `diagnostic`, which says what ended the command. One ended at its time \
      limit (`timed_out`), or stopped before it finished, comes back `partial`, with \
-     what it had written where that could be collected. A list too long to return is cut \
-     in the middle. `stdout_artifact_path` then names a file holding all of it, and \
-     `stdout_follow_up`, where there is one, the call that reads it, which this tool is \
-     allowed to do: use that to see the rest, not the command again. Where that call is \
-     a `tail` and `head` command, it reads one stretch of the file, so move its start on \
-     for the next. Where there is no such call, narrow the command.";
+     what it had written where that could be collected. A list too long to return shows \
+     its beginning and its end, with a line between them that says how much was left \
+     out. Where it could be saved, `stdout_artifact_path` names the file that holds all \
+     of it that was collected. To read what was left out, make the call in \
+     `stdout_follow_up` as it is given, with the tool and the arguments it names: it \
+     starts where the shown beginning stops, and the result of each part gives the call \
+     for the next. That call is allowed even where it has this tool read the kept file. \
+     Do not run the command again to see its list, and do not work out a place to read \
+     from yourself. Where the list was cut \
+     and the result gives no such call, narrow the command.";
 
 #[async_trait]
 impl Tool for LookingShellTool {

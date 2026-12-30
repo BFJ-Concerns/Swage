@@ -138,8 +138,8 @@ impl ReplayRetrieval {
 }
 
 const ELIDED_READ_AGAIN_BY_REFERENCE: &str = "\
-To read beyond the preview, call `tool_result_read` with this `full_result_ref`, \
-copied exactly, as its `reference`.";
+To read beyond the preview, call `reference_read` with this `full_result_ref`, \
+copied whole, as its `reference`.";
 
 const ELIDED_NO_READ_AGAIN: &str = "\
 The rest of this result cannot be read back in this session, so a detail beyond \
@@ -543,7 +543,7 @@ mod tests {
 
         let note = replay.note.as_deref().unwrap();
         assert!(note.ends_with(ELIDED_NO_READ_AGAIN));
-        assert!(!note.contains("tool_result_read"));
+        assert!(!note.contains("reference_read"));
     }
 
     #[test]
@@ -556,7 +556,7 @@ mod tests {
 
         let note = replay.note.as_deref().unwrap();
         assert!(note.ends_with(ELIDED_NO_READ_AGAIN));
-        assert!(!note.contains("tool_result_read"));
+        assert!(!note.contains("reference_read"));
     }
 
     #[test]
