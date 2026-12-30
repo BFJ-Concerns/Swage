@@ -425,6 +425,7 @@ impl Session {
                         timeout_policy: None,
                     })
                     .into(),
+                ..Default::default()
             },
             Arc::new(swage_tool::rate_limit::RateLimiter::new()),
             swage_tool::rate_limit::RateLimitConfig::default(),

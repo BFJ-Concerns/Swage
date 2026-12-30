@@ -480,6 +480,7 @@ impl ToolDispatcher {
                 deny: vec![],
                 bundles: Default::default(),
                 require_approval: vec![],
+                ..Default::default()
             },
             rate_limiter: Arc::new(RateLimiter::new()),
             rate_config: RateLimitConfig::default(),
@@ -1463,6 +1464,7 @@ mod tests {
             deny: vec![],
             bundles: HashMap::new(),
             require_approval: vec![],
+            ..Default::default()
         };
 
         ToolDispatcher::new(
@@ -1685,6 +1687,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -1720,6 +1723,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -1753,6 +1757,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -1785,6 +1790,7 @@ mod tests {
             deny: vec!["hidden".into()],
             bundles: HashMap::new(),
             require_approval: vec![],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -1941,6 +1947,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -1994,6 +2001,7 @@ mod tests {
                 timeout_secs: Some(300),
                 timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -2195,6 +2203,7 @@ mod tests {
             deny: vec![],
             bundles: HashMap::new(),
             require_approval: vec![],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -2252,6 +2261,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -2295,6 +2305,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(

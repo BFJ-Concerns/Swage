@@ -15,6 +15,17 @@ use swage_tool::context::{TOOL_OUTPUT_ROOT, ToolContext};
 /// The text classification sample size, before completing a split character.
 const BINARY_SAMPLE_BYTES: usize = 8192;
 
+/// Shared wording for how file tools interpret relative, absolute, `~/` and
+/// `./~/` paths.
+pub(super) const FILE_PATH_FORMS: &str = "relative to the session's working directory, absolute, \
+    or in the home folder where the path starts with `~/`. A listing or search made in the \
+    working directory can show a file in a folder named `~` there as `~/…`: give that file as \
+    `./~/…`.";
+
+/// Shared wording for write tools (`file_write`, `file_edit`) on paired devices.
+pub(super) const FILE_WRITE_DEVICE_HOME: &str = "A call that runs on another device refuses a \
+    path starting `~/`: give the absolute path instead.";
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -450,6 +461,13 @@ pub fn location_approval_error(
     access: LocationAccess,
     directory_target: bool,
 ) -> ToolError {
+    if let Err(message) = named_path(ctx.working_directory(), requested) {
+        return ToolError::ExecutionFailed {
+            name: tool_name.to_owned(),
+            message,
+        }
+        .before_execution();
+    }
     let private = private_places(ctx);
     let path = approval_root_for_request(ctx, requested, directory_target)
         .unwrap_or_else(|| PathBuf::from(requested));
@@ -518,7 +536,7 @@ fn resolve_existing_path(
     let working_directory = granted_root(ctx, ctx.working_directory())?;
     let allowed_roots = context_roots(ctx, access)?;
 
-    let candidate = named_path(&working_directory, requested);
+    let candidate = named_path(&working_directory, requested)?;
     let private = private_places(ctx);
     let mut last_error = None;
     for root in allowed_roots {
@@ -548,7 +566,7 @@ pub fn resolve_new_context_path(
     let working_directory = granted_root(ctx, ctx.working_directory())?;
     let allowed_roots = context_roots(ctx, access)?;
 
-    let candidate = named_path(&working_directory, requested);
+    let candidate = named_path(&working_directory, requested)?;
     let private = private_places(ctx);
     let mut last_error = None;
     for root in allowed_roots {
@@ -882,25 +900,32 @@ async fn native_file_write_access(
             return Err(ToolError::ExecutionFailed {
                 name: tool_name.to_owned(),
                 message: format!(
-                    "Nothing was written: give the whole path of {requested}, from `/`. `~/` is \
-                     not read for a file on another device"
+                    "Nothing was written: give the whole path of {requested}, from `/`, or \
+                     `./{requested}` for a file in a folder named `~` in the working directory. \
+                     `~/` is not read for a file on another device"
                 ),
             });
         }
-        let path = normalise_path(&named_path(ctx.working_directory(), requested));
-        if device_owned
-            && !attachments.iter().any(|access| {
-                path.starts_with(&access.grant.path)
-                    || path.starts_with(Path::new(&access.attachment.path))
-            })
-        {
-            // A worktree can be outside every attachment. Its placement
-            // still limits writes, even though only the paired machine
-            // can resolve the requested path.
-            require_placement_write_access(ctx, &attachments, &path, tool_name)?;
-            continue;
+        let raw = named_path(ctx.working_directory(), requested).map_err(|message| {
+            ToolError::ExecutionFailed {
+                name: tool_name.to_owned(),
+                message,
+            }
+        })?;
+        if device_owned {
+            let normalised = normalise_path(&raw);
+            if !attachments.iter().any(|access| {
+                normalised.starts_with(&access.grant.path)
+                    || normalised.starts_with(Path::new(&access.attachment.path))
+            }) {
+                // A worktree can be outside every attachment. Its placement
+                // still limits writes, even though only the paired machine
+                // can resolve the requested path.
+                require_placement_write_access(ctx, &attachments, &normalised, tool_name)?;
+                continue;
+            }
         }
-        let path = resolve_existing_prefix(&path, requested).map_err(|message| {
+        let path = resolve_existing_prefix(&raw, requested).map_err(|message| {
             ToolError::ExecutionFailed {
                 name: tool_name.to_owned(),
                 message,
@@ -946,31 +971,28 @@ pub(crate) fn writable_test_context(
 /// Returns the resolved absolute path on success, or an error message if
 /// the path escapes the workspace (via `..`, absolute paths, or symlinks).
 ///
-/// Works with both existing and not-yet-existing paths — the normalisation
-/// step resolves `..` components without requiring the path to be on disk.
-/// Symlink targets are checked even when their final path does not exist yet.
+/// Works with both existing and not-yet-existing paths, following symlinks
+/// before resolving `..` components so paths match the operating system's
+/// resolution. Symlink targets are checked even when their final path does
+/// not exist yet.
 pub fn validate_path(
     workspace_root: &Path,
     requested: impl AsRef<Path>,
 ) -> Result<PathBuf, String> {
     let requested = requested.as_ref();
     let display = requested.display();
-    // Absolute paths are only accepted if they fall inside the workspace root.
-    let raw = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        workspace_root.join(requested)
-    };
-
-    // Manually normalise `.` and `..` without requiring the path to exist.
-    let normalised = normalise_path(&raw);
-
     // The workspace root itself must be canonical so starts_with is reliable.
     let canonical_root = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
+    // Absolute paths are only accepted if they fall inside the workspace root.
+    let raw = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        canonical_root.join(requested)
+    };
 
-    let resolved = resolve_existing_prefix(&normalised, &display.to_string())?;
+    let resolved = resolve_existing_prefix(&raw, &display.to_string())?;
     if !resolved.starts_with(&canonical_root) {
         return Err(format!("Path is outside the workspace: {display}"));
     }
@@ -1155,8 +1177,8 @@ pub fn truncated_output_value(content: &str, max_bytes: usize) -> Value {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Normalises a path by resolving `.` and `..` components without touching
-/// the filesystem. This allows safe path checks on paths that don't exist yet.
+/// Normalises a path lexically without touching the host filesystem, used
+/// only for remote device-owned paths that lie outside gateway attachments.
 fn normalise_path(path: &Path) -> PathBuf {
     let mut stack: Vec<Component> = Vec::new();
 
@@ -1220,7 +1242,7 @@ fn beyond_programs_files(
 
 /// The path `path` comes to where the end of it does not exist yet.
 pub(crate) fn resolve_missing(path: &Path) -> Option<PathBuf> {
-    resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy()).ok()
+    resolve_existing_prefix(path, &path.to_string_lossy()).ok()
 }
 
 fn context_roots(ctx: &dyn ToolContext, access: LocationAccess) -> Result<Vec<PathBuf>, String> {
@@ -1273,7 +1295,7 @@ fn root_at(ctx: &dyn ToolContext, path: &Path) -> Result<Option<PathBuf>, String
         return Ok(None);
     }
     if !path.exists() {
-        return resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy()).map(Some);
+        return resolve_existing_prefix(path, &path.to_string_lossy()).map(Some);
     }
     if path.is_file() {
         // A single file allowed on its own, such as a masked one the person
@@ -1698,12 +1720,47 @@ fn sanitise_path_segment(value: &str) -> String {
 /// The path `requested` names, before links are followed: as it stands where
 /// it is absolute, in the person's own folder where it starts with `~/`, as a
 /// folder named in `needs` is, and otherwise beneath `working_directory`.
-fn named_path(working_directory: &Path, requested: &str) -> PathBuf {
-    match (requested.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(rest.trim_start_matches('/')),
+///
+/// Refuses `~/` when the home folder is unknown (rather than falling back to
+/// a literal `~` folder) and when `working_directory` also holds a folder
+/// named `~` (naming both paths so the caller can choose `./~/…` or the
+/// absolute home path unambiguously).
+fn named_path(working_directory: &Path, requested: &str) -> Result<PathBuf, String> {
+    named_path_with_home(
+        working_directory,
+        requested,
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn named_path_with_home(
+    working_directory: &Path,
+    requested: &str,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    let Some(rest) = requested.strip_prefix("~/") else {
         // Joining an absolute path gives that path.
-        _ => working_directory.join(requested),
+        return Ok(working_directory.join(requested));
+    };
+    let Some(home) = home.filter(|value| !value.is_empty()) else {
+        return Err(format!(
+            "The home folder is not known here, so `{requested}` cannot be resolved. Give the \
+             path from `/`, or `./{requested}` for a folder named `~` in the working directory."
+        ));
+    };
+    let home_target = PathBuf::from(home).join(rest.trim_start_matches('/'));
+    if std::fs::symlink_metadata(working_directory.join("~")).is_ok() {
+        let local = working_directory.join(requested);
+        return Err(format!(
+            "Ambiguous path `{requested}`: the working directory contains a folder named `~` \
+             ({}) while `~/` also names the home folder ({}). Give `./{requested}` for the file \
+             in the working directory, or `{}` for the home folder.",
+            local.display(),
+            home_target.display(),
+            home_target.display(),
+        ));
     }
+    Ok(home_target)
 }
 
 /// The path a tool asked for, absolute and with every link followed.
@@ -1711,8 +1768,9 @@ fn resolve_request(ctx: &dyn ToolContext, requested: &str) -> Option<PathBuf> {
     let raw = named_path(
         &canonical_existing_root(ctx.working_directory()).ok()?,
         requested,
-    );
-    resolve_existing_prefix(&normalise_path(&raw), requested).ok()
+    )
+    .ok()?;
+    resolve_existing_prefix(&raw, requested).ok()
 }
 
 /// The private place holding `target` that a grant of `root` would not
@@ -1739,9 +1797,9 @@ fn approval_root_for_request(
     }
 }
 
-/// Follows every symlink before appending missing path components, including
-/// links whose targets do not exist yet. Relative link targets start at the
-/// link's parent, and a traversal bound refuses cycles.
+/// Follows every symlink before applying `..` or appending missing path
+/// components, including links whose targets do not exist yet. Relative link
+/// targets start at the link's parent, and a traversal bound refuses cycles.
 fn resolve_existing_prefix(path: &Path, requested: &str) -> Result<PathBuf, String> {
     let mut pending: std::collections::VecDeque<_> = path
         .components()
@@ -1753,7 +1811,20 @@ fn resolve_existing_prefix(path: &Path, requested: &str) -> Result<PathBuf, Stri
         match Path::new(&component).components().next() {
             Some(Component::CurDir) => continue,
             Some(Component::ParentDir) => {
-                resolved.pop();
+                if let Ok(metadata) = std::fs::symlink_metadata(&resolved)
+                    && !metadata.is_dir()
+                {
+                    return Err(format!("Cannot resolve path {requested}: not a directory"));
+                }
+                match resolved.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        resolved.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    None | Some(Component::ParentDir | Component::CurDir) => {
+                        resolved.push(&component);
+                    }
+                }
                 continue;
             }
             _ => resolved.push(&component),
@@ -2349,6 +2420,146 @@ mod tests {
                 .unwrap()
                 .join("~/notes.md")
         );
+    }
+
+    #[test]
+    fn tilde_path_fails_clearly_when_home_is_unknown_or_workspace_has_a_tilde_folder() {
+        let dir = tmp_workspace();
+        let home = tempfile::tempdir().unwrap();
+
+        for missing_home in [None, Some(std::ffi::OsStr::new(""))] {
+            let err = named_path_with_home(dir.path(), "~/notes.md", missing_home).unwrap_err();
+            assert!(err.contains("./~/notes.md"), "{err}");
+            assert_eq!(
+                named_path_with_home(dir.path(), "./~/notes.md", missing_home).unwrap(),
+                dir.path().join("./~/notes.md")
+            );
+        }
+
+        std::fs::create_dir(dir.path().join("~")).unwrap();
+        let err = named_path_with_home(dir.path(), "~/notes.md", Some(home.path().as_os_str()))
+            .unwrap_err();
+        assert!(err.contains("./~/notes.md"), "{err}");
+        assert!(
+            err.contains(&home.path().join("notes.md").display().to_string()),
+            "{err}"
+        );
+        // Unambiguous paths still resolve cleanly.
+        assert_eq!(
+            named_path_with_home(dir.path(), "./~/notes.md", Some(home.path().as_os_str()))
+                .unwrap(),
+            dir.path().join("./~/notes.md")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn symlink_before_dotdot_resolves_like_the_os_across_validation_approval_and_write_checks()
+     {
+        use std::os::unix::fs::symlink;
+
+        let root_tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root_tmp.path()).unwrap();
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(ws.join("extra/real")).unwrap();
+        std::fs::create_dir_all(ws.join("~")).unwrap();
+        std::fs::create_dir_all(outside.join("real")).unwrap();
+        std::fs::write(ws.join("extra/b.txt"), "extra target\n").unwrap();
+        std::fs::write(ws.join("extra/regular.txt"), "not a dir\n").unwrap();
+        std::fs::write(ws.join("b.txt"), "workspace root decoy\n").unwrap();
+        std::fs::write(ws.join("~/b.txt"), "tilde decoy\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside secret\n").unwrap();
+
+        symlink("extra/real", ws.join("link")).unwrap();
+        symlink("../extra/real", ws.join("~/link")).unwrap();
+        symlink("extra/regular.txt", ws.join("file_link")).unwrap();
+        symlink(outside.join("real"), ws.join("away")).unwrap();
+        symlink(outside.join("real"), ws.join("~/away")).unwrap();
+
+        // Both inside and outside a literal `~` folder, `..` after a symlink
+        // resolves to `extra/b.txt`, never to the lexical decoy `b.txt`.
+        let expected_extra = ws.join("extra/b.txt");
+        for path in ["link/../b.txt", "./~/link/../b.txt"] {
+            assert_eq!(validate_path(&ws, path).unwrap(), expected_extra, "{path}");
+            assert_eq!(
+                validate_new_path(&ws, path).unwrap(),
+                expected_extra,
+                "{path}"
+            );
+        }
+
+        // Traversing `..` through a regular file fails rather than landing in its parent.
+        assert!(validate_path(&ws, "file_link/../b.txt").is_err());
+
+        // Missing directories with `..` still resolve cleanly inside the workspace.
+        assert_eq!(
+            validate_new_path(&ws, "missing/deep/../report.md").unwrap(),
+            ws.join("missing/report.md")
+        );
+        assert_eq!(
+            validate_new_path(&ws, "link/../missing/deep/../report.md").unwrap(),
+            ws.join("extra/missing/report.md")
+        );
+
+        // Escaping the workspace via `symlink/..` is refused and asks approval
+        // for the outside target directory rather than the workspace.
+        let ctx = writable_test_context(&ws, vec![]);
+        for escape in ["away/../secret.txt", "./~/away/../secret.txt"] {
+            assert!(validate_path(&ws, escape).is_err(), "{escape}");
+            assert!(validate_new_path(&ws, escape).is_err(), "{escape}");
+            assert!(resolve_context_path(&ctx, escape).is_err(), "{escape}");
+            assert!(resolve_new_context_path(&ctx, escape).is_err(), "{escape}");
+            match location_approval_error("file_read", &ctx, escape, LocationAccess::Read, false) {
+                ToolError::RequiresLocationApproval { request } => {
+                    assert_eq!(request.path, outside.to_string_lossy(), "{escape}");
+                }
+                other => panic!("expected location approval for {escape}, got {other:?}"),
+            }
+        }
+
+        // Write preflight checks the resolved attachment (`extra` is read-only),
+        // refusing writes through `link/../b.txt` and `./~/link/../b.txt`.
+        let session = ctx
+            .storage()
+            .get_session(uuid::Uuid::parse_str(ctx.session_id()).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        ctx.storage()
+            .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+                topic_id: session.topic_id,
+                label: "Workspace".into(),
+                path: ws.display().to_string(),
+                permissions: vec!["read".into(), "write".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        ctx.storage()
+            .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+                topic_id: session.topic_id,
+                label: "ExtraRO".into(),
+                path: ws.join("extra").display().to_string(),
+                permissions: vec!["read".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        for path in ["link/../b.txt", "./~/link/../b.txt"] {
+            let err = require_native_file_write_access(
+                "file_write",
+                &json!({ "path": path, "content": "x" }),
+                &ctx,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("ExtraRO"),
+                "{path} should hit ExtraRO read-only attachment: {err}"
+            );
+        }
     }
 
     #[test]
@@ -3158,6 +3369,10 @@ mod regression_tests {
                 is_left_to_the_device,
                 "{path}: {checked:?}"
             );
+            if !is_left_to_the_device {
+                let msg = checked.unwrap_err().to_string();
+                assert!(msg.contains(&format!("./{path}")), "{msg}");
+            }
         }
     }
 
