@@ -1612,7 +1612,7 @@ async fn a_reader_can_find_one_call_and_read_past_the_match_without_replaying_th
         .clone();
     let branch = state
         .storage
-        .create_branch_beside(thread, reply.id, false, None, None)
+        .create_branch_beside(thread, reply, false, None, None)
         .await
         .unwrap();
     branch_read["path"]["id"] = json!(branch.child_thread_id);
