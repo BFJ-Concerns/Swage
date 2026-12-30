@@ -605,15 +605,17 @@ describe("what the connection has done so far", () => {
     expect(store.sendMessage("conv-abc", "Waits for its connection")).toBe(false);
   });
 
-  it("includes answering_approval_id when sending an answer to the shown question", () => {
+  it("marks the shown question id or no_question_shown, and omits both when unspecified", () => {
     const mock = createMockWsClient();
     const store = createConnectionStore({ wsClientFactory: () => mock });
     store.connectTo("conv-abc");
     store.sendMessage("conv-abc", "allow", null, undefined, null, "c-1", "a-shown");
     store.sendMessage("conv-abc", "hello", null, undefined, null, "c-2", null);
+    store.sendMessage("conv-abc", { content: "retry", retry_of: "turn-1" }, null, undefined, null, "c-3", undefined);
     expect(mock.sentEvents().map((text) => JSON.parse(text))).toEqual([
       { type: "send_message", content: "allow", client_id: "c-1", answering_approval_id: "a-shown" },
-      { type: "send_message", content: "hello", client_id: "c-2" },
+      { type: "send_message", content: "hello", client_id: "c-2", no_question_shown: true },
+      { type: "send_message", content: "retry", retry_of: "turn-1", client_id: "c-3" },
     ]);
   });
 });

@@ -72,6 +72,7 @@ pub(crate) struct MockStorage {
     /// Hold each queued input once it is committed, until released.
     pause_after_enqueue: AtomicBool,
     fail_next_queue_take: AtomicBool,
+    pub(crate) fail_settled_accounts_once: AtomicBool,
     enqueue_committed: tokio::sync::Notify,
     enqueue_release: tokio::sync::Notify,
     structured_output_write_started: Notify,
@@ -1132,6 +1133,7 @@ impl MockStorage {
             pause_structured_output_writes: AtomicBool::new(false),
             pause_after_enqueue: AtomicBool::new(false),
             fail_next_queue_take: AtomicBool::new(false),
+            fail_settled_accounts_once: AtomicBool::new(false),
             enqueue_committed: tokio::sync::Notify::new(),
             enqueue_release: tokio::sync::Notify::new(),
             structured_output_write_started: Notify::new(),
@@ -2209,6 +2211,36 @@ impl ChannelLinkStore for MockStorage {
     }
 }
 
+impl InMemoryDb {
+    fn insert_schedule_run(&mut self, run: NewScheduleRun) -> ScheduleRun {
+        let terminal = run.state.is_terminal();
+        let created = ScheduleRun {
+            id: Uuid::new_v4(),
+            schedule_id: run.schedule_id,
+            trigger: run.trigger,
+            state: run.state,
+            skip_reason: run.skip_reason,
+            scheduled_for: run.scheduled_for,
+            session_id: None,
+            turn_id: None,
+            gate: None,
+            script: None,
+            output_text: None,
+            error_message: run.error_message,
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            completed_at: terminal.then(chrono::Utc::now),
+        };
+        if created.trigger != swage_storage::ScheduleRunTrigger::Tick
+            && let Some(schedule) = self.schedules.get_mut(&created.schedule_id)
+        {
+            schedule.last_run_at = Some(created.created_at);
+        }
+        self.schedule_runs.insert(created.id, created.clone());
+        created
+    }
+}
+
 #[async_trait]
 impl ScheduleStore for MockStorage {
     async fn create_schedule(&self, schedule: NewSchedule) -> Result<Schedule, StorageError> {
@@ -2272,7 +2304,7 @@ impl ScheduleStore for MockStorage {
     async fn update_schedule(
         &self,
         id: Uuid,
-        update: UpdateSchedule,
+        mut update: UpdateSchedule,
     ) -> Result<Schedule, StorageError> {
         let mut db = self.db.lock().await;
         let before = db
@@ -2284,6 +2316,7 @@ impl ScheduleStore for MockStorage {
             })?;
         let mut schedule = before.clone();
         let updated_at = update.next_revision(before)?;
+        update.apply_resume();
         match update.limits_handed_on {
             None => {}
             Some(LimitsChange::Lift) => schedule.limits_handed_on = None,
@@ -2332,33 +2365,30 @@ impl ScheduleStore for MockStorage {
         Ok(self.db.lock().await.schedules.remove(&id).is_some())
     }
 
-    async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
-        let terminal = run.state.is_terminal();
-        let created = ScheduleRun {
-            id: Uuid::new_v4(),
-            schedule_id: run.schedule_id,
-            trigger: run.trigger,
-            state: run.state,
-            skip_reason: run.skip_reason,
-            scheduled_for: run.scheduled_for,
-            session_id: None,
-            turn_id: None,
-            gate: None,
-            script: None,
-            output_text: None,
-            error_message: run.error_message,
-            created_at: chrono::Utc::now(),
-            started_at: None,
-            completed_at: terminal.then(chrono::Utc::now),
-        };
+    async fn claim_due_schedule(
+        &self,
+        id: Uuid,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+        next: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<ScheduleRun, StorageError> {
         let mut db = self.db.lock().await;
-        if created.trigger != swage_storage::ScheduleRunTrigger::Tick
-            && let Some(schedule) = db.schedules.get_mut(&created.schedule_id)
-        {
-            schedule.last_run_at = Some(created.created_at);
-        }
-        db.schedule_runs.insert(created.id, created.clone());
-        Ok(created)
+        db.schedules
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "Schedule".into(),
+                id: id.to_string(),
+            })?
+            .advance_due(expected_updated_at, now, next)?;
+        let busy = db
+            .schedule_runs
+            .values()
+            .any(|run| run.schedule_id == id && !run.state.is_terminal());
+        Ok(db.insert_schedule_run(NewScheduleRun::due(id, now, busy)))
+    }
+
+    async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
+        Ok(self.db.lock().await.insert_schedule_run(run))
     }
 
     async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError> {
@@ -2416,6 +2446,12 @@ impl ScheduleStore for MockStorage {
                 entity: "ScheduleRun".into(),
                 id: id.to_string(),
             })?;
+        if run.state.is_terminal() {
+            if update.state.is_none() && update.turn_id.is_some() {
+                run.turn_id = update.turn_id;
+            }
+            return Ok(());
+        }
         if let Some(state) = update.state {
             run.state = state;
             if matches!(state, ScheduleRunState::Running) && run.started_at.is_none() {
@@ -5082,7 +5118,7 @@ impl ApprovalStore for MockStorage {
         Ok(())
     }
 
-    async fn use_answer(
+    async fn use_answer_for_change(
         &self,
         sessions: Vec<Uuid>,
         _turn_id: Option<Uuid>,
@@ -5090,6 +5126,7 @@ impl ApprovalStore for MockStorage {
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<swage_protocol::client::question::AlsoOpens>,
+        expected_change_digest: Option<String>,
     ) -> Result<Option<ApprovalRequest>, StorageError> {
         use swage_protocol::client::question::QuestionOwner;
         let mut db = self.db.lock().await;
@@ -5100,7 +5137,13 @@ impl ApprovalStore for MockStorage {
                 answer.state == ApprovalState::Approved
                     && answer.used_at.is_none()
                     && matches!(answer.owner, QuestionOwner::Session(id) if sessions.contains(&id))
-                    && answer.allows_once(&asked, call.as_ref(), &also_opens, schedule_id)
+                    && answer.allows_once(
+                        &asked,
+                        call.as_ref(),
+                        &also_opens,
+                        schedule_id,
+                        expected_change_digest.as_deref(),
+                    )
             })
             .collect();
         unused.sort_by_key(|answer| answer.created_at);
@@ -5388,6 +5431,8 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
                     turn_id: None,
                     received_at: chrono::Utc::now(),
                     presented_at: None,
+                    sent_at: message.sent_at,
+                    external_message_id: message.external_message_id,
                 });
         }
         Ok(count)
@@ -6103,10 +6148,20 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         &self,
         batch_turn_id: Uuid,
     ) -> Result<Vec<swage_storage::turn_input_account::TurnInputAccount>, StorageError> {
-        Ok(self
-            .db
-            .lock()
-            .await
+        let db = self.db.lock().await;
+        if db
+            .turns
+            .get(&batch_turn_id)
+            .is_some_and(|turn| turn.state.is_terminal())
+            && self
+                .fail_settled_accounts_once
+                .swap(false, Ordering::SeqCst)
+        {
+            return Err(StorageError::QueryFailed(
+                "could not read settled inputs".into(),
+            ));
+        }
+        Ok(db
             .turn_input_accounts
             .iter()
             .filter(|(batch, _)| *batch == batch_turn_id)

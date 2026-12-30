@@ -1230,6 +1230,7 @@ mod tests {
                         external_id: n.to_string(),
                         sender: "ben".into(),
                         content: format!("message {n}"),
+                        ..Default::default()
                     })
                     .collect(),
                 "telegram",

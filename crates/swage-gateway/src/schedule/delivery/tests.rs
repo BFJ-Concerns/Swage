@@ -51,11 +51,16 @@ impl Destination {
             let identity = identity.clone();
             move || async move { (*identity.lock().unwrap(), axum::Json(bot)) }
         });
+        let next_message_id = Arc::new(std::sync::atomic::AtomicI64::new(1));
         let app = axum::Router::new()
             .route("/{token}/getMe", get_me)
             .fallback({
-                let (received, holding, release) =
-                    (received.clone(), holding.clone(), release.clone());
+                let (received, holding, release, next_message_id) = (
+                    received.clone(),
+                    holding.clone(),
+                    release.clone(),
+                    next_message_id.clone(),
+                );
                 move |axum::Json(body): axum::Json<serde_json::Value>| {
                     let answer = answers.lock().unwrap().pop_front();
                     let text = body.get("text").or(body.get("content")).unwrap();
@@ -63,8 +68,9 @@ impl Destination {
                         .lock()
                         .unwrap()
                         .push(text.as_str().unwrap().trim_end().to_owned());
+                    let id = next_message_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     async move {
-                        match answer {
+                        let status = match answer {
                             Some(Status(code)) => StatusCode::from_u16(code).unwrap(),
                             Some(Hold) => {
                                 holding.notify_one();
@@ -72,6 +78,17 @@ impl Destination {
                                 StatusCode::OK
                             }
                             None => StatusCode::OK,
+                        };
+                        if status.is_success() {
+                            (
+                                status,
+                                axum::Json(serde_json::json!({
+                                    "ok": true,
+                                    "result": { "message_id": id }
+                                })),
+                            )
+                        } else {
+                            (status, axum::Json(serde_json::json!({ "ok": false })))
                         }
                     }
                 }

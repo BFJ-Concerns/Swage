@@ -29,7 +29,9 @@ use uuid::Uuid;
 
 use super::keep_change::{Change, PutBack, Way};
 use crate::state::AppState;
-use crate::tool::{agent_definition::changed_tools, tools_question::DefinedTools};
+use crate::tool::{
+    agent_definition::changed_tools, tools_question::DefinedTools, workflows::save_parameters,
+};
 
 /// How much of a name or a message a question quotes.
 const QUOTED: usize = 80;
@@ -60,17 +62,36 @@ pub(crate) async fn in_words_for_place(
     call: Option<&(String, Value)>,
     asked: String,
 ) -> String {
-    let who = agent_name(state, agent_id, session_id).await;
     let schedule = match schedule_id {
-        Some(id) => state
-            .storage
-            .get_schedule(id)
-            .await
-            .ok()
-            .flatten()
-            .map(|schedule| schedule_name(&schedule.message)),
+        Some(id) => state.storage.get_schedule(id).await.ok().flatten(),
         None => None,
     };
+    in_words_for_schedule(
+        state,
+        session_id,
+        agent_id,
+        schedule.as_ref(),
+        subject,
+        call,
+        asked,
+    )
+    .await
+}
+
+/// As [`in_words_for_place`], using an already-read [`Schedule`] snapshot so
+/// the prompt wording and the `schedule_work` digest stamped into the
+/// question's context always come from the same reading.
+pub(crate) async fn in_words_for_schedule(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    schedule: Option<&swage_storage::Schedule>,
+    subject: &QuestionSubject,
+    call: Option<&(String, Value)>,
+    asked: String,
+) -> String {
+    let who = agent_name(state, agent_id, session_id).await;
+    let schedule = schedule.map(schedule_name);
     let act = match subject {
         QuestionSubject::Location { path, access } => folder_words(path, *access),
         QuestionSubject::Site { host } => format!("contact {host}"),
@@ -90,6 +111,80 @@ pub(crate) async fn in_words_for_place(
         {
             allowed_words(subject)
         }
+        QuestionSubject::ToolVersion { tool, .. } if asked.contains("\n\n") => match call {
+            Some((name, arguments)) if name == "schedule" => match arguments["action"].as_str() {
+                Some("create") => "make a schedule".to_owned(),
+                Some("update") => match id_of(&arguments["schedule_id"]) {
+                    Some(id) => match state.storage.get_schedule(id).await.ok().flatten() {
+                        Some(schedule) => format!(
+                            "change the schedule {} ({})",
+                            quoted(&schedule.message),
+                            short_uuid(schedule.id)
+                        ),
+                        None => "change a schedule".to_owned(),
+                    },
+                    None => "change a schedule".to_owned(),
+                },
+                _ => call_words(state, session_id, name, arguments).await,
+            },
+            Some((name, arguments)) if name == "workflow_run" => {
+                match arguments["name"]
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                {
+                    Some(workflow) => format!("run the workflow {}", quoted(workflow)),
+                    None if arguments["source"]
+                        .as_str()
+                        .is_some_and(|source| !source.trim().is_empty()) =>
+                    {
+                        "run an inline workflow".to_owned()
+                    }
+                    None => call_words(state, session_id, name, arguments).await,
+                }
+            }
+            Some((name, params)) if let Some(arguments) = save_parameters(name, params) => {
+                match arguments["action"].as_str() {
+                    Some("update") => "update a saved workflow".to_owned(),
+                    _ => "save a workflow".to_owned(),
+                }
+            }
+            Some((name, arguments)) if name == "agent_definition" => {
+                let agent = match (
+                    arguments["action"].as_str(),
+                    arguments["display_name"].as_str(),
+                    arguments["id"].as_str(),
+                ) {
+                    (Some("create"), Some(display), Some(id)) => {
+                        agent_label_with_id(quoted(display), id)
+                    }
+                    (Some("create"), Some(display), None) => quoted(display),
+                    (_, _, Some(id)) if arguments["scope"] != "topic" => {
+                        agent_name_in(state, id, Uuid::nil()).await
+                    }
+                    (_, _, Some(id)) => agent_name(state, id, session_id).await,
+                    _ => "an agent".to_owned(),
+                };
+                match arguments["action"].as_str() {
+                    Some("create") => format!("create the agent {agent}"),
+                    Some("update") => format!("change the agent {agent}"),
+                    Some("delete") => format!("delete the agent {agent}"),
+                    _ => call_words(state, session_id, name, arguments).await,
+                }
+            }
+            Some((name, arguments)) if name == "task_definition" => {
+                let task = arguments["id"]
+                    .as_str()
+                    .map(quoted)
+                    .unwrap_or_else(|| "a task".to_owned());
+                match arguments["action"].as_str() {
+                    Some("delete") => format!("delete the task {task}"),
+                    Some("upsert") => format!("save the task {task}"),
+                    _ => call_words(state, session_id, name, arguments).await,
+                }
+            }
+            Some((name, arguments)) => call_words(state, session_id, name, arguments).await,
+            None => format!("use {}", spaced(tool)),
+        },
         QuestionSubject::ToolCall { .. }
         | QuestionSubject::ToolVersion { .. }
         | QuestionSubject::Resource { .. } => match call {
@@ -122,17 +217,18 @@ pub(crate) async fn in_words_for_place(
 }
 
 /// A short name is enough only where the person knows where to read the rest.
-fn schedule_name(instructions: &str) -> String {
-    let name = quoted(instructions);
-    if name == format!("“{instructions}”") {
-        name
+fn schedule_name(schedule: &swage_storage::Schedule) -> String {
+    let name = quoted(&schedule.message);
+    let short = short_uuid(schedule.id);
+    if name == format!("“{}”", schedule.message) {
+        format!("{name} ({short})")
     } else {
-        format!("{name} (full instructions on the Schedules page)")
+        format!("{name} ({short}; full instructions on the Schedules page)")
     }
 }
 
 pub(crate) fn schedule_needs(schedule: &swage_storage::Schedule, needs: &[Resource]) -> String {
-    let name = schedule_name(&schedule.message);
+    let name = schedule_name(schedule);
     let mut question = match needs {
         [one] => format!(
             "Let the schedule {name} {}, every time it runs?",
@@ -147,47 +243,127 @@ pub(crate) fn schedule_needs(schedule: &swage_storage::Schedule, needs: &[Resour
     question
 }
 
-/// A question and a notice describe the same work, including the parts of
-/// a script that can change without a single edit to its command.
-fn describe_run(text: &mut String, schedule: &swage_storage::Schedule) {
-    use swage_storage::ScriptFollowUp;
-    if let Some(script) = &schedule.script {
-        text.push_str("\n\nEach run starts with this script.\n\n");
-        text.push_str(&shown_in_full(&script.command, "script"));
-        text.push_str("\n\n");
-        if !script.needs.is_empty() {
-            text.push_str(&format!("The script needs {}. ", script.needs.join(", ")));
-        }
-        if let Some(seconds) = script.timeout_secs {
-            let unit = if seconds == 1 { "second" } else { "seconds" };
-            text.push_str(&format!("It can run for up to {seconds} {unit}. "));
-        }
-        text.push_str(match script.then {
-            ScriptFollowUp::DeliverOutput => "Swage delivers the output directly.",
-            ScriptFollowUp::WakeAgent => "The script can wake the agent with its output.",
-        });
-    }
-    if schedule.gate.is_some() {
-        text.push_str("\n\nA check decides whether to wake the agent. See the Schedules page for the full check.");
+/// Whether the stored tool call carries enough arguments for
+/// [`in_words_for_schedule`] to name the actual act (such as the shell
+/// command, file destination, or target schedule and action) rather than
+/// falling back to a generic tool label.
+async fn stored_call_names_act(
+    state: &AppState,
+    session_id: Uuid,
+    tool: &str,
+    arguments: &Value,
+) -> bool {
+    let has_text = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    match tool {
+        "shell" => has_text("command"),
+        "file_write" => has_text("path"),
+        "file_edit" => arguments["changes"]
+            .as_array()
+            .is_some_and(|changes| changes.iter().any(|c| c["path"].as_str().is_some())),
+        "url_fetch" => has_text("url"),
+        "web_search" => has_text("query"),
+        "schedule" => schedule_words(state, arguments).await.is_some(),
+        "wake_me_later" => has_text("delay") && has_text("message"),
+        "workflow_run" => has_text("name") || has_text("source"),
+        "workflow_save" | "workflow_scripts" => save_parameters(tool, arguments)
+            .is_some_and(|save| matches!(save["action"].as_str(), Some("save" | "update"))),
+        "agent_definition" => agent_words(state, session_id, arguments).await.is_some(),
+        "task_definition" => task_words(state, arguments).await.is_some(),
+        "plugin_package" => has_text("action"),
+        _ => arguments.is_object(),
     }
 }
 
-/// How much of a schedule's script or of its check's instructions a question
-/// or a notice shows, in characters.
-const SHOWN: usize = 1_500;
-
-/// `text`, called `what` where the end of it is left out.
-fn shown_in_full(text: &str, what: &str) -> String {
-    let left_out = text.chars().count().saturating_sub(SHOWN);
-    if left_out == 0 {
-        return text.to_owned();
+/// Re-asking a specific schedule subject after an edit, worded by the same
+/// [`in_words_for_schedule`] path as the first asking so every reopenable kind
+/// keeps the exact act (such as run/remove/pause/resume and which schedule,
+/// the shell command, or the file and its destination), plus any inspected
+/// version note and the calling schedule's current work.
+///
+/// Returns `None` when the stored call no longer says enough to name the act
+/// (or a `ToolVersion` lacks its reviewed note), so the caller refuses rather
+/// than reopening a blind question.
+pub(crate) async fn reopened_schedule_question(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    schedule: &swage_storage::Schedule,
+    subject: &QuestionSubject,
+    call: Option<&(String, Value)>,
+    reviewed_note: Option<&str>,
+) -> Option<String> {
+    let reviewed_note = reviewed_note.map(str::trim).filter(|n| !n.is_empty());
+    match subject {
+        QuestionSubject::ToolVersion { .. } => {
+            let (tool, arguments) = call?;
+            reviewed_note?;
+            if !stored_call_names_act(state, session_id, tool, arguments).await {
+                return None;
+            }
+        }
+        QuestionSubject::ToolCall { tool, .. } => {
+            let (call_tool, arguments) = call?;
+            if call_tool == tool
+                && !stored_call_names_act(state, session_id, call_tool, arguments).await
+            {
+                return None;
+            }
+        }
+        QuestionSubject::Resource { resource } if resource.is_the_limits() => return None,
+        QuestionSubject::ScheduleNeeds { .. }
+        | QuestionSubject::SignIn { .. }
+        | QuestionSubject::Unsandboxed
+        | QuestionSubject::Unrestricted
+        | QuestionSubject::KeepChange { .. } => return None,
+        QuestionSubject::Location { .. }
+        | QuestionSubject::Site { .. }
+        | QuestionSubject::Secret { .. }
+        | QuestionSubject::Skill { .. }
+        | QuestionSubject::Resource { .. } => {}
     }
-    let shown: String = text.chars().take(SHOWN).collect();
-    format!(
-        "{}\n\n(The {what} goes on for {left_out} more characters. All of it is on the Schedules \
-         page.)",
-        shown.trim_end()
+
+    let asked = match reviewed_note {
+        Some(note) => format!("Approval required\n\n{note}"),
+        None => String::new(),
+    };
+    let mut question = in_words_for_schedule(
+        state,
+        session_id,
+        agent_id,
+        Some(schedule),
+        subject,
+        call,
+        asked,
     )
+    .await;
+    describe_run(&mut question, schedule);
+    Some(question)
+}
+
+/// A question and a notice describe the same work, including the full script
+/// and full check so a person sees everything they are approving.
+fn describe_run(text: &mut String, schedule: &swage_storage::Schedule) {
+    describe_run_parts(text, schedule, true);
+}
+
+fn describe_run_parts(text: &mut String, schedule: &swage_storage::Schedule, include_check: bool) {
+    crate::tool::schedule::append_resolved_work(
+        text,
+        schedule.script.as_ref(),
+        false,
+        include_check.then_some(schedule.gate.as_ref()).flatten(),
+        false,
+    );
+    crate::tool::schedule::append_external_delivery_routing(
+        text,
+        "Sends output to",
+        &schedule.delivery_routing,
+    );
 }
 
 /// What differs between the check a schedule had and the one it has.
@@ -212,8 +388,7 @@ fn check_changes(was: Option<&GateConfig>, now: Option<&GateConfig>) -> Option<S
     match now.criteria.as_deref() {
         same if same == had => {}
         Some(criteria) => parts.push(format!(
-            "The check wakes the agent where this is so.\n\n{}",
-            shown_in_full(criteria, "text")
+            "The check wakes the agent where this is so.\n\n{criteria}"
         )),
         None => parts.push(
             "The check now decides from the schedule’s instructions and how its last run went."
@@ -247,7 +422,7 @@ pub(crate) fn schedule_keeps(
     schedule: &swage_storage::Schedule,
     allowed: &[QuestionSubject],
 ) -> String {
-    let name = schedule_name(&schedule.message);
+    let name = schedule_name(schedule);
     let changed = if schedule.message != before.message {
         format!("This schedule has new instructions, and keeps what you allowed it: {name}")
     } else if schedule.script.as_ref().is_some_and(|script| {
@@ -279,11 +454,12 @@ pub(crate) fn schedule_keeps(
             told.push_str("\n\nThe usual time limit for commands now applies.");
         }
     }
-    if let Some(check) = check_changes(before.gate.as_ref(), schedule.gate.as_ref()) {
+    let check_changed = check_changes(before.gate.as_ref(), schedule.gate.as_ref());
+    if let Some(check) = &check_changed {
         told.push_str("\n\n");
-        told.push_str(&check);
+        told.push_str(check);
     }
-    describe_run(&mut told, schedule);
+    describe_run_parts(&mut told, schedule, check_changed.is_none());
     told
 }
 
@@ -715,6 +891,33 @@ pub(crate) async fn call_words(
                 return words;
             }
         }
+        "wake_me_later" => {
+            if let (Some(delay), Some(message)) = (text("delay"), text("message")) {
+                return format!("wake this conversation in {delay}\n\n{message}");
+            }
+        }
+        "workflow_run" => {
+            let mut words = if let Some(name) = text("name") {
+                format!("run the workflow {}", quoted(name))
+            } else if let Some(source) = text("source") {
+                format!("run an inline workflow\n\nInline workflow script:\n\n{source}")
+            } else {
+                String::new()
+            };
+            if !words.is_empty() {
+                if let Some(args) = arguments.get("args").filter(|v| !v.is_null()) {
+                    let formatted =
+                        serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+                    words.push_str(&format!("\n\nArguments:\n\n{formatted}"));
+                }
+                if let Some(budget) = arguments.get("budget").filter(|v| !v.is_null()) {
+                    let formatted =
+                        serde_json::to_string_pretty(budget).unwrap_or_else(|_| budget.to_string());
+                    words.push_str(&format!("\n\nBudget:\n\n{formatted}"));
+                }
+                return words;
+            }
+        }
         _ => {}
     }
     if let Some(operation) = text("operation")
@@ -740,14 +943,16 @@ async fn operation_words(
 ) -> String {
     let (path, body) = (&arguments["path"], &arguments["body"]);
     let topic = async |id: &Value| match id_of(id) {
-        Some(id) => topic_name(state, id).await,
+        Some(id) => topic_name(state, id)
+            .await
+            .map(|name| format!("{name} ({})", short_uuid(id))),
         None => None,
     };
     let conversation = async |id: &Value| match id_of(id) {
         Some(id) if id == session_id => "this conversation".to_owned(),
         Some(id) => conversation_name(state, id).await.map_or_else(
-            || "a conversation".to_owned(),
-            |name| format!("the conversation {name}"),
+            || format!("conversation {}", short_uuid(id)),
+            |name| format!("the conversation {name} ({})", short_uuid(id)),
         ),
         None => "a conversation".to_owned(),
     };
@@ -1220,47 +1425,116 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
             "start {place} with the agent they would otherwise have"
         ));
     }
+    let id = arguments["id"].as_str()?;
     let given = arguments["display_name"].as_str().map(quoted);
     let agent = match &given {
         // An agent that is not there yet has the name it is made with. Every
         // other action takes the one that is there, whatever name comes along.
-        Some(name) if action == "create" => name.clone(),
+        Some(name) if action == "create" => agent_label_with_id(name.clone(), id),
         // The definition the call is about, which the topic may have one of
         // its own in front of.
-        _ if arguments["scope"] != "topic" => {
-            agent_name_in(state, arguments["id"].as_str()?, Uuid::nil()).await
-        }
-        _ => agent_name(state, arguments["id"].as_str()?, session_id).await,
+        _ if arguments["scope"] != "topic" => agent_name_in(state, id, Uuid::nil()).await,
+        _ => agent_name(state, id, session_id).await,
     };
     let renamed = given.filter(|_| action == "update");
+    let scope_line = if arguments["scope"] == "topic" {
+        "- Scope: for this topic"
+    } else {
+        "- Scope: for every topic"
+    };
+    let existing =
+        crate::tool::agent_definition::stored_for_session(state, session_id, arguments).await;
     Some(match action {
         "set_default" => format!("start {place} with {agent}"),
-        "update" if arguments.get("tool_permissions").is_some() => format!(
-            "{}\n\n{}",
-            match renamed {
-                Some(name) =>
-                    format!("call the agent {agent} {name} and change which tools it may use"),
-                None => format!("change which tools {agent} may use"),
-            },
-            tool_lines(
-                DefinedTools(
-                    Some(arguments["tool_permissions"].clone()).filter(|tools| !tools.is_null())
-                ),
-                "every tool your settings allow"
-            )
-        ),
-        "update" => match renamed {
-            Some(name) => format!("change the agent {agent}, and call it {name}"),
-            None => format!("change the agent {agent}"),
-        },
+        "update" if arguments.get("tool_permissions").is_some() => {
+            let mut text = format!(
+                "{}\n\n{}\n{scope_line}",
+                match renamed {
+                    Some(name) =>
+                        format!("call the agent {agent} {name} and change which tools it may use"),
+                    None => format!("change which tools {agent} may use"),
+                },
+                tool_lines(
+                    DefinedTools::new(
+                        Value::Null,
+                        None,
+                        Some(arguments["tool_permissions"].clone())
+                            .filter(|tools| !tools.is_null()),
+                    ),
+                    "every tool your settings allow"
+                )
+            );
+            let other = crate::tool::agent_definition::format_agent_changes(
+                arguments,
+                existing.as_ref(),
+                false,
+            );
+            if !other.is_empty() {
+                text.push('\n');
+                text.push_str(&other);
+            }
+            text
+        }
+        "update" => {
+            let mut text = match renamed {
+                Some(name) => format!("change the agent {agent}, and call it {name}"),
+                None => format!("change the agent {agent}"),
+            };
+            text.push_str("\n\n");
+            text.push_str(scope_line);
+            let other = crate::tool::agent_definition::format_agent_changes(
+                arguments,
+                existing.as_ref(),
+                true,
+            );
+            if !other.is_empty() {
+                text.push('\n');
+                text.push_str(&other);
+            }
+            text
+        }
+        "create" => {
+            let act = format!("create the agent {agent}");
+            match changed_tools(state, session_id, arguments).await {
+                Ok(Some(tools)) => {
+                    let mut text = format!(
+                        "{act}, which changes the tools its conversations have\n\n{}\n{scope_line}",
+                        tool_lines(tools, "every tool your settings allow")
+                    );
+                    let other = crate::tool::agent_definition::format_agent_changes(
+                        arguments,
+                        existing.as_ref(),
+                        false,
+                    );
+                    if !other.is_empty() {
+                        text.push('\n');
+                        text.push_str(&other);
+                    }
+                    text
+                }
+                _ => {
+                    let mut text = format!("{act}\n\n{scope_line}");
+                    let other = crate::tool::agent_definition::format_agent_changes(
+                        arguments,
+                        existing.as_ref(),
+                        true,
+                    );
+                    if !other.is_empty() {
+                        text.push('\n');
+                        text.push_str(&other);
+                    }
+                    text
+                }
+            }
+        }
         action => {
             let act = format!("{} the agent {agent}", spaced(action));
             match changed_tools(state, session_id, arguments).await {
                 Ok(Some(tools)) => format!(
-                    "{act}, which changes the tools its conversations have\n\n{}",
+                    "{act}, which changes the tools its conversations have\n\n{}\n{scope_line}",
                     tool_lines(tools, "every tool your settings allow")
                 ),
-                _ => act,
+                _ => format!("{act}\n\n{scope_line}"),
             }
         }
     })
@@ -1268,20 +1542,29 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
 
 /// A task by its id, which is the only name it has.
 async fn task_words(state: &AppState, arguments: &Value) -> Option<String> {
-    let task = quoted(arguments["id"].as_str()?);
+    let id = arguments["id"].as_str()?;
+    let task = quoted(id);
     let tools = crate::tool::task_definition::changed_tools(state, arguments)
         .await
         .ok()
         .flatten()?;
-    Some(format!(
+    let existing = state.storage.get_task_definition(id).await.ok().flatten();
+    let mut text = format!(
         "change the task {task}, which changes the tools whoever does it has\n\n{}",
         tool_lines(tools, "every tool the agent that hands it on has")
-    ))
+    );
+    let other =
+        crate::tool::task_definition::format_task_changes(arguments, existing.as_ref(), false);
+    if !other.is_empty() {
+        text.push('\n');
+        text.push_str(&other);
+    }
+    Some(text)
 }
 
 /// The tools a definition would allow, or `without`, for one with no list.
 fn tool_lines(tools: DefinedTools, without: &str) -> String {
-    match tools.0 {
+    match tools.after {
         Some(tools) => setting_lines(&settings_labels::FIELD_NAMES, &tools),
         None => format!("- Allow: {without}"),
     }
@@ -1304,13 +1587,21 @@ async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
         "update" => "change",
         "remove" => "delete",
         "run_now" => "run",
+        "stop_script" => "stop the running script of",
+        "send_again" => "send the output again for",
         action => action,
     };
-    let mut text = format!("{act} the schedule {}", quoted(&schedule.message));
+    let mut text = format!(
+        "{act} the schedule {} ({})",
+        quoted(&schedule.message),
+        short_uuid(schedule.id)
+    );
     if action == "update" {
         if let Some(message) = arguments["message"].as_str()
             && message != schedule.message
         {
+            text.push_str("\n\nCurrent instructions:\n\n");
+            text.push_str(&schedule.message);
             text.push_str("\n\nNew instructions:\n\n");
             text.push_str(message);
         }
@@ -1319,31 +1610,24 @@ async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
     Some(text)
 }
 
-/// Append the script and check details a `schedule` create or update call
-/// sets, so a linked chat never allows a script without seeing it.
+/// Append the full untruncated script and check details a `schedule` create
+/// or update call resolves to, including inherited script/check on partial
+/// edits.
 fn describe_schedule_call(
     text: &mut String,
     arguments: &Value,
     existing: Option<&swage_storage::Schedule>,
 ) {
-    if arguments["remove_script"] == true {
-        text.push_str("\n\nIt will no longer run a script.");
+    let removed_script = arguments["remove_script"] == true;
+    let resulting_script = if removed_script {
+        None
     } else {
         let command = arguments["script"].as_str().or_else(|| {
             existing
                 .and_then(|s| s.script.as_ref())
                 .map(|s| s.command.as_str())
         });
-        let touches_script = arguments.get("script").is_some()
-            || arguments.get("script_then").is_some()
-            || arguments.get("script_timeout_secs").is_some()
-            || arguments.get("script_needs").is_some();
-        if let Some(command) = command
-            && (existing.is_none() || touches_script)
-        {
-            text.push_str("\n\nEach run starts with this script.\n\n");
-            text.push_str(&shown_in_full(command, "script"));
-            text.push_str("\n\n");
+        command.map(|command| {
             let needs: Vec<String> = arguments
                 .get("script_needs")
                 .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
@@ -1353,9 +1637,6 @@ fn describe_schedule_call(
                         .map(|s| s.needs.clone())
                 })
                 .unwrap_or_default();
-            if !needs.is_empty() {
-                text.push_str(&format!("The script needs {}. ", needs.join(", ")));
-            }
             let timeout_secs = match arguments.get("script_timeout_secs") {
                 Some(Value::Null) => None,
                 Some(v) => v.as_u64(),
@@ -1363,36 +1644,61 @@ fn describe_schedule_call(
                     .and_then(|s| s.script.as_ref())
                     .and_then(|s| s.timeout_secs),
             };
-            if let Some(seconds) = timeout_secs {
-                let unit = if seconds == 1 { "second" } else { "seconds" };
-                text.push_str(&format!("It can run for up to {seconds} {unit}. "));
-            }
-            let then = arguments["script_then"].as_str().or_else(|| {
-                existing
+            let then = match arguments["script_then"].as_str() {
+                Some("deliver_output") => {
+                    swage_protocol::client::schedule::ScriptFollowUp::DeliverOutput
+                }
+                Some("wake_agent") => swage_protocol::client::schedule::ScriptFollowUp::WakeAgent,
+                _ => existing
                     .and_then(|s| s.script.as_ref())
-                    .map(|s| match s.then {
-                        swage_storage::ScriptFollowUp::DeliverOutput => "deliver_output",
-                        swage_storage::ScriptFollowUp::WakeAgent => "wake_agent",
+                    .map(|s| s.then)
+                    .unwrap_or(swage_protocol::client::schedule::ScriptFollowUp::WakeAgent),
+            };
+            swage_protocol::client::schedule::ScheduleScript {
+                command: command.to_owned(),
+                then,
+                timeout_secs,
+                needs,
+            }
+        })
+    };
+    let cleared_gate = arguments["gate_action"].as_str() == Some("clear");
+    let resulting_gate = if cleared_gate {
+        None
+    } else if arguments["gate_action"].as_str() == Some("set")
+        || (existing.is_none() && arguments["gate_model"].as_str().is_some())
+    {
+        arguments["gate_model"]
+            .as_str()
+            .filter(|m| !m.trim().is_empty())
+            .map(|model| GateConfig {
+                model: model.to_owned(),
+                criteria: arguments["gate_criteria"]
+                    .as_str()
+                    .filter(|c| !c.trim().is_empty())
+                    .map(str::to_owned),
+                observations: arguments["gate_observe_files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|path| GateObservation::File {
+                        path: path.trim().to_owned(),
                     })
-            });
-            text.push_str(match then {
-                Some("deliver_output") => "Swage delivers the output directly.",
-                _ => "The script can wake the agent with its output.",
-            });
-        }
-    }
-    match arguments["gate_action"].as_str() {
-        Some("clear") => {
-            text.push_str("\n\nIt will no longer check whether the agent needs to wake.");
-        }
-        Some("set") => {
-            text.push_str("\n\nA check decides whether to wake the agent.");
-        }
-        _ if existing.is_none() && arguments["gate_model"].as_str().is_some() => {
-            text.push_str("\n\nA check decides whether to wake the agent.");
-        }
-        _ => {}
-    }
+                    .collect(),
+            })
+    } else {
+        existing.and_then(|s| s.gate.clone())
+    };
+    crate::tool::schedule::append_call_timing(text, arguments, existing);
+    crate::tool::schedule::append_resolved_work(
+        text,
+        resulting_script.as_ref(),
+        removed_script,
+        resulting_gate.as_ref(),
+        cleared_gate,
+    );
+    crate::tool::schedule::append_call_delivery_routing(text, arguments, existing);
 }
 
 /// `act`, then the things the call's ids and names point at.
@@ -1423,23 +1729,27 @@ async fn with_names(state: &AppState, act: String, arguments: &Value) -> String 
 
 /// What the person calls the thing `id` is, whichever kind it is.
 async fn name_of(state: &AppState, id: Uuid) -> Option<String> {
+    let short = short_uuid(id);
     if let Some(name) = topic_name(state, id).await {
-        return Some(format!("the topic {name}"));
+        return Some(format!("the topic {name} ({short})"));
     }
     if let Some(name) = conversation_name(state, id).await {
-        return Some(format!("the conversation {name}"));
+        return Some(format!("the conversation {name} ({short})"));
     }
     if let Ok(Some(secret)) = state.storage.get_secret(id).await {
         return Some(format!("the secret {}", quoted(&secret.name)));
     }
     if let Ok(Some(schedule)) = state.storage.get_schedule(id).await {
-        return Some(format!("the schedule {}", quoted(&schedule.message)));
+        return Some(format!(
+            "the schedule {} ({short})",
+            quoted(&schedule.message)
+        ));
     }
     if let Some(path) = attached_folder(state, id).await {
         return Some(format!("the folder {path}"));
     }
     if let Ok(Some(page)) = state.storage.get_page(id).await {
-        return Some(quoted(&page.title));
+        return Some(format!("{} ({short})", quoted(&page.title)));
     }
     None
 }
@@ -1457,7 +1767,7 @@ async fn topic_name(state: &AppState, id: Uuid) -> Option<String> {
 
 /// A conversation by the words it opened with, which is how the sidebar
 /// shows one.
-async fn conversation_name(state: &AppState, id: Uuid) -> Option<String> {
+pub(crate) async fn conversation_name(state: &AppState, id: Uuid) -> Option<String> {
     let thread =
         crate::thread_selection::resolve_thread_for_session(state.storage.as_ref(), id, None)
             .await
@@ -1484,7 +1794,7 @@ pub(crate) async fn agent_name(state: &AppState, agent_id: &str, session_id: Uui
 
 /// The agent's name as conversations of the topic see it, or of no topic
 /// where `topic_id` is nil.
-async fn agent_name_in(state: &AppState, agent_id: &str, topic_id: Uuid) -> String {
+pub(crate) async fn agent_name_in(state: &AppState, agent_id: &str, topic_id: Uuid) -> String {
     crate::service::effective_agent_definitions(state.storage.as_ref(), topic_id)
         .await
         .ok()
@@ -1499,8 +1809,25 @@ async fn agent_name_in(state: &AppState, agent_id: &str, topic_id: Uuid) -> Stri
                     format!("the agent {agent_id}")
                 }
             },
-            |known| known.definition.display_name,
+            |known| agent_label_with_id(known.definition.display_name, agent_id),
         )
+}
+
+fn agent_label_with_id(label: String, agent_id: &str) -> String {
+    if agent_id == crate::service::BUILTIN_ASSISTANT_ID
+        || label == agent_id
+        || label == format!("“{agent_id}”")
+        || label == format!("the agent {agent_id}")
+        || label.ends_with(&format!("({agent_id})"))
+    {
+        label
+    } else {
+        format!("{label} ({agent_id})")
+    }
+}
+
+fn short_uuid(id: Uuid) -> String {
+    id.simple().to_string()[..8].to_owned()
 }
 
 /// Each setting in `change` on a line of its own, named as `labels` names
@@ -1538,7 +1865,7 @@ fn setting_lines(labels: &SettingLabels, change: &Value) -> String {
 }
 
 fn id_of(value: &Value) -> Option<Uuid> {
-    value.as_str()?.parse().ok()
+    value.as_str()?.trim().parse().ok()
 }
 
 fn spaced(name: &str) -> String {

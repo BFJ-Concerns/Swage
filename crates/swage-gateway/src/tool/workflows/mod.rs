@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_tool::{
+    approval_subject::{ReviewedVersion, VersionReview},
     context::ToolContext,
     operation::{self, Operation},
     session_policy::CallEffect,
@@ -182,8 +183,43 @@ async fn scripts(op: &Operation, p: Value, ctx: &dyn ToolContext) -> Result<Valu
     }
 }
 
+/// The same save plan must be shown and checked for a call by either
+/// name, including a former call that dispatch has already adapted.
+pub(crate) fn save_parameters<'a>(name: &str, params: &'a Value) -> Option<&'a Value> {
+    match name {
+        "workflow_save" => Some(params),
+        WORKFLOW_SCRIPTS
+            if operation::permission_name(name, params).ok() == Some("workflow_save") =>
+        {
+            Some(if params.get("previous").is_some() {
+                &params["call"]
+            } else {
+                params
+            })
+        }
+        _ => None,
+    }
+}
+
+#[async_trait]
+impl VersionReview for WorkflowTool {
+    async fn inspect(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        match save_parameters(self.0, params) {
+            Some(save) => WorkflowSaveTool.inspect(save, ctx).await,
+            None => Ok(None),
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for WorkflowTool {
+    fn version_review(&self) -> Option<&dyn VersionReview> {
+        (self.0 == WORKFLOW_SCRIPTS).then_some(self)
+    }
     fn name(&self) -> &str {
         self.0
     }

@@ -134,6 +134,7 @@ pub(crate) async fn restore_timers(state: &AppState) -> Result<(), swage_core::S
         for stayed in super::keep_change::undo_what_nobody_can_answer(&following).await {
             tracing::warn!("a change nobody was asked about stays: {stayed}");
         }
+        super::validity::reconcile_on_startup(&following).await;
         for question in due {
             super::waiting::follow_up(&following, question.id).await;
         }
