@@ -1165,37 +1165,18 @@ async fn tool_context_working_directory_is_passed_during_tool_execution() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
+async fn discovery_turn<const N: usize>(
+    config: swage_config::ResolvedConfig,
+    calls: [(&str, serde_json::Value); N],
+    prompts: &[&str],
+) -> (
+    Vec<swage_core::CompletionRequest>,
+    Vec<(bool, serde_json::Value)>,
+) {
     use crate::test_support::CapturingMultiRoundProvider;
     use serde_json::{Value, json};
     use swage_core::ToolReplayPart;
 
-    let mut config = allowing(&["*"]);
-    config.runtime.tools.permissions.deny = vec!["file_edit".to_owned()];
-    let calls = [
-        (
-            "tool_search",
-            json!({"query":"standing schedules","kind":"tool"}),
-        ),
-        ("tool_help", json!({"tool":"schedule"})),
-        ("tool_help", json!({"tool":"schedule","operation":"list"})),
-        ("tool_call", json!({"arguments":{}})),
-        ("tool_call", json!({"tool":"schedule","arguments":"broken"})),
-        (
-            "tool_call",
-            json!({"tool":"mcp__session__schedule","arguments":"{\"action\":\"list\"}"}),
-        ),
-        ("tool_search", json!({"query":"workflow_scripts"})),
-        ("tool_search", json!({"query":"research","kind":"skill"})),
-        ("tool_search", json!({"query":"file_edit","kind":"tool"})),
-        ("tool_help", json!({"tool":"file_edit"})),
-        (
-            "tool_help",
-            json!({"tool":"topic","operation":"create_topic"}),
-        ),
-        ("tool_help", json!({"tool":"schedule","whole":true})),
-    ];
     let call_count = calls.len();
     let mut rounds = calls
         .into_iter()
@@ -1213,7 +1194,7 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
             ]
         })
         .collect::<Vec<_>>();
-    for _ in 0..2 {
+    for _ in prompts {
         rounds.push(vec![
             StreamChunk::Delta {
                 content: "done".into(),
@@ -1239,7 +1220,7 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
     )
     .await
     .unwrap();
-    for prompt in ["List my schedules.", "Thanks."] {
+    for &prompt in prompts {
         process_turn(
             &state,
             session.id,
@@ -1252,23 +1233,7 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
         .await
         .unwrap();
     }
-    let requests = requests.lock().unwrap();
-    let first = &requests[0];
-    assert!(
-        first
-            .tool_definitions
-            .iter()
-            .all(|tool| tool["name"] != "schedule")
-    );
-    assert!(
-        first
-            .tool_definitions
-            .iter()
-            .any(|tool| tool["name"] == "skill_activate")
-    );
-    for request in requests.iter().skip(1) {
-        assert_eq!(request.tool_definitions, first.tool_definitions);
-    }
+    let requests = std::mem::take(&mut *requests.lock().unwrap());
     let results = requests[call_count]
         .messages
         .iter()
@@ -1285,6 +1250,55 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
         })
         .collect::<Vec<_>>();
     assert_eq!(results.len(), call_count, "{results:?}");
+    (requests, results)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
+    use serde_json::json;
+    let mut config = allowing(&["*"]);
+    config.runtime.tools.permissions.deny = vec!["file_edit".to_owned()];
+    let calls = [
+        (
+            "tool_search",
+            json!({"query":"standing schedules","kind":"tool"}),
+        ),
+        ("tool_help", json!({"tool":"schedule"})),
+        ("tool_help", json!({"tool":"schedule","operation":"list"})),
+        ("tool_call", json!({"arguments":{}})),
+        ("tool_call", json!({"tool":"schedule","arguments":"broken"})),
+        (
+            "tool_call",
+            json!({"tool":"mcp__session__schedule","arguments":"{\"action\":\"list\"}"}),
+        ),
+        ("tool_search", json!({"query":"workflow_scripts"})),
+        ("tool_search", json!({"query":"research","kind":"skill"})),
+        ("tool_search", json!({"query":"file_edit","kind":"tool"})),
+        ("tool_help", json!({"tool":"file_edit"})),
+        (
+            "tool_help",
+            json!({"tool":"topic","operation":"create_topic"}),
+        ),
+        ("tool_help", json!({"tool":"schedule","whole":true})),
+    ];
+    let (requests, results) =
+        discovery_turn(config, calls, &["List my schedules.", "Thanks."]).await;
+    let first = &requests[0];
+    assert!(
+        first
+            .tool_definitions
+            .iter()
+            .all(|tool| tool["name"] != "schedule")
+    );
+    assert!(
+        first
+            .tool_definitions
+            .iter()
+            .any(|tool| tool["name"] == "skill_activate")
+    );
+    for request in requests.iter().skip(1) {
+        assert_eq!(request.tool_definitions, first.tool_definitions);
+    }
     assert_eq!(
         results[0].1["matches"][0]["name"], "schedule",
         "{:?}",
@@ -1325,7 +1339,7 @@ async fn discovery_uses_current_workflow_and_surface_names_throughout() {
 
     let request = first_request(&allowing(&["*"]), &[("workflow-authoring", false)]).await;
     let opening = crate::test_support::system_text(&request);
-    let (registry, ctx, _root) = discovery_session(&allowing(&["*"])).await;
+    let (registry, ctx, _root) = discovery_session().await;
     let search = registry.called("tool_search").unwrap();
     let help = registry.called("tool_help").unwrap();
     for name in [
@@ -1386,16 +1400,14 @@ async fn discovery_uses_current_workflow_and_surface_names_throughout() {
     }
 }
 
-async fn discovery_session(
-    config: &swage_config::ResolvedConfig,
-) -> (
+async fn discovery_session() -> (
     swage_tool::registry::ToolRegistry,
     crate::tool_executor::GatewayToolContext,
     tempfile::TempDir,
 ) {
     use swage_tool::context::MockToolContext;
 
-    let (state, topic, root) = install(config, &[], MockProvider::new(vec![])).await;
+    let (state, topic, root) = install(&allowing(&["*"]), &[], MockProvider::new(vec![])).await;
     let session = state
         .storage
         .create_session(new_session(topic.id))
@@ -1417,7 +1429,7 @@ async fn discovery_session(
 async fn discovery_resource_help_allows_inspection_before_execution_arguments_are_known() {
     use serde_json::json;
 
-    let (registry, ctx, _root) = discovery_session(&allowing(&["*"])).await;
+    let (registry, ctx, _root) = discovery_session().await;
     let help = registry.called("tool_help").unwrap();
     for (tool, operation, mut call, needs_arguments) in [
         (
@@ -1494,7 +1506,7 @@ async fn discovery_resource_help_allows_inspection_before_execution_arguments_ar
 async fn discovery_help_gives_just_the_fields_the_operation_takes() {
     use serde_json::json;
 
-    let (registry, ctx, _root) = discovery_session(&allowing(&["*"])).await;
+    let (registry, ctx, _root) = discovery_session().await;
     let help = registry.called("tool_help").unwrap();
     for (tool, operation, fields, needed) in [
         ("login", "list", "action", "action"),
@@ -1863,33 +1875,29 @@ async fn the_opening_search_and_help_keep_each_reading_grant_separate() {
             .filter(|(other, ..)| *other != grant)
             .map(|(other, ..)| (*other).to_owned())
             .collect();
-        let request = first_request(&config, &[]).await;
+        let (requests, results) = discovery_turn(
+            config,
+            [
+                ("tool_search", json!({"query":name,"kind":"tool"})),
+                ("tool_help", json!({"tool":name})),
+            ],
+            &["Find out how to read this."],
+        )
+        .await;
+        let request = &requests[0];
         let sent = |tool: &str| request.tool_definitions.iter().find(|d| d["name"] == tool);
         assert!(sent("tool_search").is_some(), "{grant}");
         if let Some(definition) = sent(name) {
             assert_eq!(definition["parameters"]["required"], required, "{grant}");
         } else {
             assert!(
-                crate::test_support::system_text(&request).contains(name),
+                crate::test_support::system_text(request).contains(name),
                 "{grant}"
             );
         }
 
-        let (registry, ctx, _root) = discovery_session(&config).await;
-        let found = registry
-            .called("tool_search")
-            .unwrap()
-            .execute(json!({"query":name,"kind":"tool"}), &ctx)
-            .await
-            .unwrap();
-        assert_eq!(found["matches"][0]["name"], name, "{grant}");
-        let help = registry
-            .called("tool_help")
-            .unwrap()
-            .execute(json!({"tool":name}), &ctx)
-            .await
-            .unwrap();
-        let schema = &help["arguments_schema"];
+        assert_eq!(results[0].1["matches"][0]["name"], name, "{grant}");
+        let schema = &results[1].1["arguments_schema"];
         assert_eq!(schema["required"], required, "{grant}");
         assert_eq!(
             schema["properties"]["search_in"]["enum"],

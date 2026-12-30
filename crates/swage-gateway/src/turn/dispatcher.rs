@@ -2532,7 +2532,9 @@ pub(crate) fn turn_offered_tools(
     registry.offered(
         |name, key| {
             registry.is_listed(name)
-                && registry.get(name).is_some_and(|tool| tool.offers_grant(key))
+                && registry
+                    .get(name)
+                    .is_some_and(|tool| tool.offers_grant(key))
                 && swage_tool::permission::check_permission(&permissions, key).is_ok()
         },
         |tool| filter.as_ref().is_none_or(|filter| filter(tool)),
