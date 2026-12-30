@@ -391,16 +391,33 @@ fn scripts(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         text.push_str(SCRIPTS_ABOUT_DOCS_READ);
     }
 
-    let mut actions = Vec::new();
+    let mut branches = Vec::new();
     if lists || reads {
-        actions.push("list");
+        let mut list = json!({"properties":{"action":{"const":"list"}}});
+        if reads {
+            list["properties"]["topic_id"] = json!(true);
+            if !lists {
+                list["required"] = json!(["topic_id"]);
+            }
+        }
+        branches.push(list);
     }
     if reads {
-        actions.push("read");
+        branches.push(
+            json!({"properties":{"action":{"const":"read"},"topic_id":true},"required":["name"]}),
+        );
     }
     if saves {
-        actions.extend(["save", "update"]);
+        branches.push(json!({"properties":{"action":{"const":"save"},"description":true},"required":["name","source"]}));
+        branches.push(
+            json!({"properties":{"action":{"const":"update"}},"required":["name"],
+            "anyOf":[{"required":["source"]},{"required":["description"]}]}),
+        );
     }
+    let actions = branches
+        .iter()
+        .map(|branch| &branch["properties"]["action"]["const"])
+        .collect::<Vec<_>>();
     let mut properties = Map::new();
     properties.insert(
         "action".into(),
@@ -456,7 +473,9 @@ fn scripts(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
             }),
         );
     }
-    (text, object(properties, &["action"]))
+    let mut schema = object(properties, &["action"]);
+    schema["oneOf"] = Value::Array(branches);
+    (text, schema)
 }
 
 fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
@@ -876,16 +895,37 @@ fn control(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         );
     }
 
-    let mut actions = Vec::new();
+    let mut branches = Vec::new();
     if answer {
-        actions.push("answer");
+        let mut branch = json!({"properties":{"action":{"const":"answer"},"note":true},
+            "required":["question_id","verdict"]});
+        if takes_fields {
+            branch["properties"]["fields"] = json!(true);
+        }
+        branches.push(branch);
     }
     if post {
-        actions.push("post_event");
+        branches.push(json!({"properties":{"action":{"const":"post_event"}},"required":["run_id","kind","payload"]}));
     }
     if anywhere {
-        actions.extend(["stop", "resume"]);
+        for action in ["stop", "resume"] {
+            branches.push(json!({"properties":{"action":{"const":action}},"required":["run_id"]}));
+        }
     }
+    if stands_in {
+        for branch in &mut branches {
+            if matches!(
+                branch["properties"]["action"]["const"].as_str(),
+                Some("answer" | "post_event")
+            ) {
+                branch["properties"]["for_person"] = json!(true);
+            }
+        }
+    }
+    let actions = branches
+        .iter()
+        .map(|branch| &branch["properties"]["action"]["const"])
+        .collect::<Vec<_>>();
     let mut properties = Map::new();
     properties.insert(
         "action".into(),
@@ -976,7 +1016,9 @@ fn control(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
             }),
         );
     }
-    (text, object(properties, &["action"]))
+    let mut schema = object(properties, &["action"]);
+    schema["oneOf"] = Value::Array(branches);
+    (text, schema)
 }
 
 #[cfg(test)]

@@ -1038,6 +1038,21 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             })
     }
 
+    async fn explain_call_error(
+        &self,
+        view: &ToolDispatcher,
+        ctx: &dyn ToolContext,
+        error: &mut ToolError,
+    ) {
+        if let Some(state) = &self.app_state {
+            crate::turn::discovery::explain_call_error(view, state, ctx, error).await;
+        }
+    }
+
+    async fn discovery_access(&self) -> Option<swage_tool::run_access::RunAccess> {
+        Some(self.access.as_ref()?.now().await)
+    }
+
     async fn have_tool(
         &self,
         tool: &dyn Tool,
