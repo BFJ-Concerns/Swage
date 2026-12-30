@@ -6091,7 +6091,9 @@ A `send_message` with `steer_turn_id` set to that turn can reach its
 next request on the same thread. A message with `queue_only: true`
 waits until the turn ends. Neither can answer a question. Retries,
 changes of model and slash commands require a new turn.
-Clients that omit both fields keep the existing send behaviour.
+Clients that omit both fields keep the existing send behaviour unless
+`interrupt_turn_id` names the turn to stop before sending this message
+first, in which case a missed stop returns `message_refused`.
 
 The browser starts with `busy_send` set to `steer`. The setting also
 accepts `queue`. A message waits durably in either case. The
@@ -6160,9 +6162,10 @@ HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted turn,
 including when `status` is `queued`, and polling it always says what became of
 the request. Polling returns `state: "queued"` while the request waits behind
 a running turn or earlier messages. Requests waiting for a new turn reach
-turns in the order they were accepted. A turn that ends `cancelled` or `interrupted`
-does not start the queue: a request behind it stays `queued` until another
-message is sent to the conversation or the gateway restarts. When the queue
+turns in the order they were accepted, except that an interrupting message
+runs first in a turn of its own. Unless stopped by such a message, a turn
+that ends `cancelled` or `interrupted` leaves requests behind it `queued` until
+another message is sent to the conversation or the gateway restarts. When the queue
 drains, an API submission starts its own unattended turn with the same ID and
 the options supplied in the request. The `queue_drained` event names that
 turn, and `queued_message_sent` maps the original queued message ID to the
