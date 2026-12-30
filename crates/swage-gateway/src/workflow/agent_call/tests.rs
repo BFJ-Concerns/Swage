@@ -4718,7 +4718,10 @@ async fn board_delivery_uses_the_serving_models_tools_and_counts_its_request_onc
         storage.clone(),
         provider.clone(),
         config,
-        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(INSPECT), Arc::new(CONTROL)]),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(INSPECT) as Arc<dyn crate::tool::Tool>,
+            Arc::new(CONTROL),
+        ]),
         None,
     );
     let source = r#"
