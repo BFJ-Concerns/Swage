@@ -3746,6 +3746,10 @@ it, such as `file_write`, `file_edit`, `file_list`, `shell_list_only` or
 `*`. If `file_read` was the only grant, neither shell remains. Denying
 `shell` alone leaves both of these rules unchanged.
 
+To keep an agent from reading files, also deny `shell`, `python_execute`
+and any other tools that can read them, even if you granted them
+through `*`.
+
 Where Swage is to ask you about `file_read`, `file_list` or
 `shell_list_only`, it asks about `shell_read_only` too. Each tool keeps
 its own remembered answers. A helper keeps its own approval timer and
