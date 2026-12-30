@@ -1171,7 +1171,7 @@
             send.unconfirmed ? (send.mayHaveArrived ? "delivery uncertain" : "not sent")
               : send.checkingDelivery ? "checking delivery"
               : notYetSent.has(send.client_id) ? "not sent yet"
-              : send.steer_turn_id ? "sending to this turn" : send.queue_only ? "queueing" : "sending"
+              : send.steer_turn_id ? "sending to this turn" : "sending"
           }</span>
         </header>
         <div class="body">
