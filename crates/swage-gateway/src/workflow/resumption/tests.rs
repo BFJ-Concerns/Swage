@@ -583,12 +583,12 @@ async fn a_run_that_could_be_resumed_after_all_no_longer_reads_as_ended() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parked_run_without_source_stops_taking_answers_before_its_wake() {
-    missing_source_refuses_answers("parked").await;
+    Box::pin(missing_source_refuses_answers("parked")).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_run_without_source_refuses_even_a_known_hold_id() {
-    missing_source_refuses_answers("interrupted").await;
+    Box::pin(missing_source_refuses_answers("interrupted")).await;
 }
 
 async fn missing_source_refuses_answers(status: &str) {
