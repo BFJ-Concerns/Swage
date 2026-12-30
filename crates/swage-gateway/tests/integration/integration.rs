@@ -183,7 +183,8 @@ async fn ws_recv(stream: &mut WsStream) -> Value {
     }
 }
 
-/// Read the start and saved request for a socket send without a client ID.
+/// A socket send without a client ID still identifies the turn and
+/// thread that can take a correction before the first token arrives.
 async fn ws_recv_uncorrelated_request(stream: &mut WsStream, content: &str) -> Value {
     let started = ws_recv(stream).await;
     assert_eq!(started["type"], "turn_started");
@@ -194,6 +195,11 @@ async fn ws_recv_uncorrelated_request(stream: &mut WsStream, content: &str) -> V
     assert_eq!(request["message"]["content"], content);
     assert_eq!(request["message"]["turn_id"], started["turn_id"]);
     assert_eq!(request["message"]["thread_id"], started["thread_id"]);
+
+    let available = ws_recv(stream).await;
+    assert_eq!(available["type"], "steering_available");
+    assert_eq!(available["turn_id"], started["turn_id"]);
+    assert_eq!(available["thread_id"], started["thread_id"]);
     request
 }
 
