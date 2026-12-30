@@ -5625,6 +5625,14 @@ async fn boxes_with_no_names_are_told_apart_by_their_place() {
     assert_eq!(places, expected);
     close_page(&pages.router, &page, false).await;
 
+    let page = pages.open("/mixed-fields").await;
+    let shown = view_until(&pages.router, &page, |view| fields(view).count() == 8).await;
+    let places: Vec<_> = fields(&shown).map(|field| field["place"].clone()).collect();
+    assert_eq!(&places[..6], expected.as_slice());
+    assert_eq!(places[6], json!({"number": 1, "of": 2}));
+    assert_eq!(places[7], json!({"number": 2, "of": 2}));
+    close_page(&pages.router, &page, false).await;
+
     // One the site names goes by its name.
     let page = pages.open("/pin-and-account").await;
     let shown = view_until(&pages.router, &page, |view| fields(view).count() == 2).await;
@@ -7467,7 +7475,10 @@ async fn a_page_taken_again_keeps_the_new_size_after_a_slow_picture() {
     )
     .await;
     let first = first["id"].as_str().unwrap();
-    view_until(router, first, |view| part(view, "button", "Press").is_some()).await;
+    view_until(router, first, |view| {
+        part(view, "button", "Press").is_some()
+    })
+    .await;
     act(
         router,
         first,
@@ -9708,6 +9719,10 @@ impl SignInSite {
             .route("/busy-between-keys", get(busy_between_keys_page))
             .route("/code-in-halves", get(code_in_halves_page))
             .route("/code-row", get(code_row_page))
+            .route("/mixed-fields", get(|| async {
+                let boxes = r#"<input maxlength="1" inputmode="numeric">"#.repeat(6);
+                Html(format!("<form>{boxes}<input><input></form>"))
+            }))
             .route("/pays-once-full", get(pays_once_full_page))
             .route("/code-and-quantity", get(code_and_quantity_page))
             .route("/drawn-again-in-pieces", get(drawn_again_in_pieces_page))

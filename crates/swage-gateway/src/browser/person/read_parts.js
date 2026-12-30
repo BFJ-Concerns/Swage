@@ -131,13 +131,19 @@
   // else among the fields without names that are asked for with it.
   const placeUnnamed = () => {
     const unnamed = Array.from(fields.keys()).filter((element) => !fields.get(element).label);
-    const together = Map.groupBy(unnamed, (element) => element.form ?? element.getRootNode());
+    const number = (element, group) => {
+      if (group.length < 2) return;
+      fields.get(element).place = { number: group.indexOf(element) + 1, of: group.length };
+    };
+    const ordinary = [];
     for (const element of unnamed) {
       const code = unnamed.length <= MOST_BOXES ? boxesOf(element, kindOf) : null;
-      const group = code?.group.filter((box) => fields.has(box))
-        ?? together.get(element.form ?? element.getRootNode());
-      if (group.length < 2) continue;
-      fields.get(element).place = { number: group.indexOf(element) + 1, of: group.length };
+      if (code) number(element, code.group.filter((box) => fields.has(box)));
+      else ordinary.push(element);
+    }
+    const together = Map.groupBy(ordinary, (element) => element.form ?? element.getRootNode());
+    for (const group of together.values()) {
+      for (const element of group) number(element, group);
     }
   };
 
