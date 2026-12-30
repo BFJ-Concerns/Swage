@@ -59,13 +59,14 @@ pub(super) fn validate(p: &Value) -> Result<(), ToolError> {
 }
 
 fn decision(q: &OpenWorkflowQuestion, p: &Value) -> Result<PostWorkflowRunEventRequest, ToolError> {
-    let verdict = p["verdict"].as_str().unwrap_or_default().trim();
-    if !q.verdicts.iter().any(|v| v == verdict) {
+    // An event can offer distinct choices that differ only in whitespace.
+    // Send the exact option the script offered.
+    let Some(verdict) = q.verdicts.iter().find(|v| p["verdict"] == v.as_str()) else {
         return Err(invalid(
             NAME,
             "The verdict was not offered. The question is still open.",
         ));
-    }
+    };
     let mut payload = p.get("fields").cloned().unwrap_or_else(|| json!({}));
     payload["nonce"] = json!(q.nonce);
     payload["verdict"] = json!(verdict);

@@ -325,9 +325,8 @@ async fn nobody_is_asked_to_allow_an_answer_to_the_agents_own_run() {
     assert!(told.contains("Which birds sing at night?"), "{told}");
 }
 
-/// A question `run` asked by event: "Land it?", answered `land` or `park`
-/// by an event that repeats the nonce `triage-1`.
-async fn asked_by_event(state: &AppState, run: &WorkflowRunRecord) {
+/// A question answered by an event that repeats the nonce `triage-1`.
+async fn asked_by_event(state: &AppState, run: &WorkflowRunRecord, options: &[&str]) {
     let entry = journal_entry(state, run, 2, "event", json!({})).await;
     state
         .storage
@@ -341,7 +340,7 @@ async fn asked_by_event(state: &AppState, run: &WorkflowRunRecord) {
             journal_entry_id: entry,
             kind: "decision.needed".into(),
             payload: json!({"nonce": "triage-1", "content": "Land it?",
-                            "options": ["land", "park"]}),
+                            "options": options}),
             source_surface: "script".into(),
             source_agent_id: None,
             source_session_id: None,
@@ -396,7 +395,7 @@ async fn only_an_event_the_run_takes_as_the_answer_is_called_one() {
     let (state, session_id) = sqlite_state_with_session().await;
     let other = persons_conversation(&state).await;
     let run = run_elsewhere(&state, Some(other)).await;
-    asked_by_event(&state, &run).await;
+    asked_by_event(&state, &run, &["land", "park"]).await;
     journal_entry(
         &state,
         &run,
@@ -472,6 +471,12 @@ async fn the_person_is_told_whether_the_run_is_waiting_for_an_event() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn joined_answers_across_topics_wait_for_a_fresh_yes_and_name_the_answerer() {
+    for verdict in ["land", " land", "Approve release ", " ", ""] {
+        answer_across_topics(verdict).await;
+    }
+}
+
+async fn answer_across_topics(verdict: &str) {
     use crate::tool::{
         Tool, ToolDispatcher,
         workflows::{CONTROL, INSPECT},
@@ -483,7 +488,7 @@ async fn joined_answers_across_topics_wait_for_a_fresh_yes_and_name_the_answerer
     let other = persons_conversation(&state).await;
     let run = run_elsewhere(&state, Some(other)).await;
     open_hold(&state, &run).await;
-    asked_by_event(&state, &run).await;
+    asked_by_event(&state, &run, &[verdict, "park"]).await;
     let all = ToolDispatcher::allow_all([Arc::new(INSPECT) as Arc<dyn Tool>, Arc::new(CONTROL)]);
     let dispatcher = Arc::new(ToolDispatcher::new(
         all.registry().clone(),
@@ -572,6 +577,7 @@ async fn joined_answers_across_topics_wait_for_a_fresh_yes_and_name_the_answerer
         .into_iter()
         .find(|event| event.kind == "decision.answer")
         .unwrap();
+    assert_eq!(reply.payload["verdict"], verdict);
     journal_entry(
         &state,
         &run,

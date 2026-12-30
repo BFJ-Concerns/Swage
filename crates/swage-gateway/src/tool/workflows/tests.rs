@@ -125,8 +125,8 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
             .result
     };
     let source = r#"
-        const first = await hold({content:"Publish?",verdicts:["yes","no"]});
-        await postEvent("decision.needed",{stage:"review",nonce:"proof",content:"Archive?",options:["keep","discard"]});
+        const first = await hold({content:"Publish?",verdicts:[" yes ","no"]});
+        await postEvent("decision.needed",{stage:"review",nonce:"proof",content:"Archive?",options:["keep ","keep","discard",""]});
         const second = await awaitEvent({kinds:["decision.answer"]});
         return {first:first.verdict,second:second.payload};
     "#;
@@ -149,6 +149,7 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
     let first = &run["questions"][0];
     assert!(run.get("questions_may_be_incomplete").is_none());
     assert_eq!(first["asks"], "Publish?");
+    assert_eq!(first["verdicts"], json!(["yes", "no"]));
     assert_eq!(first["may_answer"], "yourself");
     let reply = |question: &Value, verdict: &str| json!({"action":"answer","question_id":question["question_id"],"verdict":verdict});
     let mut wrong = reply(first, "yes");
@@ -206,6 +207,7 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
     let waiting = watch(false).await;
     let second = &waiting["questions"][0];
     assert_eq!(second["may_answer"], "yourself");
+    assert_eq!(second["verdicts"], json!(["keep ", "keep", "discard", ""]));
     assert_eq!(
         waiting["pending_events"][0]["question_id"],
         second["question_id"]
@@ -228,18 +230,24 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
         assert_eq!(
             event["payload"],
             json!({
-                "stage":"review","nonce":"proof","content":"Archive?","options":["keep","discard"]
+                "stage":"review","nonce":"proof","content":"Archive?","options":["keep ","keep","discard",""]
             })
         );
         event["answered"].clone()
     };
     assert_eq!(inspect_decision().await, false);
-    assert!(
-        d.dispatch(WORKFLOW_CONTROL, reply(second, "wrong"), &ctx, "gateway")
-            .await
-            .is_err()
-    );
-    let mut answer = reply(second, "keep");
+    for invalid in [
+        reply(second, "wrong"),
+        reply(second, "discard "),
+        json!({"action":"answer","question_id":second["question_id"]}),
+    ] {
+        assert!(
+            d.dispatch(WORKFLOW_CONTROL, invalid, &ctx, "gateway")
+                .await
+                .is_err()
+        );
+    }
+    let mut answer = reply(second, second["verdicts"][0].as_str().unwrap());
     answer["fields"] = json!({"location":"here"});
     answer["note"] = json!("  agreed  ");
     let poster = configured(PermissionConfig {
@@ -267,7 +275,7 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
     .await;
     assert_eq!(
         detail["final_output"],
-        json!({"first":"yes","second":{"nonce":"proof","verdict":"keep","note":"agreed","location":"here"}})
+        json!({"first":"yes","second":{"nonce":"proof","verdict":"keep ","note":"agreed","location":"here"}})
     );
     let events = state
         .storage

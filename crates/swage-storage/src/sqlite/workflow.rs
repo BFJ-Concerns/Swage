@@ -815,8 +815,15 @@ impl WorkflowStore for SqliteStorage {
                     .map(str::to_owned)
             };
             let verdicts = |value: &serde_json::Value| -> Vec<String> {
-                let offered = value.as_array().into_iter().flatten();
-                offered.filter_map(&text).collect()
+                // Event options are literal strings, including the empty
+                // string. Holds have already validated their choices.
+                value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
             };
             let mut questions = conn
                 .prepare(
