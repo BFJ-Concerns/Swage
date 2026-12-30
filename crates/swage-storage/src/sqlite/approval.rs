@@ -2946,6 +2946,66 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_workers_one_off_answer_is_not_a_siblings_to_use() {
+        use swage_protocol::client::question::{QuestionOwner, QuestionPlace};
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (topic, conversation) = make_session(&storage, "workers").await;
+        let run = crate::fixtures::new_workflow_run(topic);
+        let run_id = crate::store::WorkflowStore::create_workflow_run(&storage, run)
+            .await
+            .unwrap()
+            .id;
+        let worker = async || {
+            storage
+                .create_session(NewSession {
+                    origin: crate::model::SessionOrigin::WorkflowWorker { run_id },
+                    ..crate::fixtures::new_session(topic)
+                })
+                .await
+                .unwrap()
+                .id
+        };
+        let asking = worker().await;
+        let sibling = worker().await;
+        let request = NewApprovalRequest {
+            owner: QuestionOwner::Session(conversation),
+            place: Some(QuestionPlace {
+                session_id: asking,
+                topic_id: Some(topic),
+                schedule_id: None,
+                task_id: None,
+                agent_id: None,
+                turn_id: Some(Uuid::new_v4()),
+            }),
+            ..tool_request(Uuid::nil())
+        };
+        let call = (
+            request.tool_name.clone().unwrap(),
+            request.tool_arguments.clone().unwrap(),
+        );
+        let subject = request.subject.clone();
+        let asked = storage.create_approval(request).await.unwrap();
+        storage
+            .decide_session_question(conversation, asked.id, allow(AnswerScope::Once, vec![]))
+            .await
+            .unwrap();
+        let take = |session| {
+            storage.use_answer(
+                vec![session, conversation],
+                None,
+                None,
+                subject.clone(),
+                Some(call.clone()),
+                vec![],
+            )
+        };
+        assert!(take(sibling).await.unwrap().is_none());
+        assert_eq!(take(asking).await.unwrap().unwrap().id, asked.id);
+        assert!(take(asking).await.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_question_left_waiting_is_answered_later_and_allows_its_own_call_once() {
         use crate::model::{SessionQuestionDecision, SessionQuestionResult};
         use swage_protocol::client::question::QuestionOwner;
