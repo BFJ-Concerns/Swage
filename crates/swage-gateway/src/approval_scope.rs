@@ -162,7 +162,7 @@ pub(crate) async fn end_sign_in(
         reason: (ending == Ending::NotReturned)
             .then(|| "The person finished, but the page stopped answering and closed.".into()),
     };
-    settle(state, question, decision, false).await?;
+    settle(state, question, decision, false, None).await?;
     Ok(())
 }
 
@@ -232,10 +232,23 @@ pub(crate) async fn decide_approval_outcome(
     decision: swage_agent::ApprovalDecision,
     allow_after_all: bool,
 ) -> Result<Option<bool>, ApiError> {
+    decide_approval_outcome_discarding(state, approval, decision, allow_after_all, None).await
+}
+
+/// Like [`decide_approval_outcome`], discarding `discard_inbox_id` in the
+/// same SQLite transaction as the committed approval decision so a crash can
+/// never replay an accepted chat answer.
+pub(crate) async fn decide_approval_outcome_discarding(
+    state: &AppState,
+    approval: &ApprovalRequest,
+    decision: swage_agent::ApprovalDecision,
+    allow_after_all: bool,
+    discard_inbox_id: Option<uuid::Uuid>,
+) -> Result<Option<bool>, ApiError> {
     if decision.is_approved() && matches!(approval.subject, QuestionSubject::SignIn { .. }) {
         return Err(ApiError::validation(HAND_THE_PAGE_BACK.into()));
     }
-    settle(state, approval, decision, allow_after_all).await
+    settle(state, approval, decision, allow_after_all, discard_inbox_id).await
 }
 
 /// Storage settlement owns the decision. Delivery and retained scope follow
@@ -248,6 +261,7 @@ async fn settle(
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
     allow_after_all: bool,
+    discard_inbox_id: Option<uuid::Uuid>,
 ) -> Result<Option<bool>, ApiError> {
     use swage_storage::ApprovalState;
 
@@ -266,7 +280,14 @@ async fn settle(
         )));
     }
     if approval.state != ApprovalState::Pending {
-        return crate::question::waiting::decide(state, approval, decision, allow_after_all).await;
+        return crate::question::waiting::decide_discarding(
+            state,
+            approval,
+            decision,
+            allow_after_all,
+            discard_inbox_id,
+        )
+        .await;
     }
     let waiting_turn = match approval.owner {
         QuestionOwner::Turn(id) => Some(id),
@@ -277,8 +298,14 @@ async fn settle(
             if approval.subject
                 != swage_protocol::client::question::QuestionSubject::Unrestricted =>
         {
-            return crate::question::waiting::decide(state, approval, decision, allow_after_all)
-                .await;
+            return crate::question::waiting::decide_discarding(
+                state,
+                approval,
+                decision,
+                allow_after_all,
+                discard_inbox_id,
+            )
+            .await;
         }
         QuestionOwner::Session(_) => {
             crate::permission_preset::decide(state, approval, decision).await?;
@@ -332,24 +359,31 @@ async fn settle(
         (None, None)
     };
     let keeping = keep.is_some();
+    let kept_for_siblings = keep.clone();
     // The answer and the scope it was given with are one write, so that a
     // gateway stopping here never leaves a yes with its scope forgotten.
     let written = match keep {
         Some(answer) => {
             state
                 .storage
-                .approve_and_remember(
+                .approve_and_remember_discarding(
                     approval.id,
                     decision.reason.as_deref(),
                     decision.alternative,
                     answer,
                     login,
+                    discard_inbox_id,
                 )
                 .await
         }
         None => state
             .storage
-            .update_approval_state(approval.id, outcome, decision.reason.as_deref())
+            .update_approval_state_discarding(
+                approval.id,
+                outcome,
+                decision.reason.as_deref(),
+                discard_inbox_id,
+            )
             .await
             .map(|settled| settled.then_some(false)),
     };
@@ -371,8 +405,14 @@ async fn settle(
             .ok_or_else(|| ApiError::not_found("approval", approval.id))?;
         // The gateway is stopping, and has left the question open for later.
         if current.state == ApprovalState::Pending && current.owner != approval.owner {
-            return crate::question::waiting::decide(state, &current, decision, allow_after_all)
-                .await;
+            return crate::question::waiting::decide_discarding(
+                state,
+                &current,
+                decision,
+                allow_after_all,
+                discard_inbox_id,
+            )
+            .await;
         }
         return Err(ApiError::conflict(format!(
             "approval request is {}; retry the operation",
@@ -404,6 +444,14 @@ async fn settle(
     sender.send(decision).map_err(|_| {
         ApiError::conflict("approval request expired; retry the operation".to_string())
     })?;
+    if kept && let Some(remembered) = kept_for_siblings {
+        Box::pin(crate::question::validity::settle_covered_open_questions(
+            state,
+            Some(approval.id),
+            &[remembered],
+        ))
+        .await;
+    }
     if let Some(error) = unkept {
         return Err(error);
     }
@@ -413,6 +461,49 @@ async fn settle(
         ));
     }
     Ok(None)
+}
+
+/// Settle a live turn or reply-action waiter whose pending question is already
+/// covered by a newly remembered answer, waking its waiting work immediately.
+pub(crate) async fn settle_covered_waiter(
+    state: &AppState,
+    approval: &ApprovalRequest,
+    scope: AnswerScope,
+) -> Result<(), ApiError> {
+    let waiting_turn = match approval.owner {
+        QuestionOwner::Turn(id) => Some(id),
+        QuestionOwner::ReplyAction(_) => None,
+        QuestionOwner::Session(_) => return Ok(()),
+    };
+    let sender = claim_approval_waiter(state, approval, waiting_turn).await?;
+    let reason = Some("covered by a remembered answer".to_owned());
+    let settled = match state
+        .storage
+        .update_approval_state(
+            approval.id,
+            swage_storage::ApprovalState::Approved,
+            reason.as_deref(),
+        )
+        .await
+    {
+        Ok(settled) => settled,
+        Err(error) => {
+            restore_approval_waiter(state, approval, sender);
+            return Err(ApiError::internal(error.to_string()));
+        }
+    };
+    if !settled {
+        return Ok(());
+    }
+    state.sandbox_grants.changed();
+    let decision = swage_agent::ApprovalDecision {
+        decision: ApprovalDecisionValue::Approved,
+        scope,
+        reason,
+        alternative: None,
+    };
+    let _ = sender.send(decision);
+    Ok(())
 }
 
 /// Unactionable gates may expire only a pending row.

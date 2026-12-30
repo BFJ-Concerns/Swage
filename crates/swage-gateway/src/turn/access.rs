@@ -237,7 +237,7 @@ impl TurnAccess {
     /// What work of `agent_id` may use that has not begun, in a topic and the
     /// session it goes on in, where it goes on in one. It has no folder of its
     /// own yet.
-    pub(super) fn before_it_begins(
+    pub(crate) fn before_it_begins(
         state: &AppState,
         config: swage_config::ResolvedConfig,
         agent_id: String,

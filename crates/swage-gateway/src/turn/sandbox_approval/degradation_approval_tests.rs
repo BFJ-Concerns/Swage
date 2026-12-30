@@ -341,6 +341,75 @@ async fn sandbox_degradation_timeout_interrupts_and_cleans_channel() {
     assert_eq!(approval.state, ApprovalState::Expired);
 }
 
+#[tokio::test]
+async fn let_go_supersedes_unsandboxed_wait_even_under_interrupt_policy() {
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let threads = state.storage.list_by_session(session_id).await.unwrap();
+    let turn = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: threads[0].id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Pending,
+            user_input: Some("hello".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+
+    let mut turn_config = state.config.clone();
+    turn_config.runtime.hitl.timeout = Some(60);
+    turn_config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cancel_token = CancellationToken::new();
+    let state_for_task = state.clone();
+    let task = tokio::spawn(async move {
+        request_sandbox_degradation_approval(
+            &state_for_task,
+            SandboxDegradationApprovalRequest {
+                config: &turn_config,
+                ws_tx: &tx,
+                session_id,
+                turn_id: turn.id,
+                agent_id: "gateway",
+                prompt: "Sandbox setup failed. Approve unsandboxed execution?".to_string(),
+                context: serde_json::json!({ "degradation": "unsandboxed_execution" }),
+                cancel_token: &cancel_token,
+                handed_on: None,
+            },
+        )
+        .await
+    });
+
+    let approval_id = match rx.recv().await.expect("approval event should be sent") {
+        ServerEvent::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected ApprovalRequired, got: {other:?}"),
+    };
+
+    crate::question::waiting::let_go(&state, session_id, turn.id)
+        .await
+        .unwrap();
+
+    let outcome = task
+        .await
+        .expect("approval task should finish")
+        .expect("superseding should resolve cleanly");
+    assert_eq!(outcome, SandboxDegradationApproval::Superseded);
+
+    let approval = state
+        .storage
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .expect("approval should exist");
+    assert_eq!(approval.state, ApprovalState::Expired);
+    assert_eq!(
+        approval.decision_reason.as_deref(),
+        Some(swage_agent::approval::SUPERSEDED_BY_MESSAGE)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_question_can_be_answered_as_soon_as_it_is_stored() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());

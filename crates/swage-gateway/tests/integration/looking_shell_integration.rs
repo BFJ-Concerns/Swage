@@ -1553,3 +1553,230 @@ async fn a_file_found_in_a_tilde_folder_stays_unambiguous_and_unknown_home_fails
     })
     .await;
 }
+
+/// A path containing `..` after a symbolic link (both inside and outside a
+/// literal `~` folder) opens, edits and writes the same file the search found,
+/// refuses or asks about escapes outside the workspace, and still creates a
+/// new file beneath not-yet-existing folders with `..` in the path.
+#[tokio::test(flavor = "multi_thread")]
+async fn file_tools_follow_symlinks_before_dotdot_matching_search() {
+    journey(async {
+        let files = Files::new();
+        let project = files.project();
+        let outside = files.elsewhere();
+        std::fs::create_dir_all(project.join("extra/real")).unwrap();
+        std::fs::create_dir_all(project.join("~")).unwrap();
+        std::fs::create_dir_all(outside.join("real")).unwrap();
+        std::fs::write(project.join("extra/b.txt"), "needle target\n").unwrap();
+        std::fs::write(project.join("b.txt"), "root decoy\n").unwrap();
+        std::fs::write(project.join("~/b.txt"), "tilde decoy\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside secret\n").unwrap();
+
+        std::os::unix::fs::symlink("extra/real", project.join("link")).unwrap();
+        std::os::unix::fs::symlink("../extra/real", project.join("~/link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("real"), project.join("away")).unwrap();
+        std::os::unix::fs::symlink(outside.join("real"), project.join("~/away")).unwrap();
+
+        // Held ripgrep finds `extra/b.txt` via both `link/..` and `~/link/..`.
+        let config = granted(&["file_read"], &[]);
+        let requests = turn_with(
+            on_a_system_that_holds_no_command(&config),
+            config,
+            &project,
+            &[
+                (
+                    "shell_read_only",
+                    json!({ "command": "rg -H needle 'link/..'" }),
+                ),
+                (
+                    "shell_read_only",
+                    json!({ "command": "rg -H needle '~/link/..'" }),
+                ),
+            ],
+        )
+        .await;
+        let extract_path = |index| {
+            returned(&requests, index)["output"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .find_map(|line| line.split(':').next())
+                .unwrap()
+                .to_owned()
+        };
+        let plain_found = extract_path(0);
+        let tilde_found = extract_path(1);
+        assert_eq!(plain_found, "link/../b.txt");
+        assert_eq!(tilde_found, "./~/link/../b.txt");
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::NewSession {
+                topic_id: topic.id,
+                agent_id: "agent".into(),
+                origin: swage_storage::SessionOrigin::Direct,
+                metadata: None,
+                active_workspace_attachment_id: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+                topic_id: topic.id,
+                label: "Project".into(),
+                path: project.display().to_string(),
+                permissions: vec!["read".into(), "write".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        let mut base = swage_tool::context::MockToolContext::new("agent", session.id.to_string());
+        base.working_directory = project.clone();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = swage_gateway::tool_executor::GatewayToolContext::new(&base, tx, storage);
+        let read_tool = swage_gateway::tool::file_read::FileReadTool {
+            max_output_bytes: 10_000,
+        };
+        let edit_tool = swage_gateway::tool::file_edit::FileEditTool;
+        let write_tool = swage_gateway::tool::file_write::FileWriteTool;
+
+        // 1. Read through both paths returns `extra/b.txt`, never the decoys.
+        for path in [&plain_found, &tilde_found] {
+            let read = read_tool
+                .execute(json!({ "path": path }), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(read["output"], "needle target\n", "{path}");
+        }
+
+        // 2. Edit through both paths updates `extra/b.txt` and leaves decoys intact.
+        edit_tool
+            .execute(
+                json!({
+                    "changes": [{
+                        "path": plain_found,
+                        "edits": [{ "type": "replace", "old_text": "needle target", "new_text": "edited via link" }]
+                    }]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(project.join("extra/b.txt")).unwrap(),
+            "edited via link\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join("b.txt")).unwrap(),
+            "root decoy\n"
+        );
+
+        edit_tool
+            .execute(
+                json!({
+                    "changes": [{
+                        "path": tilde_found,
+                        "edits": [{ "type": "replace", "old_text": "edited via link", "new_text": "edited via tilde link" }]
+                    }]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(project.join("extra/b.txt")).unwrap(),
+            "edited via tilde link\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join("~/b.txt")).unwrap(),
+            "tilde decoy\n"
+        );
+
+        // 3. Write through both paths writes `extra/b.txt` and leaves decoys intact.
+        for (path, body) in [
+            (&plain_found, "written via link\n"),
+            (&tilde_found, "written via tilde link\n"),
+        ] {
+            write_tool
+                .execute(json!({ "path": path, "content": body }), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(project.join("extra/b.txt")).unwrap(),
+                body
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.join("b.txt")).unwrap(),
+            "root decoy\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join("~/b.txt")).unwrap(),
+            "tilde decoy\n"
+        );
+
+        // 4. Escaping the workspace via `symlink/..` asks location approval for
+        //    the outside directory on read, edit and write, without touching it.
+        for escape in ["away/../secret.txt", "./~/away/../secret.txt"] {
+            for err in [
+                read_tool
+                    .execute(json!({ "path": escape }), &ctx)
+                    .await
+                    .unwrap_err(),
+                edit_tool
+                    .execute(
+                        json!({
+                            "changes": [{
+                                "path": escape,
+                                "edits": [{ "type": "replace", "old_text": "outside", "new_text": "changed" }]
+                            }]
+                        }),
+                        &ctx,
+                    )
+                    .await
+                    .unwrap_err(),
+                write_tool
+                    .execute(json!({ "path": escape, "content": "overwritten" }), &ctx)
+                    .await
+                    .unwrap_err(),
+            ] {
+                match err {
+                    swage_core::ToolError::RequiresLocationApproval { request } => {
+                        assert_eq!(request.path, outside.to_string_lossy(), "{escape}");
+                    }
+                    other => panic!("expected location approval for {escape}, got {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "outside secret\n"
+        );
+
+        // 5. Creating a new file under missing directories with `..` in its path works.
+        for (requested, expected_file, body) in [
+            (
+                "missing_a/missing_b/../created.txt",
+                project.join("missing_a/created.txt"),
+                "nested new file\n",
+            ),
+            (
+                "link/../missing_c/missing_d/../created.txt",
+                project.join("extra/missing_c/created.txt"),
+                "via link new file\n",
+            ),
+        ] {
+            write_tool
+                .execute(json!({ "path": requested, "content": body }), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&expected_file).unwrap(),
+                body,
+                "{requested}"
+            );
+        }
+    })
+    .await;
+}

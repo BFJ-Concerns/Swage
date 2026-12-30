@@ -149,6 +149,7 @@ async fn check_chat_resumption(immediate: bool) {
                     external_id: "one".into(),
                     sender: "person".into(),
                     content: "check my mail".into(),
+                    ..Default::default()
                 }],
                 "dev_dm",
                 "bot",
@@ -1209,6 +1210,7 @@ async fn an_answer_after_a_restart_reaches_the_chat_that_asked() {
                 external_id: "one".into(),
                 sender: "person".into(),
                 content: "check my mail".into(),
+                ..Default::default()
             }],
             "dev_dm",
             "bot",

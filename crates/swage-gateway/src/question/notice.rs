@@ -128,6 +128,47 @@ async fn told_in(state: &AppState, schedule_id: Uuid) -> Result<Option<Uuid>, Ga
     Ok(None)
 }
 
+/// Every existing conversation where questions for `schedule_id` may sit
+/// (continuation conversation, maker conversations from `work_behind`, and
+/// any dedicated notice conversation opened for it). Read-only: creates and
+/// unarchives nothing.
+pub(crate) async fn conversations_for_schedule(
+    state: &AppState,
+    schedule_id: Uuid,
+) -> Result<Vec<Uuid>, GatewayError> {
+    let mut conversations = Vec::new();
+    let mut push_unique = |id: Uuid| {
+        if !conversations.contains(&id) {
+            conversations.push(id);
+        }
+    };
+    if let Some(schedule) = state.storage.get_schedule(schedule_id).await? {
+        if let SessionPolicy::Continuation { session_id } = schedule.session_policy {
+            push_unique(session_id);
+        }
+        for id in crate::work_behind::of_schedule(state, &schedule)
+            .await?
+            .sessions
+        {
+            push_unique(id);
+        }
+    }
+    let opened = state
+        .storage
+        .list_audit_events_filtered(AuditEventFilter {
+            entity_kind: Some("schedule".into()),
+            entity_id: Some(schedule_id.to_string()),
+            event_kind: Some(TOLD_IN.into()),
+            limit: usize::MAX,
+            ..Default::default()
+        })
+        .await?;
+    for id in opened.into_iter().filter_map(|event| event.session_id) {
+        push_unique(id);
+    }
+    Ok(conversations)
+}
+
 pub(crate) async fn tell(
     state: &AppState,
     conversation: Uuid,

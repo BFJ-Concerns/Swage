@@ -2247,6 +2247,10 @@
               "content": {
                 "type": "string"
               },
+              "no_question_shown": {
+                "description": "True when the view confirmed no question card was showing at send\ntime, so a delayed, reloaded or retried message is never captured\nby a question that appeared afterwards.",
+                "type": "boolean"
+              },
               "retry_of": {
                 "description": "The failed turn whose request the person is sending again.\nA matching unanswered attempt stays in the transcript only.",
                 "format": "uuid",

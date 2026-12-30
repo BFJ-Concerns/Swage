@@ -12,6 +12,7 @@ use crate::tool_executor::GatewayToolContext;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::{GatewayError, ToolError};
+use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
 
 pub struct TaskDefinitionTool;
@@ -39,6 +40,31 @@ fn map(error: GatewayError) -> ToolError {
     }
 }
 
+/// Exhaustive snapshot of the stored task definition fields an approval turns
+/// on; omits only `created_at` and `updated_at` timestamps so restoring an
+/// identical definition still matches while any field change invalidates it.
+fn task_snapshot(def: &swage_storage::TaskDefinition) -> Value {
+    let swage_storage::TaskDefinition {
+        id,
+        instructions,
+        model_id,
+        tool_permissions,
+        output_schema,
+        output_max_retries,
+        // Timestamps do not change what the task does.
+        created_at: _,
+        updated_at: _,
+    } = def;
+    json!({
+        "id": id,
+        "instructions": instructions,
+        "model_id": model_id,
+        "tool_permissions": tool_permissions,
+        "output_schema": output_schema,
+        "output_max_retries": output_max_retries,
+    })
+}
+
 /// What a task that exists may use once a call with `params` has replaced its
 /// definition, where that is not what it may use now. A new task has no tools
 /// to change, and a deleted one is no longer done by anybody.
@@ -55,9 +81,143 @@ pub(crate) async fn changed_tools(
         .await
         .map_err(|error| map(error.into()))?;
     let then = tool_permissions(params);
-    Ok(stored
-        .is_some_and(|task| task.tool_permissions != then)
-        .then_some(DefinedTools(then)))
+    Ok(stored.and_then(|task| {
+        if task.tool_permissions == then {
+            return None;
+        }
+        let snapshot = json!({
+            "existing": task_snapshot(&task),
+            "params": params,
+        });
+        Some(DefinedTools::with_snapshot(
+            json!({ "kind": "task", "id": id }),
+            task.tool_permissions,
+            then,
+            snapshot,
+        ))
+    }))
+}
+
+/// Format every field that `params` sets or changes on a task definition,
+/// with its new value, for the review note and limits-change question.
+pub(crate) fn format_task_changes(
+    params: &Value,
+    existing: Option<&swage_storage::TaskDefinition>,
+    include_tools: bool,
+) -> String {
+    let mut lines = Vec::new();
+    let json_text =
+        |value: &Value| serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    if let Some(instructions) = params.get("instructions").and_then(Value::as_str)
+        && existing.is_none_or(|prev| prev.instructions != instructions)
+    {
+        lines.push(format!("- Instructions:\n\n{instructions}"));
+    }
+    let new_model = params.get("model_id").and_then(Value::as_str);
+    if existing.is_none_or(|prev| prev.model_id.as_deref() != new_model) {
+        match new_model {
+            Some(model) => lines.push(format!("- Model: “{model}”")),
+            None if existing.is_some() || params.get("model_id").is_some() => {
+                lines.push("- Model: cleared (keep delegating context’s model)".to_owned());
+            }
+            None => {}
+        }
+    }
+    if include_tools {
+        let new_tools = tool_permissions(params);
+        if existing.is_none_or(|prev| prev.tool_permissions != new_tools) {
+            match new_tools {
+                Some(tools) => lines.push(format!("- Tool permissions:\n\n{}", json_text(&tools))),
+                None if existing.is_some() || params.get("tool_permissions").is_some() => {
+                    lines.push(
+                        "- Tool permissions: cleared (every tool the delegating agent has)"
+                            .to_owned(),
+                    );
+                }
+                None => {}
+            }
+        }
+    }
+    let new_schema = params
+        .get("output_schema")
+        .filter(|value| !value.is_null())
+        .cloned();
+    if existing.is_none_or(|prev| prev.output_schema != new_schema) {
+        match new_schema {
+            Some(schema) => lines.push(format!("- Output schema:\n\n{}", json_text(&schema))),
+            None if existing.is_some() || params.get("output_schema").is_some() => {
+                lines.push("- Output schema: cleared (free-form reply)".to_owned());
+            }
+            None => {}
+        }
+    }
+    let new_retries = params
+        .get("output_max_retries")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok());
+    if existing.is_none_or(|prev| prev.output_max_retries != new_retries) {
+        match new_retries {
+            Some(n) => lines.push(format!("- Output max retries: {n}")),
+            None if existing.is_some() || params.get("output_max_retries").is_some() => {
+                lines.push("- Output max retries: cleared (use default)".to_owned());
+            }
+            None => {}
+        }
+    }
+    lines.join("\n")
+}
+
+async fn version_identity(
+    state: &AppState,
+    params: &Value,
+) -> Result<Option<(Value, String)>, ToolError> {
+    let action = match params.get("action").and_then(Value::as_str) {
+        Some(action @ ("upsert" | "delete")) => action,
+        _ => return Ok(None),
+    };
+    let id = params
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("'id' is required"))?;
+    let existing = state
+        .storage
+        .get_task_definition(id)
+        .await
+        .map_err(|error| map(error.into()))?;
+    let identity = json!({
+        "action": action,
+        "id": id,
+        "existing": existing.as_ref().map(task_snapshot),
+        "params": params,
+    });
+    let mut note = match (action, existing.is_some()) {
+        ("upsert", true) => format!("Replace task definition '{id}'."),
+        ("upsert", false) => format!("Create task definition '{id}'."),
+        ("delete", _) => format!("Delete task definition '{id}'."),
+        _ => unreachable!(),
+    };
+    if action == "upsert" {
+        let details = format_task_changes(params, existing.as_ref(), true);
+        if !details.is_empty() {
+            note.push_str("\n\n");
+            note.push_str(&details);
+        }
+    }
+    Ok(Some((identity, note)))
+}
+
+#[async_trait]
+impl VersionReview for TaskDefinitionTool {
+    async fn inspect(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        let gateway = state(ctx)?;
+        Ok(version_identity(gateway, params)
+            .await?
+            .map(|(identity, note)| ReviewedVersion::new(&identity, note)))
+    }
 }
 
 /// The tools the call gives the task, or `None` for no list of its own.
@@ -172,6 +332,9 @@ impl Tool for TaskDefinitionTool {
     fn requires_device_execution(&self) -> bool {
         true
     }
+    fn version_review(&self) -> Option<&dyn VersionReview> {
+        Some(self)
+    }
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let gateway = state(ctx)?;
         let action = params
@@ -230,36 +393,73 @@ impl Tool for TaskDefinitionTool {
                 };
                 crate::service::validate_task_definition(&definition).map_err(map)?;
                 let asked = changed_tools(gateway, &params).await?;
-                tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
+                let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
+                let write = gateway.task_definition_writes.lock().await;
+                let guard = gateway.config_updates.lock().await;
                 let now = changed_tools(gateway, &params).await?;
-                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref())?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), &approved, ctx)?;
+                if !approved.is_fresh()
+                    && let Some(reviewed) = ctx.reviewed_version()
+                {
+                    let current = version_identity(gateway, &params)
+                        .await?
+                        .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
+                    if current.as_deref() != Some(reviewed.as_str()) {
+                        return Err(invalid(
+                            "another change to this definition was saved meanwhile, so nothing was done",
+                        ));
+                    }
+                }
                 let notice =
                     tools_question::notice(gateway, ctx, now.is_some(), NAME, &params).await;
-                let change = crate::service::upsert_task_definition(
+                let change = crate::service::upsert_task_definition_locked(
                     gateway,
+                    guard,
                     definition,
                     NAME,
                     ctx.session_id().parse().ok(),
                 )
                 .await
                 .map_err(map)?;
+                drop(write);
                 tools_question::tell(gateway, ctx, notice).await;
                 Ok(json!({"id":change.id,"summary":change.summary}))
             }
             "delete" => {
+                let asked = changed_tools(gateway, &params).await?;
+                let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
+                let write = gateway.task_definition_writes.lock().await;
+                let guard = gateway.config_updates.lock().await;
+                let now = changed_tools(gateway, &params).await?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref(), &approved, ctx)?;
+                if !approved.is_fresh()
+                    && let Some(reviewed) = ctx.reviewed_version()
+                {
+                    let current = version_identity(gateway, &params)
+                        .await?
+                        .map(|(identity, _)| swage_core::canonical_json_hash(&identity));
+                    if current.as_deref() != Some(reviewed.as_str()) {
+                        return Err(invalid(
+                            "another change to this definition was saved meanwhile, so nothing was done",
+                        ));
+                    }
+                }
                 let id = params
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| invalid("'id' is required"))?;
-                crate::service::delete_task_definition(
+                let deleted = crate::service::delete_task_definition_locked(
                     gateway,
+                    guard,
                     id,
                     NAME,
                     ctx.session_id().parse().ok(),
                 )
                 .await
                 .map(|v| json!({"id":v.id,"summary":v.summary}))
-                .map_err(map)
+                .map_err(map);
+                drop(write);
+                deleted
             }
             other => Err(invalid(format!("unknown action '{other}'"))),
         }

@@ -19,10 +19,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use swage_core::{GatewayError, ToolError};
-use swage_protocol::client::delivery::DeliveryRoutingRequest;
+use swage_protocol::client::delivery::{DeliveryRoutingRequest, DeliveryTarget};
 use swage_protocol::client::resource::{Resource, UnreadableName};
 use swage_protocol::client::schedule as wire;
 use swage_storage::{ScheduleCreator, Storage, TopicStore};
+use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
 
 use crate::config_change::AgentCaller;
@@ -205,6 +206,825 @@ fn nullable_delivery_target_schema() -> Value {
         .expect("delivery target variants are an array")
         .insert(0, json!({"type": "null"}));
     schema
+}
+
+/// Full untruncated description of a schedule's resulting script and check,
+/// shared between `VersionReview` and `wording::schedule_words`.
+pub(crate) fn append_resolved_work(
+    text: &mut String,
+    script: Option<&wire::ScheduleScript>,
+    removed_script: bool,
+    gate: Option<&wire::GateConfig>,
+    cleared_gate: bool,
+) {
+    if removed_script {
+        text.push_str("\n\nIt will no longer run a script.");
+    } else if let Some(script) = script {
+        text.push_str("\n\nEach run starts with this script.\n\n");
+        text.push_str(&script.command);
+        text.push_str("\n\n");
+        if !script.needs.is_empty() {
+            text.push_str(&format!("The script needs {}. ", script.needs.join(", ")));
+        }
+        if let Some(seconds) = script.timeout_secs {
+            let unit = if seconds == 1 { "second" } else { "seconds" };
+            text.push_str(&format!("It can run for up to {seconds} {unit}. "));
+        }
+        text.push_str(match script.then {
+            wire::ScriptFollowUp::DeliverOutput => "Swage delivers the output directly.",
+            wire::ScriptFollowUp::WakeAgent => "The script can wake the agent with its output.",
+        });
+    }
+    if cleared_gate {
+        text.push_str("\n\nIt will no longer check whether the agent needs to wake.");
+    } else if let Some(gate) = gate {
+        text.push_str(&format!(
+            "\n\nA check decides whether to wake the agent. It runs on “{}”.",
+            gate.model
+        ));
+        if let Some(criteria) = gate
+            .criteria
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            text.push_str(&format!("\n\nCheck criteria:\n\n{criteria}"));
+        }
+        if !gate.observations.is_empty() {
+            let files: Vec<&str> = gate
+                .observations
+                .iter()
+                .map(|wire::GateObservation::File { path }| path.as_str())
+                .collect();
+            text.push_str(&format!(
+                "\n\nCheck observes files:\n\n- {}",
+                files.join("\n- ")
+            ));
+        }
+    }
+}
+
+fn same_routing(a: &DeliveryRoutingRequest, b: &DeliveryRoutingRequest) -> bool {
+    a.deliver_to_origin == b.deliver_to_origin
+        && a.home_target == b.home_target
+        && a.explicit_targets == b.explicit_targets
+        && a.store_local_output == b.store_local_output
+}
+
+fn delivery_targets_for_display(routing: &DeliveryRoutingRequest) -> Vec<DeliveryTarget> {
+    let mut targets = Vec::new();
+    if let Some(home) = &routing.home_target {
+        crate::channel_gateway::push_unique_target(&mut targets, home.clone());
+    }
+    for target in &routing.explicit_targets {
+        crate::channel_gateway::push_unique_target(&mut targets, target.clone());
+    }
+    if routing.store_local_output {
+        crate::channel_gateway::push_unique_target(&mut targets, DeliveryTarget::LocalStorage);
+    }
+    targets
+}
+
+/// Format a webhook destination with its origin and a short SHA-384 tag of the
+/// full URL so distinct endpoints on the same host are distinguishable without
+/// exposing any path, query, or credential segments.
+pub(crate) fn describe_webhook_target(name: Option<&str>, url: &str) -> String {
+    use sha2::{Digest, Sha384};
+    let origin = reqwest::Url::parse(url)
+        .map(|parsed| parsed.origin().ascii_serialization())
+        .unwrap_or_else(|_| "unreadable address".to_owned());
+    let digest = Sha384::digest(url.as_bytes());
+    let tag: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    match name {
+        Some(name) => format!("Webhook “{name}” ({origin}) [#{tag}]"),
+        None => format!("Webhook ({origin}) [#{tag}]"),
+    }
+}
+
+fn describe_delivery_target(target: &DeliveryTarget) -> String {
+    match target {
+        DeliveryTarget::LocalStorage => "Swage (local log)".to_owned(),
+        DeliveryTarget::Channel {
+            integration,
+            conversation,
+            account,
+        } => format!(
+            "{} chat {conversation} via {account}",
+            integration.as_metadata_value()
+        ),
+        DeliveryTarget::Surface { surface_id } => format!("Surface {surface_id}"),
+        DeliveryTarget::Webhook { url } => describe_webhook_target(None, url),
+    }
+}
+
+/// Human-readable description of a schedule's output destinations.
+pub(crate) fn append_delivery_routing(
+    text: &mut String,
+    heading: &str,
+    routing: &DeliveryRoutingRequest,
+) {
+    let targets = delivery_targets_for_display(routing);
+    let has_external = targets
+        .iter()
+        .any(|target| !matches!(target, DeliveryTarget::LocalStorage));
+    if !has_external {
+        text.push_str(&format!(
+            "\n\n{heading}: Swage only (no external destinations)."
+        ));
+    } else {
+        let lines: Vec<String> = targets
+            .iter()
+            .map(|target| format!("- {}", describe_delivery_target(target)))
+            .collect();
+        text.push_str(&format!("\n\n{heading}:\n\n{}", lines.join("\n")));
+    }
+}
+
+/// Human-readable description of a stored schedule's output destinations.
+pub(crate) fn append_stored_delivery_routing(text: &mut String, heading: &str, raw: &Value) {
+    match serde_json::from_value::<DeliveryRoutingRequest>(raw.clone()) {
+        Ok(routing) => append_delivery_routing(text, heading, &routing),
+        Err(_) => text.push_str(&format!("\n\n{heading}: unreadable stored destinations.")),
+    }
+}
+
+/// Append output destinations only when the stored schedule sends outside Swage.
+pub(crate) fn append_external_delivery_routing(text: &mut String, heading: &str, raw: &Value) {
+    let Ok(routing) = serde_json::from_value::<DeliveryRoutingRequest>(raw.clone()) else {
+        return;
+    };
+    let targets = delivery_targets_for_display(&routing);
+    if targets
+        .iter()
+        .any(|target| !matches!(target, DeliveryTarget::LocalStorage))
+    {
+        append_delivery_routing(text, heading, &routing);
+    }
+}
+
+pub(crate) fn describe_timing(kind: swage_storage::ScheduleKind, expression: &str) -> String {
+    match kind {
+        swage_storage::ScheduleKind::OneShot => format!("once at {expression}"),
+        swage_storage::ScheduleKind::Interval => {
+            if expression.to_ascii_lowercase().starts_with("every ") {
+                expression.to_owned()
+            } else {
+                format!("every {expression}")
+            }
+        }
+        swage_storage::ScheduleKind::Cron => format!("on cron {expression}"),
+    }
+}
+
+pub(crate) fn describe_spec(spec: &wire::ScheduleSpec) -> String {
+    match spec {
+        wire::ScheduleSpec::OneShot { at } => {
+            describe_timing(swage_storage::ScheduleKind::OneShot, at)
+        }
+        wire::ScheduleSpec::Interval { every } => {
+            describe_timing(swage_storage::ScheduleKind::Interval, every)
+        }
+        wire::ScheduleSpec::Cron { cron } => {
+            describe_timing(swage_storage::ScheduleKind::Cron, cron)
+        }
+    }
+}
+
+fn spec_matches_stored(
+    spec: &wire::ScheduleSpec,
+    kind: swage_storage::ScheduleKind,
+    expression: &str,
+) -> bool {
+    match (spec, kind) {
+        (wire::ScheduleSpec::OneShot { at }, swage_storage::ScheduleKind::OneShot) => {
+            at == expression
+        }
+        (wire::ScheduleSpec::Interval { every }, swage_storage::ScheduleKind::Interval) => {
+            describe_timing(kind, every) == describe_timing(kind, expression)
+        }
+        (wire::ScheduleSpec::Cron { cron }, swage_storage::ScheduleKind::Cron) => {
+            cron == expression
+        }
+        _ => false,
+    }
+}
+
+/// Append the resulting timing for a `schedule` create or update call,
+/// shared between `VersionReview` and `wording::schedule_words`.
+pub(crate) fn append_call_timing(
+    text: &mut String,
+    arguments: &Value,
+    existing: Option<&swage_storage::Schedule>,
+) {
+    if arguments.get("timing").is_some()
+        && let Ok(spec) = build_spec(arguments)
+    {
+        let heading = match existing {
+            Some(schedule) if !spec_matches_stored(&spec, schedule.kind, &schedule.expression) => {
+                "New timing"
+            }
+            _ => "Timing",
+        };
+        text.push_str(&format!("\n\n{heading}: {}.", describe_spec(&spec)));
+    } else if let Some(schedule) = existing {
+        text.push_str(&format!(
+            "\n\nTiming: {}.",
+            describe_timing(schedule.kind, &schedule.expression)
+        ));
+    }
+}
+
+/// Append the resulting destinations for a `schedule` create or update call,
+/// shared between `VersionReview` and `wording::schedule_words`.
+pub(crate) fn append_call_delivery_routing(
+    text: &mut String,
+    arguments: &Value,
+    existing: Option<&swage_storage::Schedule>,
+) {
+    match build_routing(arguments) {
+        Ok(Some(new_routing)) => {
+            let changed = existing.is_some_and(|schedule| {
+                serde_json::from_value::<DeliveryRoutingRequest>(schedule.delivery_routing.clone())
+                    .ok()
+                    .is_none_or(|old| !same_routing(&old, &new_routing))
+            });
+            let heading = if changed {
+                "New destinations"
+            } else {
+                "Sends output to"
+            };
+            append_delivery_routing(text, heading, &new_routing);
+        }
+        Ok(None) => match existing {
+            Some(schedule) => {
+                append_stored_delivery_routing(text, "Sends output to", &schedule.delivery_routing);
+            }
+            None => append_delivery_routing(
+                text,
+                "Sends output to",
+                &DeliveryRoutingRequest::local_only(),
+            ),
+        },
+        Err(_) => {}
+    }
+}
+
+struct CreateSchedulePlan {
+    request: wire::CreateScheduleRequest,
+    needs: Vec<Resource>,
+    identity: Value,
+    note: String,
+}
+
+struct UpdateSchedulePlan {
+    schedule_id: Uuid,
+    before_work_digest: Value,
+    request: wire::UpdateScheduleRequest,
+    needs: Vec<Resource>,
+    identity: Value,
+    note: String,
+}
+
+struct ExistingScheduleActionPlan {
+    work_digest: Value,
+    identity: Value,
+    note: String,
+}
+
+struct StopScriptPlan {
+    run_id: Uuid,
+    identity: Value,
+    note: String,
+}
+
+struct SendAgainPlan {
+    schedule_id: Uuid,
+    run_id: Uuid,
+    destination: Option<u32>,
+    expected: Vec<wire::ExpectedDelivery>,
+    identity: Value,
+    note: String,
+}
+
+/// Human-readable description of where and as whom a schedule's runs execute,
+/// naming the topic or conversation and agent by their display names.
+pub(crate) async fn append_session_policy(
+    state: &AppState,
+    text: &mut String,
+    policy: &wire::SessionPolicy,
+) {
+    match policy {
+        wire::SessionPolicy::Fresh { topic_id, agent_id } => {
+            let general_id = state
+                .topic_store
+                .general_scope()
+                .await
+                .ok()
+                .map(|topic| topic.id);
+            let (topic_label, lookup_topic) = match topic_id {
+                Some(id) if Some(*id) != general_id => {
+                    let short_id = &id.simple().to_string()[..8];
+                    let label = match state.topic_store.get(*id).await.ok().flatten() {
+                        Some(topic) => format!("the topic “{}” ({short_id})", topic.name),
+                        None => format!("topic {id}"),
+                    };
+                    (label, *id)
+                }
+                Some(id) => ("the general scope".to_owned(), *id),
+                None => ("the general scope".to_owned(), Uuid::nil()),
+            };
+            let agent =
+                crate::question::wording::agent_name_in(state, agent_id, lookup_topic).await;
+            text.push_str(&format!(
+                "\n\nRuns as: a fresh session for {agent} in {topic_label}."
+            ));
+        }
+        wire::SessionPolicy::Continuation { session_id } => {
+            let short_id = &session_id.simple().to_string()[..8];
+            let conv = match crate::question::wording::conversation_name(state, *session_id).await {
+                Some(title) => format!("{title} ({short_id})"),
+                None => session_id.to_string(),
+            };
+            let agent_part = match state.storage.get_session(*session_id).await.ok().flatten() {
+                Some(session) => {
+                    let agent = crate::question::wording::agent_name_in(
+                        state,
+                        &session.agent_id,
+                        session.topic_id,
+                    )
+                    .await;
+                    format!(" as {agent}")
+                }
+                None => String::new(),
+            };
+            text.push_str(&format!(
+                "\n\nRuns as: continues the conversation {conv}{agent_part}."
+            ));
+        }
+    }
+}
+
+async fn resolve_existing_action_plan(
+    state: &AppState,
+    action: &str,
+    params: &Value,
+) -> Result<ExistingScheduleActionPlan, ToolError> {
+    let schedule_id = schedule_id(params)?;
+    let existing = state
+        .storage
+        .get_schedule(schedule_id)
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error.into()))?
+        .ok_or_else(|| invalid(SCHEDULE_TOOL, format!("no schedule with id {schedule_id}")))?;
+    let work_digest = swage_storage::model::schedule_work_digest(&existing);
+    let identity = json!({
+        "action": action,
+        "schedule_id": schedule_id,
+        "work_digest": work_digest,
+    });
+    let mut note = format!(
+        "Schedule: {schedule_id}\n\nInstructions:\n\n{}",
+        existing.message
+    );
+    note.push_str(&format!(
+        "\n\nTiming: {}.",
+        describe_timing(existing.kind, &existing.expression)
+    ));
+    append_session_policy(state, &mut note, &existing.session_policy).await;
+    append_resolved_work(
+        &mut note,
+        existing.script.as_ref(),
+        false,
+        existing.gate.as_ref(),
+        false,
+    );
+    append_stored_delivery_routing(&mut note, "Sends output to", &existing.delivery_routing);
+    Ok(ExistingScheduleActionPlan {
+        work_digest,
+        identity,
+        note,
+    })
+}
+
+async fn resolve_stop_script_plan(
+    state: &AppState,
+    params: &Value,
+) -> Result<StopScriptPlan, ToolError> {
+    let schedule_id = schedule_id(params)?;
+    let existing = state
+        .storage
+        .get_schedule(schedule_id)
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error.into()))?
+        .ok_or_else(|| invalid(SCHEDULE_TOOL, format!("no schedule with id {schedule_id}")))?;
+    let run_id = crate::schedule::running_script_run_id(state, schedule_id).ok_or_else(|| {
+        invalid(
+            SCHEDULE_TOOL,
+            "This schedule is running no script now. It may have just ended.",
+        )
+    })?;
+    let run_script = state
+        .storage
+        .get_schedule_run(run_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|run| run.script)
+        .map(|script| script.script);
+    let identity = json!({
+        "action": "stop_script",
+        "schedule_id": schedule_id,
+        "run_id": run_id,
+    });
+    let mut note = format!(
+        "Schedule: {schedule_id}\nRun: {run_id}\n\nInstructions:\n\n{}",
+        existing.message
+    );
+    append_resolved_work(
+        &mut note,
+        run_script.as_ref().or(existing.script.as_ref()),
+        false,
+        None,
+        false,
+    );
+    Ok(StopScriptPlan {
+        run_id,
+        identity,
+        note,
+    })
+}
+
+fn parse_send_again_params(params: &Value) -> Result<(Uuid, Uuid, Option<u32>), ToolError> {
+    let schedule_id = schedule_id(params)?;
+    let run_id = parse_uuid(
+        SCHEDULE_TOOL,
+        "run_id",
+        required_str(SCHEDULE_TOOL, params, "run_id")?,
+    )?;
+    let destination = params
+        .get("destination")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|position| u32::try_from(position).ok())
+                .ok_or_else(|| {
+                    invalid(
+                        SCHEDULE_TOOL,
+                        "`destination` is the `position` of one of the run's `deliveries`"
+                            .to_owned(),
+                    )
+                })
+        })
+        .transpose()?;
+    Ok((schedule_id, run_id, destination))
+}
+
+async fn resolve_send_again_plan(
+    state: &AppState,
+    params: &Value,
+) -> Result<SendAgainPlan, ToolError> {
+    let (schedule_id, run_id, destination) = parse_send_again_params(params)?;
+    let (schedule, _run, again) =
+        crate::schedule::resolve_send_again_targets(state, schedule_id, run_id, destination)
+            .await
+            .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+    let expected: Vec<wire::ExpectedDelivery> = again
+        .iter()
+        .map(|delivery| wire::ExpectedDelivery {
+            position: delivery.position,
+            at: delivery.updated_at,
+        })
+        .collect();
+    let expected_identity: Vec<Value> = again
+        .iter()
+        .map(|delivery| {
+            json!({
+                "position": delivery.position,
+                "at": delivery.updated_at,
+                "status": delivery.status,
+                "target": delivery.target,
+            })
+        })
+        .collect();
+    let identity = json!({
+        "action": "send_again",
+        "schedule_id": schedule_id,
+        "run_id": run_id,
+        "destination": destination,
+        "expected": expected_identity,
+    });
+    let lines: Vec<String> = again
+        .iter()
+        .map(|delivery| {
+            let label = serde_json::from_value::<DeliveryTarget>(delivery.target.clone())
+                .map(|target| describe_delivery_target(&target))
+                .unwrap_or_else(|_| format!("Destination {}", delivery.position));
+            let state_words = match delivery.status {
+                wire::RunDeliveryStatus::Uncertain => "uncertain — may already have arrived",
+                wire::RunDeliveryStatus::Waiting if delivery.received_bytes > 0 => {
+                    "partly received"
+                }
+                wire::RunDeliveryStatus::Waiting => "not sent yet",
+                wire::RunDeliveryStatus::Failed if delivery.received_bytes > 0 => {
+                    "failed after partial delivery"
+                }
+                wire::RunDeliveryStatus::Failed => "failed",
+                wire::RunDeliveryStatus::Sending => "sending",
+                wire::RunDeliveryStatus::Sent => "sent",
+                wire::RunDeliveryStatus::NotSent => "not sent",
+            };
+            format!("- {label} ({state_words})")
+        })
+        .collect();
+    let note = format!(
+        "Schedule: {schedule_id}\nRun: {run_id}\n\nInstructions:\n\n{}\n\nWill send again to:\n\n{}",
+        schedule.message,
+        lines.join("\n")
+    );
+    Ok(SendAgainPlan {
+        schedule_id,
+        run_id,
+        destination,
+        expected,
+        identity,
+        note,
+    })
+}
+
+async fn resolve_create_plan(
+    state: &AppState,
+    params: &Value,
+    calling_session_id: Uuid,
+) -> Result<CreateSchedulePlan, ToolError> {
+    let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
+    let spec = build_spec(params)?;
+    let raw_session = build_session(
+        state.storage.as_ref(),
+        state.topic_store.as_ref(),
+        params,
+        calling_session_id,
+    )
+    .await?;
+    // Resolve selectors such as `agent_id: "default"` and omitted `topic_id`
+    // once before asking so the question, the reviewed digest, and the saved
+    // schedule all name the exact same concrete agent and topic.
+    let session = crate::schedule::resolve_session_policy(state, raw_session)
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+    let gate = build_gate(params)?;
+    let routing = build_routing(params)?;
+    let needs = runs_need(state, params).await?;
+    let script = build_script(params, None)?;
+
+    let request = wire::CreateScheduleRequest {
+        message: message.clone(),
+        spec: spec.clone(),
+        session: session.clone(),
+        routing: routing.clone(),
+        gate: gate.clone(),
+        script: script.clone(),
+    };
+    let identity = json!({
+        "action": "create",
+        "message": message,
+        "spec": spec,
+        "session": session,
+        "routing": routing,
+        "gate": gate,
+        "script": script,
+        "runs_need": needs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    });
+    let mut note = format!("Instructions:\n\n{message}");
+    note.push_str(&format!("\n\nTiming: {}.", describe_spec(&spec)));
+    append_session_policy(state, &mut note, &session).await;
+    append_resolved_work(&mut note, script.as_ref(), false, gate.as_ref(), false);
+    let effective_routing = routing
+        .clone()
+        .unwrap_or_else(DeliveryRoutingRequest::local_only);
+    append_delivery_routing(&mut note, "Sends output to", &effective_routing);
+    if !needs.is_empty() {
+        note.push_str(&format!(
+            "\n\nRuns need: {}.",
+            needs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(CreateSchedulePlan {
+        request,
+        needs,
+        identity,
+        note,
+    })
+}
+
+async fn resolve_update_plan(
+    state: &AppState,
+    params: &Value,
+    limits: &Limits,
+) -> Result<UpdateSchedulePlan, ToolError> {
+    let schedule_id = parse_uuid(
+        SCHEDULE_TOOL,
+        "schedule_id",
+        required_str(SCHEDULE_TOOL, params, "schedule_id")?,
+    )?;
+    let existing = state
+        .storage
+        .get_schedule(schedule_id)
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error.into()))?
+        .ok_or_else(|| invalid(SCHEDULE_TOOL, format!("no schedule with id {schedule_id}")))?;
+    let spec = if params.get("timing").is_some() {
+        Some(build_spec(params)?)
+    } else {
+        None
+    };
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
+    let gate = build_gate_update(params)?;
+    let routing = build_routing(params)?;
+    let needs = runs_need(state, params).await?;
+    let script = build_script_update(params, existing.script.clone())?;
+    let changed_agent = params
+        .get("agent_id")
+        .map(|_| required_str(SCHEDULE_TOOL, params, "agent_id").map(str::to_owned))
+        .transpose()?;
+
+    let resulting_message = message.clone().unwrap_or_else(|| existing.message.clone());
+    let (resulting_script, removed_script) = match &script {
+        Some(wire::ScheduleScriptUpdate::Set(s)) => (Some(s.clone()), false),
+        Some(wire::ScheduleScriptUpdate::Clear) => (None, true),
+        None => (existing.script.clone(), false),
+    };
+    let (resulting_gate, cleared_gate) = match &gate {
+        Some(wire::ScheduleGateUpdate::Set(g)) => (Some(g.clone()), false),
+        Some(wire::ScheduleGateUpdate::Clear) => (None, true),
+        None => (existing.gate.clone(), false),
+    };
+
+    let request = wire::UpdateScheduleRequest {
+        agent_id: changed_agent.clone(),
+        message: message.clone(),
+        spec: spec.clone(),
+        routing: routing.clone(),
+        expected_routing: None,
+        expected_updated_at: Some(existing.updated_at),
+        gate: gate.clone(),
+        script: script.clone(),
+    };
+    let before_work_digest = swage_storage::model::schedule_work_digest(&existing);
+    let kept_limits = crate::question::for_schedule::keep_limits(state, &existing, limits.clone())
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+    let resulting_limits = match kept_limits {
+        swage_storage::LimitsChange::Hold { to, .. } => Some(to),
+        swage_storage::LimitsChange::Lift => None,
+    };
+    let resulting_limits_comparable =
+        crate::tool::workflow_save::strip_handed_on_at(resulting_limits.as_ref());
+    let existing_limits_comparable =
+        crate::tool::workflow_save::strip_handed_on_at(existing.limits_handed_on.as_ref());
+    let identity = json!({
+        "action": "update",
+        "schedule_id": schedule_id,
+        "existing_work": before_work_digest,
+        "existing_expression": existing.expression,
+        "existing_routing": existing.delivery_routing,
+        "agent_id": changed_agent,
+        "resulting_message": resulting_message,
+        "spec": spec,
+        "routing": routing,
+        "resulting_gate": resulting_gate,
+        "resulting_script": resulting_script,
+        "resulting_limits": resulting_limits_comparable,
+        "runs_need": needs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    });
+    let mut note = format!("Schedule: {schedule_id}\n\n");
+    if let Some(new_msg) = &message
+        && new_msg != &existing.message
+    {
+        note.push_str(&format!(
+            "Current instructions:\n\n{}\n\nNew instructions:\n\n{new_msg}",
+            existing.message
+        ));
+    } else {
+        note.push_str(&format!("Instructions:\n\n{}", existing.message));
+    }
+    match &spec {
+        Some(new_spec) if !spec_matches_stored(new_spec, existing.kind, &existing.expression) => {
+            note.push_str(&format!("\n\nNew timing: {}.", describe_spec(new_spec)));
+        }
+        Some(same_spec) => {
+            note.push_str(&format!("\n\nTiming: {}.", describe_spec(same_spec)));
+        }
+        None => {
+            note.push_str(&format!(
+                "\n\nTiming: {}.",
+                describe_timing(existing.kind, &existing.expression)
+            ));
+        }
+    }
+    append_session_policy(state, &mut note, &existing.session_policy).await;
+    append_resolved_work(
+        &mut note,
+        resulting_script.as_ref(),
+        removed_script,
+        resulting_gate.as_ref(),
+        cleared_gate,
+    );
+    match &routing {
+        Some(new_routing) => {
+            let existing_routing =
+                serde_json::from_value::<DeliveryRoutingRequest>(existing.delivery_routing.clone())
+                    .ok();
+            let heading = if existing_routing
+                .as_ref()
+                .is_none_or(|old| !same_routing(old, new_routing))
+            {
+                "New destinations"
+            } else {
+                "Sends output to"
+            };
+            append_delivery_routing(&mut note, heading, new_routing);
+        }
+        None => {
+            append_stored_delivery_routing(
+                &mut note,
+                "Sends output to",
+                &existing.delivery_routing,
+            );
+        }
+    }
+    if !needs.is_empty() {
+        note.push_str(&format!(
+            "\n\nRuns need: {}.",
+            needs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if resulting_limits_comparable != existing_limits_comparable {
+        if existing.limits_handed_on.is_none() {
+            note.push_str(
+                "\n\nSaving this holds future runs of the schedule to this agent’s limits.",
+            );
+        } else {
+            note.push_str(
+                "\n\nSaving this also holds future runs of the schedule to this agent’s limits.",
+            );
+        }
+    }
+    Ok(UpdateSchedulePlan {
+        schedule_id,
+        before_work_digest,
+        request,
+        needs,
+        identity,
+        note,
+    })
+}
+
+#[async_trait]
+impl VersionReview for ScheduleTool {
+    async fn inspect(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<ReviewedVersion>, ToolError> {
+        let state = gateway_state(SCHEDULE_TOOL, ctx)?;
+        match params.get("action").and_then(Value::as_str) {
+            Some("create") => {
+                let session_id = parse_uuid(SCHEDULE_TOOL, "session", ctx.session_id())?;
+                let plan = resolve_create_plan(state, params, session_id).await?;
+                Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
+            }
+            Some("update") => {
+                let limits = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?.limits().await;
+                let plan = resolve_update_plan(state, params, &limits).await?;
+                Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
+            }
+            Some(action @ ("run_now" | "resume" | "remove" | "pause")) => {
+                let plan = resolve_existing_action_plan(state, action, params).await?;
+                Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
+            }
+            Some("stop_script") => {
+                let plan = resolve_stop_script_plan(state, params).await?;
+                Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
+            }
+            Some("send_again") => {
+                let plan = resolve_send_again_plan(state, params).await?;
+                Ok(Some(ReviewedVersion::new(&plan.identity, plan.note)))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 #[async_trait]
@@ -487,6 +1307,10 @@ impl Tool for ScheduleTool {
         true
     }
 
+    fn version_review(&self) -> Option<&dyn VersionReview> {
+        Some(self)
+    }
+
     fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
         if params["action"] == "update" {
             crate::schedule::validate_schedule_agent_update(params.get("agent_id").is_some())
@@ -503,37 +1327,64 @@ impl Tool for ScheduleTool {
             session_id,
             asker: Asker::of_tool(ctx),
         };
+        let reviewed = ctx.reviewed_version();
         match action {
             "create" => {
                 let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
                 let turn_id = ctx.turn_id();
-                self.create(state, &params, ctx.agent_id(), asked_in, limits, turn_id)
-                    .await
+                self.create(
+                    state,
+                    &params,
+                    ctx.agent_id(),
+                    asked_in,
+                    limits,
+                    turn_id,
+                    reviewed.as_deref(),
+                )
+                .await
             }
             "list" => self.list(state).await,
             "update" => {
                 let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
                 let turn_id = ctx.turn_id();
-                self.update(state, &params, ctx.agent_id(), asked_in, limits, turn_id)
+                self.update(
+                    state,
+                    &params,
+                    ctx.agent_id(),
+                    asked_in,
+                    limits,
+                    turn_id,
+                    reviewed.as_deref(),
+                )
+                .await
+            }
+            "pause" => {
+                self.pause(state, &params, session_id, reviewed.as_deref())
                     .await
             }
-            "pause" => self.pause(state, &params, session_id).await,
             "resume" => {
                 let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
-                self.resume(state, &params, asked_in, limits).await
+                self.resume(state, &params, asked_in, limits, reviewed.as_deref())
+                    .await
             }
-            "remove" => self.remove(state, &params, session_id).await,
+            "remove" => {
+                self.remove(state, &params, session_id, reviewed.as_deref())
+                    .await
+            }
             "run_now" => {
                 let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
-                self.run_now(state, &params, caller).await
+                self.run_now(state, &params, caller, reviewed.as_deref())
+                    .await
             }
             "stop_script" => {
                 let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
-                self.stop_script(state, &params, caller).await
+                self.stop_script(state, &params, caller, reviewed.as_deref())
+                    .await
             }
             "send_again" => {
                 let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
-                self.send_again(state, &params, caller).await
+                self.send_again(state, &params, caller, reviewed.as_deref())
+                    .await
             }
             "runs" => self.runs(state, &params).await,
             other => Err(invalid(
@@ -561,34 +1412,24 @@ impl ScheduleTool {
         asked_in: AskedIn,
         limits: Limits,
         turn_id: Option<Uuid>,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
-        let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
-        let spec = build_spec(params)?;
-        let session = build_session(
-            state.storage.as_ref(),
-            state.topic_store.as_ref(),
-            params,
-            asked_in.session_id,
-        )
-        .await?;
-        let gate = build_gate(params)?;
-        let routing = build_routing(params)?;
-        let needs = runs_need(state, params).await?;
-
-        let request = wire::CreateScheduleRequest {
-            message,
-            spec,
-            session,
-            routing,
-            gate,
-            script: build_script(params, None)?,
-        };
+        let plan = resolve_create_plan(state, params, asked_in.session_id).await?;
+        if let Some(reviewed) = reviewed
+            && swage_core::canonical_json_hash(&plan.identity) != reviewed
+        {
+            return Err(invalid(
+                SCHEDULE_TOOL,
+                "this schedule changed while waiting for your answer, so nothing was saved. \
+                 Review it again before retrying.",
+            ));
+        }
         let creator = ScheduleCreator::Agent {
             agent_id: agent_id.to_owned(),
         };
         let schedule = crate::schedule::create_schedule_change(
             state,
-            request,
+            plan.request,
             creator,
             SCHEDULE_TOOL,
             Some(asked_in),
@@ -603,7 +1444,7 @@ impl ScheduleTool {
             asked_in.session_id,
             turn_id,
             schedule,
-            &needs,
+            &plan.needs,
         )
         .await
     }
@@ -645,57 +1486,27 @@ impl ScheduleTool {
         asked_in: AskedIn,
         limits: Limits,
         turn_id: Option<Uuid>,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
-        let schedule_id = parse_uuid(
-            SCHEDULE_TOOL,
-            "schedule_id",
-            required_str(SCHEDULE_TOOL, params, "schedule_id")?,
-        )?;
-        // A spec is optional on update — only rebuild one when a timing was given.
-        let spec = if params.get("timing").is_some() {
-            Some(build_spec(params)?)
-        } else {
-            None
-        };
-        let message = params
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned);
-        let gate = build_gate_update(params)?;
-        let routing = build_routing(params)?;
-        let needs = runs_need(state, params).await?;
-        // A partial script inherits fields from this reading. It is the
-        // revision the whole edit must still match at the write.
-        let existing = state
-            .storage
-            .get_schedule(schedule_id)
-            .await
-            .map_err(|error| map_service_error(SCHEDULE_TOOL, error.into()))?
-            .ok_or_else(|| invalid(SCHEDULE_TOOL, format!("schedule {schedule_id} not found")))?;
-        let script = build_script_update(params, existing.script)?;
-
-        let changed_agent = params
-            .get("agent_id")
-            .map(|_| required_str(SCHEDULE_TOOL, params, "agent_id").map(str::to_owned))
-            .transpose()?;
-        let request = wire::UpdateScheduleRequest {
-            agent_id: changed_agent,
-            message,
-            spec,
-            routing,
-            expected_routing: None,
-            expected_updated_at: Some(existing.updated_at),
-            gate,
-            script,
-        };
-        let schedule = crate::schedule::update_schedule_change(
+        let plan = resolve_update_plan(state, params, &limits).await?;
+        if let Some(reviewed) = reviewed
+            && swage_core::canonical_json_hash(&plan.identity) != reviewed
+        {
+            return Err(invalid(
+                SCHEDULE_TOOL,
+                "this schedule changed while waiting for your answer, so nothing was saved. \
+                 Review the schedule again before retrying.",
+            ));
+        }
+        let expected_work = reviewed.map(|_| plan.before_work_digest.clone());
+        let schedule = crate::schedule::update_schedule_change_expecting(
             state,
-            schedule_id,
-            request,
+            plan.schedule_id,
+            plan.request,
             SCHEDULE_TOOL,
             Some(asked_in),
             limits,
+            expected_work,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -706,7 +1517,7 @@ impl ScheduleTool {
             asked_in.session_id,
             turn_id,
             schedule,
-            &needs,
+            &plan.needs,
         )
         .await
     }
@@ -716,13 +1527,28 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         session_id: Uuid,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
+        let expected_work = if let Some(reviewed) = reviewed {
+            let plan = resolve_existing_action_plan(state, "remove", params).await?;
+            if swage_core::canonical_json_hash(&plan.identity) != reviewed {
+                return Err(invalid(
+                    SCHEDULE_TOOL,
+                    "this schedule changed while waiting for your answer, so nothing was done. \
+                     Review the schedule again before retrying.",
+                ));
+            }
+            Some(plan.work_digest)
+        } else {
+            None
+        };
         let schedule_id = schedule_id(params)?;
-        let removed = crate::schedule::delete_schedule_change(
+        let removed = crate::schedule::delete_schedule_change_expecting(
             state,
             schedule_id,
             SCHEDULE_TOOL,
             Some(session_id),
+            expected_work,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -740,13 +1566,28 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         session_id: Uuid,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
+        let expected_work = if let Some(reviewed) = reviewed {
+            let plan = resolve_existing_action_plan(state, "pause", params).await?;
+            if swage_core::canonical_json_hash(&plan.identity) != reviewed {
+                return Err(invalid(
+                    SCHEDULE_TOOL,
+                    "this schedule changed while waiting for your answer, so nothing was done. \
+                     Review the schedule again before retrying.",
+                ));
+            }
+            Some(plan.work_digest)
+        } else {
+            None
+        };
         let schedule_id = schedule_id(params)?;
-        let schedule = crate::schedule::pause_schedule_change(
+        let schedule = crate::schedule::pause_schedule_change_expecting(
             state,
             schedule_id,
             SCHEDULE_TOOL,
             Some(session_id),
+            expected_work,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -759,14 +1600,29 @@ impl ScheduleTool {
         params: &Value,
         asked_in: AskedIn,
         limits: Limits,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
+        let expected_work = if let Some(reviewed) = reviewed {
+            let plan = resolve_existing_action_plan(state, "resume", params).await?;
+            if swage_core::canonical_json_hash(&plan.identity) != reviewed {
+                return Err(invalid(
+                    SCHEDULE_TOOL,
+                    "this schedule changed while waiting for your answer, so nothing was done. \
+                     Review the schedule again before retrying.",
+                ));
+            }
+            Some(plan.work_digest)
+        } else {
+            None
+        };
         let schedule_id = schedule_id(params)?;
-        let schedule = crate::schedule::resume_schedule_change(
+        let schedule = crate::schedule::resume_schedule_change_expecting(
             state,
             schedule_id,
             SCHEDULE_TOOL,
             Some(asked_in),
             limits,
+            expected_work,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -788,7 +1644,21 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         caller: AgentCaller,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
+        let expected_work = if let Some(reviewed) = reviewed {
+            let plan = resolve_existing_action_plan(state, "run_now", params).await?;
+            if swage_core::canonical_json_hash(&plan.identity) != reviewed {
+                return Err(invalid(
+                    SCHEDULE_TOOL,
+                    "this schedule changed while waiting for your answer, so nothing was done. \
+                     Review the schedule again before retrying.",
+                ));
+            }
+            Some(plan.work_digest)
+        } else {
+            None
+        };
         let schedule_id = schedule_id(params)?;
         let found = state
             .storage
@@ -802,10 +1672,15 @@ impl ScheduleTool {
             ));
         }
         let run = async {
-            crate::schedule::fire_now(state, schedule_id, caller.into())
-                .await?
-                .begun_within(state, RUN_NOW_WAIT)
-                .await
+            crate::schedule::fire_now_expecting(
+                state,
+                schedule_id,
+                caller.into(),
+                expected_work.as_ref(),
+            )
+            .await?
+            .begun_within(state, RUN_NOW_WAIT)
+            .await
         }
         .await
         .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
@@ -833,11 +1708,26 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         caller: AgentCaller,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
+        let expected_run = if let Some(reviewed) = reviewed {
+            let plan = resolve_stop_script_plan(state, params).await?;
+            if swage_core::canonical_json_hash(&plan.identity) != reviewed {
+                return Err(invalid(
+                    SCHEDULE_TOOL,
+                    "this schedule's running script changed while waiting for your answer, so \
+                     nothing was stopped. Review the active run before retrying.",
+                ));
+            }
+            Some(plan.run_id)
+        } else {
+            None
+        };
         let schedule_id = schedule_id(params)?;
-        let run = crate::schedule::stop_script(state, schedule_id, caller.into())
-            .await
-            .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        let run =
+            crate::schedule::stop_script_expecting(state, schedule_id, expected_run, caller.into())
+                .await
+                .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
         Ok(json!({ "status": "stopped", "schedule_id": schedule_id, "run_id": run.id }))
     }
 
@@ -848,36 +1738,34 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         caller: AgentCaller,
+        reviewed: Option<&str>,
     ) -> Result<Value, ToolError> {
-        let schedule_id = schedule_id(params)?;
-        let run_id = parse_uuid(
-            SCHEDULE_TOOL,
-            "run_id",
-            required_str(SCHEDULE_TOOL, params, "run_id")?,
-        )?;
-        let destination = params
-            .get("destination")
-            .filter(|value| !value.is_null())
-            .map(|value| {
-                value
-                    .as_u64()
-                    .and_then(|position| u32::try_from(position).ok())
-                    .ok_or_else(|| {
-                        invalid(
-                            SCHEDULE_TOOL,
-                            "`destination` is the `position` of one of the run's `deliveries`"
-                                .to_owned(),
-                        )
-                    })
-            })
-            .transpose()?;
+        let (schedule_id, run_id, destination, expected) = if let Some(reviewed) = reviewed {
+            let plan = resolve_send_again_plan(state, params).await?;
+            if swage_core::canonical_json_hash(&plan.identity) != reviewed {
+                return Err(invalid(
+                    SCHEDULE_TOOL,
+                    "the deliveries for this run changed while waiting for your answer, so \
+                     nothing was sent again. Review the run's deliveries before retrying.",
+                ));
+            }
+            (
+                plan.schedule_id,
+                plan.run_id,
+                plan.destination,
+                Some(plan.expected),
+            )
+        } else {
+            let (schedule_id, run_id, destination) = parse_send_again_params(params)?;
+            (schedule_id, run_id, destination, None)
+        };
         let run = crate::schedule::send_run_again(
             state,
             schedule_id,
             run_id,
             wire::SendRunAgainRequest {
                 destination,
-                ..Default::default()
+                expected,
             },
             caller.into(),
         )
@@ -1503,7 +2391,12 @@ mod tests {
             .await
             .unwrap();
         let error = ScheduleTool
-            .pause(&state, &json!({"schedule_id": schedule_id}), session.id)
+            .pause(
+                &state,
+                &json!({"schedule_id": schedule_id}),
+                session.id,
+                None,
+            )
             .await
             .unwrap_err();
 
@@ -1599,6 +2492,7 @@ mod tests {
                 &state,
                 &json!({"schedule_id": Uuid::new_v4()}),
                 caller_in(session_id),
+                None,
             )
             .await
             .unwrap_err();
@@ -1611,6 +2505,7 @@ mod tests {
                 &state,
                 &json!({"schedule_id": schedule_id}),
                 caller_in(session_id),
+                None,
             )
             .await
             .expect("the run starts");
@@ -1710,7 +2605,7 @@ mod tests {
             .unwrap();
         let send_again = async |params: Value| {
             ScheduleTool
-                .send_again(&state, &params, caller_in(session_id))
+                .send_again(&state, &params, caller_in(session_id), None)
                 .await
         };
 
@@ -1803,6 +2698,7 @@ mod tests {
                     &state,
                     &json!({"schedule_id": schedule_id}),
                     caller_in(session_id),
+                    None,
                 )
                 .await
                 .expect("an answer for the run")
