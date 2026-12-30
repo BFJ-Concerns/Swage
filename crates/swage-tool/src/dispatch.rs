@@ -51,6 +51,12 @@ pub enum CallHookDecision {
 /// never slips past the permissions the original would have met.
 #[async_trait]
 pub trait ToolCallHook: Send + Sync {
+    /// Can this hook change the incoming name or arguments? A result-only
+    /// or observation-only hook leaves the tool's declared effect intact.
+    fn may_rewrite(&self, _call_id: Option<&str>, _name: &str) -> bool {
+        true
+    }
+
     async fn before_dispatch(
         &self,
         tool_name: &str,
@@ -537,16 +543,26 @@ impl ToolDispatcher {
         &self.registry
     }
 
-    /// Whether this resolved call can overlap other observations. A
-    /// dispatch hook can still change the tool or its effect, so until
-    /// that decision is known the call needs exclusive access.
-    pub fn only_observes(&self, name: &str, arguments: &Value) -> bool {
-        self.call_hook.is_none()
-            && self.registry.get(name).is_some_and(|tool| {
-                let params = tool.normalise_call(arguments.clone());
-                tool.effect(&params) == crate::session_policy::CallEffect::Observe
-                    && !tool.changes_limits(&params)
-            })
+    /// Classify the resolved call the same way the permission check will.
+    /// A hook that can still change the call needs exclusive access.
+    pub fn only_observes(&self, call: &swage_core::ToolCall) -> bool {
+        if self
+            .call_hook
+            .as_ref()
+            .is_some_and(|hook| hook.may_rewrite(Some(&call.call_id), &call.name))
+        {
+            return false;
+        }
+        let Ok((target, params)) = operation::adapt(&call.name, call.arguments.clone()) else {
+            return false;
+        };
+        self.registry.get(target).is_some_and(|tool| {
+            let params = tool.normalise_call(params);
+            matches!(
+                operation::authority(tool.as_ref(), &params),
+                Ok((_, CallEffect::Observe))
+            ) && !tool.changes_limits(&params)
+        })
     }
 
     /// Scan plain text with the dispatcher's leak detector, applying the same

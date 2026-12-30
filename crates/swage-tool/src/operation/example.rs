@@ -100,6 +100,22 @@ fn dispatcher(permissions: PermissionConfig) -> ToolDispatcher {
     )
 }
 
+#[test]
+fn only_the_read_operation_can_overlap_another_call() {
+    let dispatcher = dispatcher(PermissionConfig::default());
+    let may_overlap = |name: &str, arguments| {
+        dispatcher.only_observes(&swage_core::ToolCall {
+            call_id: "c".into(),
+            name: name.into(),
+            arguments,
+        })
+    };
+    assert!(may_overlap("cupboard", json!({"action":"look"})));
+    assert!(may_overlap("cupboard_list", json!({})));
+    assert!(!may_overlap("cupboard", json!({"action":"put"})));
+    assert!(!may_overlap("cupboard", json!({})));
+}
+
 #[tokio::test]
 async fn a_bundle_can_give_just_the_old_read_and_a_hook_cannot_turn_it_into_a_write() {
     struct Change;

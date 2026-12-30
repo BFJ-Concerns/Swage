@@ -109,7 +109,7 @@ impl Agent {
         if self
             .tool_dispatcher
             .as_ref()
-            .is_some_and(|dispatcher| dispatcher.only_observes(&call.name, &call.arguments))
+            .is_some_and(|dispatcher| dispatcher.only_observes(call))
         {
             (Some(order.read().await), None)
         } else {
