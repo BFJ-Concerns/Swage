@@ -933,6 +933,10 @@ pub enum WorkflowBudgetLedger {
 pub enum WorkflowJournalResult {
     Board {
         run_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        discussion_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_id: Option<Uuid>,
     },
     AgentCall {
         #[ts(type = "unknown")]
@@ -1087,6 +1091,9 @@ pub struct WorkflowRunStanding {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct WorkflowRunDetailResponse {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub has_board: bool,
     pub run: WorkflowRun,
     /// The recorded timer deadline when a timer can wake this parked run.
     pub timer_wake_at: Option<DateTime<Utc>>,

@@ -264,6 +264,14 @@ fn api_routes() -> Router<AppState> {
             get(workflow::get_run),
         )
         .route(
+            swage_protocol::client::routes::WORKFLOW_BOARD_PATH,
+            get(workflow::get_board).post(workflow::post_board),
+        )
+        .route(
+            swage_protocol::client::routes::WORKFLOW_FOLLOWING_PATH,
+            post(workflow::follow_discussion),
+        )
+        .route(
             swage_protocol::client::routes::WORKFLOW_RUN_EVENTS_PATH,
             post(workflow::post_run_event),
         )

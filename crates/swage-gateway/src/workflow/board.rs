@@ -7,13 +7,22 @@ use std::collections::HashSet;
 
 use swage_protocol::client::workflow::WorkflowRunEventSource;
 use swage_protocol::client::workflow::board::{
-    BoardDirectory, BoardMember, BoardPostRequest, BoardRole, BoardSetup,
+    BoardDestination, BoardDirectory, BoardFollowRequest, BoardMember, BoardPost, BoardPostRequest,
+    BoardReceipt, BoardRole, BoardSetup, WorkflowBoard,
 };
-use swage_storage::{ActingAgent, NewBoardPost, WorkflowStore};
+use swage_storage::{ActingAgent, BoardRefusal, NewBoardPost, WorkflowStore};
 use uuid::Uuid;
 
 use super::internal;
-use crate::error::ApiError;
+use crate::{
+    config_change::RouteCaller,
+    error::{ApiError, Json, Path},
+    state::AppState,
+    tool::workflow_definitions::{BoardUse, WORKFLOW_CONTROL, WORKFLOW_INSPECT},
+    websocket::ServerEvent,
+};
+use axum::extract::State;
+use swage_core::secret_masking::mask_record_text;
 
 mod delivery;
 pub use delivery::{WorkerAvailability, WorkerDelivery};
@@ -139,30 +148,260 @@ impl BoardAccess {
         self.member_id
     }
 
-    /// Input to the store's single send transaction for public posts,
-    /// private questions and answers. Text alone never selects an address.
-    pub fn prepare_post(self, mut request: BoardPostRequest) -> NewBoardPost {
-        let (surface, agent) = match self.caller {
+    async fn source(&self, state: &AppState) -> Result<WorkflowRunEventSource, ApiError> {
+        let (surface, agent) = match &self.caller {
             BoardCaller::Operator => ("operator", None),
+            BoardCaller::Script { .. } => ("script", None),
             BoardCaller::ForOperator(agent) | BoardCaller::Worker { agent, .. } => {
                 ("agent", Some(agent))
             }
-            BoardCaller::Script { entry_id, .. } => {
-                request.request_id = entry_id;
-                ("script", None)
-            }
         };
-        NewBoardPost {
-            run_id: self.directory.run_id,
+        let agent_display_name = if let Some(agent) = agent {
+            let session = state
+                .storage
+                .get_session(agent.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| ApiError::not_found("conversation", agent.session_id))?;
+            Some(
+                super::session_agent_display_name(
+                    state.storage.as_ref(),
+                    &agent.agent_id,
+                    session.topic_id,
+                )
+                .await
+                .map_err(internal)?,
+            )
+        } else {
+            None
+        };
+        Ok(WorkflowRunEventSource {
+            surface: surface.into(),
+            session_id: agent.map(|a| a.session_id),
+            turn_id: agent.and_then(|a| a.turn_id),
+            agent_id: agent.map(|a| a.agent_id.clone()),
+            agent_display_name,
+        })
+    }
+
+    pub async fn snapshot(&self, state: &AppState) -> Result<WorkflowBoard, ApiError> {
+        let mut board = state
+            .storage
+            .board_snapshot(self.directory.run_id)
+            .await
+            .map_err(internal)?;
+        mask_board(&mut board, state);
+        Ok(board)
+    }
+
+    pub async fn send(
+        &self,
+        state: &AppState,
+        mut request: BoardPostRequest,
+        followers: Vec<String>,
+    ) -> Result<BoardReceipt, ApiError> {
+        if let BoardCaller::Script { entry_id, .. } = self.caller {
+            request.request_id = entry_id;
+        } else if !followers.is_empty() {
+            return Err(ApiError::forbidden(
+                "Only the workflow can enrol followers.",
+            ));
+        }
+        if request.body.trim().is_empty() {
+            return Err(ApiError::validation(
+                "Write a post before sending it.".into(),
+            ));
+        }
+        if let BoardDestination::Open { title } = &request.destination
+            && title.trim().is_empty()
+        {
+            return Err(ApiError::validation("Give the discussion a title.".into()));
+        }
+        let run_id = self.directory.run_id;
+        let post = NewBoardPost {
+            run_id,
             author_id: self.member_id,
-            source: WorkflowRunEventSource {
-                surface: surface.into(),
-                session_id: agent.as_ref().map(|a| a.session_id),
-                turn_id: agent.as_ref().and_then(|a| a.turn_id),
-                agent_id: agent.map(|a| a.agent_id),
-                agent_display_name: None,
-            },
+            source: self.source(state).await?,
             request,
+        };
+        let mut receipt = state
+            .storage
+            .send_board_post(post, followers)
+            .await
+            .map_err(internal)?
+            .map_err(|error| refusal(run_id, error))?;
+        if !receipt.already_sent {
+            let _ = state
+                .broadcast
+                .send(ServerEvent::WorkflowRunUpdated { run_id });
+        }
+        let secrets = state.storage.registered_secret_values().current();
+        mask_post(&mut receipt.post, &secrets);
+        for address in &mut receipt.goes_to {
+            mask_record_text(address, &secrets);
+        }
+        Ok(receipt)
+    }
+
+    pub async fn follow(
+        &self,
+        state: &AppState,
+        discussion_id: Uuid,
+        following: bool,
+    ) -> Result<WorkflowBoard, ApiError> {
+        let run_id = self.directory.run_id;
+        let choice = BoardFollowRequest {
+            discussion_id,
+            following,
+        };
+        let mut board = state
+            .storage
+            .set_board_following(run_id, self.member_id, choice, self.source(state).await?)
+            .await
+            .map_err(internal)?
+            .map_err(|error| refusal(run_id, error))?;
+        let _ = state
+            .broadcast
+            .send(ServerEvent::WorkflowRunUpdated { run_id });
+        mask_board(&mut board, state);
+        Ok(board)
+    }
+}
+
+fn refusal(run_id: Uuid, error: BoardRefusal) -> ApiError {
+    match error {
+        BoardRefusal::Closed => {
+            ApiError::conflict("This run has ended. Its discussions are read-only.".into())
+        }
+        BoardRefusal::SendIdUsed => ApiError::validation("Send id already used.".into()),
+        BoardRefusal::Missing => ApiError::not_found("discussion or post on workflow run", run_id),
+        BoardRefusal::UnknownFollower(address) => {
+            ApiError::validation(format!("No available member has the address {address}."))
+        }
+        BoardRefusal::Unsupported(kind) => {
+            ApiError::validation(format!("{kind} are unavailable. Nothing was posted."))
         }
     }
+}
+
+fn mask_post(post: &mut BoardPost, secrets: &[String]) {
+    mask_record_text(&mut post.post.body, secrets);
+    if let BoardDestination::Open { title } = &mut post.post.destination {
+        mask_record_text(title, secrets);
+    }
+    if let Some(name) = &mut post.source.agent_display_name {
+        mask_record_text(name, secrets);
+    }
+}
+
+pub(super) fn mask_board(board: &mut WorkflowBoard, state: &AppState) {
+    let secrets = state.storage.registered_secret_values().current();
+    if secrets.is_empty() {
+        return;
+    }
+    for member in &mut board.directory.members {
+        mask_record_text(&mut member.address, &secrets);
+        mask_record_text(&mut member.responsibility, &secrets);
+    }
+    for post in &mut board.posts {
+        mask_post(post, &secrets)
+    }
+}
+
+pub(crate) async fn board_worker(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<Option<(Uuid, Uuid)>, ApiError> {
+    state
+        .storage
+        .board_worker(session_id)
+        .await
+        .map_err(internal)
+}
+
+// Tool calls go through BoardCaller and their own grants. The HTTP paths
+// only serve a person signed in to the run page.
+async fn operator(
+    state: &AppState,
+    caller: RouteCaller,
+    id: Uuid,
+) -> Result<BoardAccess, ApiError> {
+    if caller.agent().is_some() {
+        return Err(ApiError::forbidden("This board requires a participant."));
+    }
+    BoardAccess::resolve(state.storage.as_ref(), id, BoardCaller::Operator).await
+}
+
+pub(crate) async fn get_board(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(id): Path<Uuid>,
+) -> Result<Json<WorkflowBoard>, ApiError> {
+    operator(&state, caller, id)
+        .await?
+        .snapshot(&state)
+        .await
+        .map(Json)
+}
+pub(crate) async fn post_board(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(id): Path<Uuid>,
+    Json(request): Json<BoardPostRequest>,
+) -> Result<Json<BoardReceipt>, ApiError> {
+    operator(&state, caller, id)
+        .await?
+        .send(&state, request, vec![])
+        .await
+        .map(Json)
+}
+pub(crate) async fn follow_discussion(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(id): Path<Uuid>,
+    Json(choice): Json<BoardFollowRequest>,
+) -> Result<Json<WorkflowBoard>, ApiError> {
+    operator(&state, caller, id)
+        .await?
+        .follow(&state, choice.discussion_id, choice.following)
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn with_board_posts(
+    state: &AppState,
+    session: &swage_storage::Session,
+    config: &swage_config::ResolvedConfig,
+    prompt: String,
+) -> Result<String, swage_core::GatewayError> {
+    let Some((run_id, worker_id)) = state.storage.board_worker(session.id).await? else {
+        return Ok(prompt);
+    };
+    let mut board = state.storage.board_snapshot(run_id).await?;
+    mask_board(&mut board, state);
+    let Some(me) = board
+        .directory
+        .members
+        .iter()
+        .find(|m| matches!(m.role, BoardRole::Worker{worker_id:id} if id==worker_id))
+    else {
+        return Ok(prompt);
+    };
+    // The turn records its input before building the dispatcher. Use the
+    // same model decision as runtime launch, including for partial posts.
+    let takes_tools = crate::turn::tools_withheld(config).is_none();
+    let dispatcher = state.active_tool_dispatcher();
+    let offered = |tool, usage: BoardUse| {
+        takes_tools
+            && dispatcher.registry().get(tool).is_some()
+            && dispatcher.registry().is_listed(tool)
+            && crate::turn::permits_tool(&config.runtime.tools.permissions, usage.name())
+    };
+    Ok(delivery::prepend(
+        &board,
+        me,
+        offered(WORKFLOW_INSPECT, BoardUse::Read),
+        offered(WORKFLOW_CONTROL, BoardUse::TakePart),
+        prompt,
+    ))
 }

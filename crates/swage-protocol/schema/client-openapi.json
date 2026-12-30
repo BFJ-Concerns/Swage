@@ -986,6 +986,40 @@
         ],
         "type": "object"
       },
+      "BoardFollowRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "discussion_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "following": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "discussion_id",
+          "following"
+        ],
+        "type": "object"
+      },
+      "BoardFollower": {
+        "properties": {
+          "discussion_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "member_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "discussion_id",
+          "member_id"
+        ],
+        "type": "object"
+      },
       "BoardMember": {
         "properties": {
           "address": {
@@ -1094,6 +1128,32 @@
           "destination",
           "body",
           "addressed"
+        ],
+        "type": "object"
+      },
+      "BoardReceipt": {
+        "properties": {
+          "already_sent": {
+            "type": "boolean"
+          },
+          "following": {
+            "type": "boolean"
+          },
+          "goes_to": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "post": {
+            "$ref": "#/components/schemas/BoardPost"
+          }
+        },
+        "required": [
+          "post",
+          "already_sent",
+          "goes_to",
+          "following"
         ],
         "type": "object"
       },
@@ -20427,6 +20487,43 @@
           }
         ]
       },
+      "WorkflowBoard": {
+        "description": "A consistent view of the public discussions and their delivery records.",
+        "properties": {
+          "deliveries": {
+            "items": {
+              "$ref": "#/components/schemas/BoardDelivery"
+            },
+            "type": "array"
+          },
+          "directory": {
+            "$ref": "#/components/schemas/BoardDirectory"
+          },
+          "ended": {
+            "type": "boolean"
+          },
+          "followers": {
+            "items": {
+              "$ref": "#/components/schemas/BoardFollower"
+            },
+            "type": "array"
+          },
+          "posts": {
+            "items": {
+              "$ref": "#/components/schemas/BoardPost"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "directory",
+          "ended",
+          "posts",
+          "followers",
+          "deliveries"
+        ],
+        "type": "object"
+      },
       "WorkflowBudget": {
         "properties": {
           "max_agent_calls": {
@@ -21037,9 +21134,23 @@
         "oneOf": [
           {
             "properties": {
+              "discussion_id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "kind": {
                 "const": "board",
                 "type": "string"
+              },
+              "post_id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "run_id": {
                 "format": "uuid",
@@ -22046,6 +22157,9 @@
       },
       "WorkflowRunDetailResponse": {
         "properties": {
+          "has_board": {
+            "type": "boolean"
+          },
           "hold_metrics": {
             "$ref": "#/components/schemas/WorkflowHoldMetrics",
             "description": "Derived counts over those holds: what the run is still waiting on,\nwhat has been decided, and how often a decider offered something the\nhold does not accept."
@@ -28523,6 +28637,120 @@
           }
         },
         "summary": "Read a workflow run with its journal."
+      }
+    },
+    "/api/workflow-runs/{id}/board": {
+      "get": {
+        "operationId": "get_workflow_board",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowBoard"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the discussions of a workflow run."
+      },
+      "post": {
+        "operationId": "post_workflow_board",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardPostRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardReceipt"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Open or reply to a discussion."
+      }
+    },
+    "/api/workflow-runs/{id}/board/following": {
+      "post": {
+        "operationId": "follow_workflow_discussion",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardFollowRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowBoard"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Follow or leave one discussion."
       }
     },
     "/api/workflow-runs/{id}/cancel": {

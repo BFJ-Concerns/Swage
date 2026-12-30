@@ -111,3 +111,402 @@ pub(super) fn directory(
         members,
     }))
 }
+
+use super::{NEVER_GOES_ON, time};
+use crate::{BoardRefusal, BoardResult, NewBoardPost};
+use chrono::Utc;
+use sha2::{Digest, Sha512};
+use swage_protocol::client::workflow::{
+    WorkflowRunEventSource,
+    board::{
+        BoardDelivery, BoardDeliveryReason, BoardDeliveryState, BoardDestination,
+        BoardFollowRequest, BoardFollower, BoardPost, BoardPostRequest, BoardReceipt, BoardTarget,
+        WorkflowBoard,
+    },
+};
+
+fn ended(conn: &Connection, run: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!("SELECT {NEVER_GOES_ON} FROM workflow_runs r WHERE id=?1"),
+        [run],
+        |row| row.get(0),
+    )
+}
+
+const POST_COLUMNS: &str =
+    "run_id,id,seq,author_id,source_json,request_id,discussion_id,reply_to_id,title,body,posted_at";
+
+fn read_post(row: &rusqlite::Row<'_>) -> rusqlite::Result<BoardPost> {
+    let destination = match row.get(8)? {
+        Some(title) => BoardDestination::Open { title },
+        None => BoardDestination::Discussion {
+            discussion_id: uuid(row.get(6)?)?,
+        },
+    };
+    Ok(BoardPost {
+        run_id: uuid(row.get(0)?)?,
+        id: uuid(row.get(1)?)?,
+        seq: row.get::<_, i64>(2)? as u64,
+        author_id: uuid(row.get(3)?)?,
+        source: serde_json::from_str(&row.get::<_, String>(4)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                4,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+        posted_at: time(row.get(10)?)?,
+        post: BoardPostRequest {
+            request_id: uuid(row.get(5)?)?,
+            destination,
+            body: row.get(9)?,
+            addressed: vec![],
+            reply_to: row.get::<_, Option<String>>(7)?.map(uuid).transpose()?,
+            answers: None,
+        },
+    })
+}
+
+// A closed worker can never take another turn, even if the script later
+// opens a worker with the same agent or name.
+const WORKER_CLOSED: &str = "EXISTS(SELECT 1 FROM workflow_journal j
+    WHERE j.run_id=m.run_id AND j.kind='worker' AND j.status='completed'
+      AND json_extract(j.request_json,'$.action')='close'
+      AND json_extract(j.request_json,'$.worker_id')=m.worker_id)";
+
+fn available(conn: &Connection, run: &str, member: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM workflow_board_members m
+        WHERE m.run_id=?1 AND m.id=?2 AND NOT {WORKER_CLOSED})"
+        ),
+        params![run, member],
+        |r| r.get(0),
+    )
+}
+
+fn followers(
+    conn: &Connection,
+    run: &str,
+    discussion: Option<&str>,
+) -> rusqlite::Result<Vec<BoardFollower>> {
+    conn.prepare(
+        "SELECT s.discussion_id,s.member_id FROM workflow_board_subscriptions s
+        WHERE s.run_id=?1 AND (?2 IS NULL OR s.discussion_id=?2) AND s.following
+        AND NOT EXISTS(SELECT 1 FROM workflow_board_subscriptions later WHERE
+            later.run_id=s.run_id AND later.discussion_id=s.discussion_id
+            AND later.member_id=s.member_id AND later.seq>s.seq)
+        ORDER BY s.seq",
+    )?
+    .query_map(params![run, discussion], |r| {
+        Ok(BoardFollower {
+            discussion_id: uuid(r.get(0)?)?,
+            member_id: uuid(r.get(1)?)?,
+        })
+    })?
+    .collect()
+}
+
+fn read_board(conn: &Connection, run_id: Uuid) -> rusqlite::Result<WorkflowBoard> {
+    let run = run_id.to_string();
+    let directory = directory(conn, run_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let ended = ended(conn, &run)?;
+    let posts = conn
+        .prepare(&format!(
+            "SELECT {POST_COLUMNS} FROM workflow_board_posts
+        WHERE run_id=?1 AND discussion_id IS NOT NULL ORDER BY seq"
+        ))?
+        .query_map([&run], read_post)?
+        .collect::<rusqlite::Result<_>>()?;
+    // The same permanent closing facts also decide which sends are still
+    // possible. Parking or interrupting a resumable run leaves mail waiting.
+    let sql = format!(
+        "SELECT d.post_id, d.member_id, d.state, d.inbox_at, d.turn_id,
+                d.notice_only, d.missed_reason, {WORKER_CLOSED}
+         FROM workflow_board_deliveries d
+         JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
+         JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
+         WHERE d.run_id=?1 AND p.discussion_id IS NOT NULL ORDER BY p.seq, m.address"
+    );
+    let deliveries = conn
+        .prepare(&sql)?
+        .query_map([&run], |row| {
+            let delivery = match row.get::<_, String>(2)?.as_str() {
+                "inbox" => BoardDeliveryState::Inbox {
+                    at: time(row.get(3)?)?,
+                },
+                "sent" => BoardDeliveryState::Sent {
+                    turn_id: uuid(row.get(4)?)?,
+                    notice_only: row.get(5)?,
+                },
+                "missed" => BoardDeliveryState::Missed {
+                    reason: row.get(6)?,
+                },
+                "waiting" if ended => BoardDeliveryState::Missed {
+                    reason: "The run ended before this post reached the worker.".into(),
+                },
+                "waiting" if row.get::<_, bool>(7)? => BoardDeliveryState::Missed {
+                    reason: "The worker closed before receiving this post.".into(),
+                },
+                "waiting" => BoardDeliveryState::Waiting,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            };
+            Ok(BoardDelivery {
+                run_id,
+                post_id: uuid(row.get(0)?)?,
+                member_id: uuid(row.get(1)?)?,
+                reason: BoardDeliveryReason::Following,
+                delivery,
+                answer_post_id: None,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(WorkflowBoard {
+        directory,
+        ended,
+        posts,
+        followers: followers(conn, &run, None)?,
+        deliveries,
+    })
+}
+
+pub(super) fn snapshot(conn: &Connection, run_id: Uuid) -> rusqlite::Result<WorkflowBoard> {
+    let tx = conn.unchecked_transaction()?;
+    let board = read_board(&tx, run_id)?;
+    tx.commit()?;
+    Ok(board)
+}
+
+fn subscribe(
+    conn: &Connection,
+    run: &str,
+    discussion: &str,
+    member: &str,
+    following: bool,
+    source: &str,
+) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO workflow_board_subscriptions (run_id,discussion_id,member_id,following,source_json,changed_at)
+        VALUES (?1,?2,?3,?4,?5,?6)",params![run,discussion,member,following,source,Utc::now().to_rfc3339()])?;
+    Ok(())
+}
+
+fn valid_link(
+    conn: &Connection,
+    run: &str,
+    discussion: &str,
+    post: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_board_posts
+        WHERE run_id=?1 AND discussion_id=?2 AND id=?3)",
+        params![run, discussion, post],
+        |r| r.get(0),
+    )
+}
+
+pub(super) fn follow(
+    conn: &Connection,
+    run_id: Uuid,
+    member_id: Uuid,
+    choice: BoardFollowRequest,
+    source: WorkflowRunEventSource,
+) -> rusqlite::Result<BoardResult<WorkflowBoard>> {
+    let tx = conn.unchecked_transaction()?;
+    let run = run_id.to_string();
+    let discussion = choice.discussion_id.to_string();
+    let member = member_id.to_string();
+    if ended(&tx, &run)? {
+        return Ok(Err(BoardRefusal::Closed));
+    }
+    if !valid_link(&tx, &run, &discussion, &discussion)? || !available(&tx, &run, &member)? {
+        return Ok(Err(BoardRefusal::Missing));
+    }
+    let current = followers(&tx, &run, Some(&discussion))?
+        .iter()
+        .any(|f| f.member_id == member_id);
+    if current != choice.following {
+        subscribe(
+            &tx,
+            &run,
+            &discussion,
+            &member,
+            choice.following,
+            &serde_json::json!(source).to_string(),
+        )?;
+    }
+    let board = read_board(&tx, run_id)?;
+    tx.commit()?;
+    Ok(Ok(board))
+}
+
+fn unsupported(request: &BoardPostRequest) -> Option<&'static str> {
+    if matches!(request.destination, BoardDestination::Direct) {
+        return Some("Direct messages");
+    }
+    if request.answers.is_some() {
+        return Some("Answers to questions");
+    }
+    request.addressed.first().map(|target| match target {
+        BoardTarget::Mention { .. } => "Mentions",
+        BoardTarget::Question { .. } => "Questions",
+        BoardTarget::Specialist { .. } => "Specialist requests",
+    })
+}
+
+fn receipt(
+    conn: &Connection,
+    post: BoardPost,
+    already_sent: bool,
+) -> rusqlite::Result<BoardReceipt> {
+    let discussion = match post.post.destination {
+        BoardDestination::Open { .. } => post.id,
+        BoardDestination::Discussion { discussion_id } => discussion_id,
+        BoardDestination::Direct => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let run = post.run_id.to_string();
+    let goes_to = conn
+        .prepare(
+            "SELECT m.address FROM workflow_board_deliveries d
+        JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
+        WHERE d.run_id=?1 AND d.post_id=?2 ORDER BY m.address",
+        )?
+        .query_map(params![run, post.id.to_string()], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let following = followers(conn, &run, Some(&discussion.to_string()))?
+        .iter()
+        .any(|s| s.member_id == post.author_id);
+    Ok(BoardReceipt {
+        post,
+        already_sent,
+        goes_to,
+        following,
+    })
+}
+
+pub(super) fn send(
+    conn: &Connection,
+    post: NewBoardPost,
+    enrol: Vec<String>,
+) -> rusqlite::Result<BoardResult<BoardReceipt>> {
+    let request = &post.request;
+    if let Some(kind) = unsupported(request) {
+        return Ok(Err(BoardRefusal::Unsupported(kind)));
+    }
+    let tx = conn.unchecked_transaction()?;
+    let run = post.run_id.to_string();
+    let author = post.author_id.to_string();
+    let key = request.request_id.to_string();
+    // Masking can change the stored text. Bind the retry to the exact
+    // original intent without keeping another copy of its contents.
+    let fingerprint =
+        Sha512::digest(serde_json::json!([request, enrol, post.source.session_id]).to_string());
+    let lookup = || {
+        tx.query_row(
+            &format!(
+                "SELECT {POST_COLUMNS},intent_hash FROM workflow_board_posts
+        WHERE run_id=?1 AND author_id=?2 AND request_id=?3"
+            ),
+            params![run, author, key],
+            |r| Ok((read_post(r)?, r.get::<_, Vec<u8>>(11)?)),
+        )
+    };
+    if let Some((original, previous)) = lookup().optional()? {
+        // The script's journal checks the full call (including enrolment).
+        // Never apply it again, even if a member has left in the meantime.
+        if previous != fingerprint[..] {
+            return Ok(Err(BoardRefusal::SendIdUsed));
+        }
+        return receipt(&tx, original, true).map(Ok);
+    }
+    if ended(&tx, &run)? {
+        return Ok(Err(BoardRefusal::Closed));
+    }
+    if !available(&tx, &run, &author)? {
+        return Ok(Err(BoardRefusal::Missing));
+    }
+    let id = Uuid::new_v4().to_string();
+    let (discussion, title) = match &request.destination {
+        BoardDestination::Open { title } if request.reply_to.is_none() => (id.clone(), Some(title)),
+        BoardDestination::Discussion { discussion_id } if enrol.is_empty() => {
+            let root = discussion_id.to_string();
+            if !valid_link(&tx, &run, &root, &root)? {
+                return Ok(Err(BoardRefusal::Missing));
+            }
+            if let Some(parent) = request.reply_to
+                && !valid_link(&tx, &run, &root, &parent.to_string())?
+            {
+                return Ok(Err(BoardRefusal::Missing));
+            }
+            (root, None)
+        }
+        _ => return Ok(Err(BoardRefusal::Missing)),
+    };
+    let source = serde_json::json!(post.source).to_string();
+    let now = Utc::now().to_rfc3339();
+    tx.execute("INSERT INTO workflow_board_posts(run_id,id,seq,author_id,source_json,request_id,discussion_id,reply_to_id,title,body,posted_at,intent_hash)
+        VALUES(?1,?2,(SELECT COALESCE(MAX(seq),0)+1 FROM workflow_board_posts WHERE run_id=?1),?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![run,id,author,source,key,discussion,request.reply_to.map(|p|p.to_string()),title,request.body,now,&fingerprint[..]])?;
+    if title.is_some() {
+        subscribe(&tx, &run, &discussion, &author, true, &source)?;
+        let mut seen = std::collections::HashSet::new();
+        for address in enrol {
+            let member: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM workflow_board_members
+                 WHERE run_id=?1 AND address=?2 AND role IN ('operator','worker')",
+                    params![run, address],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(member) = member else {
+                return Ok(Err(BoardRefusal::UnknownFollower(address)));
+            };
+            if !available(&tx, &run, &member)? {
+                return Ok(Err(BoardRefusal::UnknownFollower(address)));
+            }
+            if seen.insert(member.clone()) {
+                subscribe(&tx, &run, &discussion, &member, true, &source)?;
+            }
+        }
+    }
+    // The script authors openings but has no inbox or turns.
+    for follower in followers(&tx, &run, Some(&discussion))? {
+        if follower.member_id == post.author_id {
+            continue;
+        }
+        tx.execute("INSERT INTO workflow_board_deliveries(run_id,post_id,member_id,reason,state,inbox_at)
+            SELECT run_id,?2,id,'following',CASE role WHEN 'operator' THEN 'inbox' ELSE 'waiting' END,
+                   CASE role WHEN 'operator' THEN ?4 END
+            FROM workflow_board_members WHERE run_id=?1 AND id=?3 AND role IN ('operator','worker')",
+            params![run,id,follower.member_id.to_string(),now])?;
+    }
+    let result = receipt(&tx, lookup()?.0, false)?;
+    tx.commit()?;
+    Ok(Ok(result))
+}
+
+// Turn admission refreshes agent_call_scope on every continuation. Only
+// the journalled call can identify its held worker. Merely continuing an
+// old session after close conveys no membership.
+const WORKER_CALL: &str = "FROM sessions s
+    JOIN workflow_journal j ON j.run_id=s.origin_source_id
+      AND j.id=json_extract(s.metadata_json,'$.agent_call_scope')
+    JOIN workflow_board_members m ON m.run_id=j.run_id
+      AND m.worker_id=json_extract(j.request_json,'$.worker')
+    WHERE s.origin_kind='workflow_worker' AND j.kind='agent_call' AND j.status='started'";
+
+pub(super) fn worker(
+    conn: &Connection,
+    session_id: Uuid,
+) -> rusqlite::Result<Option<(Uuid, Uuid)>> {
+    conn.prepare_cached(&format!(
+        "SELECT m.run_id,m.worker_id {WORKER_CALL} AND s.id=?1 AND NOT {WORKER_CLOSED}"
+    ))?
+    .query_row([session_id.to_string()], |r| {
+        Ok((uuid(r.get(0)?)?, uuid(r.get(1)?)?))
+    })
+    .optional()
+}
+
+mod evidence;
+pub(in crate::sqlite) use evidence::record_deliveries;

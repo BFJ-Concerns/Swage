@@ -224,6 +224,16 @@ impl HostCalls for WorkflowHostCalls {
                     Err(error) => host_failure(&error, "BoardError"),
                 }
             }
+            "openDiscussion" => {
+                let discussion = match parse_argument(&arguments, 0, "BoardError") {
+                    Ok(discussion) => discussion,
+                    Err(refusal) => return refusal,
+                };
+                match self.host.open_discussion(discussion, cancellation).await {
+                    Ok(value) => ok(value),
+                    Err(error) => host_failure(&error, "BoardError"),
+                }
+            }
             "postEvent" => {
                 let kind = string_argument(&arguments, 0);
                 let payload: Value = match parse_argument(&arguments, 1, "RunEventError") {

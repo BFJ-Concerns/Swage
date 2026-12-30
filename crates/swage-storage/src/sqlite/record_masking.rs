@@ -107,6 +107,7 @@ fn masking_function(table: &str, column: &str) -> Option<&'static str> {
         | ("workflow_boards", "addressed_turns")
         | ("workflow_board_members", "role")
         | ("workflow_board_posts", "posted_at")
+        | ("workflow_board_subscriptions", "changed_at")
         | ("workflow_board_deliveries", "reason" | "state" | "inbox_at")
         | ("thread_branches", "created_at")
         | ("login_requests", "state" | "material_kind" | "created_at" | "settled_at")

@@ -100,6 +100,7 @@ mod staged_pauses;
 mod test_support;
 
 pub use board::{BoardAccess, BoardCaller, WorkerAvailability, WorkerDelivery};
+pub(crate) use board::{board_worker, follow_discussion, get_board, post_board, with_board_posts};
 pub use cancellation::cancel_run;
 pub(crate) use cancellation::cancel_workflow_run;
 pub use hold::answer_hold;

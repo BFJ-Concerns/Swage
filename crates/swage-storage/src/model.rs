@@ -4316,6 +4316,19 @@ pub struct NewWorkflowRunEvent {
     pub source_turn_id: Option<Uuid>,
 }
 
+/// A participant can distinguish a closed board from an id outside it
+/// without learning whether another run has that id.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BoardRefusal {
+    Closed,
+    Missing,
+    SendIdUsed,
+    UnknownFollower(String),
+    Unsupported(&'static str),
+}
+
+pub type BoardResult<T> = Result<T, BoardRefusal>;
+
 /// One attributed send. Resolve recipients from this intent in the same
 /// transaction that records the post, including any specialist work due.
 #[derive(Clone, Debug)]

@@ -1772,6 +1772,7 @@ CREATE TABLE workflow_board_posts (
     author_id TEXT NOT NULL,
     source_json TEXT NOT NULL,
     request_id TEXT NOT NULL,
+    intent_hash BLOB NOT NULL,
     discussion_id TEXT,
     reply_to_id TEXT,
     title TEXT,
@@ -1785,6 +1786,21 @@ CREATE TABLE workflow_board_posts (
     FOREIGN KEY (run_id, discussion_id) REFERENCES workflow_board_posts(run_id, id),
     FOREIGN KEY (run_id, reply_to_id) REFERENCES workflow_board_posts(run_id, id)
 );
+
+-- Keep who changed a subscription, including an agent acting for the
+-- person. The last choice for a discussion and member is the current one.
+CREATE TABLE workflow_board_subscriptions (
+    seq INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    discussion_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    following INTEGER NOT NULL CHECK (following IN (0, 1)),
+    source_json TEXT NOT NULL,
+    changed_at TEXT NOT NULL,
+    FOREIGN KEY (run_id, discussion_id) REFERENCES workflow_board_posts(run_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (run_id, member_id) REFERENCES workflow_board_members(run_id, id)
+);
+CREATE INDEX idx_board_subscription ON workflow_board_subscriptions(run_id, discussion_id, member_id, seq);
 
 -- Insert with the post, from the followers and explicit targets at send
 -- time. The same key identifies work due after a restart. Keep evidence

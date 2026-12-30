@@ -973,6 +973,40 @@
       ],
       "type": "object"
     },
+    "BoardFollowRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "discussion_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "following": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "discussion_id",
+        "following"
+      ],
+      "type": "object"
+    },
+    "BoardFollower": {
+      "properties": {
+        "discussion_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "member_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "discussion_id",
+        "member_id"
+      ],
+      "type": "object"
+    },
     "BoardMember": {
       "properties": {
         "address": {
@@ -1081,6 +1115,32 @@
         "destination",
         "body",
         "addressed"
+      ],
+      "type": "object"
+    },
+    "BoardReceipt": {
+      "properties": {
+        "already_sent": {
+          "type": "boolean"
+        },
+        "following": {
+          "type": "boolean"
+        },
+        "goes_to": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "post": {
+          "$ref": "#/$defs/BoardPost"
+        }
+      },
+      "required": [
+        "post",
+        "already_sent",
+        "goes_to",
+        "following"
       ],
       "type": "object"
     },
@@ -20414,6 +20474,43 @@
         }
       ]
     },
+    "WorkflowBoard": {
+      "description": "A consistent view of the public discussions and their delivery records.",
+      "properties": {
+        "deliveries": {
+          "items": {
+            "$ref": "#/$defs/BoardDelivery"
+          },
+          "type": "array"
+        },
+        "directory": {
+          "$ref": "#/$defs/BoardDirectory"
+        },
+        "ended": {
+          "type": "boolean"
+        },
+        "followers": {
+          "items": {
+            "$ref": "#/$defs/BoardFollower"
+          },
+          "type": "array"
+        },
+        "posts": {
+          "items": {
+            "$ref": "#/$defs/BoardPost"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "directory",
+        "ended",
+        "posts",
+        "followers",
+        "deliveries"
+      ],
+      "type": "object"
+    },
     "WorkflowBudget": {
       "properties": {
         "max_agent_calls": {
@@ -21024,9 +21121,23 @@
       "oneOf": [
         {
           "properties": {
+            "discussion_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "board",
               "type": "string"
+            },
+            "post_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "run_id": {
               "format": "uuid",
@@ -22033,6 +22144,9 @@
     },
     "WorkflowRunDetailResponse": {
       "properties": {
+        "has_board": {
+          "type": "boolean"
+        },
         "hold_metrics": {
           "$ref": "#/$defs/WorkflowHoldMetrics",
           "description": "Derived counts over those holds: what the run is still waiting on,\nwhat has been decided, and how often a decider offered something the\nhold does not accept."
@@ -24129,17 +24243,26 @@
     "workflow_argument_contract": {
       "$ref": "#/$defs/WorkflowArgumentContract"
     },
+    "workflow_board": {
+      "$ref": "#/$defs/WorkflowBoard"
+    },
     "workflow_board_delivery": {
       "$ref": "#/$defs/BoardDelivery"
     },
     "workflow_board_directory": {
       "$ref": "#/$defs/BoardDirectory"
     },
+    "workflow_board_follow": {
+      "$ref": "#/$defs/BoardFollowRequest"
+    },
     "workflow_board_post": {
       "$ref": "#/$defs/BoardPost"
     },
     "workflow_board_post_request": {
       "$ref": "#/$defs/BoardPostRequest"
+    },
+    "workflow_board_receipt": {
+      "$ref": "#/$defs/BoardReceipt"
     },
     "workflow_board_setup": {
       "$ref": "#/$defs/BoardSetup"
@@ -24387,6 +24510,9 @@
     "post_workflow_run_event_request",
     "post_workflow_run_event_response",
     "workflow_decision_event_payload",
+    "workflow_board",
+    "workflow_board_follow",
+    "workflow_board_receipt",
     "workflow_board_setup",
     "workflow_board_directory",
     "workflow_board_post_request",

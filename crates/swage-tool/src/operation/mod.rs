@@ -168,7 +168,7 @@ pub(crate) fn authority<'a>(
     })
 }
 
-pub(crate) fn invalid(name: &str) -> ToolError {
+pub fn invalid(name: &str) -> ToolError {
     ToolError::InvalidParameters {
         name: name.to_owned(),
         message: "The arguments do not identify one operation of this tool.".into(),

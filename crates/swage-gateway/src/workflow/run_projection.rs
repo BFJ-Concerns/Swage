@@ -219,6 +219,12 @@ pub async fn get_run(
     };
     let timer_wake_at = run.timer_wake_at;
     Ok(Json(WorkflowRunDetailResponse {
+        has_board: state
+            .storage
+            .workflow_board(id)
+            .await
+            .map_err(internal)?
+            .is_some(),
         run: run_wire(run)?,
         timer_wake_at,
         journal,

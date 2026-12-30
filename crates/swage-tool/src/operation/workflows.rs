@@ -1,5 +1,5 @@
-//! The names of former tools remain the grants, including the two that
-//! reach other topics. Neither a new tool name nor a wildcard gives those.
+//! The names of former tools remain grants. Access across topics, including
+//! use of a board for the person, always needs an explicit grant.
 //! In particular, granting inspection must never give workflow_hold, which
 //! includes answering as well as listing holds.
 
@@ -22,16 +22,20 @@ static STATUS: Grant = grant("workflow_run_status", &["workflow_inspect"]);
 static ACCOUNT: Grant = grant("workflow_run_account", &["workflow_inspect"]);
 static HOLD: Grant = grant("workflow_hold", &["workflow_control"]);
 static EVENT: Grant = grant("run_event_post", &["workflow_control"]);
-static ANY: Grant = Grant {
-    name: "workflow",
-    aliases: &[],
-    named_only: true,
-};
-static PERSON: Grant = Grant {
-    name: "workflow_question",
-    aliases: &[],
-    named_only: true,
-};
+static BOARD_READ: Grant = grant("workflow_board_read", &["workflow_inspect"]);
+static BOARD_POST: Grant = grant("workflow_board_post", &["workflow_control"]);
+static READ_FOR_PERSON: Grant = explicit("workflow_board_read_for_person");
+static POST_FOR_PERSON: Grant = explicit("workflow_board_post_for_person");
+static ANY: Grant = explicit("workflow");
+static PERSON: Grant = explicit("workflow_question");
+
+const fn explicit(name: &'static str) -> Grant {
+    Grant {
+        name,
+        aliases: &[],
+        named_only: true,
+    }
+}
 
 const fn op(id: &'static str, grant: &'static Grant, effect: CallEffect) -> Operation {
     Operation {
@@ -60,6 +64,10 @@ static ENDING: Operation = op("ending", &ACCOUNT, Observe);
 static QUESTIONS: Operation = op("questions", &HOLD, Observe);
 static LIST_RUNS: Operation = route("list_workflow_runs", &ANY, Observe);
 static DETAIL: Operation = route("get_workflow_run", &ANY, Observe);
+static DISCUSSIONS: Operation = op("discussions", &BOARD_READ, Observe);
+static THEIR_DISCUSSIONS: Operation = op("discussions", &READ_FOR_PERSON, Observe);
+static PARTICIPATE: Operation = op("discuss", &BOARD_POST, Act);
+static PARTICIPATE_FOR_PERSON: Operation = op("discuss", &POST_FOR_PERSON, StandIn);
 static ANSWER: Operation = op("answer", &HOLD, Act);
 static POST: Operation = op("post", &EVENT, Act);
 static STOP: Operation = route("cancel_workflow_run", &ANY, Act);
@@ -142,7 +150,17 @@ fn inspect(args: &Value) -> Option<&'static Operation> {
     let anywhere = args["any_topic"] == true;
     let one = args.get("run_id").is_some();
     let view = args.get("view").map_or(Some(""), Value::as_str)?;
-    if (listing && one)
+    if view == "discussions" {
+        return Some(if args["for_person"] == true {
+            &THEIR_DISCUSSIONS
+        } else {
+            &DISCUSSIONS
+        });
+    }
+    if ["for_person", "discussion_id", "post_id", "after_post_seq"]
+        .iter()
+        .any(|key| args.get(*key).is_some())
+        || (listing && one)
         || (anywhere && !one)
         || (!listing && args.get("task").is_some())
         || ((listing || anywhere || !view.is_empty()) && args.get("acknowledge_run_ids").is_some())
@@ -162,6 +180,19 @@ fn inspect(args: &Value) -> Option<&'static Operation> {
 fn control(args: &Value) -> Option<&'static Operation> {
     let stands_in = args["for_person"] == true;
     match args["action"].as_str()? {
+        "discussion_open" | "discussion_reply" | "discussion_follow" | "discussion_leave" => {
+            Some(if stands_in {
+                &PARTICIPATE_FOR_PERSON
+            } else {
+                &PARTICIPATE
+            })
+        }
+        _ if ["discussion_id", "title", "send_id", "body", "reply_to"]
+            .iter()
+            .any(|key| args.get(*key).is_some()) =>
+        {
+            None
+        }
         "stop" if !stands_in => Some(&STOP),
         "resume" if !stands_in => Some(&RESUME),
         "post_event" => Some(if stands_in { &SEND_EVENT } else { &POST }),
@@ -182,6 +213,8 @@ const INSPECT: &[&Operation] = &[
     &QUESTIONS,
     &LIST_RUNS,
     &DETAIL,
+    &DISCUSSIONS,
+    &THEIR_DISCUSSIONS,
 ];
 const CONTROL: &[&Operation] = &[
     &ANSWER,
@@ -194,6 +227,8 @@ const CONTROL: &[&Operation] = &[
     &EXPLAIN_RESUME,
     &EXPLAIN_VERDICT,
     &EXPLAIN_EVENT,
+    &PARTICIPATE,
+    &PARTICIPATE_FOR_PERSON,
 ];
 
 pub(super) const TOOLS: &[JoinedTool] = &[

@@ -153,3 +153,34 @@ pub enum BoardDeliveryState {
         reason: String,
     },
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct BoardFollower {
+    pub discussion_id: Uuid,
+    pub member_id: Uuid,
+}
+
+/// A consistent view of the public discussions and their delivery records.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct WorkflowBoard {
+    pub directory: BoardDirectory,
+    pub ended: bool,
+    pub posts: Vec<BoardPost>,
+    pub followers: Vec<BoardFollower>,
+    pub deliveries: Vec<BoardDelivery>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BoardFollowRequest {
+    pub discussion_id: Uuid,
+    pub following: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct BoardReceipt {
+    pub post: BoardPost,
+    pub already_sent: bool,
+    pub goes_to: Vec<String>,
+    pub following: bool,
+}

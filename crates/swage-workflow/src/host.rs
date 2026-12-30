@@ -83,6 +83,17 @@ pub struct HeldWorkerOpen {
     pub label: Option<String>,
 }
 
+/// A script opens a public discussion by address. The host supplies the
+/// run, author and retry key from the journal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscussionOpen {
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub followers: Vec<String>,
+}
+
 /// A journal-stable workflow child dispatch request. This is host-journal
 /// state, not a client wire type.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -429,6 +440,15 @@ pub trait WorkflowHost: Send + Sync {
     async fn open_board(
         &self,
         _setup: swage_protocol::client::workflow::board::BoardSetup,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        Err("BoardError: this host does not support workflow discussions".into())
+    }
+
+    /// Open a discussion and enrol its initial followers once.
+    async fn open_discussion(
+        &self,
+        _discussion: DiscussionOpen,
         _cancellation: CancellationToken,
     ) -> Result<Value, String> {
         Err("BoardError: this host does not support workflow discussions".into())

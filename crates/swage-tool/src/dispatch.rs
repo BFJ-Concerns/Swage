@@ -975,7 +975,11 @@ impl ToolDispatcher {
         self.registry.offered(self.offered_tools())
     }
 
-    fn offers_grant(&self, tool_name: &str, key: &str) -> bool {
+    fn offers_grant(&self, tool: &dyn crate::tool::Tool, key: &str) -> bool {
+        if !tool.offers_grant(key) {
+            return false;
+        }
+        let tool_name = tool.name();
         match check_permission(&self.permissions, key) {
             Ok(_) => self.registry.is_listed(tool_name) || self.has_taken(key),
             Err(ToolError::PermissionDenied {
@@ -990,8 +994,9 @@ impl ToolDispatcher {
     pub fn offers_key(&self, key: &str) -> bool {
         self.registry.list().into_iter().any(|tool| {
             operation::of_tool(tool).any(|k| k == key)
-                && self.offers_grant(tool, key)
-                && self.offered_tool(tool).is_some()
+                && self
+                    .offered_tool(tool)
+                    .is_some_and(|t| self.offers_grant(t.as_ref(), key))
         })
     }
 
@@ -1012,10 +1017,10 @@ impl ToolDispatcher {
     }
 
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
-        if !operation::of_tool(tool_name).any(|key| self.offers_grant(tool_name, key)) {
+        let tool = self.registry.get(tool_name)?;
+        if !operation::of_tool(tool_name).any(|key| self.offers_grant(tool.as_ref(), key)) {
             return None;
         }
-        let tool = self.registry.get(tool_name)?;
         self.advertisement_filter
             .as_ref()
             .is_none_or(|filter| filter(tool.as_ref()))
@@ -1059,7 +1064,7 @@ impl ToolDispatcher {
                 let (mut description, mut parameters) = operation::project(tool.as_ref(), |key| {
                     offered.iter().any(|other| {
                         operation::of_tool(other.name()).any(|k| k == key)
-                            && self.offers_grant(other.name(), key)
+                            && self.offers_grant(other.as_ref(), key)
                     })
                 })?;
                 for stretch in tool.about_other_tools() {

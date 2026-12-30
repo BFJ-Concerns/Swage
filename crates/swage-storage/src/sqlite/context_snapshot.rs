@@ -90,7 +90,22 @@ fn write_snapshot(
             )?;
         }
     }
-    Ok(())
+    super::workflow::record_deliveries(tx, &id, Some(report_json), None)
+}
+
+pub(super) fn read_snapshot(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT report_json, shared_bytes FROM context_snapshots WHERE turn_id = ?1",
+        [id],
+        |row| match row.get(1)? {
+            Some(size) => Record::Snapshot(id).read(conn, size),
+            None => row.get(0),
+        },
+    )
+    .optional()
 }
 
 impl SqliteStorage {
@@ -182,19 +197,8 @@ impl ContextSnapshotStore for SqliteStorage {
     }
 
     async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError> {
-        self.with_conn(move |conn| {
-            let id = turn_id.to_string();
-            conn.query_row(
-                "SELECT report_json, shared_bytes FROM context_snapshots WHERE turn_id = ?1",
-                [&id],
-                |row| match row.get(1)? {
-                    Some(size) => Record::Snapshot(&id).read(conn, size),
-                    None => row.get(0),
-                },
-            )
-            .optional()
-        })
-        .await
+        self.with_conn(move |conn| read_snapshot(conn, &turn_id.to_string()))
+            .await
     }
 
     async fn loaded_skills(

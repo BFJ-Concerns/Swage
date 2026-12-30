@@ -2,9 +2,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::{BoardResult, NewBoardPost};
 use swage_core::StorageError;
 use swage_protocol::client::question::{AlsoOpens, QuestionPlace, RememberedAnswer};
-use swage_protocol::client::workflow::board::BoardDirectory;
+use swage_protocol::client::workflow::{
+    WorkflowRunEventSource,
+    board::{BoardDirectory, BoardFollowRequest, BoardReceipt, WorkflowBoard},
+};
 use swage_protocol::hosting::SecretProblem;
 
 use crate::model::{
@@ -2801,6 +2805,23 @@ pub trait WorkflowStore: Send + Sync {
     ) -> Result<bool, StorageError>;
     async fn workflow_board(&self, run_id: Uuid) -> Result<Option<BoardDirectory>, StorageError>;
 
+    async fn board_worker(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError>;
+    async fn board_snapshot(&self, run_id: Uuid) -> Result<WorkflowBoard, StorageError>;
+
+    async fn send_board_post(
+        &self,
+        post: NewBoardPost,
+        followers: Vec<String>,
+    ) -> Result<BoardResult<BoardReceipt>, StorageError>;
+
+    async fn set_board_following(
+        &self,
+        run_id: Uuid,
+        member_id: Uuid,
+        choice: BoardFollowRequest,
+        source: WorkflowRunEventSource,
+    ) -> Result<BoardResult<WorkflowBoard>, StorageError>;
+
     async fn list_unacknowledged_workflow_runs(
         &self,
         topic_id: Uuid,
@@ -5494,6 +5515,31 @@ mod tests {
 
     #[async_trait]
     impl WorkflowStore for StubStorage {
+        async fn board_worker(&self, _: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError> {
+            Ok(None)
+        }
+        async fn board_snapshot(&self, _: Uuid) -> Result<WorkflowBoard, StorageError> {
+            unimplemented!()
+        }
+
+        async fn send_board_post(
+            &self,
+            _: NewBoardPost,
+            _: Vec<String>,
+        ) -> Result<BoardResult<BoardReceipt>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn set_board_following(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: BoardFollowRequest,
+            _: WorkflowRunEventSource,
+        ) -> Result<BoardResult<WorkflowBoard>, StorageError> {
+            unimplemented!()
+        }
+
         async fn open_workflow_board(
             &self,
             _: Uuid,
