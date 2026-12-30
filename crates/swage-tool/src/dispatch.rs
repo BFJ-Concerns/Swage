@@ -968,7 +968,9 @@ impl ToolDispatcher {
         self.registry.offered(self.offered_tools())
     }
 
-    fn offers_grant(&self, tool_name: &str, key: &str) -> bool {
+    /// Whether this grant contributes to an offered tool's definition.
+    /// A tool can use this to limit recovery hints to its available parts.
+    pub fn offers_grant(&self, tool_name: &str, key: &str) -> bool {
         match check_permission(&self.permissions, key) {
             Ok(_) => self.registry.is_listed(tool_name) || self.has_taken(key),
             Err(ToolError::PermissionDenied {

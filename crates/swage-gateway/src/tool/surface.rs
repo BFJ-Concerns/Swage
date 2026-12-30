@@ -148,7 +148,22 @@ impl Tool for SurfaceTool {
             return super::resource::legacy_surface().execute(params, ctx).await;
         }
 
-        let state = gateway_state(tool, ctx)?;
+        let gateway = super::require_gateway_context(ctx, tool, GATEWAY_ONLY)?;
+        let state = gateway
+            .app_state()
+            .ok_or_else(|| failed(tool, GATEWAY_ONLY))?;
+        // A call made without a conversation normally uses the local
+        // grant, even when the turn also offers the wider one. Only the
+        // recovery hint depends on that offer, never the target check.
+        let offered = if op.grant.name == ANY
+            || gateway
+                .session_dispatcher()
+                .is_some_and(|d| d.offers_grant(tool, ANY))
+        {
+            Offered::SurfaceGrant
+        } else {
+            Offered::OwnGrant
+        };
         let caller = AgentCaller::from_tool(tool, ctx)?;
         let session_id = match params.get("session_id") {
             Some(id) if op.grant.name == ANY => serde_json::from_value(id.clone())
@@ -164,24 +179,15 @@ impl Tool for SurfaceTool {
             .ok_or_else(|| invalid(tool, "No such conversation"))?;
         let caller = RouteCaller::from(caller);
         let result = match self {
-            Self::Read => read(state, &session, &params).await,
-            Self::Write => write::run(state, &session, params, &caller).await,
+            Self::Read => read(state, &session, &params, offered).await,
+            Self::Write => write::run(state, &session, params, &caller, offered).await,
             Self::Library => return library::run(state, &session, params, &caller).await,
         };
         session_surface_result(tool, state, &session, result).await
     }
 }
 
-fn gateway_state<'ctx>(
-    tool: &str,
-    ctx: &'ctx dyn ToolContext,
-) -> Result<&'ctx AppState, ToolError> {
-    super::require_gateway_state(
-        ctx,
-        tool,
-        "the surface tools run only inside a gateway host turn",
-    )
-}
+const GATEWAY_ONLY: &str = "the surface tools run only inside a gateway host turn";
 
 fn invalid(tool: &str, message: impl Into<String>) -> ToolError {
     ToolError::InvalidParameters {
@@ -216,6 +222,7 @@ async fn surface_in_session(
     state: &AppState,
     session: &Session,
     params: &Value,
+    offered: Offered,
 ) -> Result<Uuid, ToolError> {
     let surface_id = match (params.get("surface_id"), params.get("surface_name")) {
         (Some(_), None) => parse_surface_id(tool, params)?,
@@ -251,6 +258,7 @@ async fn surface_in_session(
         .get_page(surface_id)
         .await
         .map_err(|error| failed(tool, error))?
+        .filter(|page| page.session_id == session.id || offered == Offered::SurfaceGrant)
         .ok_or_else(|| invalid(tool, format!("no surface with id {surface_id}")))?;
     if surface.session_id != session.id {
         return Err(invalid(
@@ -298,14 +306,19 @@ fn parse_surface_id(tool: &str, params: &Value) -> Result<Uuid, ToolError> {
         .map_err(|_| invalid(tool, "surface_id must be a surface id"))
 }
 
-async fn read(state: &AppState, session: &Session, params: &Value) -> Result<Value, ToolError> {
+async fn read(
+    state: &AppState,
+    session: &Session,
+    params: &Value,
+    offered: Offered,
+) -> Result<Value, ToolError> {
     validate_tool_schema(
         READ_TOOL,
         &definition::read_parameters(Offered::SurfaceGrant),
         params,
     )?;
     if params.get("surface_id").is_some() || params.get("surface_name").is_some() {
-        let surface_id = surface_in_session(READ_TOOL, state, session, params).await?;
+        let surface_id = surface_in_session(READ_TOOL, state, session, params, offered).await?;
         let mut response = surface::surface_response(state, surface_id)
             .await
             .map_err(|error| failed(READ_TOOL, error))?;

@@ -11,7 +11,7 @@ use swage_protocol::client::surface::{
 use swage_storage::Session;
 use uuid::Uuid;
 
-use super::{WRITE_TOOL, failed, invalid, naming_surface_page, surface_in_session};
+use super::{Offered, WRITE_TOOL, failed, invalid, naming_surface_page, surface_in_session};
 use crate::tool::exact_text_replacement::replace_exact_text;
 use crate::{config_change::RouteCaller, state::AppState, surface};
 
@@ -82,6 +82,7 @@ pub(super) async fn run(
     session: &Session,
     mut params: Value,
     caller: &RouteCaller,
+    offered: Offered,
 ) -> Result<Value, ToolError> {
     let fields = params
         .as_object_mut()
@@ -111,7 +112,7 @@ pub(super) async fn run(
         .map_err(failure)?;
         return Ok(naming_surface_page(json!(surface), session.id, surface.id));
     }
-    let id = surface_in_session(WRITE_TOOL, state, session, &target).await?;
+    let id = surface_in_session(WRITE_TOOL, state, session, &target, offered).await?;
     let result = match change {
         Change::Create { .. } => unreachable!(),
         Change::Rename { title } => json!(

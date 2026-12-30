@@ -771,6 +771,78 @@ async fn a_surface_permission_keeps_each_question_even_after_a_rewrite() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_foreign_page_refusal_only_names_a_conversation_argument_the_agent_can_use() {
+    let (ctx, state, session) = session_ctx().await;
+    let topic = state
+        .storage
+        .get_session(session)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let other = state
+        .storage
+        .create_session(swage_storage::fixtures::new_session(topic))
+        .await
+        .unwrap();
+    let foreign = surface::create_surface(
+        &state,
+        other.id,
+        CreateSurfaceRequest {
+            title: "Private plans".into(),
+            library_entry_id: None,
+        },
+        "gateway",
+    )
+    .await
+    .unwrap();
+    let (local, _) = surface_with(&ctx, &["Here"]).await;
+    for (tool, args) in [
+        (READ_TOOL, json!({"surface_id":foreign.id})),
+        (
+            WRITE_TOOL,
+            json!({"action":"rename", "surface_id":foreign.id, "title":"Changed"}),
+        ),
+        (
+            WRITE_TOOL,
+            json!({"surface_id":foreign.id, "rename":"Changed"}),
+        ),
+    ] {
+        for grants in [vec![tool], vec![ANY], vec![tool, ANY]] {
+            let dispatch = Arc::new(dispatcher(&grants, &[]));
+            let context = ctx
+                .clone()
+                .with_session_dispatcher(Some(Arc::clone(&dispatch)));
+            let error = dispatch
+                .dispatch(tool, args.clone(), &context, "gateway")
+                .await
+                .unwrap_err();
+            let ToolError::InvalidParameters { message, .. } = error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(
+                message.contains("session_id"),
+                grants.contains(&ANY),
+                "{tool} {grants:?}"
+            );
+            assert!(message.contains(&local.to_string()));
+            assert!(!message.contains("Private plans"));
+            assert!(!message.contains(&other.id.to_string()));
+        }
+    }
+    assert_eq!(
+        state
+            .storage
+            .get_page(foreign.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "Private plans"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_surface_grant_alone_edits_another_page_and_restores_what_was_removed() {
     let (ctx, state, session) = session_ctx().await;
     let other = state
