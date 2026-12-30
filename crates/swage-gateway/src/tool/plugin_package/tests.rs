@@ -1582,3 +1582,138 @@ async fn another_topics_controls_are_identified_in_the_question_and_result() {
         assert!(button.get("served_in_this_topic_by").is_none());
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_install_uses_the_attachment_at_inspection_and_again_after_approval() {
+    use swage_protocol::client::question::AnswerScope;
+    use swage_python::NestedToolHost;
+    use swage_storage::model::{NewThread, NewTurn, TurnState};
+    use swage_storage::store::{ThreadStore, TurnStore, WorkspaceAttachmentStore};
+    use swage_tool::context::serialise_tool_context;
+    use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
+
+    struct Approve {
+        storage: Arc<SqliteStorage>,
+        withdraw: Option<Uuid>,
+        questions: tokio::sync::mpsc::UnboundedSender<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl AskQuestion for Approve {
+        async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+            self.questions.send(question.prompt).unwrap();
+            if let Some(id) = self.withdraw {
+                self.storage.set_workspace_trust(id, false).await.unwrap();
+            }
+            Ok(AnswerScope::Once)
+        }
+    }
+
+    let f = fixture().await;
+    let thread = ThreadStore::create(
+        f.storage.as_ref(),
+        NewThread {
+            session_id: f.in_topic,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = f
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let packages = tempfile::tempdir().unwrap();
+    let folder = packages.path().canonicalize().unwrap();
+    let source = clip_package(&folder, "clipper");
+    let mut base = f.context(f.in_topic);
+    base.working_directory = scratch.path().to_owned();
+    base.turn_id = Some(turn.id);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let strategy = crate::tool_executor::GatewayExecutionStrategy::new(
+        None,
+        tx.clone(),
+        None,
+        f.state.secret_manager.clone(),
+        f.storage.clone(),
+        Some(f.state.clone()),
+    );
+    let dispatcher = Arc::new(f.reviewed().with_execution_strategy(Arc::new(strategy)));
+    let (questions, mut prompts) = tokio::sync::mpsc::unbounded_channel();
+    let runtime = |withdraw| {
+        crate::tool::nested_tool_runtime::NestedToolRuntime::new(
+            dispatcher.clone(),
+            tx.clone(),
+            f.storage.clone(),
+            turn.id,
+            "parent".into(),
+            serialise_tool_context(&base),
+        )
+        .with_app_state(Some(f.state.clone()))
+        .with_questions(Some(Arc::new(Approve {
+            storage: f.storage.clone(),
+            withdraw,
+            questions: questions.clone(),
+        })))
+    };
+    let nested = runtime(None);
+    let args = json!({"action":"install","source_path":source});
+    let attachment = f
+        .storage
+        .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+            topic_id: f.topic,
+            label: "packages".into(),
+            path: folder.display().to_string(),
+            permissions: vec!["read".into()],
+            is_trusted: true,
+        })
+        .await
+        .unwrap();
+    let result = nested.dispatch_tool(NAME, args.clone()).await.unwrap();
+    assert_eq!(result["plugin"]["revision"], 1);
+    assert!(prompts.try_recv().unwrap().contains("clipper"));
+
+    // Stop the parent with its approved install holding the lock. The
+    // very next call must be able to inspect the same package.
+    let interrupted = runtime(None);
+    let (locked, _resume) = crate::settings::config_write_pause::before_write(source.clone());
+    let installing = interrupted.dispatch_tool(NAME, args.clone());
+    tokio::pin!(installing);
+    tokio::select! {
+        answer = &mut installing => panic!("install did not reach the copy: {answer:?}"),
+        reached = locked => reached.unwrap(),
+    }
+    interrupted
+        .stop_dispatch(tokio::time::Instant::now() + swage_tool::call_stop::STOP_ANSWER_WAIT);
+    installing.await.unwrap_err();
+    assert!(prompts.try_recv().unwrap().contains("clipper"));
+    drop(
+        tokio::time::timeout(
+            crate::test_support::HANG_BOUND,
+            f.state.plugins.hold_installs(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(f.state.plugins.summary("clipper").unwrap().revision, 1);
+
+    runtime(Some(attachment.id))
+        .dispatch_tool(NAME, args.clone())
+        .await
+        .unwrap_err();
+    assert!(prompts.try_recv().unwrap().contains("clipper"));
+    nested.dispatch_tool(NAME, args).await.unwrap_err();
+    assert!(
+        prompts.try_recv().is_err(),
+        "a closed folder cannot prompt for install"
+    );
+    assert_eq!(f.state.plugins.summary("clipper").unwrap().revision, 1);
+}

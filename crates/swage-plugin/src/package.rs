@@ -4,6 +4,7 @@
 
 mod identity;
 
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::manifest::{MANIFEST_FILE, ManifestError, PluginManifest, validate_plugin_name};
@@ -56,16 +57,62 @@ impl PluginPackage {
 /// Read the package at `root`: the manifest at [`MANIFEST_FILE`], validated,
 /// and the script or process command it names.
 pub fn read_package(root: &Path) -> Result<PluginPackage, PackageError> {
+    read_package_until(root, &|| false)
+}
+
+fn check_stop(stopped: &dyn Fn() -> bool) -> io::Result<()> {
+    if stopped() {
+        // Read helpers automatically retry ErrorKind::Interrupted.
+        Err(io::Error::other("Package inspection cancelled."))
+    } else {
+        Ok(())
+    }
+}
+
+/// Bound the work between stop checks, even for a single large file.
+struct PackageReader<'a> {
+    file: std::fs::File,
+    stopped: &'a dyn Fn() -> bool,
+}
+
+impl Read for PackageReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        check_stop(self.stopped)?;
+        let count = buffer.len().min(64 * 1024);
+        self.file.read(&mut buffer[..count])
+    }
+}
+
+fn read_text(path: &Path, stopped: &dyn Fn() -> bool) -> Result<String, PackageError> {
+    let io = |error: io::Error| PackageError::Io {
+        path: path.to_owned(),
+        message: error.to_string(),
+    };
+    check_stop(stopped).map_err(io)?;
+    if !path.metadata().map_err(io)?.is_file() {
+        return Err(io(io::Error::other("Expected a regular file.")));
+    }
+    let mut text = String::new();
+    PackageReader {
+        file: std::fs::File::open(path).map_err(io)?,
+        stopped,
+    }
+    .read_to_string(&mut text)
+    .map_err(io)?;
+    Ok(text)
+}
+
+/// As [`read_package`], stopping between reads when the caller has gone.
+pub fn read_package_until(
+    root: &Path,
+    stopped: &dyn Fn() -> bool,
+) -> Result<PluginPackage, PackageError> {
     if !root.is_dir() {
         return Err(PackageError::NotADirectory {
             path: root.to_path_buf(),
         });
     }
-    let manifest_text =
-        std::fs::read_to_string(root.join(MANIFEST_FILE)).map_err(|error| PackageError::Io {
-            path: root.join(MANIFEST_FILE),
-            message: error.to_string(),
-        })?;
+    let manifest_text = read_text(&root.join(MANIFEST_FILE), stopped)?;
     let manifest = PluginManifest::parse(&manifest_text)?;
     let script = match &manifest.script {
         Some(script) => {
@@ -76,12 +123,7 @@ pub fn read_package(root: &Path) -> Result<PluginPackage, PackageError> {
                     script: script.clone(),
                 });
             }
-            Some(
-                std::fs::read_to_string(&script_path).map_err(|error| PackageError::Io {
-                    path: script_path,
-                    message: error.to_string(),
-                })?,
-            )
+            Some(read_text(&script_path, stopped)?)
         }
         None => None,
     };
@@ -112,11 +154,21 @@ pub fn install_package(
     package: &PluginPackage,
     target: &Path,
 ) -> Result<PluginPackage, PackageError> {
+    install_package_until(package, target, &|| false)
+}
+
+/// As [`install_package`], discarding the partial copy on cancellation.
+pub fn install_package_until(
+    package: &PluginPackage,
+    target: &Path,
+    stopped: &dyn Fn() -> bool,
+) -> Result<PluginPackage, PackageError> {
     validate_plugin_name(&package.manifest.name)?;
     let io = |error: std::io::Error| PackageError::Io {
         path: target.to_path_buf(),
         message: error.to_string(),
     };
+    check_stop(stopped).map_err(io)?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(io)?;
     }
@@ -129,8 +181,8 @@ pub fn install_package(
         }
         Err(error) => return Err(io(error)),
     }
-    let result =
-        copy_tree(&package.root, &package.root, target).and_then(|()| read_package(target));
+    let result = copy_tree(&package.root, &package.root, target, stopped)
+        .and_then(|()| read_package_until(target, stopped));
     if let Err(error) = &result
         && let Err(cleanup) = std::fs::remove_dir_all(target)
         && cleanup.kind() != std::io::ErrorKind::NotFound
@@ -143,12 +195,18 @@ pub fn install_package(
     result
 }
 
-fn copy_tree(package_root: &Path, from: &Path, to: &Path) -> Result<(), PackageError> {
+fn copy_tree(
+    package_root: &Path,
+    from: &Path,
+    to: &Path,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(), PackageError> {
     let io = |path: &Path, error: std::io::Error| PackageError::Io {
         path: path.to_path_buf(),
         message: error.to_string(),
     };
     for entry in std::fs::read_dir(from).map_err(|error| io(from, error))? {
+        check_stop(stopped).map_err(|error| io(from, error))?;
         let entry = entry.map_err(|error| io(from, error))?;
         let source = entry.path();
         let kind = entry.file_type().map_err(|error| io(&source, error))?;
@@ -161,12 +219,28 @@ fn copy_tree(package_root: &Path, from: &Path, to: &Path) -> Result<(), PackageE
         }
         if kind.is_dir() {
             std::fs::create_dir(&destination).map_err(|error| io(&destination, error))?;
-            copy_tree(package_root, &source, &destination)?;
+            copy_tree(package_root, &source, &destination, stopped)?;
+        } else if kind.is_file() {
+            copy_file(&source, &destination, stopped).map_err(|error| io(&source, error))?;
         } else {
-            std::fs::copy(&source, &destination).map_err(|error| io(&source, error))?;
+            return Err(io(&source, io::Error::other("Expected a regular file.")));
         }
     }
     Ok(())
+}
+
+fn copy_file(source: &Path, destination: &Path, stopped: &dyn Fn() -> bool) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::File::open(source)?;
+    let permissions = file.metadata()?.permissions();
+    let mut target = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(destination)?;
+    io::copy(&mut PackageReader { file, stopped }, &mut target)?;
+    target.set_permissions(permissions)
 }
 
 #[cfg(test)]
@@ -264,6 +338,39 @@ mod tests {
             "{error}"
         );
         install_package(&package, &install_dir(root.path(), "echo", 2)).expect("a new revision");
+    }
+
+    #[test]
+    fn stop_interrupts_a_single_large_file_during_read_copy_and_comparison() {
+        use std::cell::Cell;
+
+        let source = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_package(source.path());
+        let script = source.path().join("src/plugin.js");
+        std::fs::write(&script, vec![b' '; 4 * 1024 * 1024]).unwrap();
+        let package = read_package(source.path()).unwrap();
+
+        // Enough work for the small manifest and directory entries, but
+        // never enough for the whole script. No dependence on disk speed.
+        let remaining = Cell::new(32_u32);
+        let stopped = || {
+            remaining.set(remaining.get().saturating_sub(1));
+            remaining.get() == 0
+        };
+        assert!(read_package_until(source.path(), &stopped).is_err());
+        remaining.set(32);
+        assert!(package.digest_until(&stopped).is_err());
+
+        let target = install_dir(root.path(), "echo", 1);
+        let copying = || {
+            std::fs::metadata(target.join("src/plugin.js"))
+                .is_ok_and(|file| file.len() > 0 && file.len() < 4 * 1024 * 1024)
+        };
+        assert!(install_package_until(&package, &target, &copying).is_err());
+        assert!(!target.exists());
+        let installed = install_package(&package, &target).unwrap();
+        assert_eq!(installed.digest().unwrap(), package.digest().unwrap());
     }
 
     #[test]

@@ -852,9 +852,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Option<ReviewedVersion>, ToolError> {
-        if ctx.as_any().is::<GatewayToolContext>() {
-            return review.inspect(params, ctx).await;
-        }
+        // A nested call has a gateway context but inherits no attachments.
+        // Inspect with the same live folder grants as execution, which reads
+        // them again in case one was withdrawn while the question was open.
         review
             .inspect(params, &self.file_access_context(ctx).await)
             .await

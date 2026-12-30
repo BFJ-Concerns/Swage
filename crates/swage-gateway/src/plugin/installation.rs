@@ -125,7 +125,7 @@ async fn install(
     } else {
         None
     };
-    let summary = state
+    let committed = state
         .plugins
         .install_checked(
             source,
@@ -138,6 +138,7 @@ async fn install(
         .await?;
     drop(installing);
     choices_changed(state);
+    let summary = committed.finish().await;
     Ok(with_placements(state, summary, topic_id).await)
 }
 
@@ -161,19 +162,38 @@ pub(super) fn effective_enablement(
     }
 }
 
+/// A blocking job outlives a dropped join handle. Signal it to stop at
+/// the next chunk, whether a turn stopped or an HTTP caller went away.
+pub(super) async fn package_work<T: Send + 'static>(
+    work: impl FnOnce(&dyn Fn() -> bool) -> Result<T, PluginServiceError> + Send + 'static,
+) -> Result<T, PluginServiceError> {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _on_drop = stop.clone().drop_guard();
+    tokio::task::spawn_blocking(move || work(&|| stop.is_cancelled()))
+        .await
+        .map_err(|error| PluginServiceError::Refused(error.to_string()))?
+}
+
+pub(super) fn digest(
+    package: &swage_plugin::PluginPackage,
+    stopped: &dyn Fn() -> bool,
+) -> Result<String, PluginServiceError> {
+    package
+        .digest_until(stopped)
+        .map_err(|error| PluginServiceError::Refused(error.to_string()))
+}
+
 pub(crate) async fn inspect(
     source: &Path,
 ) -> Result<(swage_plugin::PluginManifest, String), PluginServiceError> {
     let source = source.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let package = swage_plugin::read_package(&source).map_err(super::package_error)?;
-        let digest = package
-            .digest()
-            .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
+    package_work(move |stopped| {
+        let package = swage_plugin::package::read_package_until(&source, stopped)
+            .map_err(super::package_error)?;
+        let digest = digest(&package, stopped)?;
         Ok((package.manifest, digest))
     })
     .await
-    .map_err(|error| PluginServiceError::Refused(error.to_string()))?
 }
 
 /// Called with installs serialised. Read settings here so the final check

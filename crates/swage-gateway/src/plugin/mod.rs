@@ -44,7 +44,7 @@ use std::sync::{Arc, RwLock, Weak};
 use swage_core::StorageError;
 use swage_plugin::{
     HostGrant, PackageError, PluginManifest, PluginPackage, PluginRuntime, PluginRuntimeState,
-    ProcessPlugin, ProcessSpec, Profile, install_dir, install_package, read_package,
+    ProcessPlugin, ProcessSpec, Profile, install_dir, read_package,
 };
 use swage_protocol::client::plugin::{
     PluginInstallEnablement, PluginListResponse, PluginPlacement, PluginProvenance, PluginProvides,
@@ -366,6 +366,24 @@ impl InstalledPlugin {
                 _ => Vec::new(),
             },
         }
+    }
+}
+
+/// Publication is complete. Retirement belongs to the service even if
+/// whoever installed the package stops waiting for it.
+struct CommittedInstall {
+    summary: PluginSummary,
+    retirement: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl CommittedInstall {
+    async fn finish(self) -> PluginSummary {
+        if let Some(retirement) = self.retirement
+            && let Err(error) = retirement.await
+        {
+            tracing::error!(plugin = self.summary.name, %error, "retiring plugin processes failed");
+        }
+        self.summary
     }
 }
 
@@ -807,15 +825,17 @@ impl PluginService {
         provenance: PluginProvenance,
         enable: PluginInstallEnablement,
     ) -> Result<PluginSummary, PluginServiceError> {
-        self.install_checked(
-            source,
-            reserved_tool_names,
-            session_id,
-            provenance,
-            enable,
-            None,
-        )
-        .await
+        let committed = self
+            .install_checked(
+                source,
+                reserved_tool_names,
+                session_id,
+                provenance,
+                enable,
+                None,
+            )
+            .await?;
+        Ok(committed.finish().await)
     }
 
     // Removed revisions still count, even when there is no installed summary.
@@ -854,8 +874,12 @@ impl PluginService {
         provenance: PluginProvenance,
         enable: PluginInstallEnablement,
         agreed: Option<installation::Agreement<'_>>,
-    ) -> Result<PluginSummary, PluginServiceError> {
-        let package = read_package(source).map_err(package_error)?;
+    ) -> Result<CommittedInstall, PluginServiceError> {
+        let path = source.to_owned();
+        let package = installation::package_work(move |stopped| {
+            swage_plugin::package::read_package_until(&path, stopped).map_err(package_error)
+        })
+        .await?;
         let name = package.manifest.name.clone();
         // Added steps name their handler independently of the kernel slot
         // that reaches them. The graph checks that pairing at activation.
@@ -873,31 +897,37 @@ impl PluginService {
         #[cfg(test)]
         crate::settings::config_write_pause::wait(source).await;
         let target = install_dir(&self.plugins_root, &name, next_revision);
-        let installed_package = match install_package(&package, &target) {
-            Err(PackageError::AlreadyInstalled { .. }) => {
-                // An occupied path may belong to another install attempt.
-                // Use a fresh sibling and record its exact path.
-                let fresh = target.with_file_name(format!("{next_revision}-{}", Uuid::new_v4()));
-                install_package(&package, &fresh)
-            }
-            result => result,
-        }
-        .map_err(package_error)?;
-        let mut pending = PendingPackage(Some(installed_package.root.clone()));
-        // Preflight rejects collisions before creating an install directory.
-        // Only that validated manifest may proceed, even without a review.
+        let (installed_package, package_digest, mut pending) =
+            installation::package_work(move |stopped| {
+                use swage_plugin::package::install_package_until;
+
+                let copy = match install_package_until(&package, &target, stopped) {
+                    Err(PackageError::AlreadyInstalled { .. }) => {
+                        // Another attempt may still own the directory, even while
+                        // it is cleaning up after cancellation.
+                        let fresh =
+                            target.with_file_name(format!("{next_revision}-{}", Uuid::new_v4()));
+                        install_package_until(&package, &fresh, stopped)
+                    }
+                    result => result,
+                }
+                .map_err(package_error)?;
+                // Keep cleanup with the copy, including when the caller drops
+                // the job before receiving its result.
+                let pending = PendingPackage(Some(copy.root.clone()));
+                if copy.manifest != package.manifest {
+                    return Err(PluginServiceError::Stale(
+                        "The package changed during installation. Nothing was installed.".into(),
+                    ));
+                }
+                let digest = installation::digest(&copy, stopped)?;
+                Ok((copy, digest, pending))
+            })
+            .await?;
         let manifest = &installed_package.manifest;
         let enable = installation::effective_enablement(manifest, enable);
-        let package_digest = installed_package
-            .digest()
-            .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         if let Some(agreement) = agreed {
             agreement.check(manifest, &package_digest, &enable).await?;
-        }
-        if manifest != &package.manifest {
-            return Err(PluginServiceError::Stale(
-                "The package changed during installation. Nothing was installed.".into(),
-            ));
         }
         let manifest_json = serde_json::to_value(&installed_package.manifest)
             .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
@@ -965,26 +995,19 @@ impl PluginService {
             plugin.publish_settings();
             (plugin.summary(), superseded)
         };
-        // The earlier revision's processes are told a newer one took over;
-        // an earlier isolate simply goes when its last reference does.
-        if let Some(ActivePlugin {
-            execution: Ok(Execution::Process(earlier)),
-            ..
-        }) = superseded
-        {
-            // A client disconnect can drop the install request after the
-            // revision commits. The service still owns the earlier stop.
-            if let Err(error) = self
-                .retiring_processes
-                .spawn(async move {
-                    earlier.stop_all(PluginProcessStopReason::Superseded).await;
-                })
-                .await
-            {
-                tracing::error!(plugin = name, %error, "retiring plugin processes failed");
-            }
-        }
-        Ok(summary)
+        let retirement = match superseded {
+            Some(ActivePlugin {
+                execution: Ok(Execution::Process(earlier)),
+                ..
+            }) => Some(self.retiring_processes.spawn(async move {
+                earlier.stop_all(PluginProcessStopReason::Superseded).await;
+            })),
+            _ => None,
+        };
+        Ok(CommittedInstall {
+            summary,
+            retirement,
+        })
     }
 
     /// Hold up every install, removal and change of grants, as one under way
@@ -2504,8 +2527,17 @@ for line in stream:
             .execute(tool.as_ref(), "count", &serde_json::json!({}), &ctx)
             .await
             .unwrap();
-        let plugins = Arc::clone(&state.plugins);
-        let reinstall = tokio::spawn(async move { plugins.install(&source, &[], None).await });
+        let mut changes = state.broadcast.subscribe();
+        let installing = state.clone();
+        let reinstall = tokio::spawn(async move {
+            installation::install_as_shown(
+                &installing,
+                &source,
+                PluginInstallEnablement::Unchanged,
+                None,
+            )
+            .await
+        });
         tokio::time::timeout(crate::test_support::HANG_BOUND, async {
             while !stopping.exists() {
                 assert!(
@@ -2527,6 +2559,13 @@ for line in stream:
             Ok(finished) => drop(finished.expect("the reinstall finishes")),
         }
         std::fs::write(&release, "").unwrap();
+        assert!(
+            matches!(
+                changes.try_recv(),
+                Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
+            ),
+            "open Settings pages must learn of the committed revision"
+        );
 
         let retired = tokio::time::timeout(crate::test_support::HANG_BOUND, async {
             loop {

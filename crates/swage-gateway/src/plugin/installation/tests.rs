@@ -1738,3 +1738,28 @@ async fn an_upgrade_can_block_live_calls_and_restore_the_saved_placement() {
     let listed = super::list(&f.state).await.unwrap();
     assert!(listed.provider_calls.wrappers[0].problem.is_some());
 }
+
+/// The caller can go away while the blocking thread still has the copied
+/// package. It must see the stop even though nothing can await its result.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_an_inspection_stops_the_file_work_it_started() {
+    let f = fixture().await;
+    let source = f.package();
+    let (ready, reading) = tokio::sync::oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let (finished, outcome) = tokio::sync::oneshot::channel();
+    let inspection = tokio::spawn(super::package_work(move |stopped| {
+        let package = swage_plugin::read_package(&source).unwrap();
+        ready.send(()).unwrap();
+        wait.recv_timeout(crate::test_support::HANG_BOUND).unwrap();
+        let compared = super::digest(&package, stopped);
+        finished.send(compared).unwrap();
+        Ok(())
+    }));
+    reading.await.unwrap();
+    inspection.abort();
+    assert!(inspection.await.unwrap_err().is_cancelled());
+    resume.send(()).unwrap();
+    let result = outcome.await.unwrap();
+    assert!(result.is_err(), "the inspection ran to completion");
+}
