@@ -465,14 +465,17 @@ question it already knows the team has to settle. Members open their own, as
 many as they find useful, with the tools below. How a board behaves from then
 on is the same whoever opened the discussion:
 
-- **Any member can read all of it.** Reading a run does not put anyone on its
-  board, and only a member reads it.
+- **The whole board is open to its workers and the person.** Each can read
+  every discussion and take part in any, a worker as far as its tools reach
+  (below). The script is there only as the author of the discussions it
+  opens, and cannot read the board. Reading a run puts nobody on its board.
 - **Only followers are sent posts.** Whoever opens a discussion follows it,
-  as do the members `openDiscussion` enrols, and any member can follow or
-  leave any discussion for itself. A reply goes to the members who follow at
-  the moment it is sent, apart from its author. Reading and replying make
-  nobody a follower, so a member can put in one point and hear no more of it.
-  A new discussion is announced to nobody: the others find it when they look.
+  as do the members `openDiscussion` enrols, and a worker or the person can
+  follow or leave any discussion for itself. A reply goes to the members who
+  follow at the moment it is sent, apart from its author. Reading and
+  replying make nobody a follower, so a member can put in one point and hear
+  no more of it. A new discussion is announced to nobody: the others find it
+  when they look.
 - **The board starts no turn.** A worker reads and posts during the turns the
   script gives it, and the posts sent to it arrive as its next `send()`
   begins, ahead of the prompt. A discussion therefore moves only as the
@@ -483,42 +486,54 @@ on is the same whoever opened the discussion:
 - **The record stays.** After the run ends its board can still be read, and
   takes nothing new.
 
-A member reads its board through `workflow_inspect` and opens, replies,
+A worker on the board reads it through `workflow_inspect` and opens, replies,
 follows and leaves through `workflow_control`. Each tool describes that part
 of itself to a worker that has it, so a brief need not explain the board. The
-two are given apart, so a worker can be left able to read a board and not to
-post to it. The person does the same things from the run's page, and an agent
-they have allowed to can do them in the person's place through the same two
-tools.
+two parts are granted apart, as `workflow_board_read` and
+`workflow_board_post`, and a worker has each only as far as its grants reach:
+a `tools` list that leaves one out withholds it, which is how a worker is
+left able to read a board and not to post to it. So before a brief asks a
+worker to read the board or to reply, see that the worker has that part. The
+person does the same things from the run's page, and an agent they have
+allowed to can do them in the person's place through the same two tools.
 
 A member's brief says what the discussion is to produce and what to send
 back. The script cannot read the board, so what the team settled returns in
-a worker's reply, with a `schema` where the script branches on it:
+the workers' replies, with a `schema` where the script branches on it:
 
 ```js
-const settledSchema = {
+const acceptedSchema = {
   type: "object",
-  required: ["settled", "answer"],
+  required: ["answer"],
   additionalProperties: false,
-  properties: { settled: { type: "boolean" }, answer: { type: "string" } },
+  properties: { accepted_post_id: { type: "string" }, answer: { type: "string" } },
 };
-const turn = (worker) => () => send(
+const turn = (worker) => send(
   worker,
   `Take discussion ${question.discussion_id} on this run's board forward: read what is new and ` +
-    "reply where you have something to add. End with a JSON object: settled (whether the team " +
-    "has agreed an answer) and answer (that answer, or where it stands).",
-  { schema: settledSchema },
+    "reply where you have something to add. End with a JSON object: accepted_post_id (the " +
+    "post_id of the post that states the answer you accept, left out while you accept none) " +
+    "and answer (that answer, or where the discussion stands).",
+  { schema: acceptedSchema },
 );
 let outcome = null;
 for (let round = 0; round < 4 && outcome === null; round += 1) {
-  const [fromWriter, fromDeveloper] = await parallel([turn(writer), turn(developer)]);
-  if (fromWriter?.settled && fromDeveloper?.settled) outcome = fromDeveloper.answer;
+  const fromWriter = await turn(writer);
+  const fromDeveloper = await turn(developer);
+  const accepted = fromWriter?.accepted_post_id;
+  if (accepted && accepted === fromDeveloper?.accepted_post_id) {
+    outcome = { post_id: accepted, answer: fromDeveloper.answer };
+  }
 }
 ```
 
-Members given their turns side by side each read what the others posted in
-the round before. Bound the rounds, as here, because nothing else ends a
-discussion.
+The script cannot tell whether two workers that each call the question
+settled mean the same answer, so each names the post it accepts, and the
+script takes the team to agree only where both name the same one. The
+members take their turns one after the other, so that each reads what the
+other has just posted. Given their turns side by side, each would read only
+what the others posted in the round before. Bound the rounds, as here,
+because nothing else ends a discussion.
 
 ### Budgets
 

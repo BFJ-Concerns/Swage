@@ -142,14 +142,19 @@
 //!   caller's own name for the send. It is good within the calling session,
 //!   so that two agents acting for the person cannot meet on one, and a
 //!   repeat is told by it together with the contents: the same `send_id` with
-//!   other contents is refused ([`SEND_ID_USED_FOR_ANOTHER_POST`]).
+//!   other contents is refused ([`SEND_ID_USED_FOR_ANOTHER_POST`]). The text
+//!   therefore promises no more than that a repeat from the same session
+//!   posts once, and tells an agent acting for the person that a send made
+//!   from another conversation is beyond it.
 //! - **`discussion_follow` and `discussion_leave`**: `run_id`,
 //!   `discussion_id` and `following`. Either is safe to repeat.
 //! - **A board call that is refused** says which of these it met, in the
 //!   words given below: no place on a board ([`NOT_ON_A_BOARD`]), a run
 //!   without one ([`RUN_HAS_NO_BOARD`]), an id that is not on the board
-//!   ([`NOT_ON_THIS_BOARD`]), a run that has ended ([`BOARD_HAS_CLOSED`]) or a
-//!   post without a `send_id` ([`SEND_ID_IS_MISSING`]). A `run_id` that names
+//!   ([`NOT_ON_THIS_BOARD`], followed by [`NOT_ON_THIS_BOARD_CAN_READ`] for a
+//!   caller that can read that board), a run that has ended
+//!   ([`BOARD_HAS_CLOSED`]) or a post without a `send_id`
+//!   ([`SEND_ID_IS_MISSING`]). A `run_id` that names
 //!   a run the caller is not on, in a call made without `for_person`, is
 //!   refused as no place on a board, and says nothing of that run.
 
@@ -290,8 +295,13 @@ pub const RUN_HAS_NO_BOARD: &str = "This run has no board: its script opened non
 /// The refusal of a `discussion_id` or a `post_id` that the board in
 /// question does not hold.
 pub const NOT_ON_THIS_BOARD: &str = "Nothing on this run's board has that id. A \
-     `discussion_id` or a `post_id` is good only on the board of the run it came from: \
-     `workflow_inspect` with `view` `discussions` lists what this board holds.";
+     `discussion_id` or a `post_id` is good only on the board of the run it came from.";
+
+/// What follows [`NOT_ON_THIS_BOARD`] for a caller that can read the board
+/// the call was made on: its own with [`BoardUse::Read`], or the one read in
+/// the person's place with [`BoardUse::ReadForPerson`].
+pub const NOT_ON_THIS_BOARD_CAN_READ: &str =
+    " `workflow_inspect` with `view` `discussions` lists what this board holds.";
 
 /// The refusal of a post or a change of following on the board of a run that
 /// has ended.
@@ -735,6 +745,11 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
     if reads {
         text.push_str("\n\n");
         text.push_str(match (status, anywhere) {
+            (true, false) if board_for_person => {
+                "It sees the runs of this session's topic. A run in another topic reads as \
+                 missing, except to `view` `discussions` made in the person's place, which \
+                 reads the board of a run in any topic."
+            }
             (true, false) => {
                 "It sees the runs of this session's topic. A run in another topic reads as \
                  missing."
@@ -1099,23 +1114,35 @@ fn board_taking_part(
          afterwards is sent to you only if you follow it.\n\n\
          `discussion_follow` makes you a follower of the discussion `discussion_id` names, \
          so that what is posted to it from then on is sent to you, and `discussion_leave` \
-         stops that. Each changes that one discussion and tells nobody. You can read a \
-         discussion and reply to it without following it."
+         stops that. Each changes that one discussion and tells nobody."
     } else {
         " Replying does not make the person a follower: what is posted to the discussion \
          afterwards is sent to them only if they follow it.\n\n\
          `discussion_follow` makes the person a follower of the discussion `discussion_id` \
          names, so that what is posted to it from then on is sent to them, and \
-         `discussion_leave` stops that. Each changes that one discussion and tells nobody. \
-         A discussion can be read and replied to without following it."
+         `discussion_leave` stops that. Each changes that one discussion and tells nobody."
+    });
+    // Only an agent that can read the board it posts to is told that reading
+    // is open to it without following.
+    let reads = on_board(if own {
+        BoardUse::Read
+    } else {
+        BoardUse::ReadForPerson
+    });
+    text.push_str(match (own, reads) {
+        (true, true) => " You can read a discussion and reply to it without following it.",
+        (true, false) => " You can reply to a discussion without following it.",
+        (false, true) => " A discussion can be read and replied to without following it.",
+        (false, false) => " A discussion can be replied to without following it.",
     });
     text.push_str(
         "\n\n\
          `discussion_open` and `discussion_reply` each take a `send_id`: a short name you \
-         make up for that one post, unlike the `send_id` of any post before it. When a call \
-         fails or its result does not arrive, repeat it exactly, with the same `send_id`: a \
-         post that did go through is not made twice, and the result then has `already_sent` \
-         true.\n\n\
+         make up for that one post, unlike the `send_id` of any post you sent before. It \
+         makes a send safe to repeat when you cannot tell whether it went through, as when \
+         no result arrives: repeat the call exactly, with the same `send_id`, and a post \
+         that was made is not made twice, the result then having `already_sent` true. A \
+         refusal is no such case: nothing was posted, and it says why.\n\n\
          A result names the `run_id` and the `discussion_id`, with the `post_id` of a post \
          and `following`, whether the discussion is now followed. A post's result has in \
          `goes_to` the addresses it is sent to, which is empty where nobody else follows. \
@@ -1151,10 +1178,20 @@ fn board_taking_part(
         text.push_str(
             " Use it when the person asks you to say something on a board, or to follow or \
              leave a discussion for them. Post what they told you to say, and where a post \
-             needs something they have not said, ask them before sending it. Tell one run \
-             from another by `run_id`: runs of one workflow have boards with the same \
-             addresses, and a `discussion_id` is taken only on the board of the run named \
-             with it, so a reply cannot land on another team's board. ",
+             needs something they have not said, ask them before sending it. A `send_id` is \
+             known only in the conversation that made it, so it cannot catch a post that \
+             another conversation already sent for them: asked to send again what may have \
+             gone from elsewhere, ",
+        );
+        text.push_str(if on_board(BoardUse::ReadForPerson) {
+            "read the discussion first."
+        } else {
+            "ask the person whether the board already has it."
+        });
+        text.push_str(
+            " Tell one run from another by `run_id`: runs of one workflow have boards with \
+             the same addresses, and a `discussion_id` is taken only on the board of the run \
+             named with it, so a reply cannot land on another team's board. ",
         );
         if stands_in {
             text.push_str(
@@ -1348,7 +1385,7 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             "send_id".into(),
             json!({
                 "type": "string",
-                "description": "For `discussion_open` and `discussion_reply`, a short name you make up for this one post, unlike that of any earlier post. Repeat it only to repeat the same call after a failure or a lost result."
+                "description": "For `discussion_open` and `discussion_reply`, a short name you make up for this one post, unlike that of any post you sent before. Repeat it only to repeat the same call when you cannot tell whether the post was made."
             }),
         );
     }
