@@ -921,7 +921,7 @@ pub(crate) async fn call_words(
         _ => {}
     }
     if let Some(operation) = text("operation")
-        && let Some(summary) = crate::tool::resource::operation_summary(tool, operation)
+        && let Some(summary) = crate::tool::resource::approval_summary(tool, operation)
     {
         return operation_words(state, session_id, operation, summary, arguments).await;
     }
