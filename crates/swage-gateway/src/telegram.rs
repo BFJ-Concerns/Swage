@@ -3646,7 +3646,7 @@ mod tests {
             Arc::new(crate::test_support::MultiRoundMockProvider::new(vec![
                 vec![
                     StreamChunk::Delta {
-                        content: "reply-1".into(),
+                        content: "reply-after-restart".into(),
                     },
                     StreamChunk::Done {
                         finish_reason: Some(FinishReason::Stop),
@@ -3654,7 +3654,7 @@ mod tests {
                 ],
                 vec![
                     StreamChunk::Delta {
-                        content: "reply-2".into(),
+                        content: "reply-after-restart".into(),
                     },
                     StreamChunk::Done {
                         finish_reason: Some(FinishReason::Stop),
@@ -3731,7 +3731,7 @@ mod tests {
             Arc::new(crate::test_support::MultiRoundMockProvider::new(vec![
                 vec![
                     StreamChunk::Delta {
-                        content: "reply-1".into(),
+                        content: "reply-after-restart".into(),
                     },
                     StreamChunk::Done {
                         finish_reason: Some(FinishReason::Stop),
@@ -3739,7 +3739,7 @@ mod tests {
                 ],
                 vec![
                     StreamChunk::Delta {
-                        content: "reply-2".into(),
+                        content: "reply-after-restart".into(),
                     },
                     StreamChunk::Done {
                         finish_reason: Some(FinishReason::Stop),
@@ -3763,8 +3763,8 @@ mod tests {
         assert_eq!(telegram.offsets.lock().unwrap().last(), Some(&Some(14)));
 
         // Wait for both chats' turns to deliver their answers.
-        telegram.wait_for_reply("500", "reply-1").await;
-        telegram.wait_for_reply("777", "reply-2").await;
+        telegram.wait_for_reply("500", "reply-after-restart").await;
+        telegram.wait_for_reply("777", "reply-after-restart").await;
 
         let sent = telegram.sent.lock().unwrap().clone();
         let count_for = |chat: &str, text: &str| {
@@ -3777,8 +3777,8 @@ mod tests {
             count_for("888", "That link code is invalid or has expired."),
             1
         );
-        assert_eq!(count_for("500", "reply-1"), 1);
-        assert_eq!(count_for("777", "reply-2"), 1);
+        assert_eq!(count_for("500", "reply-after-restart"), 1);
+        assert_eq!(count_for("777", "reply-after-restart"), 1);
         assert_eq!(
             sent.len(),
             4,

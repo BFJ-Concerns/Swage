@@ -338,6 +338,18 @@ impl DeliveryStore for SqliteStorage {
         .await
     }
 
+    async fn reset_chat_delivery(&self, id: Uuid) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE pending_chat_deliveries SET sending = 0
+                 WHERE id = ?1 AND sending = 1",
+                [id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn settle_chat_delivery(
         &self,
         id: Uuid,

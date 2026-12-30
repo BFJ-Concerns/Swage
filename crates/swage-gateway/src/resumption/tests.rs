@@ -1547,3 +1547,174 @@ async fn resumed_schedule_work_after_login_or_approval_never_sends_to_destinatio
             .unwrap();
     assert_eq!(approval_targets.output, vec![(schedule.id, target_a)]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_upgrade_continuation_leaving_a_waiting_approval_never_sends_to_a_newly_added_destination()
+ {
+    use crate::channel_gateway::{DeliveryRoutingRequest, DeliveryTarget};
+    use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
+    use swage_protocol::client::question::QuestionSubject;
+    use swage_tool::question::ToolQuestion;
+
+    let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+    let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
+    let thread = state.storage.list_by_session(conversation).await.unwrap()[0].id;
+    let target_a = DeliveryTarget::Webhook {
+        url: "http://127.0.0.1:9011/a".into(),
+    };
+    let target_b = DeliveryTarget::Webhook {
+        url: "http://127.0.0.1:9012/b".into(),
+    };
+    let routing_of = |targets: Vec<DeliveryTarget>| {
+        serde_json::to_value(DeliveryRoutingRequest {
+            deliver_to_origin: false,
+            home_target: None,
+            explicit_targets: targets,
+            store_local_output: false,
+        })
+        .unwrap()
+    };
+    let schedule = state
+        .storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "check inbox".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "3600".into(),
+            session_policy: SessionPolicy::Continuation {
+                session_id: conversation,
+            },
+            creator: ScheduleCreator::User,
+            delivery_routing: routing_of(vec![target_a.clone()]),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Simulate a 0.5.0 scheduled login continuation queued before upgrade:
+    //    it carries resume_schedules with no routing snapshot and no schedule_run_id,
+    //    and the schedule has since been edited from A to B.
+    state
+        .storage
+        .enqueue_turn_input(NewQueuedTurnInput {
+            session_id: conversation,
+            thread_id: thread,
+            origin: MessageOrigin::Platform,
+            content: "The login is stored.".into(),
+            attended: false,
+            turn_options: Some(QueuedTurnOptions {
+                resume_schedules: vec![schedule.id],
+                resume_schedule_routing: Vec::new(),
+                ..Default::default()
+            }),
+            delivery_targets: Vec::new(),
+            own_turn: false,
+            client_id: None,
+            requested_model: None,
+            skill_names: Vec::new(),
+            attachments: Vec::new(),
+            schedule_run_id: None,
+            channel_message_ids: Vec::new(),
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+    state
+        .storage
+        .update_schedule(
+            schedule.id,
+            swage_storage::UpdateSchedule {
+                delivery_routing: Some(routing_of(vec![target_b.clone()])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let drained = state
+        .storage
+        .drain_queued_turn_inputs(conversation, FIXTURE_AGENT_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .storage
+        .settle_queued_input(
+            drained.turn.id,
+            swage_storage::QueuedInputAdmission::Admitted(vec![(
+                drained.messages[0].id,
+                "The login is stored.".into(),
+            )]),
+        )
+        .await
+        .unwrap();
+
+    // Call the real `question::waiting::leave` and `decide_discarding` paths.
+    let left = crate::question::waiting::leave(
+        &state,
+        conversation,
+        FIXTURE_AGENT_ID,
+        Some(drained.turn.id),
+        ToolQuestion {
+            subject: QuestionSubject::Site {
+                host: "api.example.org".into(),
+            },
+            tool_name: "http".into(),
+            arguments: json!({"url": "https://api.example.org"}),
+            prompt: "Allow api.example.org?".into(),
+            context: None,
+            timeout_secs: None,
+            timeout_policy: None,
+            hook_name: None,
+            under_way: None,
+            gone: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(left, swage_tool::question::QuestionError::Waiting));
+    let pending = state.storage.list_all_pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(
+        swage_storage::model::schedule_routing_of_context(pending[0].context.as_ref()).is_none(),
+        "leave must never stamp the edited live schedule B onto a pre-upgrade continuation"
+    );
+
+    hold(&state, conversation).await;
+    crate::question::waiting::decide_discarding(
+        &state,
+        &pending[0],
+        ApprovalDecision {
+            decision: ApprovalDecisionValue::Approved,
+            scope: pending[0].offered[0],
+            alternative: None,
+            reason: None,
+        },
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let queued = waiting(&state, conversation).await;
+    assert_eq!(queued.len(), 1);
+    let targets = crate::channel_gateway::reply_targets(&state, conversation, (&queued[0]).into())
+        .await
+        .unwrap();
+    assert!(
+        targets.output.is_empty(),
+        "pre-upgrade continuation resumed after approval must never send to B: {:?}",
+        targets.output
+    );
+    assert!(
+        targets
+            .withheld_output
+            .iter()
+            .any(|note| note.contains("before Swage recorded its authorised destinations")),
+        "missing routing snapshot must be explained: {:?}",
+        targets.withheld_output
+    );
+}

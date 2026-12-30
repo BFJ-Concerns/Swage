@@ -502,6 +502,9 @@ pub trait DeliveryStore: Send + Sync {
     async fn pending_chat_deliveries(&self) -> Result<Vec<ChatDelivery>, StorageError>;
     /// Claim a waiting request before it leaves. False if it has already gone.
     async fn begin_chat_delivery(&self, id: Uuid) -> Result<bool, StorageError>;
+    /// Undo a provisional claim when shutdown stopped sending before any
+    /// request left the gateway.
+    async fn reset_chat_delivery(&self, id: Uuid) -> Result<(), StorageError>;
     /// Move an attempt to the delivery log with its outcome.
     async fn settle_chat_delivery(
         &self,
@@ -3938,6 +3941,9 @@ mod tests {
             unimplemented!()
         }
         async fn begin_chat_delivery(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn reset_chat_delivery(&self, _: Uuid) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn settle_chat_delivery(

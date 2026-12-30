@@ -883,3 +883,393 @@ async fn a_pending_chat_reply_survives_reopening_a_file_backed_store() {
         .await;
     assert_eq!(chat.received(), ["Saved across restart"]);
 }
+
+async fn mock_telegram_holding_first() -> (
+    String,
+    Arc<Mutex<Vec<String>>>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let holding = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let held_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let next_id = Arc::new(std::sync::atomic::AtomicI64::new(1));
+    let app = axum::Router::new()
+        .route(
+            "/bot{token}/getMe",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({ "ok": true, "result": { "id": 12345 } }))
+            }),
+        )
+        .route(
+            "/bot{token}/sendMessage",
+            axum::routing::post({
+                let (sent, holding, release, held_once, next_id) = (
+                    Arc::clone(&sent),
+                    Arc::clone(&holding),
+                    Arc::clone(&release),
+                    Arc::clone(&held_once),
+                    Arc::clone(&next_id),
+                );
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let (sent, holding, release, held_once, next_id) = (
+                        Arc::clone(&sent),
+                        Arc::clone(&holding),
+                        Arc::clone(&release),
+                        Arc::clone(&held_once),
+                        Arc::clone(&next_id),
+                    );
+                    async move {
+                        let text = body["text"].as_str().unwrap_or_default().to_owned();
+                        sent.lock().unwrap().push(text);
+                        let id = next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if !held_once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            holding.notify_one();
+                            release.notified().await;
+                        }
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "result": { "message_id": id }
+                        }))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (address, sent, holding, release)
+}
+
+async fn recorded_pending_turn(state: &AppState, session_id: Uuid, response: String) -> Turn {
+    let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let mut turn = state
+        .storage
+        .create_attributed_turn(
+            swage_storage::NewTurn {
+                thread_id: thread.id,
+                agent_id: thread.agent_id,
+                state: TurnState::Completed,
+                user_input: Some("Resumed".into()),
+                parent_turn_id: None,
+            },
+            swage_storage::model::TurnAttribution {
+                delivery_targets: vec![serde_json::json!({"kind": "local_storage"})],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    turn.assistant_response = Some(response);
+    turn
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_schedule_telegram_report_stops_before_next_part_when_destination_is_withdrawn() {
+    use std::time::Duration;
+    use swage_storage::{
+        NewSchedule, ScheduleCreator, ScheduleKind, ScheduleStatus, SessionPolicy,
+    };
+
+    let (base_url, sent, holding, release) = mock_telegram_holding_first().await;
+    let mut state = gateway(vec![]);
+    let telegram = Arc::new(
+        crate::telegram::TelegramClient::new(crate::telegram::TelegramClientConfig {
+            base_url,
+            token: "test-token".into(),
+            request_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    );
+    state.telegram = Some(telegram);
+
+    let session_id = chats_session(&state).await;
+    let target = DeliveryTarget::Channel {
+        integration: ExternalChannelIntegration::Telegram,
+        account: "12345".into(),
+        conversation: "777".into(),
+    };
+    let routing_of = |targets: Vec<DeliveryTarget>| {
+        serde_json::to_value(DeliveryRoutingRequest {
+            deliver_to_origin: false,
+            home_target: None,
+            explicit_targets: targets,
+            store_local_output: false,
+        })
+        .unwrap()
+    };
+    let schedule = state
+        .storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "long resumed report".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "3600".into(),
+            session_policy: SessionPolicy::Continuation { session_id },
+            creator: ScheduleCreator::User,
+            delivery_routing: routing_of(vec![target.clone()]),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+
+    let turn = recorded_pending_turn(&state, session_id, "a".repeat(5_000)).await;
+
+    let sending = tokio::spawn({
+        let state = state.clone();
+        let target = target.clone();
+        let turn = turn.clone();
+        async move {
+            pending::answer_batch(
+                &state,
+                session_id,
+                turn.id,
+                vec![(
+                    turn,
+                    ReplyTargets {
+                        replied: Vec::new(),
+                        output: vec![(schedule.id, target)],
+                        withheld_output: Vec::new(),
+                        unresolved: false,
+                    },
+                )],
+            )
+            .await
+        }
+    });
+    holding.notified().await;
+
+    // Withdraw the Telegram destination while part 1 is still in flight.
+    state
+        .storage
+        .update_schedule(
+            schedule.id,
+            swage_storage::UpdateSchedule {
+                delivery_routing: Some(routing_of(Vec::new())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    release.notify_one();
+
+    let _ = sending.await.unwrap();
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        1,
+        "part 2 must not be sent after the Telegram destination was withdrawn"
+    );
+    let log = state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].status, "uncertain");
+    assert!(
+        log[0]
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("removed from the schedule")),
+        "{:?}",
+        log[0].error
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_schedule_report_starts_no_further_destination_or_telegram_part_after_shutdown() {
+    use std::time::Duration;
+    use swage_storage::{
+        NewSchedule, ScheduleCreator, ScheduleKind, ScheduleStatus, SessionPolicy,
+    };
+
+    // Part A: two webhook destinations — hold first open, start shutdown,
+    // release first -> second destination is not claimed or sent.
+    let first_received = Arc::new(Mutex::new(Vec::new()));
+    let holding = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let first_app = axum::Router::new().fallback({
+        let (first_received, holding, release) = (
+            Arc::clone(&first_received),
+            Arc::clone(&holding),
+            Arc::clone(&release),
+        );
+        move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let (first_received, holding, release) = (
+                Arc::clone(&first_received),
+                Arc::clone(&holding),
+                Arc::clone(&release),
+            );
+            async move {
+                first_received
+                    .lock()
+                    .unwrap()
+                    .push(body["content"].as_str().unwrap_or_default().to_owned());
+                holding.notify_one();
+                release.notified().await;
+                axum::http::StatusCode::OK
+            }
+        }
+    });
+    let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_target = DeliveryTarget::Webhook {
+        url: format!("http://{}", first_listener.local_addr().unwrap()),
+    };
+    tokio::spawn(async move { axum::serve(first_listener, first_app).await.unwrap() });
+    let second_chat = Chat::open().await;
+    let second_target = second_chat.target();
+
+    let state = gateway(vec![]);
+    let session_id = chats_session(&state).await;
+    let routing = serde_json::to_value(DeliveryRoutingRequest {
+        deliver_to_origin: false,
+        home_target: None,
+        explicit_targets: vec![first_target.clone(), second_target.clone()],
+        store_local_output: false,
+    })
+    .unwrap();
+    let schedule = state
+        .storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "two destination resumed report".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "3600".into(),
+            session_policy: SessionPolicy::Continuation { session_id },
+            creator: ScheduleCreator::User,
+            delivery_routing: routing,
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+    let turn = recorded_pending_turn(&state, session_id, "Resumed output".into()).await;
+
+    let sending = tokio::spawn({
+        let state = state.clone();
+        let turn = turn.clone();
+        async move {
+            pending::answer_batch(
+                &state,
+                session_id,
+                turn.id,
+                vec![(
+                    turn,
+                    ReplyTargets {
+                        replied: Vec::new(),
+                        output: vec![(schedule.id, first_target), (schedule.id, second_target)],
+                        withheld_output: Vec::new(),
+                        unresolved: false,
+                    },
+                )],
+            )
+            .await
+        }
+    });
+    holding.notified().await;
+    state
+        .turn_shutdown_started
+        .store(true, std::sync::atomic::Ordering::Release);
+    release.notify_one();
+    sending.await.unwrap().unwrap();
+
+    assert_eq!(
+        first_received.lock().unwrap().as_slice(),
+        ["Resumed output"]
+    );
+    assert!(
+        second_chat.received().is_empty(),
+        "second destination must not be sent after shutdown began"
+    );
+    let left_pending = state.storage.pending_chat_deliveries().await.unwrap();
+    assert_eq!(left_pending.len(), 1);
+    assert!(
+        !left_pending[0].sending,
+        "unclaimed second destination must remain sending=false for next startup"
+    );
+
+    // Part B: multi-part Telegram resumed report — hold part 1 open, start
+    // shutdown, release part 1 -> part 2 is never sent.
+    let (base_url, tg_sent, tg_holding, tg_release) = mock_telegram_holding_first().await;
+    let mut tg_state = gateway(vec![]);
+    tg_state.telegram = Some(Arc::new(
+        crate::telegram::TelegramClient::new(crate::telegram::TelegramClientConfig {
+            base_url,
+            token: "test-token".into(),
+            request_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    ));
+    let tg_session = chats_session(&tg_state).await;
+    let tg_target = DeliveryTarget::Channel {
+        integration: ExternalChannelIntegration::Telegram,
+        account: "12345".into(),
+        conversation: "777".into(),
+    };
+    let tg_schedule = tg_state
+        .storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "long telegram shutdown".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "3600".into(),
+            session_policy: SessionPolicy::Continuation {
+                session_id: tg_session,
+            },
+            creator: ScheduleCreator::User,
+            delivery_routing: serde_json::to_value(DeliveryRoutingRequest {
+                deliver_to_origin: false,
+                home_target: None,
+                explicit_targets: vec![tg_target.clone()],
+                store_local_output: false,
+            })
+            .unwrap(),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+    let tg_turn = recorded_pending_turn(&tg_state, tg_session, "b".repeat(5_000)).await;
+    let tg_sending = tokio::spawn({
+        let state = tg_state.clone();
+        let turn = tg_turn.clone();
+        async move {
+            pending::answer_batch(
+                &state,
+                tg_session,
+                turn.id,
+                vec![(
+                    turn,
+                    ReplyTargets {
+                        replied: Vec::new(),
+                        output: vec![(tg_schedule.id, tg_target)],
+                        withheld_output: Vec::new(),
+                        unresolved: false,
+                    },
+                )],
+            )
+            .await
+        }
+    });
+    tg_holding.notified().await;
+    tg_state
+        .turn_shutdown_started
+        .store(true, std::sync::atomic::Ordering::Release);
+    tg_release.notify_one();
+    let _ = tg_sending.await.unwrap();
+    assert_eq!(
+        tg_sent.lock().unwrap().len(),
+        1,
+        "part 2 must not be sent after shutdown began"
+    );
+}

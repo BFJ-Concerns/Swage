@@ -133,10 +133,15 @@ pub(crate) async fn schedule_routing_of(
     let Some(place) = asking_place(state, conversation, asked_in).await? else {
         return Ok(Vec::new());
     };
-    match place.turn {
-        Some(turn) => schedule_routing_of_turn(state, turn.id).await,
-        None => Ok(Vec::new()),
+    let mut routing = place.options.resume_schedule_routing;
+    if let Some(turn) = place.turn {
+        for entry in schedule_routing_of_turn(state, turn.id).await? {
+            if !routing.contains(&entry) {
+                routing.push(entry);
+            }
+        }
     }
+    Ok(routing)
 }
 
 // A drained batch names every run on the batch turn until settlement moves

@@ -1261,6 +1261,15 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
         pending,
     } in attempts
     {
+        let stop_on_shutdown = pending.is_some_and(|item| item.schedule_id.is_some());
+        if stop_on_shutdown
+            && pending.is_some_and(|item| !item.sending)
+            && state
+                .turn_shutdown_started
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            break;
+        }
         if let Some(item) = pending
             && !item.sending
         {
@@ -1274,10 +1283,10 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             }
         }
         let mut unconfirmed = None;
-        let withdrawn = if let Some(item) = pending
-            && !item.sending
-            && let Some(schedule_id) = item.schedule_id
-        {
+        let resumed_schedule_id = pending
+            .filter(|item| !item.sending)
+            .and_then(|item| item.schedule_id);
+        let withdrawn = if let Some(schedule_id) = resumed_schedule_id {
             match crate::schedule::output_targets(state, schedule_id).await {
                 Ok(live) => !live.contains(target),
                 Err(_) => true,
@@ -1285,6 +1294,20 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
         } else {
             false
         };
+        if stop_on_shutdown
+            && !withdrawn
+            && pending.is_some_and(|item| !item.sending)
+            && state
+                .turn_shutdown_started
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if let Some(item) = pending
+                && let Err(error) = state.storage.reset_chat_delivery(item.id).await
+            {
+                recording_failure.get_or_insert(GatewayError::from(error));
+            }
+            break;
+        }
         let result = if pending.is_some_and(|item| item.sending)
             && *target != DeliveryTarget::LocalStorage
         {
@@ -1304,6 +1327,22 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 unanswered: false,
                 confirmed_parts: 0,
             })
+        } else if let Some(schedule_id) = resumed_schedule_id
+            && let DeliveryTarget::Channel {
+                integration: ExternalChannelIntegration::Telegram,
+                account,
+                conversation,
+            } = target
+        {
+            send_resumed_schedule_telegram(
+                state,
+                schedule_id,
+                target,
+                account,
+                conversation,
+                content,
+            )
+            .await
         } else {
             send_to_target(
                 state,
@@ -1312,10 +1351,23 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 target,
                 content,
                 question,
-                || true,
+                || {
+                    !stop_on_shutdown
+                        || !state
+                            .turn_shutdown_started
+                            .load(std::sync::atomic::Ordering::Acquire)
+                },
             )
             .await
         };
+        if matches!(result, Ok(DeliveryOutcome::Stopped)) {
+            if let Some(item) = pending
+                && let Err(error) = state.storage.reset_chat_delivery(item.id).await
+            {
+                recording_failure.get_or_insert(GatewayError::from(error));
+            }
+            break;
+        }
         let (status, delivery_error) = match result {
             Ok(outcome) => {
                 deliveries.delivered.push(target.clone());
@@ -1327,7 +1379,7 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                         deliveries.external_message_ids = external_message_ids;
                         ("sent", None)
                     }
-                    DeliveryOutcome::Stopped => unreachable!("this sender always continues"),
+                    DeliveryOutcome::Stopped => unreachable!("handled before settlement"),
                     DeliveryOutcome::NotSent(why) => ("not_sent", Some(why.to_owned())),
                 }
             }
@@ -1678,6 +1730,9 @@ async fn send_to_target(
             })?;
             let mut content = content.to_owned();
             state.storage.registered_secret_values().mask(&mut content);
+            if !continue_sending() {
+                return Ok(DeliveryOutcome::Stopped);
+            }
             let request = client.post(parsed).json(&serde_json::json!({
                 "session_id": session_id,
                 "content": content,
@@ -1734,6 +1789,150 @@ async fn send_to_target(
             })
         }
     }
+}
+
+/// Send a resumed scheduled report to a Telegram chat one part at a time,
+/// re-checking shutdown, newly registered secrets, and live schedule
+/// membership before every part.
+async fn send_resumed_schedule_telegram(
+    state: &AppState,
+    schedule_id: Uuid,
+    target: &DeliveryTarget,
+    account: &str,
+    conversation: &str,
+    content: &str,
+) -> Result<DeliveryOutcome, DeliveryFailure> {
+    let telegram = state.telegram.as_ref().ok_or_else(|| {
+        GatewayError::ValidationError(
+            "Telegram is not set up on this gateway, which has no bot token".into(),
+        )
+    })?;
+    let bot = names_a_known_bot(state, account).await?.then_some(account);
+    let mut text = content.to_owned();
+    let mut sent_bytes = 0usize;
+    let mut confirmed_parts = 0usize;
+    let mut external_message_ids = Vec::new();
+    let mut checked_secrets = None;
+
+    while sent_bytes < text.len() || (text.is_empty() && confirmed_parts == 0) {
+        if state
+            .turn_shutdown_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if confirmed_parts == 0 {
+                return Ok(DeliveryOutcome::Stopped);
+            }
+            return Err(DeliveryFailure {
+                error: GatewayError::DeliveryFailed(format!(
+                    "Telegram confirmed the reply up to part {confirmed_parts}. Sending stopped before the next part."
+                )),
+                unanswered: false,
+                confirmed_parts,
+            });
+        }
+        if confirmed_parts > 0 {
+            let still_configured = match crate::schedule::output_targets(state, schedule_id).await {
+                Ok(live) => live.contains(target),
+                Err(_) => false,
+            };
+            if !still_configured {
+                return Err(DeliveryFailure {
+                    error: GatewayError::DeliveryFailed(format!(
+                        "Telegram confirmed the reply up to part {confirmed_parts}. This destination was removed from the schedule before the rest was sent."
+                    )),
+                    unanswered: false,
+                    confirmed_parts,
+                });
+            }
+        }
+        let secrets = state.storage.registered_secret_values().current();
+        if checked_secrets
+            .as_ref()
+            .is_none_or(|previous| !std::sync::Arc::ptr_eq(previous, &secrets))
+        {
+            if !secrets.is_empty() {
+                let mut masked = text.clone();
+                if swage_core::secret_masking::mask_record_text(&mut masked, &secrets) {
+                    if sent_bytes == 0 {
+                        text = masked;
+                    } else {
+                        let Some(prefix) = text.get(..sent_bytes) else {
+                            return Err(DeliveryFailure {
+                                error: GatewayError::DeliveryFailed(format!(
+                                    "Telegram confirmed the reply up to part {confirmed_parts}. A newly saved secret overlaps the part already sent. Swage could not safely send the rest."
+                                )),
+                                unanswered: false,
+                                confirmed_parts,
+                            });
+                        };
+                        let mut received = prefix.to_owned();
+                        swage_core::secret_masking::mask_record_text(&mut received, &secrets);
+                        if !masked.starts_with(&received) || received.len() == masked.len() {
+                            return Err(DeliveryFailure {
+                                error: GatewayError::DeliveryFailed(format!(
+                                    "Telegram confirmed the reply up to part {confirmed_parts}. A newly saved secret overlaps the part already sent. Swage could not safely send the rest."
+                                )),
+                                unanswered: false,
+                                confirmed_parts,
+                            });
+                        }
+                        sent_bytes = received.len();
+                        text = masked;
+                    }
+                }
+            }
+            checked_secrets = Some(secrets);
+        }
+        let remaining = text.get(sent_bytes..).unwrap_or("");
+        let part = crate::telegram::first_part(remaining);
+        let part_len = part.len();
+        let sent = telegram
+            .send_while(bot, conversation, part, || {
+                !state
+                    .turn_shutdown_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
+            .await;
+        match sent {
+            Ok(None) => {
+                if confirmed_parts == 0 {
+                    return Ok(DeliveryOutcome::Stopped);
+                }
+                return Err(DeliveryFailure {
+                    error: GatewayError::DeliveryFailed(format!(
+                        "Telegram confirmed the reply up to part {confirmed_parts}. Sending stopped before the next part."
+                    )),
+                    unanswered: false,
+                    confirmed_parts,
+                });
+            }
+            Ok(Some(ids)) => {
+                external_message_ids.extend(ids);
+                confirmed_parts += 1;
+                sent_bytes += part_len;
+                if text.is_empty() {
+                    break;
+                }
+            }
+            Err(error) => {
+                let total_confirmed = confirmed_parts + error.confirmed_parts;
+                let message = if confirmed_parts > 0 {
+                    format!("Telegram confirmed the reply up to part {confirmed_parts}. {error}")
+                } else {
+                    error.to_string()
+                };
+                return Err(DeliveryFailure {
+                    unanswered: error.unanswered,
+                    confirmed_parts: total_confirmed,
+                    error: GatewayError::DeliveryFailed(message),
+                });
+            }
+        }
+    }
+
+    Ok(DeliveryOutcome::Sent {
+        external_message_ids,
+    })
 }
 
 async fn record_delivery(

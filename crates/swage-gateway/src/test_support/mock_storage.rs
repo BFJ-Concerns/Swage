@@ -5427,6 +5427,9 @@ impl swage_storage::store::DeliveryStore for MockStorage {
     async fn begin_chat_delivery(&self, _: Uuid) -> Result<bool, StorageError> {
         Ok(true)
     }
+    async fn reset_chat_delivery(&self, _: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
     async fn settle_chat_delivery(
         &self,
         _: Uuid,

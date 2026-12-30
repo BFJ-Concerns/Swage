@@ -204,16 +204,7 @@ pub(crate) async fn leave(
     {
         context = swage_storage::model::with_schedule_work(context, &schedule);
     }
-    let mut routing = crate::resumption::schedule_routing_of(state, conversation, turn_id).await?;
-    if routing.is_empty()
-        && let Some(schedule_id) = place.schedule_id
-        && let Some(schedule) = state.storage.get_schedule(schedule_id).await?
-    {
-        routing.push(swage_storage::ResumedScheduleRouting {
-            schedule_id,
-            delivery_routing: Some(schedule.delivery_routing),
-        });
-    }
+    let routing = crate::resumption::schedule_routing_of(state, conversation, turn_id).await?;
     context = swage_storage::model::with_schedule_routing(context, &routing);
     let left = state
         .storage
