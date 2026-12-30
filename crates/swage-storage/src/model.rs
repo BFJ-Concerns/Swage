@@ -3787,6 +3787,9 @@ pub struct NewMessage {
 /// Settings kept with an input through queueing, admission and recovery.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTurnOptions {
+    /// Only this turn may take the input before an ordinary queue drain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_turn_id: Option<Uuid>,
     /// A retry must reach admission as its own request, even if it had to wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<Uuid>,

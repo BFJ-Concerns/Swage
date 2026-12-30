@@ -936,7 +936,7 @@
   interface SentSave {
     request: SettingsPayload;
     copy: SettingsResponse;
-    runtime: Record<string, object>;
+    runtime: Record<string, unknown>;
     rules: BundleRules;
   }
   // The save whose answer never came, which the gateway may have taken. The
@@ -1025,7 +1025,9 @@
     }
     const sentRuntime = runtimeSections(sentCopy);
     for (const [section, fields] of Object.entries(runtimeSettingsForSave(sentCopy, $state.snapshot(saved) as SettingsResponse, refusals))) {
-      sentRuntime[section] = { ...sentRuntime[section], ...fields };
+      if (fields && typeof fields === "object") {
+        sentRuntime[section] = Object.assign({}, sentRuntime[section], fields);
+      }
     }
     const sent: SentSave = { request, copy: sentCopy, runtime: sentRuntime, rules: sentRules };
     const sentDraft = requestKey(request);
@@ -1065,6 +1067,7 @@
       await onSettingsSaved?.();
       status = archiveDelayChanged
         ? `Saved. Archive delay set to ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}.`
+        : changed.busy_send ? "Saved. Your choice applies when you send a message while the agent is working."
         : tab === "logins" ? "Settings saved." : "Saved. Changes apply to new turns.";
       saveSucceeded = true;
       return true;
@@ -1133,7 +1136,7 @@
 
   const heading = $derived(settingsPage(tab));
   // The pages whose fields are the gateway's settings, saved from here.
-  const GATEWAY_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set(["providers", "generation", "tools", "voice", "logins"]);
+  const GATEWAY_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set(["providers", "generation", "tools", "voice", "logins", "messages"]);
   const editsGatewaySettings = $derived(GATEWAY_SETTINGS_TABS.has(tab));
 
   // Agents, skills, commands, plugins and channels are resolved for a topic,
@@ -1347,6 +1350,28 @@
       <SecuritySettingsPanel {settingsRevision} {choices} bundles={saved?.tools.bundles} onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}
       <AgentDefinitionsPanel topicId={scopeTopicId} />
+    {:else if tab === "messages" && settings}
+      {@const draft = settings}
+      <section class="settings-group" aria-label="Sending messages">
+        <div class="setting">
+          <div class="setting-text">
+            <span id="busy-send">Send and Enter while the agent is working</span>
+            <small>When both actions are available, Alt+Enter uses the other one for a single message.</small>
+          </div>
+          <div class="setting-control stack">
+            <div class="segmented" role="group" aria-labelledby="busy-send" aria-describedby="busy-send-help">
+              <button type="button" aria-pressed={(draft.busy_send ?? "steer") === "steer"}
+                onclick={() => draft.busy_send = "steer"}>Steer</button>
+              <button type="button" aria-pressed={draft.busy_send === "queue"}
+                onclick={() => draft.busy_send = "queue"}>Queue</button>
+            </div>
+            <div class="setting-note" id="busy-send-help">
+              <p><strong>Steer</strong> gives the agent your message at its next step without stopping its work. If it can’t take the message in time, Swage queues it.</p>
+              <p><strong>Queue</strong> waits until the agent finishes its current turn.</p>
+            </div>
+          </div>
+        </div>
+      </section>
     {:else if tab === "commands"}
       <CommandsPanel topicId={scopeTopicId} {generalName} />
     {:else if tab === "skills"}

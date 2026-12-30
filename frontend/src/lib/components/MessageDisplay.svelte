@@ -357,8 +357,39 @@
       (threadInView ?? null),
   );
   const isStreaming = $derived(streamInView && (stream?.isStreaming ?? streamingStore?.isStreaming ?? false));
-  // The running turn's output so far, in the order it arrived.
-  const liveParts = $derived(streamInView ? (stream?.parts ?? streamingStore?.parts ?? []) : []);
+  // As a correction arrives, the record takes over the preceding work.
+  // Match the completed calls in order because providers can reuse an id.
+  const priorWork = $derived.by(() => {
+    const ids: string[] = [];
+    if (!stream?.turnId) return ids;
+    for (const [index, message] of messages.entries()) {
+      if (message.turn_id !== stream.turnId || !isPersonsMessage(message) || !hasLaterInput(index)) continue;
+      for (const part of message.parts ?? []) {
+        if (part.type === "tool_call" && !part.call.parent_call_id) ids.push(part.call.call_id);
+      }
+    }
+    return ids;
+  });
+
+  function hasLaterInput(index: number) {
+    const next = messages[index + 1];
+    return next && next.turn_id === messages[index].turn_id && isPersonsMessage(next);
+  }
+
+  const liveParts = $derived.by(() => {
+    if (!streamInView) return [];
+    const parts = stream?.parts ?? streamingStore?.parts ?? [];
+    if (!priorWork.length) return parts;
+    let matched = 0;
+    let through = -1;
+    for (const [index, part] of parts.entries()) {
+      if (part.type !== "tool_call") continue;
+      if (part.call.call_id !== priorWork[matched] || !part.call.status) break;
+      matched++;
+      through = index;
+    }
+    return parts.filter((part, index) => index > through || part.type === "text");
+  });
   const turnError = $derived(streamInView ? (stream?.turnError ?? streamingStore?.turnError ?? null) : null);
   const stopping = $derived(streamInView && (stream?.stopRequested ?? false));
   const providerRetry = $derived(
@@ -537,7 +568,14 @@
 
   const recorded = $derived.by(() => {
     const counts = new Map<string, number>();
-    return messages.map(message => {
+    return messages.map((message, index) => {
+      // Calls completed before a correction belong with the preceding input.
+      if (isPersonsMessage(message)) {
+        const active = message.turn_id && message.turn_id === stream?.turnId;
+        if ((active || (message.turn_state && RUNNING_TURN_STATES.has(message.turn_state))) && !hasLaterInput(index)) return;
+        const drawn = drawingOf((message.parts ?? []).filter((part) => part.type !== "text"));
+        return { drawn, keys: foldKeys(drawn, message.turn_id, counts) };
+      }
       if (message.role !== "assistant") return;
       const drawn = recordedDrawing(message);
       return { drawn, keys: foldKeys(drawn, message.turn_id, counts) };
@@ -864,6 +902,14 @@
         </header>
         <div class="body" class:route={!isPersonsMessage(message)}>
         {#if isPersonsMessage(message)}
+          {@const target = message.id && stream?.steeringTargets?.get(message.id)}
+          {#if target && message.turn_id}
+            <p class="waiting-note" role="status">
+              {target === message.turn_id
+                ? "Steered this turn."
+                : "The turn ended before the agent got this message. Sent from the queue in a later turn."}
+            </p>
+          {/if}
           {#if edit && edit.id === message.id}
             <form class="edit-message" onsubmit={(event) => {
               event.preventDefault();
@@ -931,15 +977,17 @@
             <button class="text-btn" disabled={isStreaming} onclick={() => retry(input)}>Send again</button>
           {/if}
         {/if}
+        {#if isPersonsMessage(message)}
+          {#each recorded[row]?.drawn ?? [] as part, index (index)}
+            {#if part.type === "tool_calls"}
+              <div class="route unanswered">
+                <ToolCallGroup entries={part.entries} turnId={message.turn_id ?? undefined} foldKey={recorded[row]?.keys[index]} />
+                {@render openable(openableResults(callsOf(part.entries)))}
+              </div>
+            {/if}
+          {/each}
+        {/if}
         {#if endedWithoutReply(message)}
-          <!-- A brief nobody typed has drawn its turn's calls with its text. -->
-          {@const unanswered = isPersonsMessage(message) ? drawingOf((message.parts ?? []).filter((part) => part.type !== "text")) : []}
-          {#if unanswered.length > 0 && unanswered[0].type === "tool_calls"}
-            <div class="route unanswered">
-              <ToolCallGroup entries={unanswered[0].entries} turnId={message.turn_id ?? undefined} foldKey={foldKeys(unanswered, message.turn_id)[0]} />
-              {@render openable(openableResults(callsOf(unanswered[0].entries)))}
-            </div>
-          {/if}
           {#if message.turn_state !== "failed" || !message.failure_message}
             <p class="turn-note" class:stopped={message.turn_state === "cancelled"}>
               {message.turn_state === "cancelled" ? stopAccount(message) ?? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
@@ -1088,12 +1136,14 @@
       {@render failureNotice(turnError.message, undefined, null, liveInterruption, turnError.provider_failure)}
     {/if}
 
-    <!-- ---- Messages held for the next turn ---- -->
+    <!-- ---- Messages held until the agent can take them ---- -->
     {#each queued as held, index (held.id)}
       <article class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
         <header class="margin">
           <span class="role-label">{authorLabel({ role: "user", origin: held.origin })}</span>
-          <span class="margin-note">held for the next turn</span>
+          <span class="margin-note" role="status">{held.steer_turn_id && !queueStands &&
+            (!stream?.turnId || held.steer_turn_id === stream.turnId)
+            ? "waiting to steer this turn" : "held for the next turn"}</span>
         </header>
         <div class="body">
           {@render pendingMessage(held.content, held.attachments)}
@@ -1115,7 +1165,8 @@
           <span class="margin-note">{
             send.unconfirmed ? (send.mayHaveArrived ? "delivery uncertain" : "not sent")
               : send.checkingDelivery ? "checking delivery"
-              : notYetSent.has(send.client_id) ? "not sent yet" : "sending"
+              : notYetSent.has(send.client_id) ? "not sent yet"
+              : send.steer_turn_id ? "sending to this turn" : send.queue_only ? "queueing" : "sending"
           }</span>
         </header>
         <div class="body">

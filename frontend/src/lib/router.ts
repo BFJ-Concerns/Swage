@@ -11,6 +11,7 @@ export type SettingsTab =
   | "generation"
   | "voice"
   | "agents"
+  | "messages"
   | "skills"
   | "commands"
   | "memory"
@@ -26,7 +27,7 @@ export type SettingsTab =
   | "accessibility";
 
 const SETTINGS_TABS: readonly SettingsTab[] = [
-  "providers", "generation", "voice", "agents", "skills", "commands", "memory", "plugins", "turn-graph",
+  "providers", "generation", "voice", "agents", "messages", "skills", "commands", "memory", "plugins", "turn-graph",
   "tools", "security", "logins", "recovery", "channels", "devices", "appearance", "accessibility",
 ];
 

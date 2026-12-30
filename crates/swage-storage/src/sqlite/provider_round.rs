@@ -137,6 +137,7 @@ impl ProviderRoundStore for SqliteStorage {
             )?;
             if responded {
                 super::workflow::record_deliveries(&tx, turn_id, None, Some(round))?;
+                super::turn_queue::steering::record(&tx, turn_id, None, Some(round))?;
             }
             tx.commit()
         })

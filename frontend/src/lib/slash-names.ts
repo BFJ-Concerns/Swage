@@ -16,6 +16,16 @@ export interface SlashContext {
   following: string;
 }
 
+/** A complete command anywhere in the draft needs a fresh turn, even
+ *  after the person has moved the caret away or dismissed suggestions. */
+export function hasSkillCommand(text: string): boolean {
+  for (const match of text.matchAll(/(?:^|\s)[(\[]*(\/[a-z0-9-]+)(?=[.,!?:;)\]]*(?:\s|$))/g)) {
+    const end = match.index + match[0].length;
+    if (!inCode(text, end - match[1].length, end)) return true;
+  }
+  return false;
+}
+
 export function slashContext(text: string, caret: number): SlashContext | null {
   const before = text.slice(0, caret);
   const match = /(?:^|\s)[(\[]*\/([a-z0-9-]*)$/.exec(before);

@@ -241,6 +241,14 @@ pub const fn gateway_silence_limit_ms(heartbeat_interval_ms: u64, silence_limit_
 pub enum ClientEvent {
     /// Send a message to the conversation, triggering a provider turn.
     SendMessage {
+        /// Deliver with this turn's next request, or queue if the turn finishes first.
+        /// A message addressed to a turn cannot answer a question.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steer_turn_id: Option<Uuid>,
+        /// Hold for the next turn even if the words could answer a question.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(optional, as = "Option<bool>")]
+        queue_only: bool,
         /// Correlates a queued acknowledgement with this client's send.
         #[serde(skip_serializing_if = "Option::is_none")]
         client_id: Option<Uuid>,
@@ -535,6 +543,8 @@ pub enum ServerEvent {
         session_id: Uuid,
         message: super::conversation::MessageView,
     },
+    /// This turn can receive a correction without ending the work in progress.
+    SteeringAvailable { turn_id: Uuid, thread_id: Uuid },
     /// A message arrived while the session's turn was running and is held
     /// for the next turn; open views show it as queued.
     MessageQueued {

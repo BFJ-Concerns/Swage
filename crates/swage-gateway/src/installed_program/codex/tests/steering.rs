@@ -1,0 +1,276 @@
+//! Follow a correction from the queue through the App Server and back to
+//! the conversation. A turn can end at any point in that exchange.
+
+use super::*;
+use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, ReceivedBy, RequestInputs};
+use swage_core::ContentPart;
+use swage_storage::{
+    ApprovalState, ApprovalStore, MessageOrigin, MessageStore, NewQueuedTurnInput,
+    QueuedTurnOptions, SqliteStorage, TurnQueueStore,
+};
+
+const IMAGE: &str = "https://example.org/map.png";
+
+struct Corrections {
+    storage: Arc<SqliteStorage>,
+    ids: Vec<Uuid>,
+    polled: AtomicBool,
+    wait_for_question: bool,
+}
+
+#[async_trait]
+impl RequestInputs for Corrections {
+    async fn pending(
+        &self,
+        execution: &TurnExecutionContext,
+        _: usize,
+        _: &[ChatMessage],
+    ) -> Result<Vec<Arrival>, AgentError> {
+        if self.wait_for_question && self.storage.list_approvals().await?.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.polled.swap(true, Ordering::Relaxed) {
+            for &id in &self.ids {
+                self.storage
+                    .enqueue_reserved_turn_input(
+                        id,
+                        NewQueuedTurnInput {
+                            session_id: execution.session_id,
+                            thread_id: execution.thread_id,
+                            turn_options: Some(QueuedTurnOptions {
+                                steer_turn_id: Some(execution.turn_id),
+                                ..Default::default()
+                            }),
+                            attended: true,
+                            own_turn: false,
+                            client_id: None,
+                            requested_model: None,
+                            skill_names: vec![],
+                            origin: MessageOrigin::User,
+                            content: "yes".into(),
+                            attachments: vec![json!({"kind":"image_url","url":IMAGE})],
+                            delivery_targets: vec![],
+                            channel_message_ids: vec![],
+                            schedule_run_id: None,
+                            limits_handed_on: None,
+                        },
+                    )
+                    .await?;
+            }
+        }
+        let mut arrivals = Vec::new();
+        for row in self
+            .storage
+            .list_queued_turn_inputs(execution.session_id)
+            .await?
+        {
+            let arrival = Arrival::new(
+                InputOrigin::Person { queued_id: row.id },
+                row.created_at,
+                vec![
+                    ContentPart::Text { text: row.content },
+                    ContentPart::ImageUrl {
+                        url: IMAGE.to_owned(),
+                    },
+                ],
+            );
+            // A still-pending row can be seen more than once.
+            arrivals.extend([arrival.clone(), arrival]);
+        }
+        Ok(arrivals)
+    }
+
+    async fn offered(&self, offers: Vec<InputOffer>) -> Result<(), AgentError> {
+        self.storage.offer_steering(offers).await?;
+        Ok(())
+    }
+}
+
+fn user_item(id: &str, text: &str) -> Value {
+    let mut content = vec![json!({"type":"text","text":text,"text_elements":[]})];
+    if id != "opening" {
+        content.push(json!({"type":"image","fileId":"uploaded-map"}));
+    }
+    json!({"jsonrpc":"2.0","method":"item/completed","params":{"completedAtMs":1,"item":{
+        "id":id, "type":"userMessage","clientId":"$client_user_message_id",
+        "content":content
+    }}})
+}
+
+fn response(id: &str) -> Value {
+    json!({"jsonrpc":"2.0","method":"rawResponse/completed","params":{"responseId":id}})
+}
+
+fn steer(id: Uuid, then: Vec<Value>) -> Value {
+    let mut events =
+        vec![json!({"jsonrpc":"2.0","id":"$request_id","result":{"turnId":"fake-turn"}})];
+    events.extend(then);
+    json!({"receive":{"method":"turn/steer","params":{
+        "threadId":"fake-thread","expectedTurnId":"fake-turn","clientUserMessageId":id,
+        "input":[{"type":"text","text":"yes"},{"type":"image","url":IMAGE}]
+    }},"send":events})
+}
+
+async fn run(
+    ids: Vec<Uuid>,
+    steps: Vec<Value>,
+    wait_for_question: bool,
+) -> (Ran<SqliteStorage>, Arc<Corrections>) {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let source = Arc::new(Corrections {
+        storage: storage.clone(),
+        ids,
+        polled: AtomicBool::new(false),
+        wait_for_question,
+    });
+    let mut scenario = vec![opening()];
+    scenario.extend(steps);
+    scenario.push(commands_stopped("fake-thread"));
+    let mut scripted = Scripted::new(json!({"steps":scenario}));
+    if wait_for_question {
+        scripted.dispatcher = attended_workspace(asked_about());
+    }
+    let ran = scripted.run_on(storage, Some(source.clone())).await;
+    assert_eq!(
+        ran.result.as_ref().expect("Codex finishes").response,
+        "done"
+    );
+    (ran, source)
+}
+
+#[tokio::test]
+async fn only_the_message_in_the_answered_request_leaves_the_queue() {
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let mut end = vec![
+        failed_command("build"),
+        user_item("correction", "yes"),
+        user_item("correction", "yes"),
+        response("answer"),
+        response("answer"),
+    ];
+    end.extend(successful_turn_notifications());
+    let (ran, _) = run(
+        vec![first, second],
+        vec![
+            turn_sending([
+                user_item("opening", "scripted turn"),
+                response("initial"),
+                started_command("build"),
+            ]),
+            steer(first, vec![]),
+            steer(second, end),
+        ],
+        false,
+    )
+    .await;
+    let receipts = ran.storage.steering_receipts(&[ran.turn_id]).await.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].offer.origin.message_id(), second);
+    assert_eq!(receipts[0].offer.round, 1);
+    assert_eq!(
+        receipts[0].request,
+        ReceivedBy::Program {
+            request_id: "answer".into(),
+            sequence: 2,
+            after_call_position: Some(0),
+        }
+    );
+    let row = ran.storage.get_message(second).await.unwrap().unwrap();
+    assert_eq!(row.turn_id, Some(ran.turn_id));
+    assert_eq!(row.content, "yes");
+    assert_eq!(row.attachments, [json!({"kind":"image_url","url":IMAGE})]);
+    let session = ran.owner.session_id();
+    let waiting = ran.storage.list_queued_turn_inputs(session).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, first);
+    // Codex may remember the first message despite never echoing its id.
+    assert!(
+        ran.storage
+            .get_program_conversation(row.thread_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn acceptance_or_an_unrelated_response_leaves_the_message_pending() {
+    let id = Uuid::new_v4();
+    let mut unrelated = response("other");
+    unrelated["params"]["turnId"] = json!("another-turn");
+    let mut wrong = user_item("different", "yes");
+    wrong["params"]["turnId"] = json!("another-turn");
+    let mut end = vec![
+        wrong,
+        user_item("changed", "no"),
+        response("before"),
+        user_item("correct", "yes"),
+        unrelated,
+        response("before"),
+    ];
+    end.extend(successful_turn_notifications());
+    let (ran, _) = run(
+        vec![id],
+        vec![
+            turn_sending([user_item("opening", "scripted turn")]),
+            steer(id, end),
+        ],
+        false,
+    )
+    .await;
+    assert!(
+        ran.storage
+            .steering_receipts(&[ran.turn_id])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(ran.storage.get_message(id).await.unwrap().is_none());
+    let turn = ran.storage.get_turn(ran.turn_id).await.unwrap().unwrap();
+    assert!(
+        ran.storage
+            .get_program_conversation(turn.thread_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_codex_that_drops_client_ids_is_not_offered_steering() {
+    let mut start = user_item("opening", "scripted turn");
+    start["params"]["item"]["clientId"] = Value::Null;
+    let mut events = vec![start, json!({"wait_ms":30})];
+    events.extend(successful_turn_notifications());
+    let (_, source) = run(vec![Uuid::new_v4()], vec![turn_sending(events)], false).await;
+    assert!(!source.polled.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn yes_during_an_approval_goes_only_to_the_agent() {
+    let id = Uuid::new_v4();
+    let (ran, _) = run(
+        vec![id],
+        vec![
+            turn_sending([
+                user_item("opening", "scripted turn"),
+                command_request("permission", "make"),
+            ]),
+            steer(id, successful_turn_notifications()),
+        ],
+        true,
+    )
+    .await;
+    let questions = ran.storage.list_approvals().await.unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].state, ApprovalState::Expired);
+    assert!(ran.frames.iter().all(|f| f["id"] != "permission"));
+    let waiting = ran
+        .storage
+        .list_queued_turn_inputs(ran.owner.session_id())
+        .await
+        .unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, id);
+}

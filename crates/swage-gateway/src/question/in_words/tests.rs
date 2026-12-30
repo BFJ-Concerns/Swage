@@ -748,3 +748,34 @@ async fn withdrawn_shown_approval_id_refuses_and_leaves_later_question_pending()
         assert_eq!(state_of(&gateway, second).await, ApprovalState::Pending);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steering_or_queueing_allow_never_answers_the_question_on_display() {
+    for choice in [
+        json!({"queue_only":true}),
+        json!({"steer_turn_id":Uuid::new_v4()}),
+    ] {
+        let gateway = started().await;
+        let open = left(&gateway, "example.org", None).await;
+        let mut frame = json!({
+            "type":"send_message", "content":"allow", "answering_approval_id":open,
+        });
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(choice.as_object().unwrap().clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::websocket::dispatch_client_message(
+            &frame.to_string(),
+            &gateway.state,
+            gateway.session_id,
+            tx,
+            std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::subscription::SubscriptionState::new(false),
+            )),
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(state_of(&gateway, open).await, ApprovalState::Pending);
+    }
+}
