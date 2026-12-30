@@ -26,7 +26,9 @@ Four tools work with runs, and each says in its own description how it is
 called: `workflow_run` starts one, `workflow_scripts` keeps the workflows a
 run can be started from by name, `workflow_inspect` looks at runs, and
 `workflow_control` answers, stops and resumes them. A session has whichever
-of them, and whichever parts of them, it was granted.
+of them, and whichever parts of them, it was granted. Where a run has a board
+(*A board for the team* below), the last two also read its discussions and
+take part in them.
 
 A run goes on without the turn that started it. Neither the ten minutes that
 `wait` allows nor stopping the reply cancels it, and its ending, a failure
@@ -405,6 +407,133 @@ if (report.wake) {
 
 A malformed kind or an empty `kinds` throws `RunEventError`. A sequence
 number is a non-negative integer.
+
+### A board for the team
+
+Workers do not see one another. Each has a session of its own, and what one
+learns reaches another only where the script carries it. A board lets the
+members of a run discuss among themselves, and lets the person read along and
+put in a word from the run's page while the work goes on. It suits work in
+which several members shape one answer, as when a writer and a developer
+settle a design between them. Workers that work apart need none, and a worker
+whose check must be independent is kept off it.
+
+A run has no board until its script opens one. Without one nothing of this
+exists for the run: no member, no discussion, and nothing added to any
+worker's turn.
+
+```js
+const writer = await session({ label: "writer", cwd: repo });
+const developer = await session({ label: "developer", cwd: repo });
+await openBoard({
+  workers: [
+    { worker_id: writer.workerId, address: "writer", responsibility: "Writes the guidance the agents read" },
+    { worker_id: developer.workerId, address: "developer", responsibility: "Builds the code that uses the guidance" },
+  ],
+});
+const question = await openDiscussion({
+  title: "What does a caller get when the last field is missing?",
+  body: "The parser returns a partial object when the last field is missing. Settle whether callers are given it, and what the guidance and the code each have to change.",
+  followers: ["writer", "developer"],
+});
+```
+
+- **`openBoard({ workers })`** gives the run its board and resolves to
+  `{ run_id }`. Each entry puts one held worker on it. `worker_id` is the
+  `workerId` of a worker that `session()` returned. `address` is the name the
+  others know it by on this board: one word, unlike any other member's, with
+  `operator` and `script` already taken. `responsibility` is a line on what
+  the worker is there to do, by which the others judge whom a point concerns.
+  The person, as `operator`, and the script, as `script`, are on every board
+  and are not listed. A place on the board belongs to that one worker. A
+  worker opened later is not on it, whatever its label or agent, and neither
+  is a child run or a worker dispatched with `agent()`. A run opens its board
+  once, so open every worker that belongs on it first.
+- **`openDiscussion({ title, body, followers })`** opens a discussion as the
+  script and resolves to `{ run_id, discussion_id, post_id }`. `followers` is
+  an array of addresses, with `operator` for the person, and may be left out.
+  The members it names are made followers and are sent the opening post.
+  Nobody else is told of the discussion. The call is journalled: on replay it
+  resolves to the discussion it opened the first time and enrols nobody again,
+  so a member who has left since stays out.
+
+A mistake in either throws `BoardError`: a worker that is not open, an
+address used twice, a second board, a follower that is not on the board.
+
+No discussion exists until someone opens it. The script opens one for a
+question it already knows the team has to settle. Members open their own, as
+many as they find useful, with the tools below. How a board behaves from then
+on is the same whoever opened the discussion:
+
+- **The whole board is open to its workers and the person.** Each can read
+  every discussion and take part in any, a worker as far as its tools reach
+  (below). The script is there only as the author of the discussions it
+  opens, and cannot read the board. Reading a run puts nobody on its board.
+- **Only followers are sent posts.** Whoever opens a discussion follows it,
+  as do the members `openDiscussion` enrols, and a worker or the person can
+  follow or leave any discussion for itself. A reply goes to the members who
+  follow at the moment it is sent, apart from its author. Reading and
+  replying make nobody a follower, so a member can put in one point and hear
+  no more of it. A new discussion is announced to nobody: the others find it
+  when they look.
+- **The board starts no turn.** A worker reads and posts during the turns the
+  script gives it, and the posts sent to it arrive as its next `send()`
+  begins, ahead of the prompt. A discussion therefore moves only as the
+  script gives its members turns, and a member that is never sent to again
+  never reads its replies.
+- **A post decides nothing.** It gives nobody a permission and answers no
+  hold. A choice the run must wait for is still a `hold`.
+- **The record stays.** After the run ends its board can still be read, and
+  takes nothing new.
+
+A worker on the board reads it through `workflow_inspect` and opens, replies,
+follows and leaves through `workflow_control`. Each tool describes that part
+of itself to a worker that has it, so a brief need not explain the board. The
+two parts are granted apart, as `workflow_board_read` and
+`workflow_board_post`, and a worker has each only as far as its grants reach:
+a `tools` list that leaves one out withholds it, which is how a worker is
+left able to read a board and not to post to it. So before a brief asks a
+worker to read the board or to reply, see that the worker has that part. The
+person does the same things from the run's page, and an agent they have
+allowed to can do them in the person's place through the same two tools.
+
+A member's brief says what the discussion is to produce and what to send
+back. The script cannot read the board, so what the team settled returns in
+the workers' replies, with a `schema` where the script branches on it:
+
+```js
+const acceptedSchema = {
+  type: "object",
+  required: ["answer"],
+  additionalProperties: false,
+  properties: { accepted_post_id: { type: "string" }, answer: { type: "string" } },
+};
+const turn = (worker) => send(
+  worker,
+  `Take discussion ${question.discussion_id} on this run's board forward: read what is new and ` +
+    "reply where you have something to add. End with a JSON object: accepted_post_id (the " +
+    "post_id of the post that states the answer you accept, left out while you accept none) " +
+    "and answer (that answer, or where the discussion stands).",
+  { schema: acceptedSchema },
+);
+let outcome = null;
+for (let round = 0; round < 4 && outcome === null; round += 1) {
+  const fromWriter = await turn(writer);
+  const fromDeveloper = await turn(developer);
+  const accepted = fromWriter?.accepted_post_id;
+  if (accepted && accepted === fromDeveloper?.accepted_post_id) {
+    outcome = { post_id: accepted, answer: fromDeveloper.answer };
+  }
+}
+```
+
+The script cannot tell whether two workers that each call the question
+settled mean the same answer, so each names the post it accepts, and the
+script takes the team to agree only where both name the same one. The
+members take their turns one after the other, so that each reads what the
+other has just posted. Given their turns side by side, each would read only
+what the others posted in the round before. Bound the rounds, as here,
+because nothing else ends a discussion.
 
 ### Budgets
 

@@ -27,6 +27,9 @@ use crate::session_policy::{CallEffect, TurnCallPolicy, review_grant};
 use crate::tool::Tool;
 use crate::validation::ValidatorCache;
 
+mod definitions;
+pub use definitions::ToolSelection;
+
 type ToolAdvertisementFilter = dyn Fn(&dyn Tool) -> bool + Send + Sync;
 
 // ---------------------------------------------------------------------------
@@ -198,6 +201,21 @@ pub trait ToolExecutionStrategy: Send + Sync {
         crate::question::QuestionError::Unavailable
     }
 
+    /// What this run may obtain through `have_tool`, for discovery only.
+    /// Without a run of its own a strategy advertises only the grants.
+    async fn discovery_access(&self) -> Option<crate::run_access::RunAccess> {
+        None
+    }
+
+    /// A model given a short list can ask for help with a wrong call.
+    async fn explain_call_error(
+        &self,
+        _view: &ToolDispatcher,
+        _ctx: &dyn ToolContext,
+        _error: &mut ToolError,
+    ) {
+    }
+
     /// Have `tool` for this call of it, which the grants gave `refusal` for:
     /// `Ok` where the turn now has it. `reviewed` says that the call goes on
     /// to a question of its own.
@@ -350,7 +368,20 @@ pub struct ToolDispatcher {
     call_policy: Option<TurnCallPolicy>,
     /// The definitions a request carries where they are not the offered
     /// tools' own: see [`ToolDispatcher::with_sent_definitions`].
-    sent_definitions: Option<Vec<Value>>,
+    sent_definitions: SentDefinitions,
+}
+
+enum SentDefinitions {
+    Current,
+    /// Include tools the turn takes after opening.
+    Kept(Vec<Value>),
+    /// Discoveries stay in the conversation, leaving the request prefix alone.
+    Fixed(FixedDefinitions),
+}
+
+enum FixedDefinitions {
+    Selected(ToolSelection, Value),
+    Settled(Vec<Value>),
 }
 
 /// The review a call of `tool` with `params` meets at dispatch: the session
@@ -472,7 +503,7 @@ impl ToolDispatcher {
             call_hook: None,
             advertisement_filter: None,
             call_policy: None,
-            sent_definitions: None,
+            sent_definitions: SentDefinitions::Current,
         }
     }
 
@@ -506,7 +537,7 @@ impl ToolDispatcher {
             call_hook: None,
             advertisement_filter: None,
             call_policy: None,
-            sent_definitions: None,
+            sent_definitions: SentDefinitions::Current,
         }
     }
 
@@ -540,7 +571,7 @@ impl ToolDispatcher {
     fn canonical_call(&self, tool: &dyn Tool, params: Value, session: &str) -> Value {
         let mut params = tool.normalise_call(params);
         operation::surfaces::bind_session(tool.name(), &mut params, session, |key| {
-            self.offers_grant(tool.name(), key)
+            self.grant_for_tool(tool, key)
         });
         params
     }
@@ -959,15 +990,26 @@ impl ToolDispatcher {
     /// sent when a tool in it is withdrawn. What may be called is untouched:
     /// a call to a tool that is listed and not offered is refused.
     pub fn with_sent_definitions(mut self, definitions: Vec<Value>) -> Self {
-        self.sent_definitions = Some(definitions);
+        self.sent_definitions = match self.sent_definitions {
+            SentDefinitions::Fixed(_) => {
+                SentDefinitions::Fixed(FixedDefinitions::Settled(definitions))
+            }
+            _ => SentDefinitions::Kept(definitions),
+        };
+        self
+    }
+
+    /// Keep the selection fixed while the opening settles which other
+    /// definitions it can still send. The call route is always sent verbatim.
+    pub fn with_fixed_definitions(mut self, selected: ToolSelection, route: Value) -> Self {
+        self.sent_definitions = SentDefinitions::Fixed(FixedDefinitions::Selected(selected, route));
         self
     }
 
     /// The tools this dispatcher offers the model, by name: registered,
     /// permitted (an approval requirement keeps a granted tool offered), and
-    /// admitted by the advertisement filter — the names `tool_definitions`
-    /// advertises, for a caller that composes text around tools and must not
-    /// name one the model cannot call.
+    /// admitted by the advertisement filter. This is the current reach used
+    /// by context elements, even when only some definitions are sent whole.
     pub fn offered_tools(&self) -> std::collections::BTreeSet<String> {
         self.offered().names
     }
@@ -990,6 +1032,16 @@ impl ToolDispatcher {
     /// Whether this grant contributes to an offered tool's definition.
     /// A tool can use this to limit recovery hints to its available parts.
     pub fn offers_grant(&self, tool_name: &str, key: &str) -> bool {
+        self.registry
+            .get(tool_name)
+            .is_some_and(|tool| self.grant_for_tool(tool.as_ref(), key))
+    }
+
+    fn grant_for_tool(&self, tool: &dyn Tool, key: &str) -> bool {
+        if !tool.offers_grant(key) {
+            return false;
+        }
+        let tool_name = tool.name();
         match check_permission(&self.permissions, key) {
             Ok(_) => self.registry.is_listed(tool_name) || self.has_taken(key),
             Err(ToolError::PermissionDenied {
@@ -1004,8 +1056,9 @@ impl ToolDispatcher {
     pub fn offers_key(&self, key: &str) -> bool {
         self.registry.list().into_iter().any(|tool| {
             operation::of_tool(tool).any(|k| k == key)
-                && self.offers_grant(tool, key)
-                && self.offered_tool(tool).is_some()
+                && self
+                    .offered_tool(tool)
+                    .is_some_and(|t| self.grant_for_tool(t.as_ref(), key))
         })
     }
 
@@ -1026,21 +1079,24 @@ impl ToolDispatcher {
     }
 
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
-        if !operation::of_tool(tool_name).any(|key| self.offers_grant(tool_name, key)) {
-            return None;
-        }
+        let tool = self.available_tool(tool_name)?;
+        operation::of_tool(tool_name)
+            .any(|key| self.grant_for_tool(tool.as_ref(), key))
+            .then_some(tool)
+    }
+
+    fn available_tool(&self, tool_name: &str) -> Option<Arc<dyn Tool>> {
         let tool = self.registry.get(tool_name)?;
         self.advertised(tool.as_ref()).then_some(tool)
     }
 
     /// Returns tool schemas suitable for `ToolCompletionRequest.tool_definitions`.
     ///
-    /// Only tools that the dispatcher would permit the agent to invoke are
-    /// advertised to the model. An approval requirement keeps a tool visible
-    /// only when a direct, wildcard, or bundle-expanded allow entry grants it;
-    /// execution then pauses for human approval before the tool runs.
+    /// Normally these are the offered tools. An opening may keep withdrawn
+    /// definitions or send a fixed selection for discovery. Dispatch always
+    /// checks the current permission for the tool itself.
     pub fn tool_definitions(&self) -> Vec<serde_json::Value> {
-        let Some(sent) = &self.sent_definitions else {
+        let SentDefinitions::Kept(sent) = &self.sent_definitions else {
             return self.definitions_beside(|_| false);
         };
         let is_sent = |name: &str| sent.iter().any(|definition| definition["name"] == name);
@@ -1056,40 +1112,125 @@ impl ToolDispatcher {
     /// `also_listed` names, offered or not: what a definition says of other
     /// tools goes by which of them are listed with it.
     pub fn definitions_beside(&self, also_listed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
+        match &self.sent_definitions {
+            SentDefinitions::Fixed(FixedDefinitions::Settled(sent)) => sent.clone(),
+            SentDefinitions::Fixed(FixedDefinitions::Selected(selected, route)) => {
+                let mut definitions =
+                    selected.beside(|name| route["name"] == name || also_listed(name));
+                definitions.push(route.clone());
+                definitions.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+                definitions
+            }
+            _ => self
+                .selection(|tool, key| self.grant_for_tool(tool, key), None)
+                .beside(also_listed),
+        }
+    }
+
+    /// Keep a full offer free of controls used only for discovery.
+    pub fn without_advertising(mut self, names: &'static [&'static str]) -> Self {
+        let previous = self.advertisement_filter.take();
+        self.with_advertisement_filter(Arc::new(move |tool| {
+            !names.contains(&tool.name()) && previous.as_ref().is_none_or(|filter| filter(tool))
+        }))
+    }
+
+    /// A grant the run may obtain by naming it is discoverable too. Use
+    /// that same test to select the tool and to project its operations.
+    pub async fn discoverable_definitions(&self) -> Vec<Value> {
+        self.discoverable_tools().await.definitions()
+    }
+
+    pub async fn discoverable_tools(&self) -> ToolSelection {
+        self.discover(None).await
+    }
+
+    /// Ask a joined tool to describe only one of its available operations.
+    pub async fn discover_operation(&self, name: &str, id: &str) -> Option<Value> {
+        self.discover(Some((name, id)))
+            .await
+            .definitions()
+            .into_iter()
+            .find(|tool| tool["name"] == name)
+    }
+
+    async fn discover(&self, part: Option<(&str, &str)>) -> ToolSelection {
+        use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
+        let access = match &self.execution_strategy {
+            Some(strategy) => strategy.discovery_access().await,
+            None => None,
+        };
+        self.selection(
+            |tool, key| {
+                let Some(access) = &access else {
+                    return self.grant_for_tool(tool, key);
+                };
+                if !tool.offers_grant(key)
+                    || !self.registry.is_listed(tool.name())
+                    || access.standing(&Resource::here(ResourceItem::Tool { name: key.into() }))
+                        == Standing::CannotHave
+                {
+                    return false;
+                }
+                match check_permission(&self.permissions, key) {
+                    Ok(_) => true,
+                    Err(ToolError::PermissionDenied {
+                        reason: swage_core::PermissionDeniedReason::NotAllowed,
+                        ..
+                    }) => !operation::named_only(key),
+                    Err(_) => false,
+                }
+            },
+            part,
+        )
+    }
+
+    fn selection(
+        &self,
+        visible: impl Fn(&dyn Tool, &str) -> bool,
+        part: Option<(&str, &str)>,
+    ) -> ToolSelection {
+        // A definition may refer to work offered through another tool.
+        // Resolve every grant in the same scope before selecting one part.
         let offered: Vec<_> = self
             .registry
             .list()
             .into_iter()
-            .filter_map(|name| self.offered_tool(name))
-            .collect();
-        let listed =
-            |name: &str| also_listed(name) || offered.iter().any(|tool| tool.name() == name);
-        offered
-            .iter()
-            .filter_map(|tool| {
-                let (mut description, mut parameters) = operation::project(tool.as_ref(), |key| {
-                    offered.iter().any(|other| {
-                        operation::of_tool(other.name()).any(|k| k == key)
-                            && self.offers_grant(other.name(), key)
-                    })
-                })?;
-                for stretch in tool.about_other_tools() {
-                    if !stretch
-                        .tools
-                        .iter()
-                        .all(|name| listed(name) || self.offers_key(name))
-                    {
-                        description = description.replacen(stretch.text, "", 1);
-                    }
-                }
-                crate::run_access::explain_needs_once(tool.as_ref(), &mut parameters, listed);
-                Some(serde_json::json!({
-                    "name": tool.name(),
-                    "description": description,
-                    "parameters": parameters,
-                }))
+            .filter_map(|name| {
+                let tool = self.available_tool(name)?;
+                let grants = operation::of_tool(name)
+                    .filter(|key| visible(tool.as_ref(), key))
+                    .collect::<Vec<_>>();
+                (!grants.is_empty()).then_some((tool, grants))
             })
-            .collect()
+            .collect();
+        let held = |key: &str| offered.iter().any(|(_, keys)| keys.contains(&key));
+        let tools = offered
+            .iter()
+            .filter_map(|(tool, grants)| {
+                let selected = part
+                    .filter(|(target, _)| *target == tool.name())
+                    .map(|(_, id)| id);
+                let (description, parameters) = operation::project(tool.as_ref(), selected, held)?;
+                Some(definitions::SelectedTool {
+                    tool: Arc::clone(tool),
+                    description,
+                    parameters,
+                    grants: grants.iter().map(|key| (*key).to_owned()).collect(),
+                })
+            })
+            .collect();
+        ToolSelection { tools }
+    }
+
+    /// Keep a refusal or an execution failure exactly as the tool gave it.
+    /// Only a mistaken name or arguments can be put right through help.
+    pub async fn explain_call_error(&self, ctx: &dyn ToolContext, error: &mut ToolError) {
+        if matches!(self.sent_definitions, SentDefinitions::Fixed(_))
+            && let Some(strategy) = &self.execution_strategy
+        {
+            strategy.explain_call_error(self, ctx, error).await;
+        }
     }
 
     /// Run the tool invocation pipeline for a single call.

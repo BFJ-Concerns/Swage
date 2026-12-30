@@ -13,7 +13,6 @@ use swage_protocol::client::resource::{
 };
 use swage_storage::Decision;
 use swage_tool::context::ToolContext;
-use swage_tool::normalisation::without_ignored_arguments;
 use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
 use swage_tool::session_policy::{CallEffect, TurnAttendance, TurnCallPolicy};
 use swage_tool::tool::{AboutOtherTools, SecretDestination};
@@ -567,8 +566,8 @@ impl Tool for BrowserActTool {
         act_definition::parameters()
     }
 
-    fn normalise_call(&self, params: Value) -> Value {
-        without_ignored_arguments(params, "action", act_definition::IGNORED)
+    fn ignored_arguments(&self) -> &[swage_tool::normalisation::IgnoredArguments] {
+        act_definition::IGNORED
     }
 
     fn approval_action_argument(&self) -> Option<&str> {

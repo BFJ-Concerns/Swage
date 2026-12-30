@@ -253,7 +253,7 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             swage_protocol::client::routes::WORKFLOW_RUN_LIST_PATH,
-            get(workflow::list_runs).post(workflow::start_inline_run),
+            get(workflow::list_runs_for_caller).post(workflow::start_inline_run),
         )
         .route(
             swage_protocol::client::routes::WORKFLOW_RUN_STANDING_PATH,
@@ -261,7 +261,15 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             swage_protocol::client::routes::WORKFLOW_RUN_PATH,
-            get(workflow::get_run),
+            get(workflow::get_run_for_caller),
+        )
+        .route(
+            swage_protocol::client::routes::WORKFLOW_BOARD_PATH,
+            get(workflow::get_board).post(workflow::post_board),
+        )
+        .route(
+            swage_protocol::client::routes::WORKFLOW_FOLLOWING_PATH,
+            post(workflow::follow_discussion),
         )
         .route(
             swage_protocol::client::routes::WORKFLOW_RUN_EVENTS_PATH,
@@ -277,7 +285,7 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             swage_protocol::client::routes::WORKFLOW_RUN_RESUME_PATH,
-            post(workflow::resume_run),
+            post(workflow::resume_run_for_caller),
         )
         .route(
             "/api/conversations/{id}/permission-preset",

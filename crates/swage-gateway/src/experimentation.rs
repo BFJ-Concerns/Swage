@@ -49,6 +49,9 @@ pub const LOCATION_MATERIAL_QUOTING: &str = "context.material_quoting";
 /// location is configured ([`only_once_configured`]).
 pub const LOCATION_CONTEXT_OPENING: &str = "context.opening";
 
+/// Which tools a session sees whole, independent of how its text is assembled.
+pub const LOCATION_TOOL_OFFER: &str = "context.tool_offer";
+
 /// The closing-account request: the text that asks the model for a final
 /// account when its last round after tool rounds returns none. The authored
 /// default (`swage_agent::closing_account::CLOSING_ACCOUNT_REQUEST`) is the

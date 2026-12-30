@@ -904,6 +904,11 @@ impl Tool for KnowledgeCurateOrientationTool {
                 "card_id": { "type": "string", "format": "uuid" },
                 "replacement_card_id": { "type": "string", "format": "uuid" }
             },
+            "oneOf": [
+                { "properties": { "operation": { "const": "author" } }, "required": ["title", "content", "observation_ids"] },
+                { "properties": { "operation": { "const": "supersede" } }, "required": ["card_id", "replacement_card_id"] },
+                { "properties": { "operation": { "const": "retire" } }, "required": ["card_id"] }
+            ],
             "required": ["operation"]
         })
     }

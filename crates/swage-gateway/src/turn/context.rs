@@ -53,6 +53,7 @@ pub(crate) fn build_assembly_elements(
     materials: Option<MaterialsElement>,
     environment: SessionEnvironment,
     available_skills: Vec<AvailableSkill>,
+    listing: Option<super::discovery::Listing>,
     offered_tools: swage_tool::registry::OfferedTools,
     tools_without_effect: Vec<swage_protocol::client::context::ToolWithoutEffect>,
     model_id: &str,
@@ -60,16 +61,21 @@ pub(crate) fn build_assembly_elements(
     hierarchy: &[(HierarchyLevel, PathBuf)],
     requested_elements: Option<&[String]>,
 ) -> Vec<Arc<dyn ContextElement>> {
+    let mut orientation = OrientationElement::new(
+        environment,
+        available_skills,
+        offered_tools.names,
+        offered_tools.secret_reference_parameters,
+    )
+    .with_tools_without_effect(tools_without_effect);
+    if let Some(listing) = listing {
+        orientation = match listing {
+            super::discovery::Listing::Tools(text) => orientation.with_tool_listing(text),
+            super::discovery::Listing::Skills(text) => orientation.with_skill_listing(text),
+        };
+    }
     let mut elements: Vec<Arc<dyn ContextElement>> = vec![
-        Arc::new(
-            OrientationElement::new(
-                environment,
-                available_skills,
-                offered_tools.names,
-                offered_tools.secret_reference_parameters,
-            )
-            .with_tools_without_effect(tools_without_effect),
-        ),
+        Arc::new(orientation),
         // Models arrive over the proxy bare: the norms their own harness
         // would have supplied come from the assembly, keyed by the coming
         // turn's model family.

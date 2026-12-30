@@ -235,7 +235,7 @@ pub(crate) async fn decide_approval_outcome(
     decide_approval_outcome_discarding(state, approval, decision, allow_after_all, None).await
 }
 
-/// Like [`decide_approval_outcome`], discarding `discard_inbox_id` in the
+/// Like [`decide_approval_outcome`], recording the answering chat and consuming its inbox message in the
 /// same SQLite transaction as the committed approval decision so a crash can
 /// never replay an accepted chat answer.
 pub(crate) async fn decide_approval_outcome_discarding(
@@ -243,12 +243,12 @@ pub(crate) async fn decide_approval_outcome_discarding(
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
     allow_after_all: bool,
-    discard_inbox_id: Option<uuid::Uuid>,
+    answer_source: Option<swage_storage::model::ChatAnswerSource>,
 ) -> Result<Option<bool>, ApiError> {
     if decision.is_approved() && matches!(approval.subject, QuestionSubject::SignIn { .. }) {
         return Err(ApiError::validation(HAND_THE_PAGE_BACK.into()));
     }
-    settle(state, approval, decision, allow_after_all, discard_inbox_id).await
+    settle(state, approval, decision, allow_after_all, answer_source).await
 }
 
 /// Storage settlement owns the decision. Delivery and retained scope follow
@@ -261,7 +261,7 @@ async fn settle(
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
     allow_after_all: bool,
-    discard_inbox_id: Option<uuid::Uuid>,
+    answer_source: Option<swage_storage::model::ChatAnswerSource>,
 ) -> Result<Option<bool>, ApiError> {
     use swage_storage::ApprovalState;
 
@@ -285,7 +285,7 @@ async fn settle(
             approval,
             decision,
             allow_after_all,
-            discard_inbox_id,
+            answer_source,
         )
         .await;
     }
@@ -303,7 +303,7 @@ async fn settle(
                 approval,
                 decision,
                 allow_after_all,
-                discard_inbox_id,
+                answer_source,
             )
             .await;
         }
@@ -372,7 +372,7 @@ async fn settle(
                     decision.alternative,
                     answer,
                     login,
-                    discard_inbox_id,
+                    answer_source.clone(),
                 )
                 .await
         }
@@ -382,7 +382,7 @@ async fn settle(
                 approval.id,
                 outcome,
                 decision.reason.as_deref(),
-                discard_inbox_id,
+                answer_source.clone(),
             )
             .await
             .map(|settled| settled.then_some(false)),
@@ -410,7 +410,7 @@ async fn settle(
                 &current,
                 decision,
                 allow_after_all,
-                discard_inbox_id,
+                answer_source,
             )
             .await;
         }

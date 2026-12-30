@@ -77,6 +77,13 @@
         ],
         "type": "object"
       },
+      "AddressedTurns": {
+        "enum": [
+          "next_turn",
+          "when_idle"
+        ],
+        "type": "string"
+      },
       "AllowStoredLoginRequest": {
         "description": "Let the agent that asked for a login use one the person already has.",
         "properties": {
@@ -783,6 +790,533 @@
           "off"
         ],
         "type": "string"
+      },
+      "BoardDelivery": {
+        "description": "One per (run, post, member). Answering and delivery are separate facts.\nLooking at progress consumes nothing.",
+        "properties": {
+          "answer_post_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/BoardDeliveryState"
+          },
+          "member_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "post_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/BoardDeliveryReason"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "post_id",
+          "member_id",
+          "reason",
+          "delivery"
+        ],
+        "type": "object"
+      },
+      "BoardDeliveryReason": {
+        "enum": [
+          "following",
+          "mention",
+          "direct",
+          "question",
+          "specialist"
+        ],
+        "type": "string"
+      },
+      "BoardDeliveryState": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "waiting",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "kind": {
+                "const": "inbox",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "at"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Evidence comes from the actual request, including tool results.",
+            "properties": {
+              "kind": {
+                "const": "sent",
+                "type": "string"
+              },
+              "notice_only": {
+                "type": "boolean"
+              },
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "turn_id",
+              "notice_only"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "missed",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BoardDestination": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "open",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "title"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "discussion_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "discussion",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "discussion_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Exactly one addressee. A link to a discussion leaves this private.",
+            "properties": {
+              "kind": {
+                "const": "direct",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BoardDirectory": {
+        "properties": {
+          "addressed_turns": {
+            "$ref": "#/components/schemas/AddressedTurns"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/BoardMember"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "addressed_turns",
+          "members"
+        ],
+        "type": "object"
+      },
+      "BoardFollowRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "discussion_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "following": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "discussion_id",
+          "following"
+        ],
+        "type": "object"
+      },
+      "BoardFollower": {
+        "properties": {
+          "discussion_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "member_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "discussion_id",
+          "member_id"
+        ],
+        "type": "object"
+      },
+      "BoardMember": {
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "responsibility": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/BoardRole"
+          }
+        },
+        "required": [
+          "id",
+          "address",
+          "responsibility",
+          "role"
+        ],
+        "type": "object"
+      },
+      "BoardPost": {
+        "description": "An opening post's id is the discussion id. Decisions and evidence\ncite (run_id, id), so the original remains available in both directions.",
+        "properties": {
+          "author_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "post": {
+            "$ref": "#/components/schemas/BoardPostRequest"
+          },
+          "posted_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/WorkflowRunEventSource",
+            "description": "Who acted, including an agent acting for the person."
+          }
+        },
+        "required": [
+          "run_id",
+          "id",
+          "seq",
+          "author_id",
+          "source",
+          "posted_at",
+          "post"
+        ],
+        "type": "object"
+      },
+      "BoardPostRequest": {
+        "additionalProperties": false,
+        "description": "Reuse request_id only to retry this send. The gateway supplies the\nauthor and snapshots followers together with these explicit targets.",
+        "properties": {
+          "addressed": {
+            "items": {
+              "$ref": "#/components/schemas/BoardTarget"
+            },
+            "type": "array"
+          },
+          "answers": {
+            "description": "Explicitly settle the author's part of a particular request.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body": {
+            "type": "string"
+          },
+          "destination": {
+            "$ref": "#/components/schemas/BoardDestination"
+          },
+          "reply_to": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "destination",
+          "body",
+          "addressed"
+        ],
+        "type": "object"
+      },
+      "BoardReceipt": {
+        "properties": {
+          "already_sent": {
+            "type": "boolean"
+          },
+          "following": {
+            "type": "boolean"
+          },
+          "goes_to": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "post": {
+            "$ref": "#/components/schemas/BoardPost"
+          }
+        },
+        "required": [
+          "post",
+          "already_sent",
+          "goes_to",
+          "following"
+        ],
+        "type": "object"
+      },
+      "BoardRole": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "operator",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "workflow",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "worker",
+                "type": "string"
+              },
+              "worker_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "worker_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Selecting this role requests new work under the script's limits.",
+            "properties": {
+              "kind": {
+                "const": "specialist",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BoardSetup": {
+        "additionalProperties": false,
+        "description": "Script-only. The person and the workflow itself belong to every board.\nA worker is identified by the journal entry that opened it.",
+        "properties": {
+          "addressed_turns": {
+            "$ref": "#/components/schemas/AddressedTurns",
+            "default": "next_turn"
+          },
+          "workers": {
+            "items": {
+              "$ref": "#/components/schemas/BoardWorker"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "workers"
+        ],
+        "type": "object"
+      },
+      "BoardTarget": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "mention",
+                "type": "string"
+              },
+              "member_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "member_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "question",
+                "type": "string"
+              },
+              "member_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "member_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "specialist",
+                "type": "string"
+              },
+              "member_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "member_id",
+              "task"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BoardWorker": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "responsibility": {
+            "type": "string"
+          },
+          "worker_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "address",
+          "responsibility"
+        ],
+        "type": "object"
       },
       "BrowserPageDialog": {
         "description": "A message a page is showing through the browser.",
@@ -19960,6 +20494,43 @@
           }
         ]
       },
+      "WorkflowBoard": {
+        "description": "A consistent view of the public discussions and their delivery records.",
+        "properties": {
+          "deliveries": {
+            "items": {
+              "$ref": "#/components/schemas/BoardDelivery"
+            },
+            "type": "array"
+          },
+          "directory": {
+            "$ref": "#/components/schemas/BoardDirectory"
+          },
+          "ended": {
+            "type": "boolean"
+          },
+          "followers": {
+            "items": {
+              "$ref": "#/components/schemas/BoardFollower"
+            },
+            "type": "array"
+          },
+          "posts": {
+            "items": {
+              "$ref": "#/components/schemas/BoardPost"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "directory",
+          "ended",
+          "posts",
+          "followers",
+          "deliveries"
+        ],
+        "type": "object"
+      },
       "WorkflowBudget": {
         "properties": {
           "max_agent_calls": {
@@ -20496,7 +21067,8 @@
               "phase",
               "workflow_call",
               "timer",
-              "await_event"
+              "await_event",
+              "board"
             ],
             "type": "string"
           },
@@ -20567,6 +21139,37 @@
       "WorkflowJournalResult": {
         "description": "A completed workflow journal entry's client-visible result. Durable\nstorage keeps this as JSON, but clients receive only one of these\nkind-specific shapes.",
         "oneOf": [
+          {
+            "properties": {
+              "discussion_id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "board",
+                "type": "string"
+              },
+              "post_id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "run_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "run_id"
+            ],
+            "type": "object"
+          },
           {
             "properties": {
               "kind": {
@@ -21561,6 +22164,9 @@
       },
       "WorkflowRunDetailResponse": {
         "properties": {
+          "has_board": {
+            "type": "boolean"
+          },
           "hold_metrics": {
             "$ref": "#/components/schemas/WorkflowHoldMetrics",
             "description": "Derived counts over those holds: what the run is still waiting on,\nwhat has been decided, and how often a decider offered something the\nhold does not accept."
@@ -28038,6 +28644,120 @@
           }
         },
         "summary": "Read a workflow run with its journal."
+      }
+    },
+    "/api/workflow-runs/{id}/board": {
+      "get": {
+        "operationId": "get_workflow_board",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowBoard"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the discussions of a workflow run."
+      },
+      "post": {
+        "operationId": "post_workflow_board",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardPostRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardReceipt"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Open or reply to a discussion."
+      }
+    },
+    "/api/workflow-runs/{id}/board/following": {
+      "post": {
+        "operationId": "follow_workflow_discussion",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardFollowRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowBoard"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Follow or leave one discussion."
       }
     },
     "/api/workflow-runs/{id}/cancel": {

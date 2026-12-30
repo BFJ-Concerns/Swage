@@ -3893,9 +3893,10 @@ secret grant. See
 
 **Session and memory** — `skill_activate`, `session_values`,
 `session_effort`, `reference_read` and `memory_read`.
-`skill_activate` loads one of the session's skills and keeps it active
-for the rest of the session (see [Commands and skills](#commands-and-skills));
-it belongs to no bundle. `session_effort`
+`skill_activate` can list the session's skills without loading any of them.
+Given a name, it loads that skill and keeps it active for the rest of the
+session (see [Commands and skills](#commands-and-skills)). It belongs to no
+bundle. `session_effort`
 reads and changes the reasoning effort of the session that calls it, as
 the composer's **Effort** menu does, and says whether a change costs the
 provider's prompt cache. It and `session_values` make up the

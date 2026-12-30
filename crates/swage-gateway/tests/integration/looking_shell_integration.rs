@@ -1849,7 +1849,8 @@ async fn a_failed_paired_edit_names_the_reader_available_to_the_agent() {
     journey(async {
         let files = Files::new();
         let mut config = granted(&["file_edit"], &[]);
-        config.permission_preset = swage_protocol::client::permission::PermissionPreset::Unrestricted;
+        config.permission_preset =
+            swage_protocol::client::permission::PermissionPreset::Unrestricted;
         let edit = json!({"changes": [{
             "path": "src/two.txt",
             "edits": [{"type":"replace", "old_text":"missing", "new_text":"updated"}]

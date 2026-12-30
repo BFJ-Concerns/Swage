@@ -24,6 +24,16 @@ use super::reached_ending::{ReachedEnding, recorded_reached_ending};
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
 
+pub(crate) async fn resume_run_for_caller(
+    state: State<AppState>,
+    caller: crate::config_change::RouteCaller,
+    path: Path<Uuid>,
+) -> Result<Json<WorkflowRun>, ApiError> {
+    let Json(mut run) = resume_run(state.clone(), path).await?;
+    super::run_projection::for_run_reader(&state, &caller, std::slice::from_mut(&mut run)).await;
+    Ok(Json(run))
+}
+
 pub async fn resume_run(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,

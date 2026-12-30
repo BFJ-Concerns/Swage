@@ -61,6 +61,8 @@ mod schedule_integration;
 mod surface_library_integration;
 #[path = "integration/surface_live_signal_integration.rs"]
 mod surface_live_signal_integration;
+#[path = "integration/workflow_board_gateway_integration.rs"]
+mod workflow_board_gateway_integration;
 #[path = "integration/workflow_metadata_gateway_integration.rs"]
 mod workflow_metadata_gateway_integration;
 #[path = "integration/workflow_resume_gateway_integration.rs"]

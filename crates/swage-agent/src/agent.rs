@@ -3021,6 +3021,11 @@ impl Agent {
         let mut held_by_stream = swage_core::ReportedHeldText::default();
         let mut finish_reason = swage_core::FinishReason::Unknown;
         let mut tool_calls = Vec::new();
+        let route = self
+            .tool_dispatcher
+            .as_ref()
+            .and_then(|d| d.registry().call_route());
+        let mut awaiting_target = std::collections::HashSet::new();
         let mut native_reasoning = Vec::new();
         let mut incomplete_reason = None;
         // The provider's own account of why it stopped, as its response witness reports it.
@@ -3435,7 +3440,16 @@ impl Agent {
                             return Err(failure);
                         }
                         Some(StreamChunk::ToolPreparing { index, name, arguments }) => {
-                            if collect_tool_calls {
+                            // Argument fragments have no name. Wait for the
+                            // target of an indirect call before showing it.
+                            if let (Some(route), Some(name)) = (route, &name) {
+                                if name == &route.name {
+                                    awaiting_target.insert(index);
+                                } else {
+                                    awaiting_target.remove(&index);
+                                }
+                            }
+                            if collect_tool_calls && !awaiting_target.contains(&index) {
                                 let _ = event_tx.send(AgentEvent::ToolPreparing { index, name, arguments });
                             }
                         }
@@ -3466,6 +3480,13 @@ impl Agent {
                 tool_calls: tool_calls.len() as u32,
             },
         });
+        if incomplete_reason.is_none() {
+            for call in &mut tool_calls {
+                if let Some(target) = self.resolve_call(call) {
+                    *call = target;
+                }
+            }
+        }
         // The round is settled as the provider answered it. The steps after
         // the model call now settle the reply the turn goes on with, and the
         // person is shown the text they return.
@@ -3976,7 +3997,7 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
         ),
         ToolError::InvalidParameters { name, message } => format!(
             "Tool error: invalid parameters for `{name}`: {}. Correct the arguments and retry.",
-            compact_tool_error_detail(message)
+            compact_tool_error_detail(message).trim_end_matches('.')
         ),
         ToolError::ExecutionFailed { name, message } => format!(
             "Tool error: `{name}` failed: {}. Use the error detail to adjust the request or retry if appropriate.",
@@ -4155,7 +4176,12 @@ impl Agent {
                 tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => break false,
-                    result = &mut dispatch => return Ok(result),
+                    mut result = &mut dispatch => {
+                        if let Err(error) = &mut result {
+                            dispatcher.explain_call_error(&ctx, error).await;
+                        }
+                        return Ok(result);
+                    }
                     Some(request) = requests.recv() => {
                         match self.answer_tool_question(request, &ctx.stop, execution, event_tx, cancel_token, approval_scope).await {
                             Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break false,
@@ -6313,6 +6339,17 @@ impl Agent {
         let Some(error) = self.required_step_error() else {
             return Ok(());
         };
+        self.fail_reply(execution, text, reply_events, &error).await;
+        Err(error)
+    }
+
+    async fn fail_reply(
+        &self,
+        execution: &TurnExecutionContext,
+        text: &str,
+        reply_events: &mut ReplyEvents<'_>,
+        error: &AgentError,
+    ) {
         let message = error.to_string();
         self.record_failed_reply(
             execution,
@@ -6325,7 +6362,6 @@ impl Agent {
             reply_events,
         )
         .await;
-        Err(error)
     }
 
     /// Keep the partial reply when a turn fails.

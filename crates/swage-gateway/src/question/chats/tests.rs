@@ -1973,3 +1973,83 @@ async fn bare_allow_reaches_only_an_open_question_with_no_later_closure_elsewher
     assert_eq!(gateway.waiting().await.len(), 1, "{response}");
     assert!(response.contains("Which question"), "{response}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_telegram_replies_are_for_the_agent_even_beside_a_question() {
+    let gateway = started().await;
+    let chat = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let question = put(&gateway).await;
+    for words in [
+        "undo that",
+        "keep it",
+        "approved",
+        "allow it",
+        "reject it",
+        "yes",
+        "no",
+    ] {
+        let reply = answer_with_origin_meta(
+            &gateway.state,
+            &chat,
+            gateway.session_id,
+            words,
+            Utc::now(),
+            None,
+            Some(12),
+            Some(11),
+        )
+        .await
+        .unwrap();
+        assert!(reply.is_none(), "{words} should reach the agent");
+    }
+    assert_eq!(gateway.waiting().await[0].id, question.id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn losing_the_answering_chat_cannot_leave_a_decision_from_elsewhere() {
+    use crate::channel_gateway::drain_channel_queue_checked;
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    linked(&gateway, "other", Some(gateway.session_id)).await;
+    let question = put(&gateway).await;
+    sent(&gateway, "allow").await;
+    gateway
+        .storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+        "CREATE TRIGGER interrupt_answer BEFORE UPDATE OF answered_here ON approval_chat_deliveries
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;"
+    )
+        })
+        .await
+        .unwrap();
+    let _ = drain_channel_queue_checked(&gateway.state).await;
+    assert_eq!(gateway.waiting().await.len(), 1);
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .list_pending_channel_messages()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    gateway
+        .storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER interrupt_answer"))
+        .await
+        .unwrap();
+    drain_channel_queue_checked(&gateway.state).await.unwrap();
+    assert!(gateway.waiting().await.is_empty());
+    for chat in ["own", "other"] {
+        let records = gateway
+            .state
+            .storage
+            .chat_delivery_records_for("dev_dm", "local", chat)
+            .await
+            .unwrap();
+        assert_eq!(records[0].question.id, question.id);
+        assert_eq!(records[0].answered_here, chat == "own");
+    }
+}

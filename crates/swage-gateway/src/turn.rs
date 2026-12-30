@@ -60,6 +60,7 @@ mod delegated_model;
 mod delegation;
 mod detached_delivery;
 pub(crate) use detached_delivery::{deliver_workflow_arrivals, retry_workflow_notices};
+pub(crate) mod discovery;
 mod dispatcher;
 mod dispatcher_settlement;
 mod entry_points;
@@ -118,6 +119,7 @@ pub(crate) use runtime_launch::effort_capability_for_model;
 use runtime_launch::{RuntimeLaunch, launch_turn_runtime};
 pub(crate) use runtime_launch::{
     model_output_limit, requested_effort, resolve_turn_effort, served_effort, settle_output_limit,
+    tools_withheld,
 };
 use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,
@@ -1119,6 +1121,18 @@ async fn coordinate_turn(
     // Skill discovery, topic memory loading, and assembly search paths all use
     // the root retained when this application state was constructed.
     let swage_root = resolve_swage_root(state);
+
+    // Only an admitted, planned worker call can collect board updates.
+    // A fallback reuses the message the first attempt already recorded.
+    let content =
+        if workflow_run_id.is_some() && agent_call_scope.is_some() && !reuse_persisted_input {
+            Box::pin(crate::workflow::with_board_posts(
+                state, &session, &config, content,
+            ))
+            .await?
+        } else {
+            content
+        };
 
     // Step 4: Ensure the turn exists before any hook execution so the raw
     // input is recorded durably even when inbound processing blocks the turn.
@@ -2150,7 +2164,7 @@ async fn coordinate_turn(
     if !matches!(settled, Ok(SettledDispatcher::Ready(_))) {
         state.plugins.stop_kept(session_id);
     }
-    let dispatcher_build = match settled? {
+    let mut dispatcher_build = match settled? {
         SettledDispatcher::Ready(build) => *build,
         SettledDispatcher::Ended => return Ok(()),
     };
@@ -2176,6 +2190,17 @@ async fn coordinate_turn(
     let operator_guidance = operator_guidance_rules(Some(swage_root), &workspace_policy);
     let hierarchy = configuration_hierarchy(swage_root, &scope, Some(&session.agent_id));
 
+    let tokeniser = assembly_tokeniser(&config);
+    let listing;
+    (dispatcher_build.dispatcher, listing) = discovery::prepare(
+        dispatcher_build.dispatcher,
+        context_choices.offer,
+        &config,
+        standing_opening.as_ref(),
+        &available_skills,
+        &tokeniser,
+    )
+    .await;
     let lent = opening::lent(&workspace_policy, reference_materials.as_ref());
     let elements = build_assembly_elements(
         &config.instructions,
@@ -2186,6 +2211,7 @@ async fn coordinate_turn(
         reference_materials,
         environment,
         available_skills,
+        listing,
         offered_tools,
         config.tools_without_effect.clone(),
         config.default_model_id(),
@@ -2217,7 +2243,6 @@ async fn coordinate_turn(
             return Err(error.into());
         }
     };
-    let tokeniser = assembly_tokeniser(&config);
 
     let mut context_program = heap_future::build(|| {
         ContextProgram::select(
