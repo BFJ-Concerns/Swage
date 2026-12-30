@@ -369,6 +369,7 @@ pub(super) struct ContextChoices {
     pub(super) working_norms_scaffold: swage_context::working_norms::WorkingNormsScaffold,
     pub(super) material_quoting: crate::material::MaterialQuoting,
     pub(super) opening: super::opening::OpeningPolicy,
+    pub(super) offer: super::discovery::Policy,
 }
 
 const WORKING_NORMS_AUTHORED_V1: &str = "authored-v1";
@@ -455,6 +456,9 @@ pub(super) async fn select_context_assembly(
         assembly_name: decision.variant,
         working_norms_scaffold,
         material_quoting,
+        offer: super::discovery::select_policy(state, &config.experimentation, session_id, turn_id)
+            .await
+            .map_err(|error| GatewayError::ConfigError(error.to_string()))?,
         opening: super::opening::select_policy(state, &config.experimentation, session_id, turn_id)
             .await
             .map_err(|error| GatewayError::ConfigError(error.to_string()))?,

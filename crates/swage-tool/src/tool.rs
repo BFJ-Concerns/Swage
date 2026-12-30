@@ -145,12 +145,18 @@ pub trait Tool: Send + Sync {
     /// returns is what `effect`, the permission review, an approval
     /// question, the schema, `validate_call` and `execute` are given; the
     /// call's record keeps the arguments as raised beside it. The default
-    /// returns `params` unchanged. An override only discards, leaves what it
+    /// discards only what `ignored_arguments` declares for the action.
+    /// An override only discards, leaves what it
     /// does not recognise for the schema to refuse, and is a pure function
     /// of `params` with no I/O: `crate::normalisation` has the whole
     /// contract and the helper for a tool whose argument names an action.
     fn normalise_call(&self, params: Value) -> Value {
-        params
+        crate::normalisation::without_ignored_arguments(params, "action", self.ignored_arguments())
+    }
+
+    /// Arguments an action never reads, shared by normalisation and help.
+    fn ignored_arguments(&self) -> &[crate::normalisation::IgnoredArguments] {
+        &[]
     }
 
     /// What this invocation can do outside the conversation. Classify the
@@ -233,14 +239,6 @@ pub trait Tool: Send + Sync {
     /// to nobody, and a call of it is refused with this.
     fn cannot_work_here(&self) -> Option<String> {
         None
-    }
-
-    /// Whether the tool serves only those who use a skill for its kind of
-    /// work. An agent given every tool is told of it where a skill that is
-    /// switched on names it among its `tools`, and one given it by name always
-    /// is. The grant stands either way.
-    fn comes_with_a_skill(&self) -> bool {
-        false
     }
 
     /// A tool with preparation before its work can take responsibility for

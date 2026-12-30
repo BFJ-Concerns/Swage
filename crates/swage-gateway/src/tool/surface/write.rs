@@ -15,9 +15,9 @@ use super::{Offered, WRITE_TOOL, failed, invalid, naming_surface_page, surface_i
 use crate::tool::exact_text_replacement::replace_exact_text;
 use crate::{config_change::RouteCaller, state::AppState, surface};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum Change {
+pub(super) enum Change {
     Create {
         title: String,
     },

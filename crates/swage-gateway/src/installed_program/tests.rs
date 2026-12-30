@@ -253,6 +253,7 @@ struct Session {
     here: bool,
     schema: Option<(Value, u32)>,
     answers: Vec<ApprovalDecisionValue>,
+    discover: bool,
     /// Stop the turn once a question is open that nobody answers.
     stops_at_an_open_question: bool,
     /// Withdraw the session's leave to write while a question is open.
@@ -394,6 +395,7 @@ impl Session {
             here: true,
             schema: None,
             answers: Vec::new(),
+            discover: false,
             stops_at_an_open_question: false,
             withdraws_at_an_open_question: false,
             limits: crate::turn::Limits::NONE,
@@ -405,18 +407,27 @@ impl Session {
         self.folder.path().canonicalize().unwrap().join("work")
     }
 
-    fn dispatcher() -> ToolDispatcher {
+    fn dispatcher(discover: bool) -> ToolDispatcher {
         let tools: [Arc<dyn Tool>; 4] = [
             Arc::new(NamedTool::echoing("note")),
             Arc::new(NamedTool::new("shell")),
             Arc::new(NamedTool::new("file_read")),
             Arc::new(NamedTool::new("file_write")),
         ];
+        let base = Arc::new(ToolDispatcher::allow_all(tools));
+        let mut registry = base.registry().withholding(&[]);
+        if discover {
+            crate::turn::discovery::register(&mut registry, base).unwrap();
+        }
         ToolDispatcher::new(
-            Arc::clone(ToolDispatcher::allow_all(tools).registry()),
+            Arc::new(registry),
             PermissionConfig {
                 allow: vec!["*".into()],
-                deny: Vec::new(),
+                deny: if discover {
+                    vec!["file_read".into()]
+                } else {
+                    Vec::new()
+                },
                 bundles: Default::default(),
                 require_approval: ["shell", "file_write"]
                     .map(|name| RequireApprovalEntry {
@@ -496,7 +507,7 @@ impl Session {
                 "the program runs the model",
             )))
             .storage(self.state.storage.clone())
-            .tool_dispatcher(Self::dispatcher())
+            .tool_dispatcher(Self::dispatcher(self.discover))
             .leak_detector(Arc::new(swage_safety::LeakDetector::default()))
             .approval_registrar(crate::turn::build_approval_registrar(
                 self.state.approval_channels.clone(),
@@ -2462,7 +2473,7 @@ async fn what_antigravity_lacks_is_settled_as_for_the_session_s_own_tools() {
 #[tokio::test]
 async fn antigravity_waits_once_for_a_tool_the_handing_agent_lacked() {
     let mut session = Session::new(Program::Antigravity).await;
-    (session.state).replace_tool_dispatcher(Session::dispatcher());
+    (session.state).replace_tool_dispatcher(Session::dispatcher(false));
     let workspace = session.workspace().canonicalize().unwrap();
     session.limits = crate::turn::Limits::of(swage_tool::run_access::RunAccess::default());
     session.answers = vec![ApprovalDecisionValue::Approved];
@@ -2856,4 +2867,66 @@ async fn antigravity_cut_short_leaves_the_turn_what_it_had_counted() {
         assert!(ran.result.is_err(), "{:?}", ran.result);
         assert_eq!(session.cost(&ran).await, (Some(107), None), "{cut:?}");
     }
+}
+
+#[tokio::test]
+async fn discovery_calls_over_the_program_link_keep_the_targets_questions_and_denials() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.discover = true;
+    session.answers = vec![
+        ApprovalDecisionValue::Rejected,
+        ApprovalDecisionValue::Approved,
+    ];
+    let ran = session
+        .run(
+            vec![user("Write a file.")],
+            "Write a file.",
+            [part(|mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("with-discovery")).await;
+                let config: Value =
+                    serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                let server = &config["mcpServers"]["session"];
+                let url = server["url"].as_str().unwrap();
+                let key = server["headers"]["Authorization"].as_str().unwrap();
+                for (arguments, failed) in [
+                    (json!({}), true),
+                    (json!({"tool":"file_read","arguments":{"path":"a"}}), true),
+                    (
+                        json!({"tool":"file_write","arguments":{"path":"a","content":"a"}}),
+                        true,
+                    ),
+                    (
+                        json!({"tool":"file_write","arguments":{"path":"b","content":"b"}}),
+                        false,
+                    ),
+                ] {
+                    let reply = over_the_link(
+                        url,
+                        key,
+                        "tools/call",
+                        json!({"name":"tool_call","arguments":arguments}),
+                    )
+                    .await;
+                    assert_eq!(reply["isError"], failed, "{reply}");
+                }
+                claude_says(&mut stage, "m1", "Done.").await;
+                stage.say(claude_done()).await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Done.");
+    assert_eq!(ran.questions(), ["file_write", "file_write"]);
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.tool.as_str())
+            .collect::<Vec<_>>(),
+        ["tool_call", "file_read", "file_write", "file_write"]
+    );
 }
