@@ -687,6 +687,7 @@ async fn startup_sends_only_the_outstanding_copy_and_warns_about_the_missing_rec
             },
             &targets[0],
             "Saved answer",
+            None,
             || true
         )
         .await
@@ -1271,5 +1272,364 @@ async fn resumed_schedule_report_starts_no_further_destination_or_telegram_part_
         tg_sent.lock().unwrap().len(),
         1,
         "part 2 must not be sent after shutdown began"
+    );
+}
+
+async fn mock_telegram_holding_get_me() -> (
+    String,
+    Arc<Mutex<Vec<String>>>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let holding = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let app = axum::Router::new()
+        .route(
+            "/bot{token}/getMe",
+            axum::routing::post({
+                let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
+                move || {
+                    let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
+                    async move {
+                        holding.notify_one();
+                        release.notified().await;
+                        axum::Json(serde_json::json!({ "ok": true, "result": { "id": 12345 } }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/bot{token}/sendMessage",
+            axum::routing::post({
+                let sent = Arc::clone(&sent);
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        sent.lock()
+                            .unwrap()
+                            .push(body["text"].as_str().unwrap_or_default().to_owned());
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "result": { "message_id": 1 }
+                        }))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (address, sent, holding, release)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_telegram_schedule_withdrawn_while_get_me_is_in_flight_is_not_sent() {
+    use swage_protocol::client::schedule::UpdateScheduleRequest;
+    use swage_storage::{
+        NewSchedule, ScheduleCreator, ScheduleKind, ScheduleStatus, SessionPolicy,
+    };
+
+    let (base_url, sent, holding, release) = mock_telegram_holding_get_me().await;
+    let mut state = gateway(vec![]);
+    state.telegram = Some(Arc::new(
+        crate::telegram::TelegramClient::new(crate::telegram::TelegramClientConfig {
+            base_url,
+            token: "fresh-token".into(),
+            request_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    ));
+    let session_id = chats_session(&state).await;
+    let tg_target = DeliveryTarget::Channel {
+        integration: ExternalChannelIntegration::Telegram,
+        account: "12345".into(),
+        conversation: "777".into(),
+    };
+    let schedule = state
+        .storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "resumed telegram getMe withdrawal".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "every 1 hours".into(),
+            session_policy: SessionPolicy::Continuation { session_id },
+            creator: ScheduleCreator::User,
+            delivery_routing: serde_json::to_value(DeliveryRoutingRequest {
+                deliver_to_origin: false,
+                home_target: None,
+                explicit_targets: vec![tg_target.clone()],
+                store_local_output: false,
+            })
+            .unwrap(),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+    let turn = recorded_pending_turn(&state, session_id, "Resumed report".into()).await;
+
+    let sending = tokio::spawn({
+        let state = state.clone();
+        let turn = turn.clone();
+        async move {
+            pending::answer_batch(
+                &state,
+                session_id,
+                turn.id,
+                vec![(
+                    turn,
+                    ReplyTargets {
+                        replied: Vec::new(),
+                        output: vec![(schedule.id, tg_target)],
+                        withheld_output: Vec::new(),
+                        unresolved: false,
+                    },
+                )],
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), holding.notified())
+        .await
+        .expect("getMe should be in flight");
+
+    crate::schedule::update_schedule(
+        &state,
+        schedule.id,
+        UpdateScheduleRequest {
+            routing: Some(DeliveryRoutingRequest {
+                deliver_to_origin: false,
+                home_target: None,
+                explicit_targets: Vec::new(),
+                store_local_output: true,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    release.notify_one();
+
+    let result = sending.await.unwrap();
+    assert!(
+        result.is_err(),
+        "withdrawn destination should report failure"
+    );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "withdrawn Telegram chat must not receive sendMessage after getMe returns"
+    );
+    let log = state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].status, "failed");
+    assert!(
+        log[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("removed from the schedule")),
+        "{:?}",
+        log[0].error
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_completed_chat_reply_stops_sending_when_shutdown_begins() {
+    // Part A: two webhook destinations — hold first open, start shutdown,
+    // release first -> second is never claimed or sent.
+    let first_received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let holding = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let first_app = axum::Router::new().fallback({
+        let (received, holding, release) = (
+            Arc::clone(&first_received),
+            Arc::clone(&holding),
+            Arc::clone(&release),
+        );
+        move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let (received, holding, release) = (
+                Arc::clone(&received),
+                Arc::clone(&holding),
+                Arc::clone(&release),
+            );
+            async move {
+                received
+                    .lock()
+                    .unwrap()
+                    .push(body["content"].as_str().unwrap_or_default().to_owned());
+                holding.notify_one();
+                release.notified().await;
+                axum::http::StatusCode::OK
+            }
+        }
+    });
+    let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_target = DeliveryTarget::Webhook {
+        url: format!("http://{}", first_listener.local_addr().unwrap()),
+    };
+    tokio::spawn(async move { axum::serve(first_listener, first_app).await.unwrap() });
+    let second_chat = Chat::open().await;
+    let second_target = second_chat.target();
+
+    let state = gateway(vec![]);
+    let session_id = chats_session(&state).await;
+    let turn = recorded_pending_turn(&state, session_id, "Completed reply".into()).await;
+
+    let sending = tokio::spawn({
+        let state = state.clone();
+        let turn = turn.clone();
+        async move {
+            pending::answer_batch(
+                &state,
+                session_id,
+                turn.id,
+                vec![(
+                    turn,
+                    ReplyTargets {
+                        replied: vec![first_target, second_target],
+                        output: Vec::new(),
+                        withheld_output: Vec::new(),
+                        unresolved: false,
+                    },
+                )],
+            )
+            .await
+        }
+    });
+    holding.notified().await;
+    state
+        .turn_shutdown_started
+        .store(true, std::sync::atomic::Ordering::Release);
+    release.notify_one();
+    sending.await.unwrap().unwrap();
+
+    assert_eq!(
+        first_received.lock().unwrap().as_slice(),
+        ["Completed reply"]
+    );
+    assert!(
+        second_chat.received().is_empty(),
+        "second destination of an ordinary chat reply must not be sent after shutdown began"
+    );
+    let left_pending = state.storage.pending_chat_deliveries().await.unwrap();
+    assert_eq!(left_pending.len(), 1);
+    assert!(
+        !left_pending[0].sending,
+        "unclaimed second destination must remain sending=false for next startup"
+    );
+
+    // Part B: multi-part Telegram ordinary chat reply — hold part 1 open, start
+    // shutdown, release part 1 -> part 2 is never sent.
+    let (base_url, tg_sent, tg_holding, tg_release) = mock_telegram_holding_first().await;
+    let mut tg_state = gateway(vec![]);
+    tg_state.telegram = Some(Arc::new(
+        crate::telegram::TelegramClient::new(crate::telegram::TelegramClientConfig {
+            base_url,
+            token: "test-token".into(),
+            request_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    ));
+    let tg_session = chats_session(&tg_state).await;
+    let tg_target = DeliveryTarget::Channel {
+        integration: ExternalChannelIntegration::Telegram,
+        account: "12345".into(),
+        conversation: "777".into(),
+    };
+    let tg_turn = recorded_pending_turn(&tg_state, tg_session, "c".repeat(5_000)).await;
+    let tg_sending = tokio::spawn({
+        let state = tg_state.clone();
+        let turn = tg_turn.clone();
+        async move {
+            pending::answer_batch(
+                &state,
+                tg_session,
+                turn.id,
+                vec![(
+                    turn,
+                    ReplyTargets {
+                        replied: vec![tg_target],
+                        output: Vec::new(),
+                        withheld_output: Vec::new(),
+                        unresolved: false,
+                    },
+                )],
+            )
+            .await
+        }
+    });
+    tg_holding.notified().await;
+    tg_state
+        .turn_shutdown_started
+        .store(true, std::sync::atomic::Ordering::Release);
+    tg_release.notify_one();
+    let _ = tg_sending.await.unwrap();
+    assert_eq!(
+        tg_sent.lock().unwrap().len(),
+        1,
+        "part 2 of an ordinary Telegram reply must not be sent after shutdown began"
+    );
+
+    // Part C: ordinary Telegram chat reply waiting in getMe when shutdown begins
+    // -> no sendMessage goes out and pending row is reset to sending=false.
+    let (gm_url, gm_sent, gm_holding, gm_release) = mock_telegram_holding_get_me().await;
+    let mut gm_state = gateway(vec![]);
+    gm_state.telegram = Some(Arc::new(
+        crate::telegram::TelegramClient::new(crate::telegram::TelegramClientConfig {
+            base_url: gm_url,
+            token: "fresh-token".into(),
+            request_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    ));
+    let gm_session = chats_session(&gm_state).await;
+    let gm_target = DeliveryTarget::Channel {
+        integration: ExternalChannelIntegration::Telegram,
+        account: "12345".into(),
+        conversation: "777".into(),
+    };
+    let gm_turn = recorded_pending_turn(&gm_state, gm_session, "Wait for getMe".into()).await;
+    let gm_sending = tokio::spawn({
+        let state = gm_state.clone();
+        let turn = gm_turn.clone();
+        async move {
+            pending::answer_batch(
+                &state,
+                gm_session,
+                turn.id,
+                vec![(
+                    turn,
+                    ReplyTargets {
+                        replied: vec![gm_target],
+                        output: Vec::new(),
+                        withheld_output: Vec::new(),
+                        unresolved: false,
+                    },
+                )],
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), gm_holding.notified())
+        .await
+        .expect("getMe should be in flight");
+    gm_state
+        .turn_shutdown_started
+        .store(true, std::sync::atomic::Ordering::Release);
+    gm_release.notify_one();
+    gm_sending.await.unwrap().unwrap();
+    assert!(
+        gm_sent.lock().unwrap().is_empty(),
+        "no sendMessage should leave when shutdown starts during getMe"
+    );
+    let gm_pending = gm_state.storage.pending_chat_deliveries().await.unwrap();
+    assert_eq!(gm_pending.len(), 1);
+    assert!(
+        !gm_pending[0].sending,
+        "stopped row must be reset to sending=false so the next startup sends it cleanly"
     );
 }

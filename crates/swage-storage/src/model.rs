@@ -4054,12 +4054,44 @@ impl QueuedTurnInput {
                         && !options.continues_work()
                 })
         };
+        // Two separate schedule runs never share a turn, nor does a schedule
+        // run share a turn with an external channel message: each has its own
+        // authorised recipients and must not carry another run's or chat's
+        // answer there.
+        let separate_schedule_work = match (self.schedule_run_id, other.schedule_run_id) {
+            (Some(a), Some(b)) => a != b,
+            (Some(_), None) => {
+                !other.delivery_targets.is_empty() || !other.channel_message_ids.is_empty()
+            }
+            (None, Some(_)) => {
+                !self.delivery_targets.is_empty() || !self.channel_message_ids.is_empty()
+            }
+            (None, None) => false,
+        };
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
             // Work handed on keeps its limits, and what a person wrote has
             // none, so the two never run as one turn.
             && self.limits_handed_on == other.limits_handed_on
+            && !separate_schedule_work
             && (self.id == other.id || (batchable(self) && batchable(other)))
+    }
+
+    /// Length of the longest leading group in `queued` whose members can all
+    /// share one turn pairwise.
+    pub fn group_len(queued: &[Self]) -> usize {
+        let mut len = 0;
+        for item in queued {
+            if queued[..len]
+                .iter()
+                .all(|prior| item.shares_turn_with(prior))
+            {
+                len += 1;
+            } else {
+                break;
+            }
+        }
+        len
     }
 }
 

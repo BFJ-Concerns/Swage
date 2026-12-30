@@ -1604,3 +1604,240 @@ async fn a_destination_withdrawn_while_an_earlier_destination_is_receiving_is_no
     assert_eq!(second.received(), ["report"]);
     assert_eq!(retried.state, ScheduleRunState::Completed);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_schedules_waiting_behind_a_busy_conversation_run_in_separate_turns_and_do_not_cross_deliver()
+ {
+    use swage_core::{FinishReason, StreamChunk};
+
+    let fixture = fixture(0, |_| {}).await;
+    let (provider, captured) = crate::test_support::CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::Delta {
+                content: "Report for A".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "Report for B".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]);
+    let (state, session_id) = crate::test_support::make_state_with_provider_and_root(
+        Arc::new(provider),
+        fixture.storage.clone(),
+        None,
+    )
+    .await;
+
+    let recipient_a = Destination::new([]).await;
+    let recipient_b = Destination::new([]).await;
+
+    let mut create_a = request("true", ScriptFollowUp::WakeAgent);
+    create_a.message = "Prepare report A".into();
+    create_a.script = None;
+    create_a.session = SessionPolicy::Continuation { session_id };
+    create_a.routing = Some(to(&[&recipient_a]));
+    let id_a = crate::schedule::create_schedule(&state, create_a, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+
+    let mut create_b = request("true", ScriptFollowUp::WakeAgent);
+    create_b.message = "Prepare report B".into();
+    create_b.script = None;
+    create_b.session = SessionPolicy::Continuation { session_id };
+    create_b.routing = Some(to(&[&recipient_b]));
+    let id_b = crate::schedule::create_schedule(&state, create_b, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+
+    // Hold the session busy and fire both schedules so both wait in turn_queue.
+    state
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
+    let queued_a = crate::schedule::trigger_schedule(&state, id_a)
+        .await
+        .unwrap()
+        .run;
+    let queued_b = crate::schedule::trigger_schedule(&state, id_b)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(queued_a.state, ScheduleRunState::Pending);
+    assert_eq!(queued_b.state, ScheduleRunState::Pending);
+
+    // Withdraw A's recipient before the conversation frees up.
+    crate::schedule::update_schedule(
+        &state,
+        id_a,
+        wire::UpdateScheduleRequest {
+            routing: Some(DeliveryRoutingRequest {
+                deliver_to_origin: false,
+                home_target: None,
+                explicit_targets: Vec::new(),
+                store_local_output: true,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    state.vacate_session(session_id).await;
+    let _ = crate::turn_queue::drain_queue(&state, session_id).await;
+
+    // Wait for both runs to settle (Turn 1 hands off to Turn 2 via spawn_drain_after).
+    let settled_b = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let run = latest_run(&state, id_b).await;
+            if !matches!(
+                run.state,
+                ScheduleRunState::Pending | ScheduleRunState::Running
+            ) {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("second queued schedule run should settle on its own turn");
+    let settled_a = latest_run(&state, id_a).await;
+
+    assert_ne!(
+        settled_a.turn_id, settled_b.turn_id,
+        "each queued schedule run must execute in its own turn"
+    );
+    assert!(
+        recipient_a.received().is_empty(),
+        "withdrawn recipient A must receive nothing"
+    );
+    assert_eq!(
+        recipient_b.received(),
+        ["Report for B"],
+        "recipient B must receive only B's report and never A's"
+    );
+    assert_eq!(settled_a.state, ScheduleRunState::Failed);
+    assert_eq!(settled_b.state, ScheduleRunState::Completed);
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2, "expected two separate provider rounds");
+    let first_prompt = requests[0]
+        .messages
+        .iter()
+        .map(|m| m.text_content())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(first_prompt.contains("Prepare report A"), "{first_prompt}");
+    assert!(
+        !first_prompt.contains("Prepare report B"),
+        "first turn must not combine B's brief into A's turn: {first_prompt}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_telegram_destination_withdrawn_while_get_me_is_in_flight_is_not_sent() {
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let holding = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = axum::Router::new()
+        .route(
+            "/{token}/getMe",
+            axum::routing::post({
+                let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
+                move || {
+                    let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
+                    async move {
+                        holding.notify_one();
+                        release.notified().await;
+                        axum::Json(serde_json::json!({ "ok": true, "result": { "id": BOT } }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/{token}/sendMessage",
+            axum::routing::post({
+                let sent = Arc::clone(&sent);
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        sent.lock()
+                            .unwrap()
+                            .push(body["text"].as_str().unwrap_or_default().to_owned());
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "result": { "message_id": 1 }
+                        }))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut fixture = fixture(0, |_| {}).await;
+    fixture.state.telegram = Some(Arc::new(
+        TelegramClient::new(TelegramClientConfig {
+            base_url: url,
+            token: "fresh-token".into(),
+            request_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    ));
+    let mut routing = to(&[]);
+    routing.explicit_targets = vec![DeliveryTarget::Channel {
+        integration: swage_protocol::client::delivery::ExternalChannelIntegration::Telegram,
+        account: BOT.to_string(),
+        conversation: "42".into(),
+    }];
+    let id = schedule(&fixture.state, "echo report", routing).await;
+
+    let running = tokio::spawn({
+        let state = fixture.state.clone();
+        async move { crate::schedule::trigger_schedule(&state, id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), holding.notified())
+        .await
+        .expect("getMe should be in flight");
+
+    // Withdraw the Telegram chat while getMe is still waiting.
+    crate::schedule::update_schedule(
+        &fixture.state,
+        id,
+        wire::UpdateScheduleRequest {
+            routing: Some(DeliveryRoutingRequest {
+                deliver_to_origin: false,
+                home_target: None,
+                explicit_targets: Vec::new(),
+                store_local_output: true,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    release.notify_one();
+
+    let settled = running.await.unwrap().unwrap().run;
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "withdrawn Telegram chat must not receive sendMessage after getMe returns"
+    );
+    assert_eq!(settled.state, ScheduleRunState::Failed);
+    assert_eq!(settled.deliveries.len(), 1);
+    assert_eq!(settled.deliveries[0].status, Failed);
+    let problem = settled.deliveries[0]
+        .problem
+        .as_deref()
+        .expect("withdrawn destination must explain why it was held back");
+    assert!(problem.contains("removed from the schedule"), "{problem}");
+}

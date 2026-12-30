@@ -30,11 +30,11 @@ pub(super) fn for_targets(
         .collect()
 }
 
-async fn send(state: &AppState, deliveries: &[ChatDelivery]) -> Deliveries {
+async fn send(state: &AppState, deliveries: &[(ChatDelivery, bool)]) -> Deliveries {
     let _sending = state.sends.token();
     let mut attempts = Vec::new();
     let mut warning_error = None;
-    for item in deliveries {
+    for (item, allow_during_shutdown) in deliveries {
         let Some(target) = &item.target else {
             if let Err(error) = unreadable_address(state, item).await {
                 warning_error.get_or_insert(error);
@@ -51,6 +51,7 @@ async fn send(state: &AppState, deliveries: &[ChatDelivery]) -> Deliveries {
             content: &item.content,
             question: None,
             pending: Some(item),
+            allow_during_shutdown: *allow_during_shutdown,
         });
     }
     let mut sent = super::send_attempts(state, attempts).await;
@@ -109,13 +110,10 @@ async fn warn_conversation(
 pub(super) async fn prepare_and_send(
     state: &AppState,
     source: ReplySource,
-    deliveries: Vec<ChatDelivery>,
+    deliveries: Vec<(ChatDelivery, bool)>,
 ) -> Result<Deliveries, GatewayError> {
-    if !state
-        .storage
-        .prepare_chat_deliveries(source, &deliveries)
-        .await?
-    {
+    let rows: Vec<ChatDelivery> = deliveries.iter().map(|(row, _)| row.clone()).collect();
+    if !state.storage.prepare_chat_deliveries(source, &rows).await? {
         return Ok(Deliveries::default());
     }
     Ok(send(state, &deliveries).await)
@@ -159,10 +157,9 @@ pub(crate) async fn answer_batch(
                 }
             }
         }
-        planned.extend(
-            sent_to
-                .into_iter()
-                .map(|(schedule_id, target)| ChatDelivery {
+        planned.extend(sent_to.into_iter().map(|(schedule_id, target)| {
+            (
+                ChatDelivery {
                     id: Uuid::new_v4(),
                     session_id: Some(session_id),
                     turn_id: Some(turn.id),
@@ -170,8 +167,10 @@ pub(crate) async fn answer_batch(
                     target: Some(target),
                     content: reply.text.clone(),
                     sending: false,
-                }),
-        );
+                },
+                reply.shutdown_notice && schedule_id.is_none(),
+            )
+        }));
     }
     prepare_and_send(state, ReplySource::Turn(batch), planned)
         .await?
@@ -195,7 +194,10 @@ pub(super) async fn tell_discarded(state: &AppState) -> Result<(), GatewayError>
         if targets.unresolved {
             tracing::warn!(queued_id = %input.id, "could not read a deleted message's reply destination");
         }
-        let planned = for_targets(None, &targets.replied, &Reply::conversation_deleted().text);
+        let planned = for_targets(None, &targets.replied, &Reply::conversation_deleted().text)
+            .into_iter()
+            .map(|row| (row, false))
+            .collect();
         if let Some(error) = prepare_and_send(state, ReplySource::Discarded(input.id), planned)
             .await?
             .error
@@ -222,10 +224,21 @@ impl OutstandingReplies {
     }
 
     pub(crate) async fn deliver(self, state: &AppState) {
-        if let Some(error) = send(state, &self.deliveries).await.error {
+        let rows: Vec<_> = self
+            .deliveries
+            .into_iter()
+            .map(|row| (row, false))
+            .collect();
+        if let Some(error) = send(state, &rows).await.error {
             tracing::warn!(%error, "a reply left at shutdown could not be sent");
         }
         for pending in self.turns {
+            if state
+                .turn_shutdown_started
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                break;
+            }
             let id = pending.turn_id;
             if let Err(error) = resume(state, pending).await {
                 tracing::warn!(%id, %error, "could not deliver a settled turn's reply at startup");

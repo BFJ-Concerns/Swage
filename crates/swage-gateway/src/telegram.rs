@@ -106,7 +106,7 @@ impl TokenReading {
 
 /// Held for a single poll or message, never across operations.
 #[derive(Clone)]
-struct BotToken {
+pub(crate) struct BotToken {
     value: String,
     revision: Option<(Uuid, chrono::DateTime<chrono::Utc>)>,
 }
@@ -376,14 +376,13 @@ impl TelegramClient {
             .await
     }
 
-    /// None means the caller stopped before the first part went out.
-    pub(crate) async fn send_while(
+    /// Identify the current bot and verify the token without sending yet, so
+    /// a caller can re-check live schedule membership or shutdown after token
+    /// lookup and `getMe` finish.
+    pub(crate) async fn prepare_send(
         &self,
         account: Option<&str>,
-        chat_id: &str,
-        content: &str,
-        continue_sending: impl Fn() -> bool,
-    ) -> Result<Option<Vec<i64>>, TelegramError> {
+    ) -> Result<BotToken, TelegramError> {
         let (id, token) = self.current_bot(Wanted::Message).await?;
         if account.is_some_and(|account| id != account) {
             return Err(TelegramError {
@@ -392,7 +391,33 @@ impl TelegramClient {
                 confirmed_parts: 0,
             });
         }
-        self.send(&token, chat_id, content, None, continue_sending)
+        self.token.check(&token).await?;
+        Ok(token)
+    }
+
+    /// Send using a token already prepared by [`Self::prepare_send`]. `None`
+    /// means the caller stopped before the first part went out.
+    pub(crate) async fn send_prepared(
+        &self,
+        token: &BotToken,
+        chat_id: &str,
+        content: &str,
+        continue_sending: impl Fn() -> bool,
+    ) -> Result<Option<Vec<i64>>, TelegramError> {
+        self.send(token, chat_id, content, None, continue_sending)
+            .await
+    }
+
+    /// None means the caller stopped before the first part went out.
+    pub(crate) async fn send_while(
+        &self,
+        account: Option<&str>,
+        chat_id: &str,
+        content: &str,
+        continue_sending: impl Fn() -> bool,
+    ) -> Result<Option<Vec<i64>>, TelegramError> {
+        let token = self.prepare_send(account).await?;
+        self.send_prepared(&token, chat_id, content, continue_sending)
             .await
     }
 

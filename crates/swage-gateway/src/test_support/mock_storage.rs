@@ -6344,10 +6344,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         };
         let thread_id = first.thread_id;
         let turn_id = first.reserved_turn_id().unwrap_or_else(Uuid::new_v4);
-        let group_len = queued
-            .iter()
-            .take_while(|item| item.shares_turn_with(first))
-            .count();
+        let group_len = swage_storage::QueuedTurnInput::group_len(&queued);
         queued.truncate(group_len);
         let user_input = queued
             .iter()

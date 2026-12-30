@@ -269,6 +269,7 @@ async fn send_one(
             &attribution,
             &target,
             &part,
+            matches!(until, Until::RunEnds).then_some(schedule_id),
             || !until.reached(state),
         )
         .await;
@@ -285,6 +286,10 @@ async fn send_one(
                     .await?;
                 return Ok(false);
             }
+            Ok(DeliveryOutcome::Withdrawn) => (
+                RunDeliveryStatus::Failed,
+                Some(WITHDRAWN_DESTINATION_REASON.into()),
+            ),
             Ok(DeliveryOutcome::Sent { .. }) => {
                 delivery.received_bytes += part.len();
                 if delivery.received_bytes < delivery.content.len() {

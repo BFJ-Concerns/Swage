@@ -1012,7 +1012,10 @@ async fn answer_message(
     let mut response = empty_response(session_id);
     if let Some(reply) = reply {
         let deliveries = if let Some(turn) = &ended {
-            let planned = pending::for_targets(Some((session_id, turn.id)), targets, &reply.text);
+            let planned = pending::for_targets(Some((session_id, turn.id)), targets, &reply.text)
+                .into_iter()
+                .map(|row| (row, reply.shutdown_notice))
+                .collect();
             pending::prepare_and_send(state, ReplySource::Turn(turn.id), planned).await?
         } else {
             send_to_targets(
@@ -1234,6 +1237,7 @@ async fn send_to_targets(
                 content,
                 question,
                 pending: None,
+                allow_during_shutdown: false,
             })
             .collect(),
     )
@@ -1247,6 +1251,21 @@ struct Attempt<'a> {
     content: &'a str,
     question: Option<(Uuid, &'a str)>,
     pending: Option<&'a ChatDelivery>,
+    allow_during_shutdown: bool,
+}
+
+const WITHDRAWN_SCHEDULE_DESTINATION_REASON: &str =
+    "This destination was removed from the schedule before this run finished.";
+
+async fn schedule_target_still_configured(
+    state: &AppState,
+    schedule_id: Uuid,
+    target: &DeliveryTarget,
+) -> bool {
+    match crate::schedule::output_targets(state, schedule_id).await {
+        Ok(live) => live.contains(target),
+        Err(_) => false,
+    }
 }
 
 async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveries {
@@ -1259,11 +1278,12 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
         content,
         question,
         pending,
+        allow_during_shutdown,
     } in attempts
     {
-        let stop_on_shutdown = pending.is_some_and(|item| item.schedule_id.is_some());
+        let stop_on_shutdown = !allow_during_shutdown;
         if stop_on_shutdown
-            && pending.is_some_and(|item| !item.sending)
+            && pending.is_none_or(|item| !item.sending)
             && state
                 .turn_shutdown_started
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -1287,10 +1307,7 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             .filter(|item| !item.sending)
             .and_then(|item| item.schedule_id);
         let withdrawn = if let Some(schedule_id) = resumed_schedule_id {
-            match crate::schedule::output_targets(state, schedule_id).await {
-                Ok(live) => !live.contains(target),
-                Err(_) => true,
-            }
+            !schedule_target_still_configured(state, schedule_id, target).await
         } else {
             false
         };
@@ -1319,14 +1336,7 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 confirmed_parts: 0,
             })
         } else if withdrawn {
-            Err(DeliveryFailure {
-                error: GatewayError::DeliveryFailed(
-                    "This destination was removed from the schedule before this run finished."
-                        .into(),
-                ),
-                unanswered: false,
-                confirmed_parts: 0,
-            })
+            Ok(DeliveryOutcome::Withdrawn)
         } else if let Some(schedule_id) = resumed_schedule_id
             && let DeliveryTarget::Channel {
                 integration: ExternalChannelIntegration::Telegram,
@@ -1351,6 +1361,7 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 target,
                 content,
                 question,
+                resumed_schedule_id,
                 || {
                     !stop_on_shutdown
                         || !state
@@ -1369,20 +1380,27 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             break;
         }
         let (status, delivery_error) = match result {
-            Ok(outcome) => {
+            Ok(DeliveryOutcome::Sent {
+                external_message_ids,
+            }) => {
                 deliveries.delivered.push(target.clone());
-                match outcome {
-                    DeliveryOutcome::Sent {
-                        external_message_ids,
-                    } => {
-                        deliveries.any_sent = true;
-                        deliveries.external_message_ids = external_message_ids;
-                        ("sent", None)
-                    }
-                    DeliveryOutcome::Stopped => unreachable!("handled before settlement"),
-                    DeliveryOutcome::NotSent(why) => ("not_sent", Some(why.to_owned())),
-                }
+                deliveries.any_sent = true;
+                deliveries.external_message_ids = external_message_ids;
+                ("sent", None)
             }
+            Ok(DeliveryOutcome::NotSent(why)) => {
+                deliveries.delivered.push(target.clone());
+                ("not_sent", Some(why.to_owned()))
+            }
+            Ok(DeliveryOutcome::Withdrawn) => {
+                let error =
+                    GatewayError::DeliveryFailed(WITHDRAWN_SCHEDULE_DESTINATION_REASON.into());
+                deliveries.failed.push(target.clone());
+                let error_text = reason_words(&error);
+                deliveries.error.get_or_insert(error);
+                ("failed", Some(error_text))
+            }
+            Ok(DeliveryOutcome::Stopped) => unreachable!("handled before settlement"),
             Err(failure) if failure.unanswered || failure.confirmed_parts > 0 => {
                 // A retry sends the whole reply, including any parts
                 // already received before a later request was refused.
@@ -1563,6 +1581,8 @@ impl<E: Into<GatewayError>> From<E> for DeliveryFailure {
 pub(crate) enum DeliveryOutcome {
     /// Stopped while preparing the request. No part went out.
     Stopped,
+    /// The destination was removed from its schedule before sending began.
+    Withdrawn,
     Sent {
         external_message_ids: Vec<i64>,
     },
@@ -1589,6 +1609,7 @@ pub(crate) async fn deliver_to_target(
     attribution: &DeliveryAttribution,
     target: &DeliveryTarget,
     content: &str,
+    verify_schedule: Option<Uuid>,
     continue_sending: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome, DeliveryFailure> {
     send_to_target(
@@ -1598,11 +1619,13 @@ pub(crate) async fn deliver_to_target(
         target,
         content,
         None,
+        verify_schedule,
         continue_sending,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_to_target(
     state: &AppState,
     session_id: Option<Uuid>,
@@ -1610,6 +1633,7 @@ async fn send_to_target(
     target: &DeliveryTarget,
     content: &str,
     question: Option<(Uuid, &str)>,
+    verify_schedule: Option<Uuid>,
     continue_sending: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome, DeliveryFailure> {
     if !continue_sending() {
@@ -1644,6 +1668,11 @@ async fn send_to_target(
                     "surface delivery target {surface_id} does not belong to the session"
                 ))
                 .into());
+            }
+            if let Some(schedule_id) = verify_schedule
+                && !schedule_target_still_configured(state, schedule_id, target).await
+            {
+                return Ok(DeliveryOutcome::Withdrawn);
             }
             if !continue_sending() {
                 return Ok(DeliveryOutcome::Stopped);
@@ -1698,8 +1727,24 @@ async fn send_to_target(
                 let bot = names_a_known_bot(state, account)
                     .await?
                     .then_some(account.as_str());
+                let token = telegram
+                    .prepare_send(bot)
+                    .await
+                    .map_err(|error| DeliveryFailure {
+                        unanswered: error.unanswered,
+                        confirmed_parts: error.confirmed_parts,
+                        error: error.into(),
+                    })?;
+                if let Some(schedule_id) = verify_schedule
+                    && !schedule_target_still_configured(state, schedule_id, target).await
+                {
+                    return Ok(DeliveryOutcome::Withdrawn);
+                }
+                if !continue_sending() {
+                    return Ok(DeliveryOutcome::Stopped);
+                }
                 telegram
-                    .send_while(bot, conversation, &text, continue_sending)
+                    .send_prepared(&token, conversation, &text, continue_sending)
                     .await
             };
             let sent = sent.map_err(|error| DeliveryFailure {
@@ -1730,6 +1775,11 @@ async fn send_to_target(
             })?;
             let mut content = content.to_owned();
             state.storage.registered_secret_values().mask(&mut content);
+            if let Some(schedule_id) = verify_schedule
+                && !schedule_target_still_configured(state, schedule_id, target).await
+            {
+                return Ok(DeliveryOutcome::Withdrawn);
+            }
             if !continue_sending() {
                 return Ok(DeliveryOutcome::Stopped);
             }
@@ -1886,8 +1936,50 @@ async fn send_resumed_schedule_telegram(
         let remaining = text.get(sent_bytes..).unwrap_or("");
         let part = crate::telegram::first_part(remaining);
         let part_len = part.len();
+        let token = match telegram.prepare_send(bot).await {
+            Ok(token) => token,
+            Err(error) => {
+                let message = if confirmed_parts > 0 {
+                    format!("Telegram confirmed the reply up to part {confirmed_parts}. {error}")
+                } else {
+                    error.to_string()
+                };
+                return Err(DeliveryFailure {
+                    unanswered: error.unanswered,
+                    confirmed_parts,
+                    error: GatewayError::DeliveryFailed(message),
+                });
+            }
+        };
+        if !schedule_target_still_configured(state, schedule_id, target).await {
+            if confirmed_parts == 0 {
+                return Ok(DeliveryOutcome::Withdrawn);
+            }
+            return Err(DeliveryFailure {
+                error: GatewayError::DeliveryFailed(format!(
+                    "Telegram confirmed the reply up to part {confirmed_parts}. This destination was removed from the schedule before the rest was sent."
+                )),
+                unanswered: false,
+                confirmed_parts,
+            });
+        }
+        if state
+            .turn_shutdown_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if confirmed_parts == 0 {
+                return Ok(DeliveryOutcome::Stopped);
+            }
+            return Err(DeliveryFailure {
+                error: GatewayError::DeliveryFailed(format!(
+                    "Telegram confirmed the reply up to part {confirmed_parts}. Sending stopped before the next part."
+                )),
+                unanswered: false,
+                confirmed_parts,
+            });
+        }
         let sent = telegram
-            .send_while(bot, conversation, part, || {
+            .send_prepared(&token, conversation, part, || {
                 !state
                     .turn_shutdown_started
                     .load(std::sync::atomic::Ordering::Acquire)
