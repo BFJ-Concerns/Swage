@@ -319,6 +319,14 @@ impl Tool for WorkflowTool {
                 Some("discussion_follow" | "discussion_leave") => &["discussion_id"],
                 _ => return params,
             },
+            WORKFLOW_INSPECT if params.get("view").is_none() => &[
+                "task",
+                "question_id",
+                "worker_id",
+                "event_seq",
+                "before_worker_seq",
+                "before_event_seq",
+            ],
             WORKFLOW_INSPECT => match params["view"].as_str() {
                 Some("questions" | "ending" | "journal") => &[],
                 Some("discussions") => &["discussion_id", "post_id", "after_post_seq"],
@@ -326,17 +334,17 @@ impl Tool for WorkflowTool {
             },
             _ => return params,
         };
+        // Only a board read can act for the person. Elsewhere a false
+        // flag is padding, but a request to act for them must be refused.
+        let keep_for_person = self.name != WORKFLOW_INSPECT
+            || params["view"] == "discussions"
+            || params["for_person"] != false;
         retain_action_arguments(&mut params, &full(self.name).1, |key| {
             matches!(
                 key,
-                "action"
-                    | "view"
-                    | "run_id"
-                    | "topic_id"
-                    | "any_topic"
-                    | "for_person"
-                    | "acknowledge_run_ids"
-            ) || fields.contains(&key)
+                "action" | "view" | "run_id" | "topic_id" | "any_topic" | "acknowledge_run_ids"
+            ) || (key == "for_person" && keep_for_person)
+                || fields.contains(&key)
         });
         params
     }

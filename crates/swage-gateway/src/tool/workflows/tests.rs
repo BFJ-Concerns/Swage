@@ -668,7 +668,7 @@ async fn listing_holds_and_reading_a_run_keep_their_own_approvals() {
             holds["questions"][0]["question_id"],
             run["questions"][0]["question_id"]
         );
-        let mut read = json!({"run_id":run["id"]});
+        let mut read = json!({"run_id":run["id"],"for_person":false,"post_id":""});
         if reader == "workflow" {
             read["any_topic"] = json!(true);
         }
@@ -751,5 +751,74 @@ async fn padded_workflow_actions_keep_their_targets_and_grants() {
             d.dispatch(tool, args, &ctx, "gateway").await,
             Err(ToolError::PermissionDenied { .. })
         ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn board_padding_leaves_the_requested_run_view_and_scope_intact() {
+    let (state, session) = sqlite_state_with_session().await;
+    let d = dispatcher(&[
+        "workflow_run_status",
+        "workflow_hold",
+        "workflow_run_account",
+        "workflow",
+    ]);
+    let ctx = context(&state, session, &d);
+    let topic = topic(&state, &ctx, WORKFLOW_INSPECT).await.unwrap();
+    let run = state
+        .storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic))
+        .await
+        .unwrap();
+    let id = json!(run.id);
+    let inspect = async |args| d.dispatch(WORKFLOW_INSPECT, args, &ctx, "gateway").await;
+    for (args, path, expected) in [
+        (
+            json!({"run_id":id,"discussion_id":"","post_id":"","after_post_seq":0}),
+            "/runs/0/run_id",
+            &id,
+        ),
+        (json!({"for_person":false}), "/runs/0/run_id", &id),
+        (
+            json!({"topic_id":"current","discussion_id":"","for_person":false}),
+            "/runs/0/run_id",
+            &id,
+        ),
+        (
+            json!({"view":"questions","for_person":false}),
+            "/questions",
+            &json!([]),
+        ),
+        (
+            json!({"view":"ending","run_id":id,"for_person":false}),
+            "/run_id",
+            &id,
+        ),
+        (
+            json!({"view":"journal","any_topic":true,"run_id":id,"for_person":false}),
+            "/run/id",
+            &id,
+        ),
+    ] {
+        let call = inspect(args.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{args}: {e}"));
+        assert_eq!(call.result.pointer(path), Some(expected), "{args}");
+    }
+
+    for args in [
+        json!({"run_id":id,"for_person":true}),
+        json!({"view":"questions","for_person":"false"}),
+        json!({"view":null,"run_id":id}),
+        json!({"run_id":id,"topic_id":"current","post_id":""}),
+        json!({"run_id":id,"event_seq":1,"before_worker_seq":2,"post_id":""}),
+        json!({"view":"ending","run_id":id,"acknowledge_run_ids":[id]}),
+        json!({"run_id":id,"unknown":"","for_person":false}),
+    ] {
+        let result = inspect(args.clone()).await;
+        assert!(
+            matches!(result, Err(ToolError::InvalidParameters { .. })),
+            "{args}: {result:?}"
+        );
     }
 }
