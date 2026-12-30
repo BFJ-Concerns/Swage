@@ -3238,6 +3238,17 @@ impl ApprovalRequest {
             .filter(|id| !id.is_empty())
     }
 
+    /// A one-time answer reserved for the turn that takes this work up.
+    /// A schedule question with no asking turn can instead be taken up by
+    /// a later run, which still has to match the call.
+    pub fn resumed_resource(&self) -> Option<swage_protocol::client::resource::Resource> {
+        self.place.as_ref()?.turn_id?;
+        if self.allowed_for != Some(AnswerScope::Once) || self.hook_name.is_some() {
+            return None;
+        }
+        self.subject.turn_resource()
+    }
+
     /// Whether this question, once allowed, allows `asked` this one time for
     /// work belonging to `schedule_id`. A question raised by a call is allowed
     /// for that call as it was shown, tool and arguments, so a late yes for a
@@ -3254,6 +3265,11 @@ impl ApprovalRequest {
         schedule_id: Option<Uuid>,
         expected_change_digest: Option<&str>,
     ) -> bool {
+        // Not even an identical call in another turn may spend a yes
+        // reserved for the resumption. Pending questions still compare calls.
+        if self.resumed_resource().is_some() {
+            return false;
+        }
         let question_schedule = self.place.as_ref().and_then(|place| place.schedule_id);
         if question_schedule != schedule_id {
             return false;

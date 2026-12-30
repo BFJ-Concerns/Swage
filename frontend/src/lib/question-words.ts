@@ -17,16 +17,22 @@ const REACH: Record<AnswerScope, string> = {
   everywhere: "for every agent, everywhere",
 };
 
+export type AnswerUse = "turn" | "resumption" | "action";
+
 /** How long a yes for `scope` to `subject` lasts, or whom it is for. */
-export function reachWords(scope: AnswerScope, subject: QuestionSubject, forAction = false): string {
-  return (scope === "once" ? onceWords(subject, forAction) : null) ?? REACH[scope];
+export function reachWords(scope: AnswerScope, subject: QuestionSubject, use: AnswerUse = "turn"): string {
+  return (scope === "once" ? onceWords(subject, use) : null) ?? REACH[scope];
 }
 
 /** What a yes for this once comes to where it is more than one act: a login is
  *  given to the whole command, and a place is open for as long as the agent
  *  works in it (or for the duration of a reply control's action). */
-function onceWords(subject: QuestionSubject, forAction: boolean): string | null {
-  const untilDone = forAction ? "for this action" : "until the agent has finished this turn";
+function onceWords(subject: QuestionSubject, use: AnswerUse): string | null {
+  const untilDone = {
+    action: "for this action",
+    turn: "until the agent has finished this turn",
+    resumption: "for the turn your answer starts",
+  }[use];
   if (subject.kind === "location") return untilDone;
   if (subject.kind !== "resource") return null;
   switch (subject.resource.item.kind) {
@@ -150,10 +156,10 @@ export function allowedWords(subject: QuestionSubject): string {
 
 /** What a yes for `scope` lets the agent do again, unasked: more than the call
  *  the question shows, and nothing where the yes is for this once. */
-export function standingYesWords(subject: QuestionSubject, scope: AnswerScope, forAction = false): string | null {
+export function standingYesWords(subject: QuestionSubject, scope: AnswerScope): string | null {
   if (scope === "once") return null;
   const allows = subject.kind === "tool_call" ? `Run ${toolCallWords(subject)}, whatever it is given` : allowedWords(subject);
-  return `Allows, ${reachWords(scope, subject, forAction)}: ${allows}`;
+  return `Allows, ${reachWords(scope, subject)}: ${allows}`;
 }
 
 /** Where a remembered answer applies, in a line of the list. `topicName`,

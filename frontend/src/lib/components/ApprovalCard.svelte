@@ -21,6 +21,7 @@
 -->
 <script lang="ts">
   import { approvePendingAction, rejectPendingAction, type ApprovalChoice } from "../api/operator";
+  import type { AnswerScope } from "../protocol/AnswerScope";
   import type { PendingApproval } from "../stores/streaming";
   import { takeSessionPage } from "../browser-page";
   import QuestionAnswers from "./QuestionAnswers.svelte";
@@ -31,7 +32,7 @@
     /** The question was refused, or ended with no answer. */
     refused?: boolean;
     /** Told once an answer was taken. */
-    onAnswered?: () => void;
+    onAnswered?: (scope?: AnswerScope) => void;
     onNavigate?: (path: string) => void;
   }
 
@@ -49,7 +50,7 @@
     const [scope, ...selection] = choice;
     await decide("allow", () => refused
       ? approvePendingAction(approval.approval_id!, "approval card", scope, true, ...selection)
-      : approvePendingAction(approval.approval_id!, "approval card", ...choice));
+      : approvePendingAction(approval.approval_id!, "approval card", ...choice), scope);
   }
 
   async function deny(): Promise<void> {
@@ -59,12 +60,13 @@
   async function decide(
     action: "allow" | "deny",
     send: () => Promise<void>,
+    scope?: AnswerScope,
   ): Promise<void> {
     busy = action;
     error = null;
     try {
       await send();
-      onAnswered?.();
+      onAnswered?.(scope);
     } catch (err) {
       error = err instanceof Error ? err.message : "Your answer did not reach the gateway. Try again.";
     } finally {
@@ -113,7 +115,8 @@
         subject={approval.subject}
         alternatives={approval.alternatives}
         offered={approval.offered}
-        forAction={approval.for_action === true || "reply_action" in approval}
+        use={approval.for_action || "reply_action" in approval ? "action"
+          : refused || !approval.turn_id ? "resumption" : "turn"}
         {busy}
         onAllow={allow}
         onDeny={refused ? undefined : deny}

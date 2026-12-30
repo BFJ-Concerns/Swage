@@ -447,7 +447,7 @@ async fn a_chat_is_told_how_much_a_longer_yes_allows() {
 /// once says which it is.
 #[test]
 fn a_yes_for_once_says_how_long_it_lasts() {
-    let session = QuestionOwner::Session(Uuid::nil());
+    let turn = QuestionOwner::Turn(Uuid::nil());
     let action = QuestionOwner::ReplyAction(swage_protocol::client::question::ReplyActionRef {
         invocation_id: Uuid::nil(),
         message_id: Uuid::nil(),
@@ -468,7 +468,7 @@ fn a_yes_for_once_says_how_long_it_lasts() {
         ("tool:mail", "for this one time"),
         ("administrator", "for this one time"),
     ] {
-        assert_eq!(words(name, session), expected, "{name}");
+        assert_eq!(words(name, turn), expected, "{name}");
     }
     assert_eq!(words("folder:/srv/notes", action), "for this action");
     assert_eq!(words("service:/run/engine.sock", action), "for this action");
@@ -2051,5 +2051,37 @@ async fn losing_the_answering_chat_cannot_leave_a_decision_from_elsewhere() {
             .unwrap();
         assert_eq!(records[0].question.id, question.id);
         assert_eq!(records[0].answered_here, chat == "own");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_folder_answer_in_chat_names_the_turn_it_starts() {
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    let (id, _) = gateway
+        .waits_in_a_turn(QuestionSubject::for_resource(
+            &"folder:/srv/notes".parse().unwrap(),
+        ))
+        .await;
+    let state = &gateway.state;
+    let turn = state
+        .storage
+        .get_approval(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .owner
+        .turn_id()
+        .unwrap();
+    crate::question::waiting::let_go(state, gateway.session_id, turn)
+        .await
+        .unwrap();
+    let [left] = gateway.waiting().await.try_into().unwrap();
+    crate::question::waiting::put(state, &left).await;
+    let asked = text_of(state, &left).await;
+    let confirmed = reply(&gateway, "allow just this once").await;
+    assert!(confirmed.starts_with("Allowed"), "{confirmed}");
+    for words in [asked, confirmed] {
+        assert!(words.contains("turn your answer starts"), "{words}");
     }
 }

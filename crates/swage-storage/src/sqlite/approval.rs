@@ -867,6 +867,22 @@ fn record_use(
     .map(drop)
 }
 
+fn spend_answer(
+    tx: &rusqlite::Transaction<'_>,
+    answer: &mut ApprovalRequest,
+    session_id: Option<Uuid>,
+    turn_id: Option<Uuid>,
+) -> rusqlite::Result<()> {
+    let now = Utc::now();
+    tx.execute(
+        "UPDATE approval_requests SET used_at = ?2 WHERE id = ?1",
+        params![answer.id.to_string(), now.to_rfc3339()],
+    )?;
+    record_use(tx, answer, "answer_used", session_id, turn_id)?;
+    answer.used_at = Some(now);
+    Ok(())
+}
+
 /// Make a question that nothing waits on any more its session's own.
 const GIVE_TO_SESSION: &str = "owner = json_object('session_id', ?2)";
 
@@ -1294,6 +1310,44 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
+    async fn use_answer_for_resumption(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+        turn_id: Uuid,
+    ) -> Result<Option<swage_protocol::client::resource::Resource>, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let Some(mut answer) = tx
+                .query_row(
+                    &format!(
+                        "SELECT {APPROVAL_COLUMNS} FROM session_questions
+                          WHERE id = ?1 AND owner_session_id = ?2
+                            AND state = 'approved' AND used_at IS NULL"
+                    ),
+                    params![id.to_string(), session_id.to_string()],
+                    row_to_approval,
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let Some(resource) = answer.resumed_resource() else {
+                return Ok(None);
+            };
+            if !schedule_matches_in_tx(&tx, id)? {
+                return Ok(None);
+            }
+            spend_answer(&tx, &mut answer, Some(session_id), Some(turn_id))?;
+            tx.commit()?;
+            Ok(Some(resource))
+        })
+        .await
+    }
+
     async fn use_answer_for_change(
         &self,
         sessions: Vec<Uuid>,
@@ -1400,20 +1454,8 @@ impl ApprovalStore for SqliteStorage {
             let Some(mut answer) = matched else {
                 return Ok(None);
             };
-            let now = Utc::now();
-            tx.execute(
-                "UPDATE approval_requests SET used_at = ?2 WHERE id = ?1",
-                params![answer.id.to_string(), now.to_rfc3339()],
-            )?;
-            record_use(
-                &tx,
-                &answer,
-                "answer_used",
-                sessions.first().copied(),
-                turn_id,
-            )?;
+            spend_answer(&tx, &mut answer, sessions.first().copied(), turn_id)?;
             tx.commit()?;
-            answer.used_at = Some(now);
             Ok(Some(answer))
         })
         .await

@@ -79,8 +79,8 @@ describe("the words for an answer", () => {
     expect(reachWords("once", login)).toBe("for this command");
     expect(reachWords("once", { kind: "location", path: "/srv/notes", access: "write" })).toBe(untilDone);
     expect(reachWords("once", service)).toBe(untilDone);
-    expect(reachWords("once", { kind: "location", path: "/srv/notes", access: "write" }, true)).toBe("for this action");
-    expect(reachWords("once", service, true)).toBe("for this action");
+    expect(reachWords("once", { kind: "location", path: "/srv/notes", access: "write" }, "action")).toBe("for this action");
+    expect(reachWords("once", service, "action")).toBe("for this action");
     expect(reachWords("session", login)).toBe("for this conversation");
   });
 

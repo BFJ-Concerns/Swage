@@ -681,6 +681,21 @@ impl QuestionSubject {
         }
     }
 
+    /// A place opened for the duration of a turn by a one-time answer.
+    /// A question about a call (including what it opens beside it) still
+    /// requires that call to match before it can open anything.
+    pub fn turn_resource(&self) -> Option<Resource> {
+        self.resource().filter(|resource| {
+            resource.machine.is_none()
+                && matches!(
+                    resource.item,
+                    ResourceItem::Folder { .. }
+                        | ResourceItem::Site { .. }
+                        | ResourceItem::LocalService { .. }
+                )
+        })
+    }
+
     /// What a yes to this question allows, each as it is remembered: the
     /// question itself, but for one that asks for several things together.
     pub fn allows(&self) -> Vec<Self> {

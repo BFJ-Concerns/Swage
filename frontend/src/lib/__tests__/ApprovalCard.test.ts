@@ -103,6 +103,15 @@ describe("offered answers", () => {
     expect(reaches()).toEqual(["until the agent has finished this turn", "for this conversation", "for every agent, everywhere"]);
   });
 
+  it("ties a folder left waiting to the turn the answer starts", () => {
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: { approval: { ...approval, turn_id: null } },
+    });
+    flushSync();
+    expect(reaches()[0]).toMatch(/turn.*(starts|resumes)/i);
+  });
+
   it("says what a yes for longer than this once allows, beyond the call shown", () => {
     component = mount(ApprovalCard, {
       target: document.body,

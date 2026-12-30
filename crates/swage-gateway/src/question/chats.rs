@@ -390,22 +390,22 @@ pub(super) fn said_for(scope: AnswerScope) -> &'static str {
 /// is open for as long as the agent works in it (or for the duration of a
 /// plugin button's action).
 fn lasts(scope: AnswerScope, subject: &QuestionSubject, owner: QuestionOwner) -> &'static str {
-    let once = scope.is_once().then(|| subject.resource()).flatten();
-    match once.map(|resource| resource.item) {
-        Some(ResourceItem::Login { .. }) => "for this command",
-        Some(
-            ResourceItem::Folder { .. }
-            | ResourceItem::Site { .. }
-            | ResourceItem::LocalService { .. },
-        ) => {
-            if matches!(owner, QuestionOwner::ReplyAction(_)) {
-                "for this action"
-            } else {
-                "until the agent has finished this turn"
-            }
+    if scope.is_once() {
+        if subject.turn_resource().is_some() {
+            return match owner {
+                QuestionOwner::ReplyAction(_) => "for this action",
+                QuestionOwner::Turn(_) => "until the agent has finished this turn",
+                QuestionOwner::Session(_) => "for the turn your answer starts",
+            };
         }
-        _ => reaches(scope),
+        if matches!(
+            subject.resource().map(|r| r.item),
+            Some(ResourceItem::Login { .. })
+        ) {
+            return "for this command";
+        }
     }
+    reaches(scope)
 }
 
 /// How far a yes reaches.

@@ -49,6 +49,27 @@ pub(crate) fn schedule_id_of(question: &ApprovalRequest) -> Option<Uuid> {
     }
 }
 
+/// Only the answer that started this turn may open a place to it. The
+/// platform queues the answer under the question id. Admission, unlike
+/// the thread history, tells us which input actually started this work.
+pub(crate) async fn for_resumed_turn(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    sources: &[swage_storage::turn_input_account::QueuedInputSource],
+) -> Result<Option<swage_protocol::client::resource::Resource>, GatewayError> {
+    let [source] = sources else {
+        return Ok(None);
+    };
+    if source.origin != swage_storage::MessageOrigin::Platform {
+        return Ok(None);
+    }
+    Ok(state
+        .storage
+        .use_answer_for_resumption(source.queued_id, session_id, turn_id)
+        .await?)
+}
+
 /// Whether `question` still describes `schedule`'s current work.
 pub(crate) fn schedule_work_matches(question: &ApprovalRequest, schedule: &Schedule) -> bool {
     let recorded = question

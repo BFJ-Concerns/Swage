@@ -61,7 +61,7 @@ it("puts a refused question again on the call it stopped, and says once it is al
   button("Allow")!.click();
   await settle();
   expect(operator.approvePendingAction).toHaveBeenCalledWith("q1", "approval card", "once", true);
-  expect(document.body.textContent).toContain("Allowed. The agent has been told");
+  expect(document.body.textContent).toContain("The agent has been told");
 });
 
 it("matches a refused call by tool_call_id even when arguments were rewritten, and distinguishes identical calls", async () => {
@@ -171,4 +171,31 @@ it("says that a waiting call was refused once its question is", async () => {
   expect(document.body.textContent).not.toContain("Left with you");
   expect(document.body.textContent).toContain("Not allowed. The call did not run.");
   expect(button("Allow after all")).toBeDefined();
+});
+
+it("keeps a one-time folder approval for a schedule's resumed turn out of later runs", async () => {
+  const args = { command: "touch /srv/notes/today" };
+  const folder: ApprovalSummary = {
+    ...question,
+    subject: { kind: "location", path: "/srv/notes", access: "write" },
+    offered: ["schedule", "once"],
+    schedule_id: "sched-1",
+    tool_arguments: args,
+    prompt: "Allow writing in /srv/notes?",
+  };
+  vi.mocked(generated.listPendingQuestions).mockResolvedValue({ approvals: [folder] });
+  vi.mocked(operator.approvePendingAction).mockResolvedValue();
+  show({ ...call, arguments: args });
+  await settle();
+  button("Allow after all")!.click();
+  await settle();
+  const choice = document.querySelector("select")!;
+  choice.value = "once";
+  choice.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  button("Allow")!.click();
+  await settle();
+  expect(operator.approvePendingAction).toHaveBeenCalledWith("q1", "approval card", "once", true);
+  expect(document.body.textContent).not.toContain("later runs");
+  expect(document.body.textContent).toMatch(/Allowed.*turn/i);
 });

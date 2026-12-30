@@ -11,14 +11,13 @@
   import type { ApprovalChoice } from "../api/operator";
   import type { AnswerScope } from "../protocol/AnswerScope";
   import type { QuestionSubject } from "../protocol/QuestionSubject";
-  import { allowedWords, answerWords, exactWords, reachWords, standingYesWords } from "../question-words";
+  import { type AnswerUse, allowedWords, answerWords, exactWords, reachWords, standingYesWords } from "../question-words";
 
   interface Props {
     subject: QuestionSubject;
     alternatives?: QuestionSubject[];
     offered: AnswerScope[];
-    /** True when the question comes from a plugin's reply control rather than a turn. */
-    forAction?: boolean;
+    use: AnswerUse;
     /** The answer on its way, which holds both buttons. */
     busy?: "allow" | "deny" | null;
     disabled?: boolean;
@@ -28,7 +27,7 @@
     onDeny?: () => void;
   }
 
-  let { subject, alternatives = [], offered, forAction = false, busy = null, disabled = false, small = false, onAllow, onDeny }: Props = $props();
+  let { subject, alternatives = [], offered, use, busy = null, disabled = false, small = false, onAllow, onDeny }: Props = $props();
 
   let chosen = $state<AnswerScope | null>(null);
   let selected = $state<number>();
@@ -40,7 +39,7 @@
   const allows = $derived(alternative == null ? subject : alternatives[alternative]);
   const standing = $derived(scope === "once" && hasChoice
     ? "“Just this once” covers only what was requested. To allow more, choose where to remember your answer."
-    : scope && standingYesWords(allows, scope, forAction));
+    : scope && standingYesWords(allows, scope));
   const id = $props.id();
   const held = $derived(disabled || busy !== null);
 
@@ -56,12 +55,12 @@
       <span class:sr-only={!hasChoice}>How far your yes reaches</span>
       <select class="input" value={scope} disabled={held} onchange={(event) => chooseScope(event.currentTarget.value as AnswerScope)}>
         {#each offered as option (option)}
-          <option value={option}>{reachWords(option, subject, forAction)}</option>
+          <option value={option}>{reachWords(option, subject, use)}</option>
         {/each}
       </select>
     </label>
   {:else if scope && scope !== "once"}
-    <span class="only">{reachWords(scope, subject, forAction)}</span>
+    <span class="only">{reachWords(scope, subject, use)}</span>
   {/if}
 {/snippet}
 

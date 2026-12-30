@@ -156,6 +156,14 @@ pub(crate) struct Taken {
 }
 
 impl Taken {
+    /// Count a withdrawal during turn setup, including a retry of sandbox setup.
+    pub(super) fn resumed(resource: Resource, at: Instant) -> Self {
+        Self {
+            at,
+            ..Self::new(resource, &Decision::Allowed(AnswerScope::Once), None)
+        }
+    }
+
     fn new(resource: Resource, decision: &Decision, times_marked: Option<u32>) -> Self {
         Self {
             resource,
@@ -949,7 +957,7 @@ impl TurnAccess {
         self.take(Taken::new(resource, decision, None)).await;
     }
 
-    async fn take(&self, mut had: Taken) {
+    pub(super) async fn take(&self, mut had: Taken) {
         had.by_an_answer = self.now().await.standing(&had.resource) == Standing::Has;
         if !had.by_an_answer || matches!(had.resource.item, ResourceItem::Tool { .. }) {
             // Two calls made at once may each have named it.
@@ -2134,14 +2142,13 @@ fn prompt(
         ResourceItem::Folder { path, access } => {
             let question =
                 crate::tool::workspace::location_question_in(state, Path::new(path), *access);
-            let until = if reply_action {
+            let scope = if reply_action {
                 "for this action"
             } else {
-                "until the agent finishes this turn"
+                "for one turn. If the agent has stopped waiting, that’s the turn your answer starts"
             };
             format!(
-                "{question}\n\nAllow once opens this location {until}, \
-                 even if this command never runs."
+                "{question}\n\nAllow once opens this location {scope}. The agent can use it even if this command never runs."
             )
         }
         ResourceItem::Login { name, .. } => format!(

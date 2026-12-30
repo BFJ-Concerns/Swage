@@ -11,7 +11,7 @@
 //! In each the call comes back unrun, told that the question is open. An
 //! answer ([`decide`]) then does what the wait would have done: a yes for more
 //! than one time is remembered as any is, and a yes for this time is kept on
-//! the question for the work to use once ([`use_answer`]).
+//! the question for the resumed turn or a matching call ([`use_answer`]).
 //!
 //! What follows from the answer is done apart from storing it ([`follow_up`]):
 //! a yes starts the work again with a message in the conversation, which says
@@ -976,12 +976,16 @@ fn allowed_message(question: &ApprovalRequest, scope: AnswerScope) -> String {
     if let (Some(tool), Some(arguments)) = (&question.tool_name, &question.tool_arguments)
         && !tool.is_empty()
     {
+        let coverage = if question.resumed_resource().is_some() {
+            "This permission covers what the question names throughout this turn, whichever call uses it."
+        } else {
+            "A yes for one time covers this call alone, so a changed one is asked about afresh."
+        };
         message.push_str(&format!(
             "\n\nThe question was raised by this call, made by the agent `{}`, which did not \
              run and has not been run since:\n\n\
              <call-that-waited>\n\n{tool} {arguments}\n\n</call-that-waited>\n\n\
-             If the work still needs the call, make it with exactly these arguments. A yes for \
-             one time covers this call alone, so a changed one is asked about afresh. If the \
+             If the work still needs the call, make it with exactly these arguments. {coverage} If the \
              work no longer needs it, leave it and tell the user so. Where the agent named was \
              a helper working for you, it has finished: make the call yourself, or hand that \
              part of the work out again.",
