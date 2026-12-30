@@ -12,10 +12,10 @@ measurement, with no search service set up:
   and `[tools]` with `allow = ["*", "workflow", "workflow_question"]` and
   `deny = []` (`--settings`). Those two named grants add operations to the
   workflow tools. With just the wildcard and email on, tool definitions
-  cost 41,464 tokens and the request costs 43,491.
+  cost 41,624 tokens and the request costs 43,672.
 
-The four workflow tools together cost 2,926 tokens on a fresh install
-and 3,710 with both named grants. The nine tools they replace cost
+The four workflow tools together cost 3,086 tokens on a fresh install
+and 3,897 with both named grants. The nine tools they replace cost
 4,709. Switching off Workflow Authoring leaves the tools available.
 
 A provider counts its own way, so what it charges for differs from these. The
@@ -25,14 +25,14 @@ which each count the start of a request.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,284 | 1,353 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,300 | 1,366 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 57 tools, each below | 41,464 | 42,248 |
-| **everything** |  | 43,427 | 44,280 |
+| tool definitions | 57 tools, each below | 41,624 | 42,435 |
+| **everything** |  | 43,603 | 44,480 |
 
 ## The tools
 
@@ -47,10 +47,10 @@ which each count the start of a request.
 | `surface` | 1,250 | 1,250 |
 | `plugin_package` | 1,155 | 1,155 |
 | `pending_question` | 1,147 | 1,147 |
+| `workflow_inspect` | 1,122 | 1,376 |
 | `secret` | 1,074 | 1,074 |
 | `shell` | 1,046 | 1,046 |
 | `login` | 1,022 | 1,022 |
-| `workflow_inspect` | 1,007 | 1,234 |
 | `settings` | 996 | 996 |
 | `file_edit` | 900 | 900 |
 | `task_definition` | 891 | 891 |
@@ -59,9 +59,9 @@ which each count the start of a request.
 | `delegate` | 849 | 849 |
 | `administrator_command` | 813 | 813 |
 | `browser_act` | 739 | 739 |
+| `workflow_run` | 736 | 731 |
 | `plugin_settings` | 735 | 735 |
 | `surface_write` | 734 | 734 |
-| `workflow_run` | 691 | 686 |
 | `workflow_scripts` | 627 | 782 |
 | `remembered_answer` | 625 | 625 |
 | `python_execute` | 611 | 611 |
