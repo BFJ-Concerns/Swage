@@ -1514,11 +1514,10 @@ stem for `workflow_run`, even if `meta.name` differs. For example, the
 `GET /api/topics/{id}/workflow-scripts` to find the copy’s ID. Shipped and
 locally installed copies have different workflow IDs even in the same topic.
 
-Invalid metadata
-leaves a file out, with an `excluded` audit event on `workflow_script`
-(`topic_id`, `skill`, `workflow`, `error`). The first carrier in skill
-precedence order shadows later ones of the same name. Of the shipped skills,
-only research carries one, `research-sweep`. A session's
+Invalid metadata leaves a file out, with an `excluded` audit event on
+`workflow_script` (`topic_id`, `skill`, `workflow`, `error`). The first carrier
+in skill precedence order shadows later ones of the same name. Of the
+shipped skills, only research carries one, `research-sweep`. A session's
 effective workflows (`workflow::list_scripts_for_session`) are the topic's
 saved scripts plus the workflows carried by every skill
 `discover_available_for_session` returns for it — available, not only

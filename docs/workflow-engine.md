@@ -1211,7 +1211,8 @@ Research carries `research-sweep`. If you kept a skill from 0.4.0, use the
 file names to find its workflows.
 For example, Shakedown’s `driver-wave.js` runs as `driver-wave`, even though
 its header says `shakedown-driver-wave`. The copy has its own workflow ID.
-If you start it by ID, look up the new one in the workflow listing.
+If you start it by ID, look up the new one with
+`GET /api/topics/{id}/workflow-scripts`.
 
 A skill switched off in Settings → Skills carries no workflows until you
 switch it on again. A session’s workflows are those saved in its topic
