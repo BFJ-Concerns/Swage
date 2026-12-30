@@ -16547,6 +16547,13 @@
             },
             "type": "array"
           },
+          "tool_grants": {
+            "description": "Additional names accepted in permission rules and bundles. These\nname parts of tools and cannot be selected as a plugin's tool.",
+            "items": {
+              "$ref": "#/components/schemas/SettingsChoice"
+            },
+            "type": "array"
+          },
           "unavailable_tool_names": {
             "description": "Previously declared plugin tools absent from the picker. Their\nnames still have meaning in a rule when a bundle is renamed.",
             "items": {

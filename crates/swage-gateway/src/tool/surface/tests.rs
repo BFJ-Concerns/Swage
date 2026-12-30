@@ -686,7 +686,14 @@ async fn all_four_surface_permissions_remain_available_in_settings() {
     let offered = crate::settings::choices::read(&state).await.unwrap();
     let names = state.tool_names();
     for permission in [READ_TOOL, WRITE_TOOL, LIBRARY_TOOL, ANY] {
-        assert!(offered.offers(SettingsCatalogue::Tool, permission));
+        assert_eq!(
+            offered.offers(SettingsCatalogue::Tool, permission),
+            permission != ANY
+        );
+        assert_eq!(
+            offered.tool_grants.iter().any(|c| c.value == permission),
+            permission == ANY
+        );
         assert!(names.contains(permission));
     }
 }
