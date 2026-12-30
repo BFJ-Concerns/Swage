@@ -1465,7 +1465,7 @@ async fn a_wake_pass_finds_a_working_child_its_parent_never_rejoined() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_parent_stops_waiting_when_a_parked_child_cannot_resume() {
     let (state, storage) = workflow_test_state();
     let (parent, child) = recorded_parent_and_child(&storage, "running").await;

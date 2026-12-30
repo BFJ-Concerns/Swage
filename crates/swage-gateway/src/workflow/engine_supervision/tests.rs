@@ -1429,7 +1429,7 @@ async fn parking_checks_the_event_beside_a_hold_as_it_writes_the_wait() {
     assert_eq!(ended.final_output, Some(serde_json::json!("ship")));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_stop_during_a_failed_start_wins_and_a_stale_resume_cannot_restart_it() {
     for first_start in [true, false] {
         let (state, storage) = workflow_test_state();
@@ -1458,7 +1458,7 @@ async fn a_stop_during_a_failed_start_wins_and_a_stale_resume_cannot_restart_it(
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_stop_after_restart_keeps_the_output_the_engine_already_returned() {
     let (state, storage) = workflow_test_state();
     let topic = storage.general_scope().await.unwrap();

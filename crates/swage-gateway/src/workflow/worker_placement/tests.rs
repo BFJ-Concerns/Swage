@@ -1197,3 +1197,59 @@ async fn stop_during_checkout_ends_the_hook_and_settles_the_placement() {
     );
     assert!(state.worktree_host.list_owner(run.id).await.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_run_during_worker_checkout_stops_git_before_dispatch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    seed_git_repo(&repo);
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch checkout-started\nexec sleep 15\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let root = fixture.path().join("workers");
+    let (state, storage, provider, topic) =
+        crate::workflow::test_support::fallback_test_state(vec![]).await;
+    grant_workspace(&storage, topic, &repo).await;
+    let state = state.with_worktree_root(&root);
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic),
+        Json(StartInlineWorkflowRunRequest {
+            source:
+                r#"await agent("work", {model:"pinned", cwd:args.repo, isolation:"worktree"});"#
+                    .into(),
+            args: serde_json::json!({ "repo": repo }),
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let checkout = root.join(run.id.to_string()).join("worker-0");
+    tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        while !checkout.join("checkout-started").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Git reached the hook");
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        cancel_run(State(state.clone()), Default::default(), Path(run.id))
+            .await
+            .unwrap();
+        wait_for_run_state(&storage, run.id, "cancelled").await;
+    })
+    .await
+    .expect("Stop ends the checkout without waiting for Git");
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(!checkout.exists());
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    let placement = journal
+        .iter()
+        .find(|row| row.kind == "worker_placement")
+        .unwrap();
+    assert_eq!(placement.status, "failed");
+    assert!(!journal.iter().any(|row| row.kind == "agent_call"));
+}
