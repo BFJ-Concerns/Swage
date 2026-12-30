@@ -179,6 +179,7 @@ it("keeps a one-time folder approval for a schedule's resumed turn out of later 
     ...question,
     subject: { kind: "location", path: "/srv/notes", access: "write" },
     offered: ["schedule", "once"],
+    once_duration: "resumed_turn",
     schedule_id: "sched-1",
     tool_arguments: args,
     prompt: "Allow writing in /srv/notes?",
@@ -198,4 +199,23 @@ it("keeps a one-time folder approval for a schedule's resumed turn out of later 
   expect(operator.approvePendingAction).toHaveBeenCalledWith("q1", "approval card", "once", true);
   expect(document.body.textContent).not.toContain("later runs");
   expect(document.body.textContent).toMatch(/Allowed.*turn/i);
+});
+
+it("keeps a call-bound folder approval with its call even when a turn asked", async () => {
+  const folder: ApprovalSummary = {
+    ...question,
+    subject: { kind: "location", path: "/srv/notes", access: "write" },
+    prompt: "Allow writing in /srv/notes?",
+  };
+  vi.mocked(generated.listPendingQuestions).mockResolvedValue({ approvals: [folder] });
+  vi.mocked(operator.approvePendingAction).mockResolvedValue();
+  show(call);
+  await settle();
+  button("Allow after all")!.click();
+  await settle();
+  expect(document.querySelector("option")?.textContent).toBe("just this once");
+  button("Allow")!.click();
+  await settle();
+  expect(document.body.textContent).toContain("Allowed just this once.");
+  expect(document.body.textContent).not.toContain("turn your answer starts");
 });

@@ -49,14 +49,12 @@ type TurnError = { code: string; message: string; provider_failure?: MessageView
 // Approval state surfaced for the ApprovalCard / MessageInput swap.
 // Fields match the `approval_required` server event so the UI can render
 // without an extra fetch.
-export interface PendingApproval extends Pick<ApprovalSummary, "subject" | "alternatives" | "offered"> {
+export interface PendingApproval extends Pick<ApprovalSummary, "subject" | "alternatives" | "offered" | "once_duration"> {
   approval_id: string;
   /** The turn waiting for the answer; null where no turn waits: a control
    *  acting on a finished reply asked, or the question belongs to the
    *  conversation and starts the work again once it is allowed. */
   turn_id: string | null;
-  /** True when a reply control (plugin button) asked rather than a turn. */
-  for_action?: boolean;
   agent_id: string;
   tool_name: string | null;
   /** The arguments of the call the question asks about, shown with it. */
@@ -1456,7 +1454,7 @@ export function createStreamingStore(
             const question: PendingApproval = {
               approval_id: event.approval_id,
               turn_id: "turn_id" in event ? event.turn_id : null,
-              for_action: "reply_action" in event,
+              once_duration: event.once_duration,
               agent_id: event.agent_id,
               subject: event.subject,
               alternatives: event.alternatives,

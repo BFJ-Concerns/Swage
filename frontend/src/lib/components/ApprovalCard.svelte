@@ -115,8 +115,7 @@
         subject={approval.subject}
         alternatives={approval.alternatives}
         offered={approval.offered}
-        use={approval.for_action || "reply_action" in approval ? "action"
-          : refused || !approval.turn_id ? "resumption" : "turn"}
+        onceDuration={approval.once_duration}
         {busy}
         onAllow={allow}
         onDeny={refused ? undefined : deny}

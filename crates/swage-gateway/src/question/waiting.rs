@@ -49,6 +49,7 @@ use crate::websocket::ServerEvent;
 pub(crate) fn as_event(question: &ApprovalRequest) -> ServerEvent {
     ServerEvent::ApprovalRequired {
         approval_id: question.id,
+        once_duration: question.once_duration(),
         owner: question.owner,
         agent_id: question.agent_id.clone(),
         subject: question.subject.clone(),

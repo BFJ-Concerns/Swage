@@ -368,6 +368,17 @@
             },
             "type": "array"
           },
+          "once_duration": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OnceDuration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How long a one-time answer lasts, where it covers more than one use."
+          },
           "prompt": {
             "type": "string"
           },
@@ -8695,6 +8706,16 @@
         ],
         "type": "object"
       },
+      "OnceDuration": {
+        "description": "What a one-time permission lasts for when it extends beyond one use.",
+        "enum": [
+          "command",
+          "action",
+          "turn",
+          "resumed_turn"
+        ],
+        "type": "string"
+      },
       "OpenAiApi": {
         "description": "Which of OpenAI's two APIs an endpoint is spoken to in. OpenAI's own\nendpoint answers both, and an endpoint compatible with OpenAI's may\nanswer either alone, or one for some of its models and the other for the\nrest.",
         "oneOf": [
@@ -15944,6 +15965,17 @@
                   "$ref": "#/components/schemas/AnswerScope"
                 },
                 "type": "array"
+              },
+              "once_duration": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OnceDuration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How long a one-time answer lasts, where it covers more than one use."
               },
               "prompt": {
                 "description": "Human-readable description of the action to be approved.",

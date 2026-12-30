@@ -21,11 +21,9 @@
 
   function confirmed(scope?: AnswerScope): void {
     const forSchedule = question?.schedule_id != null || question?.subject.kind === "schedule_needs";
-    if (scope === "once" && question?.asked_in_turn) {
-      const reach = reachWords(scope, question.subject, "resumption");
-      confirmation = `Allowed ${reach}. The agent has been told and can go on.`;
-    } else if (scope === "once") {
-      confirmation = "Allowed just this once.";
+    if (scope === "once") {
+      confirmation = `Allowed ${reachWords(scope, question?.once_duration)}.`;
+      if (question?.asked_in_turn) confirmation += " The agent has been told and can go on.";
     } else {
       confirmation = forSchedule ? "Allowed for later runs of this schedule." : "Allowed. The agent has been told and can go on.";
     }

@@ -2,6 +2,7 @@
 // reaches, in the words the page shows: the approval card's answers and the
 // list of remembered answers both read them from here.
 import type { AnswerScope } from "./protocol/AnswerScope";
+import type { OnceDuration } from "./protocol/OnceDuration";
 import type { QuestionSubject } from "./protocol/QuestionSubject";
 import type { RememberedFor } from "./protocol/RememberedFor";
 import type { Resource } from "./protocol/Resource";
@@ -17,34 +18,16 @@ const REACH: Record<AnswerScope, string> = {
   everywhere: "for every agent, everywhere",
 };
 
-export type AnswerUse = "turn" | "resumption" | "action";
+const ONCE: Record<OnceDuration, string> = {
+  command: "for this command",
+  action: "for this action",
+  turn: "until the agent has finished this turn",
+  resumed_turn: "for the turn your answer starts",
+};
 
-/** How long a yes for `scope` to `subject` lasts, or whom it is for. */
-export function reachWords(scope: AnswerScope, subject: QuestionSubject, use: AnswerUse = "turn"): string {
-  return (scope === "once" ? onceWords(subject, use) : null) ?? REACH[scope];
-}
-
-/** What a yes for this once comes to where it is more than one act: a login is
- *  given to the whole command, and a place is open for as long as the agent
- *  works in it (or for the duration of a reply control's action). */
-function onceWords(subject: QuestionSubject, use: AnswerUse): string | null {
-  const untilDone = {
-    action: "for this action",
-    turn: "until the agent has finished this turn",
-    resumption: "for the turn your answer starts",
-  }[use];
-  if (subject.kind === "location") return untilDone;
-  if (subject.kind !== "resource") return null;
-  switch (subject.resource.item.kind) {
-    case "login":
-      return "for this command";
-    case "folder":
-    case "site":
-    case "local_service":
-      return untilDone;
-    default:
-      return null;
-  }
+/** The duration the question offers, or whom a remembered answer covers. */
+export function reachWords(scope: AnswerScope, duration?: OnceDuration | null): string {
+  return scope === "once" && duration ? ONCE[duration] : REACH[scope];
 }
 
 /** The two answers to a question about `subject`, and each while it is on
@@ -159,7 +142,7 @@ export function allowedWords(subject: QuestionSubject): string {
 export function standingYesWords(subject: QuestionSubject, scope: AnswerScope): string | null {
   if (scope === "once") return null;
   const allows = subject.kind === "tool_call" ? `Run ${toolCallWords(subject)}, whatever it is given` : allowedWords(subject);
-  return `Allows, ${reachWords(scope, subject)}: ${allows}`;
+  return `Allows, ${reachWords(scope)}: ${allows}`;
 }
 
 /** Where a remembered answer applies, in a line of the list. `topicName`,

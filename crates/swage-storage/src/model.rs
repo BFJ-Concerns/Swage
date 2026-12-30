@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use swage_core::{Role, StorageError};
 pub use swage_protocol::client::conversation::MessageOrigin;
 use swage_protocol::client::question::{
-    AlsoOpens, AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer,
+    AlsoOpens, AnswerScope, OnceDuration, QuestionOwner, QuestionPlace, QuestionSubject,
+    RememberedAnswer,
 };
 pub use swage_protocol::client::surface::ModuleDelivery;
 use uuid::Uuid;
@@ -3238,15 +3239,26 @@ impl ApprovalRequest {
             .filter(|id| !id.is_empty())
     }
 
+    /// The duration offered before answering, including when reconsidering a
+    /// refusal. A closed question no longer has a live waiter.
+    pub fn once_duration(&self) -> Option<OnceDuration> {
+        self.subject.once_duration(
+            (self.state == ApprovalState::Pending).then_some(self.owner),
+            self.place.as_ref().and_then(|place| place.turn_id),
+            self.hook_name.as_deref(),
+        )
+    }
+
     /// A one-time answer reserved for the turn that takes this work up.
     /// A schedule question with no asking turn can instead be taken up by
     /// a later run, which still has to match the call.
     pub fn resumed_resource(&self) -> Option<swage_protocol::client::resource::Resource> {
-        self.place.as_ref()?.turn_id?;
-        if self.allowed_for != Some(AnswerScope::Once) || self.hook_name.is_some() {
+        if self.allowed_for != Some(AnswerScope::Once)
+            || self.once_duration() != Some(OnceDuration::ResumedTurn)
+        {
             return None;
         }
-        self.subject.turn_resource()
+        self.subject.resource()
     }
 
     /// Whether this question, once allowed, allows `asked` this one time for

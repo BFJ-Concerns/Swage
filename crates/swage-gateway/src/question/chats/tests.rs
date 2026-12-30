@@ -456,8 +456,11 @@ fn a_yes_for_once_says_how_long_it_lasts() {
         let resource = name.parse().unwrap();
         lasts(
             AnswerScope::Once,
-            &QuestionSubject::for_resource(&resource),
-            owner,
+            QuestionSubject::for_resource(&resource).once_duration(
+                Some(owner),
+                owner.turn_id(),
+                None,
+            ),
         )
     };
     let until_done = "until the agent has finished this turn";
@@ -2083,5 +2086,91 @@ async fn a_late_folder_answer_in_chat_names_the_turn_it_starts() {
     assert!(confirmed.starts_with("Allowed"), "{confirmed}");
     for words in [asked, confirmed] {
         assert!(words.contains("turn your answer starts"), "{words}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_without_a_resumable_turn_never_promises_one_in_chat() {
+    let gateway = started().await;
+    let mut question = put(&gateway).await;
+    question.subject = QuestionSubject::for_resource(&"folder:/srv/notes".parse().unwrap());
+    question.prompt = "Allow access to the notes?".into();
+    question.offered = vec![AnswerScope::Once, AnswerScope::Agent];
+    for (asked, hook) in [(None, None), (Some(Uuid::new_v4()), Some("check"))] {
+        question.place.as_mut().unwrap().turn_id = asked;
+        question.hook_name = hook.map(str::to_owned);
+        let shown = text_of(&gateway.state, &question).await;
+        let summary = crate::handlers::approvals::summary(question.clone());
+        assert!(summary.once_duration.is_none());
+        let confirmed = taken(&Answered {
+            question: question.clone(),
+            scope: AnswerScope::Once,
+            allowed: true,
+            alternative: None,
+            keep_change_undone: None,
+        });
+        for words in [shown, confirmed] {
+            assert!(words.contains("for this one time"), "{words}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_and_both_web_views_describe_the_same_one_time_permission() {
+    let gateway = started().await;
+    let mut question = put(&gateway).await;
+    question.place.as_mut().unwrap().turn_id = Some(Uuid::new_v4());
+    question.prompt = "Allow access?".into();
+    for name in ["folder:/notes", "site:example.org", "service:/run/x.sock"] {
+        let mut resource: Resource = name.parse().unwrap();
+        for machine in [None, Some("desk".to_owned())] {
+            resource.machine = machine;
+            question.subject = QuestionSubject::for_resource(&resource);
+            for hook in [None, Some("check".to_owned())] {
+                question.hook_name = hook;
+                let opens = resource.machine.is_none() && question.hook_name.is_none();
+                let expected = if opens {
+                    json!("resumed_turn")
+                } else {
+                    json!(null)
+                };
+                for offered in [
+                    vec![AnswerScope::Once],
+                    vec![AnswerScope::Schedule, AnswerScope::Once],
+                ] {
+                    question.offered = offered;
+                    let event = crate::question::waiting::as_event(&question);
+                    let summary = crate::handlers::approvals::summary(question.clone());
+                    for shown in [json!(event), json!(summary)] {
+                        assert_eq!(shown["once_duration"], expected, "{shown}");
+                    }
+                    let words = text_of(&gateway.state, &question).await;
+                    assert_eq!(
+                        words.contains("turn your answer starts"),
+                        opens,
+                        "{name}: {words}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_reopened_on_the_original_call_describes_the_new_turn() {
+    let gateway = started().await;
+    let mut question = put(&gateway).await;
+    let turn = Uuid::new_v4();
+    question.owner = QuestionOwner::Turn(turn);
+    question.place.as_mut().unwrap().turn_id = Some(turn);
+    question.subject = QuestionSubject::for_resource(&"folder:/notes".parse().unwrap());
+    for (state, duration) in [
+        (ApprovalState::Pending, OnceDuration::Turn),
+        (ApprovalState::Rejected, OnceDuration::ResumedTurn),
+        (ApprovalState::Expired, OnceDuration::ResumedTurn),
+    ] {
+        question.state = state;
+        let summary = crate::handlers::approvals::summary(question.clone());
+        assert_eq!(summary.once_duration, Some(duration));
     }
 }

@@ -10,8 +10,7 @@
 use chrono::{DateTime, Utc};
 use swage_core::GatewayError;
 use swage_protocol::client::delivery::{DeliveryRoutingRequest, DeliveryTarget};
-use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
-use swage_protocol::client::resource::ResourceItem;
+use swage_protocol::client::question::{AnswerScope, OnceDuration, QuestionOwner, QuestionSubject};
 use swage_storage::{ApprovalRequest, ApprovalState, ChatDeliveryStatus, ChatQuestionDelivery};
 use uuid::Uuid;
 
@@ -278,12 +277,7 @@ async fn text_of(state: &AppState, question: &ApprovalRequest) -> String {
 /// The question as a chat shows it, with the words that answer it.
 pub(crate) fn as_text_with_code(question: &ApprovalRequest, label: &str) -> String {
     let mut text = format!("#{label} {}\n\n{}", question.prompt, replies(question, ""));
-    let needs_length = question.offered.len() > 1
-        || question
-            .offered
-            .first()
-            .is_some_and(|scope| !scope.is_once());
-    if needs_length {
+    if explain_duration(question) {
         text.push_str(&format!(" {}", ways_to_allow(question)));
         if question.offered.len() > 1
             && let Some(more) = allowed_for_longer(&question.subject)
@@ -296,6 +290,14 @@ pub(crate) fn as_text_with_code(question: &ApprovalRequest, label: &str) -> Stri
     text
 }
 
+fn explain_duration(question: &ApprovalRequest) -> bool {
+    match question.offered.as_slice() {
+        [] => false,
+        [AnswerScope::Once] => question.once_duration().is_some(),
+        _ => true,
+    }
+}
+
 /// How far each yes in words reaches, where a question offers these.
 pub(super) fn ways_to_allow(question: &ApprovalRequest) -> String {
     ways_with_code(question, "")
@@ -305,14 +307,19 @@ fn ways_with_code(question: &ApprovalRequest, suffix: &str) -> String {
     let [plain, others @ ..] = question.offered.as_slice() else {
         return String::new();
     };
-    let mut how = format!(
-        "“Allow” is {}.",
-        lasts(*plain, &question.subject, question.owner)
-    );
+    let duration = question.once_duration();
+    let mut how = format!("“Allow” is {}.", lasts(*plain, duration));
     if !others.is_empty() {
         let others: Vec<_> = others
             .iter()
-            .map(|scope| format!("“allow {}”", said_for(*scope)))
+            .map(|scope| {
+                let words = format!("“allow {}”", said_for(*scope));
+                if scope.is_once() && duration.is_some() {
+                    format!("{words} ({})", lasts(*scope, duration))
+                } else {
+                    words
+                }
+            })
             .collect();
         how.push_str(&format!(" You can also say {}.", others.join(", ")));
     }
@@ -385,27 +392,15 @@ pub(super) fn said_for(scope: AnswerScope) -> &'static str {
     }
 }
 
-/// How far a yes to `subject` reaches, told to the person. For this once can
-/// be more than one act: a login is given to the whole command, and a place
-/// is open for as long as the agent works in it (or for the duration of a
-/// plugin button's action).
-fn lasts(scope: AnswerScope, subject: &QuestionSubject, owner: QuestionOwner) -> &'static str {
-    if scope.is_once() {
-        if subject.turn_resource().is_some() {
-            return match owner {
-                QuestionOwner::ReplyAction(_) => "for this action",
-                QuestionOwner::Turn(_) => "until the agent has finished this turn",
-                QuestionOwner::Session(_) => "for the turn your answer starts",
-            };
-        }
-        if matches!(
-            subject.resource().map(|r| r.item),
-            Some(ResourceItem::Login { .. })
-        ) {
-            return "for this command";
-        }
+/// The duration shown both with the question and when confirming a yes.
+fn lasts(scope: AnswerScope, duration: Option<OnceDuration>) -> &'static str {
+    match (scope, duration) {
+        (AnswerScope::Once, Some(OnceDuration::Command)) => "for this command",
+        (AnswerScope::Once, Some(OnceDuration::Action)) => "for this action",
+        (AnswerScope::Once, Some(OnceDuration::Turn)) => "until the agent has finished this turn",
+        (AnswerScope::Once, Some(OnceDuration::ResumedTurn)) => "for the turn your answer starts",
+        _ => reaches(scope),
     }
-    reaches(scope)
 }
 
 /// How far a yes reaches.
@@ -566,24 +561,14 @@ fn which(choices: &[(ApprovalRequest, String)], said: Said, full: bool) -> Reply
                 "Reply “allow {} #{reference}” or “don’t allow #{reference}”.",
                 said_for(scope)
             );
-            let needs_length = question.offered.len() > 1
-                || question
-                    .offered
-                    .first()
-                    .is_some_and(|scope| !scope.is_once());
-            if needs_length {
+            if explain_duration(question) {
                 line.push(' ');
                 line.push_str(&ways_with_code(question, &format!(" #{reference}")));
             }
             line
         } else {
             let mut line = replies(question, &format!(" #{reference}"));
-            let needs_length = question.offered.len() > 1
-                || question
-                    .offered
-                    .first()
-                    .is_some_and(|scope| !scope.is_once());
-            if needs_length {
+            if explain_duration(question) {
                 line.push(' ');
                 line.push_str(&ways_with_code(question, &format!(" #{reference}")));
             }
@@ -1042,11 +1027,7 @@ fn taken(answered: &Answered) -> String {
         };
     }
     let what = if answered.allowed {
-        let lasts = lasts(
-            answered.scope,
-            &answered.question.subject,
-            answered.question.owner,
-        );
+        let lasts = lasts(answered.scope, answered.question.once_duration());
         let mut what = format!("Allowed, {lasts}.");
         if answered.alternative == Some(0)
             && let Some(commands) = in_words::wider_commands(&answered.question)
