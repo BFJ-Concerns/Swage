@@ -90,6 +90,19 @@ async fn the_script_gets_the_workers_reply_after_either_answer() {
             let question = open_question(&state, run.id).await;
             assert!(!call.is_finished());
             assert_eq!(provider.requests.lock().unwrap().len(), 2);
+            let approved = decision == "approved";
+            if approved {
+                provider.outputs.lock().unwrap().push_front(vec![
+                    swage_core::StreamChunk::ToolUse {
+                        call_id: "echo-after-approval".into(),
+                        name: "echo".into(),
+                        arguments: serde_json::json!({ "text": "workflow" }),
+                    },
+                    swage_core::StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ]);
+            }
             crate::approval_scope::decide_approval(
                 &state,
                 &question,
@@ -102,7 +115,21 @@ async fn the_script_gets_the_workers_reply_after_either_answer() {
             host.await.unwrap();
             assert_eq!(result.output, "Result after the decision");
             assert_eq!(result.session_id, Some(question.place.unwrap().session_id));
-            assert_eq!(provider.requests.lock().unwrap().len(), 3);
+            let calls = state
+                .storage
+                .list_tool_calls_by_turn(result.turn_id.unwrap())
+                .await
+                .unwrap();
+            if approved {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].status.as_deref(), Some("success"));
+            } else {
+                assert!(calls.is_empty());
+            }
+            assert_eq!(
+                provider.requests.lock().unwrap().len(),
+                if approved { 4 } else { 3 }
+            );
             assert!(state.storage.list_all_pending().await.unwrap().is_empty());
         }
     })

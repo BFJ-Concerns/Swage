@@ -4651,7 +4651,6 @@ async fn a_cancelled_call_waiting_for_a_place_never_dispatches() {
         Arc::default(),
         Arc::default(),
         Arc::default(),
-        Arc::default(),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,
         rx,

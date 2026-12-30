@@ -633,6 +633,13 @@ async fn run_worker_attempt(
                         session_ref.session_id
                     )
                 })?;
+            if continuing
+                && session.origin != (swage_storage::SessionOrigin::WorkflowWorker { run_id })
+            {
+                return Err(
+                    "AgentCallError: the answering session does not belong to this run".into(),
+                );
+            }
             if let Some(requested) = request.agent.as_deref()
                 && requested != session.agent_id
             {
