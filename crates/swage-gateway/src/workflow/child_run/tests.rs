@@ -1497,7 +1497,7 @@ async fn a_parent_stops_waiting_when_a_parked_child_cannot_resume() {
         .unwrap();
     tokio::time::timeout(
         crate::test_support::HANG_BOUND,
-        super::complete_workflow_call_entry(
+        Box::pin(super::complete_workflow_call_entry(
             &state,
             parent.id,
             parent.topic_id,
@@ -1509,7 +1509,7 @@ async fn a_parent_stops_waiting_when_a_parked_child_cannot_resume() {
             },
             tokio_util::sync::CancellationToken::new(),
             None,
-        ),
+        )),
     )
     .await
     .expect("the call ends without waiting for the wake")
