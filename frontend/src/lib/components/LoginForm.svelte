@@ -109,14 +109,14 @@
       error = "That schedule is no longer available. Choose how long to keep the login.";
       return;
     }
-    await act(() => save($state.snapshot(draft), initial), "The login was not saved. Try again.");
+    await act(() => save($state.snapshot(draft), initial), "Could not save the login. Try again.");
   }
 </script>
 
 {#snippet limits()}
   <fieldset>
     <legend>Who may use it</legend>
-    <label class="choice"><input type="radio" name={`${id}-who`} checked={draft.anyAgent} onchange={() => (draft.anyAgent = true)} /> Any agent, as far as its own permissions let it</label>
+    <label class="choice"><input type="radio" name={`${id}-who`} checked={draft.anyAgent} onchange={() => (draft.anyAgent = true)} /> Any agent (subject to its permissions)</label>
     <label class="choice"><input type="radio" name={`${id}-who`} checked={!draft.anyAgent} onchange={() => (draft.anyAgent = false)} /> Only these agents</label>
     {#if !draft.anyAgent}
       <div class="agents">
@@ -131,15 +131,15 @@
       </div>
     {/if}
     <label class="choice"><input type="checkbox" bind:checked={draft.waitsForYes} /> Ask me before an agent uses it</label>
-    {#if draft.waitsForYes}<p class="hint">A conversation with No limits asks nothing, so an agent there uses it without asking.</p>{/if}
+    {#if draft.waitsForYes}<p class="hint">Sessions using No limits skip prompts and use this login without asking.</p>{/if}
   </fieldset>
   <label class="entry" for={`${id}-end`}>
     <span>Keep it</span>
     <select id={`${id}-end`} class="input" bind:value={draft.end}>
       <option value="removed">Until I remove it</option>
       <option value="date">Until a date</option>
-      {#if draft.sessionId}<option value="conversation">Until this conversation is archived or deleted</option>{/if}
-      {#if schedules.length || draft.end === "schedule"}<option value="schedule">Until a schedule has finished</option>{/if}
+      {#if draft.sessionId}<option value="conversation">Until this session is archived or deleted</option>{/if}
+      {#if schedules.length || draft.end === "schedule"}<option value="schedule">Until a schedule finishes</option>{/if}
     </select>
   </label>
   {#if draft.end === "date"}
@@ -178,7 +178,7 @@
     <input id={`${id}-name`} class="input" type="text" autocomplete="off" placeholder={site ? new URL(site).host : "Work mail"} bind:value={draft.name} />
   </label>
   <label class="entry" for={`${id}-username`}>
-    <span>User name</span>
+    <span>Username</span>
     <input id={`${id}-username`} class="input" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Optional" bind:value={draft.username} />
   </label>
   {#if valueWanted}
@@ -192,16 +192,16 @@
     </label>
     {#if kind.hint}<p class="hint">{kind.hint}</p>{/if}
     <label class="entry" for={`${id}-site`}>
-      <span>One website</span>
+      <span>Website</span>
       <input id={`${id}-site`} class="input" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Optional, such as example.org" bind:value={draft.address} />
     </label>
     <p class="hint">
-      {#if site}Typed on {site} only. No program is given it.
-      {:else}With no website, any site or program an agent signs in to can have it.{/if}
+      {#if site}Used only on {site}. Not available to shell or Python programs.
+      {:else}Leave empty to allow use on any site or by programs.{/if}
     </p>
   {/if}
   <label class="entry" for={`${id}-purpose`}>
-    <span>What it is for</span>
+    <span>Purpose</span>
     <input id={`${id}-purpose`} class="input" type="text" autocomplete="off" placeholder="Optional" bind:value={draft.purpose} />
   </label>
   {#if compact}
@@ -210,10 +210,10 @@
     {@render limits()}
   {/if}
   {#if error}<p class="notice error" role="alert"><span>{error}</span></p>{/if}
-  {#if edited && !busy}<p class="hint">Login changes are not saved until you choose “{saveLabel}”.</p>{/if}
+  {#if edited && !busy}<p class="hint">Unsaved until you click {saveLabel}.</p>{/if}
   <div class="actions">
     <button type="submit" class="btn primary" disabled={busy}>{busy ? "Saving…" : saveLabel}</button>
-    {#if leave}<button type="button" class="btn" disabled={busy} onclick={() => act(leave, "That did not reach Swage. Try again.")}>{leaveLabel}</button>{/if}
+    {#if leave}<button type="button" class="btn" disabled={busy} onclick={() => act(leave, "Could not reach Swage. Try again.")}>{leaveLabel}</button>{/if}
   </div>
 </form>
 

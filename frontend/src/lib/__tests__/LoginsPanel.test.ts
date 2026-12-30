@@ -96,12 +96,12 @@ it("shows what each login is for, who may use it, how long it is kept and when i
     "Library card", "Renewing books", "Password for ada", "Writer and Tidier only", "Last used", "“Back up the notes”",
     "swage-login 'Library card'",
   ]) expect(yours.textContent).toContain(words);
-  expect(document.querySelector('[aria-label="What Swage signs in with itself"]')!.textContent).toContain("Model key");
+  expect(document.querySelector('[aria-label="Swage credentials"]')!.textContent).toContain("Model key");
 });
 
 it("adds a login, and keeps what was typed where it is not stored", async () => {
   await open();
-  expect(document.body.textContent).toContain("You have no logins stored.");
+  expect(document.body.textContent).toContain("No logins stored yet.");
   button("Add a login").click();
   await settle();
   type(field("Name"), "Work mail");
@@ -120,7 +120,7 @@ it("adds a login, and keeps what was typed where it is not stored", async () => 
     details: expect.objectContaining({ agents: null, waits_for_yes: false, kept_until: null }),
   }));
   expect(document.querySelector('input[type="password"]')).toBeNull();
-  expect(document.querySelector("[role=status]")!.textContent).toContain("Work mail is stored.");
+  expect(document.querySelector("[role=status]")!.textContent).toContain("Stored Work mail.");
 });
 
 it("changes what is kept with a login without asking for its value", async () => {
@@ -131,7 +131,7 @@ it("changes what is kept with a login without asking for its value", async () =>
   button("Change Library card").click();
   await settle();
   expect(document.querySelector('input[type="password"]')).toBeNull();
-  type(field("What it is for"), "Renewing books");
+  type(field("Purpose"), "Renewing books");
   button("Save").click();
   await settle();
   expect(changeLogin).toHaveBeenCalledWith(current, {
@@ -145,7 +145,7 @@ it("saves an edit over a rename, a new grant and limits set while the form was o
   await open();
   button("Change Library card").click();
   await settle();
-  type(field("What it is for"), "Renewing books");
+  type(field("Purpose"), "Renewing books");
   const details = {
     agents: ["writer", "gardener"], waits_for_yes: true, username: "ada",
     kept_until: { kind: "date", at: "2030-01-02T12:00:00Z" },
@@ -163,7 +163,7 @@ it("saves an edit over a rename, a new grant and limits set while the form was o
   expect(changeLogin).toHaveBeenCalledWith(current, {
     name: "Books", details: { ...details, purpose: "Renewing books" },
   });
-  expect(document.body.textContent).toContain("Books is changed.");
+  expect(document.body.textContent).toContain("Saved changes to Books.");
 });
 
 it("refuses conflicting edits, keeps the draft and opens on the latest details after Cancel", async () => {
@@ -171,18 +171,18 @@ it("refuses conflicting edits, keeps the draft and opens on the latest details a
   await open();
   button("Change Library card").click();
   await settle();
-  type(field("User name"), "ada");
+  type(field("Username"), "ada");
   vi.mocked(generated.getSecret).mockResolvedValue(secret({ details: { username: "jo" } }));
   button("Save").click();
   await settle();
   expect(changeLogin).not.toHaveBeenCalled();
-  expect(document.querySelector("[role=alert]")?.textContent).toContain("changed the user name");
-  expect(field("User name").value).toBe("ada");
+  expect(document.querySelector("[role=alert]")?.textContent).toContain("changed the username");
+  expect(field("Username").value).toBe("ada");
   button("Cancel").click();
   await settle();
   button("Change Library card").click();
   await settle();
-  expect(field("User name").value).toBe("jo");
+  expect(field("Username").value).toBe("jo");
 });
 
 it("leaves the form open when a change races the conditional save", async () => {
@@ -209,7 +209,7 @@ it("gives a login a new value, stops it, brings it back, and removes it once tha
   await settle();
   type(document.querySelector('input[type="password"]')!, "new-value");
   await settle();
-  expect(document.body.textContent).toContain("The new value is not saved");
+  expect(document.body.textContent).toContain("Unsaved until you click Save.");
   button("Save").click();
   await settle();
   expect(generated.rotateSecret).toHaveBeenCalledWith("l1", { value: "new-value" });
@@ -220,7 +220,7 @@ it("gives a login a new value, stops it, brings it back, and removes it once tha
   await settle();
   expect(document.querySelector("li")!.textContent).toContain("nothing can use it");
   for (const selector of ["li", "[role=status]"]) {
-    expect(document.querySelector(selector)?.textContent).toContain("You or an agent allowed to use the secret tool can restore it.");
+    expect(document.querySelector(selector)?.textContent).toContain("Nothing can use it until you or an agent with the secret tool restores it.");
   }
   expect(button("Replace the value of Library card")).toBeUndefined();
   holds(secret());
@@ -236,7 +236,7 @@ it("gives a login a new value, stops it, brings it back, and removes it once tha
   button("Remove login").click();
   await settle();
   expect(generated.removeSecret).toHaveBeenCalledWith("l1");
-  expect(document.body.textContent).toContain("You have no logins stored.");
+  expect(document.body.textContent).toContain("No logins stored yet.");
 });
 
 it("says what commands that go by a login's name cannot do", async () => {
@@ -294,7 +294,7 @@ it("takes the login an agent waits for, and tells the agent no", async () => {
   expect(generated.storeRequestedLogin).toHaveBeenCalledWith("r1", expect.objectContaining({
     name: "mail", value: "s3cret", details: expect.objectContaining({ agents: ["writer"], kept_until: { kind: "schedule", schedule_id: "n1" } }),
   }));
-  button("Don’t store bank").click();
+  button("Decline bank").click();
   await settle();
   expect(generated.declineLoginRequest).toHaveBeenCalledWith("r2");
 });
@@ -308,7 +308,7 @@ it("lets the agent that asked use the login the person has", async () => {
   vi.mocked(generated.allowStoredLogin).mockResolvedValue({} as never);
   await open();
   const waiting = document.querySelector('[aria-label="Logins agents are waiting for"]')!;
-  expect(waiting.textContent).toContain("You already have a login called Library card");
+  expect(waiting.textContent).toContain("You already have a login named Library card");
   expect(waiting.textContent).toContain("Tidier only");
   asks();
   button("Let Writer use it").click();
@@ -329,7 +329,7 @@ it("says where the value of a removed login still is", async () => {
   button("Remove login").click();
   await settle();
   expect(document.querySelector("[role=status]")!.textContent).toBe(
-    "Library card is removed from Swage. Its value may still be in your password store, where this command reads it: pass show mine",
+    "Removed Library card from Swage. Its value may still be in your password store, where this command reads it: pass show mine",
   );
 });
 
@@ -339,7 +339,7 @@ it("puts a secret that needs attention above the logins", async () => {
     problems: [{ secret_id: "l1", name: "Library card", kind: "unreadable", detail: "Swage cannot read it." }],
   } as never);
   await open();
-  expect(document.querySelector('[aria-label="Stored secrets that need attention"]')!.textContent).toContain("Swage cannot read it.");
+  expect(document.querySelector('[aria-label="Secrets needing attention"]')!.textContent).toContain("Swage cannot read it.");
 });
 
 it("keeps what is typed in one form while another is saved", async () => {
@@ -443,7 +443,7 @@ it("keeps the answer being typed when its request is settled elsewhere, to be st
   signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
   await settle();
   expect(field("Password").value).toBe("hunter2");
-  expect(document.body.textContent).toContain("What you typed here has not been stored.");
+  expect(document.body.textContent).toContain("What you typed has not been saved");
   button("Store login").click();
   await settle();
   expect(generated.storeRequestedLogin).not.toHaveBeenCalled();
@@ -466,7 +466,7 @@ it("keeps the answer being typed when the agent puts right what it asks for", as
   signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
   await settle();
   expect(field("Password").value).toBe("hunter2");
-  expect(document.body.textContent).toContain("Writer has changed what it asks for");
+  expect(document.body.textContent).toContain("Writer updated its request while you were typing.");
   button("Store login").click();
   await settle();
   expect(generated.storeRequestedLogin).toHaveBeenCalledWith("r2", expect.objectContaining({ value: "hunter2", site: "https://mail.example.org" }));
@@ -491,5 +491,5 @@ it("restores a credential of Swage's own that was revoked here", async () => {
   button("Restore Model key").click();
   await settle();
   expect(generated.restoreSecret).toHaveBeenCalledWith("k1");
-  expect(document.querySelector("[role=status]")!.textContent).toContain("Model key can be used again.");
+  expect(document.querySelector("[role=status]")!.textContent).toContain("Restored Model key.");
 });

@@ -41,7 +41,7 @@ use crate::service::announce_session_updated;
 use crate::state::AppState;
 
 const ALREADY_SETTLED: &str =
-    "That login has already been stored, or the request for it declined. Nothing was changed.";
+    "This login request was already answered or declined. Nothing was changed.";
 
 /// The logins called `name` that an agent could be allowed to use, among those
 /// that can be used now. One kept for a provider or a plugin is for no agent.
@@ -240,7 +240,7 @@ pub(crate) async fn store(
         )
         .await?;
     let settled = state.storage.get_login_request(id).await?.ok_or_else(|| {
-        GatewayError::ValidationError("The conversation that asked for this login is gone.".into())
+        GatewayError::ValidationError("The session that requested this login no longer exists.".into())
     })?;
     announce_logins_changed(state);
     carry_on(state, &settled, &login.name).await;
@@ -263,7 +263,7 @@ pub(crate) async fn allow(
         .await?
         .ok_or_else(|| {
             GatewayError::ValidationError(
-                "The request or login has changed. Check it again in Settings under Logins.".into(),
+                "The request or login changed. Reload Settings → Logins and check again.".into(),
             )
         })?;
     announce_logins_changed(state);

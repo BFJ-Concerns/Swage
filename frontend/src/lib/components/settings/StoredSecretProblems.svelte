@@ -60,8 +60,8 @@
     event.preventDefault();
     void change(
       () => generated.rotateSecret(problem.secret_id, { value: replacements[problem.secret_id] }),
-      `${problem.name} has its new value.`,
-      "Failed to save the value.",
+      `Updated ${problem.name}.`,
+      "Could not save the new value.",
       () => stopReplacing(problem.secret_id),
     );
   }
@@ -76,8 +76,8 @@
 </script>
 
 {#if problems.length || error || notice}
-  <section class="settings-group" aria-label="Stored secrets that need attention">
-    <div class="settings-group-head"><h2>Stored secrets that need attention</h2></div>
+  <section class="settings-group" aria-label="Secrets needing attention">
+    <div class="settings-group-head"><h2>Secrets needing attention</h2></div>
     {#if problems.length}
       <ul class="ruled-list">
         {#each problems as problem (problem.secret_id)}
@@ -95,11 +95,11 @@
               {:else if problem.kind === "left_in_own_store"}
                 <button
                   type="button" class="btn small" aria-label={`Remove ${problem.name}`} disabled={busy}
-                  onclick={() => change(() => generated.removeSecret(problem.secret_id), removalWords, "Nothing was changed. Try again.")}
+                  onclick={() => change(() => generated.removeSecret(problem.secret_id), removalWords, "Could not remove this secret. Try again.")}
                 >Remove</button>
               {:else}<button
                 type="button" class="btn small" aria-label={`Revoke ${problem.name}`} disabled={busy}
-                onclick={() => change(() => generated.revokeSecret(problem.secret_id), revocationWords(problem.name), "Failed to revoke the secret.")}
+                onclick={() => change(() => generated.revokeSecret(problem.secret_id), revocationWords(problem.name), "Could not revoke this secret.")}
               >Revoke</button>{/if}
             </div>
             {#if problem.secret_id in replacements}
@@ -111,7 +111,7 @@
                 {/if}
                 <button type="submit" class="btn small primary" disabled={busy || !replacements[problem.secret_id]}>Save</button>
                 <button type="button" class="btn small" disabled={busy} onclick={() => stopReplacing(problem.secret_id)}>Cancel</button>
-                {#if replacements[problem.secret_id]}<small>The new value is not saved until you choose “Save”.</small>{/if}
+                {#if replacements[problem.secret_id]}<small>Unsaved until you click Save.</small>{/if}
               </form>
             {/if}
           </li>

@@ -21,7 +21,7 @@ export const LOGIN_KINDS: Readonly<Record<string, { label: string; value: string
   totp_secret: {
     label: "One-time codes",
     value: "Setup key",
-    hint: "The key the site shows beside the square code you would scan. Swage works out each code from it.",
+    hint: "The setup key shown beside the QR code. Swage generates each one-time code from it.",
   },
   ssh_key: { label: "SSH key", value: "Private key" },
 };
@@ -119,11 +119,11 @@ export function dayOf(date: Date): string {
 export function draftProblem(draft: LoginDraft, valueWanted: boolean): string | null {
   if (!draft.name.trim() && !websiteOf(draft.address)) return "Give the login a name.";
   if (valueWanted && draft.address.trim() && !websiteOf(draft.address)) {
-    return "Enter the website's address, such as example.org.";
+    return "Enter a valid website address, such as example.org.";
   }
   if (valueWanted && !draft.value) return `Enter the ${(LOGIN_KINDS[draft.kind]?.value ?? "value").toLowerCase()}.`;
   if (draft.end === "date" && !draft.lastDay) return "Choose the last day to keep it.";
-  if (draft.end === "schedule" && !draft.scheduleId) return "Choose the schedule it is kept for.";
+  if (draft.end === "schedule" && !draft.scheduleId) return "Choose a schedule.";
   return null;
 }
 
@@ -173,14 +173,14 @@ export function loginChange(start: LoginDraft, draft: LoginDraft, current: Secre
     const key = (value: T) => JSON.stringify(Array.isArray(value) ? value.toSorted() : value);
     if (key(entered) === key(initial) || key(entered) === key(latest)) return latest;
     if (key(initial) === key(latest)) return entered;
-    throw new Error(`Someone else changed ${field} while this form was open. Your changes are not saved. Cancel and open Change again to see the latest details.`);
+    throw new Error(`Another edit changed ${field} while this form was open. Your changes were not saved. Cancel and reopen Change to see the latest details.`);
   }
 
   return {
     name: choose("the name", start.name, draftName(draft), current.name),
     details: {
-      purpose: choose("what the login is for", before.purpose, edited.purpose, now.purpose),
-      username: choose("the user name", before.username, edited.username, now.username),
+      purpose: choose("the purpose", before.purpose, edited.purpose, now.purpose),
+      username: choose("the username", before.username, edited.username, now.username),
       agents: choose("who may use the login", before.agents, edited.agents, now.agents),
       waits_for_yes: choose("when to ask you", before.waits_for_yes, edited.waits_for_yes, now.waits_for_yes),
       kept_until: choose("how long to keep the login", before.kept_until, edited.kept_until, now.kept_until),
@@ -244,15 +244,15 @@ export function whoWords(details: LoginDetails, agents: readonly LoginAgent[]): 
   return `${new Intl.ListFormat("en-GB").format(names)} only${asks}`;
 }
 
-export const RESTORATION = "You or an agent allowed to use the secret tool can restore it.";
+export const RESTORATION = "Nothing can use it until you or an agent with the secret tool restores it.";
 
 export function revocationWords(name: string): string {
-  return `${name} is revoked. Nothing can use it. ${RESTORATION}`;
+  return `Revoked ${name}. ${RESTORATION}`;
 }
 
 /** What came of removing a login: where its value still is, when Swage could not remove that too. */
 export function removalWords({ name, value_left_in: left }: SecretRemovalResponse): string {
-  return left ? `${name} is removed from Swage. Its value may still be in ${left}` : `${name} is removed.`;
+  return left ? `Removed ${name} from Swage. Its value may still be in ${left}` : `Removed ${name}.`;
 }
 
 /** How long a login is kept, or null for one kept until it is removed. */
@@ -267,9 +267,9 @@ export function endWords(until: KeptUntil | null | undefined, scheduleWords: (id
       return `Kept until ${end.toLocaleTimeString(undefined, { timeStyle: "short" })} on ${day}`;
     }
     case "conversation":
-      return "Kept until the conversation it was added for is archived or deleted";
+      return "Kept until its session is archived or deleted";
     case "schedule":
-      return `Kept until ${scheduleWords(until.schedule_id)} has made its last run or is deleted`;
+      return `Kept until ${scheduleWords(until.schedule_id)} finishes or is deleted`;
   }
 }
 

@@ -100,7 +100,7 @@ describe("a stored login in words", () => {
   it("says how long it is kept", () => {
     expect(endWords(null, () => "")).toBeNull();
     expect(endWords({ kind: "schedule", schedule_id: "n1" }, () => "the schedule “Back up”"))
-      .toBe("Kept until the schedule “Back up” has made its last run or is deleted");
+      .toBe("Kept until the schedule “Back up” finishes or is deleted");
   });
 
   it("gives the command a program fetches it with, and none for a website's own", () => {

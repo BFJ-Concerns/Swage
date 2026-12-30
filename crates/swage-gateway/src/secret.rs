@@ -885,12 +885,12 @@ impl SecretManager {
             .map_err(GatewayError::Storage)?
             .then_some(match end {
                 KeptUntil::Date { .. } => "That date has already passed",
-                KeptUntil::Conversation { .. } => "That conversation is archived or deleted",
-                KeptUntil::Schedule { .. } => "That schedule has made its last run or is deleted",
+                KeptUntil::Conversation { .. } => "That session is archived or deleted",
+                KeptUntil::Schedule { .. } => "That schedule has finished or been deleted",
             });
         match over {
             Some(over) => Err(GatewayError::ValidationError(format!(
-                "{over}, so the login would be removed at once. Choose how long to keep it."
+                "{over}, so the login would expire immediately. Choose another duration."
             ))),
             None => Ok(()),
         }
@@ -915,9 +915,9 @@ impl SecretManager {
                 name: record.name.clone(),
                 kind: SecretProblemKind::LeftInOwnStore,
                 detail: format!(
-                    "It was kept only until now, so nothing can use it. The commands you have set \
-                     do not remove it from the password store it is in, where this command reads \
-                     it: {}. Remove it there, then remove it here.",
+                    "This login has expired and can no longer be used. Your configured password \
+                     store commands do not remove it from its store (read command: {}). Remove \
+                     it from your store, then remove it here.",
                     other_store::read_by_hand(record)
                 ),
             });
@@ -1382,8 +1382,8 @@ impl SecretManager {
                 Ok(BackendValue { value, .. }) if !value.is_empty() => (
                     SecretProblemKind::TooShortToHide,
                     format!(
-                        "Its value has fewer than {SHORTEST_MASKED_SECRET} characters, so Swage \
-                         does not hide it in what it records and shows."
+                        "This value is shorter than {SHORTEST_MASKED_SECRET} characters, so Swage \
+                         cannot mask it in logs or output."
                     ),
                 ),
                 _ => (SecretProblemKind::Unreadable, unreadable_detail(record)),
@@ -1892,22 +1892,20 @@ fn unreadable_detail(record: &SecretRecord) -> String {
     let from = record.external_reference.as_deref().unwrap_or_default();
     match record.backend_kind.as_str() {
         ENV_BACKEND => format!(
-            "Swage cannot read it, so what uses it may not work: the environment variable \
-             {from} is not set where Swage runs. Set it and restart Swage."
+            "Swage cannot read this secret because the environment variable {from} is not set. \
+             Set it and restart Swage."
         ),
         FILE_BACKEND => format!(
-            "Swage cannot read it, so what uses it may not work: the file {from} is missing, \
-             cannot be opened, or does not hold the value where this secret looks for it."
+            "Swage cannot read this secret: {from} is missing, unreadable, or does not contain \
+             the expected value."
         ),
         COMMAND_BACKEND => format!(
-            "Swage could not read it when it last tried, so what uses it may not work: the \
-             command that reads it from your password store did not print it. Run the command \
-             yourself on the machine Swage runs on to see what it says: {}",
+            "The password store command did not return a value on the last attempt. Run it on \
+             the gateway machine to see the error: {}",
             other_store::read_by_hand(record)
         ),
-        _ => "Swage cannot read it, so what uses it may not work: it was stored under another \
-              encryption key, or what was stored is damaged. Give it its value again, or put the \
-              earlier key back and restart Swage."
+        _ => "Swage cannot decrypt this secret; it may be damaged or encrypted with a different \
+              key. Enter a new value, or restore the original key and restart Swage."
             .into(),
     }
 }
