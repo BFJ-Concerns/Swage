@@ -741,7 +741,7 @@ async fn a_topic_lists_a_permanent_interruption_by_when_it_ended() {
         .unwrap();
     state
         .storage
-        .update_workflow_run_state(old, "interrupted", None, None, None)
+        .record_gateway_interruption(chrono::Utc::now())
         .await
         .unwrap();
     state
