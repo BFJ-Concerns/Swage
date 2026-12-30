@@ -84,8 +84,8 @@ material's text, shorter runs of backticks included.";
 
 /// The route to the rest, when the session offers `material_read`.
 const READ_ROUTE: &str = "\
-Read any other with `material_read`, by the id shown, before you answer from \
-it; a long one comes back in parts.";
+Read any other with `reference_read`, giving the id shown as its `reference`, \
+before you answer from it; a long one comes back in parts.";
 
 /// The route's absence, when the session does not offer `material_read`.
 const QUOTED_ONLY: &str = "\
@@ -245,7 +245,7 @@ mod tests {
             "- Style guide (text/markdown, 9000 bytes, attached to the topic; id id-style guide)"
         ));
         assert_eq!(text.matches("```text").count(), 1);
-        assert!(text.contains("`material_read`"));
+        assert!(text.contains("`reference_read`"));
     }
 
     #[test]
@@ -269,7 +269,7 @@ mod tests {
         let element =
             MaterialsElement::new(launch_plan_and_style_guide(), MaterialReach::QuotedOnly);
         let text = element.content()[0].text_content();
-        assert!(!text.contains("material_read"), "{text}");
+        assert!(!text.contains("reference_read"), "{text}");
         assert!(text.contains("by title alone"), "{text}");
         assert!(text.contains("Launch on Tuesday"));
     }

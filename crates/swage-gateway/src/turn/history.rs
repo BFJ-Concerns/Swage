@@ -1139,7 +1139,7 @@ mod tests {
             noted
                 .note
                 .as_deref()
-                .is_some_and(|note| note.contains("tool_result_read")),
+                .is_some_and(|note| note.contains("reference_read")),
             "the note names the tool that reads the rest"
         );
     }
