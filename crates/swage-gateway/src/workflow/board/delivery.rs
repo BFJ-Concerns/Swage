@@ -39,25 +39,35 @@ use std::collections::{HashMap, HashSet};
 use swage_protocol::client::workflow::board::{
     BoardDeliveryState, BoardDestination, BoardMember, BoardRole, WorkflowBoard,
 };
+use uuid::Uuid;
 
-pub(super) fn waiting_posts(
+#[derive(Default)]
+pub(crate) struct WorkerPosts {
+    pub waiting: Option<String>,
+    pub earlier: HashMap<Uuid, String>,
+}
+
+pub(super) fn worker_posts(
     board: &WorkflowBoard,
     me: &BoardMember,
+    earlier: &HashMap<Uuid, swage_storage::BoardPrefix>,
     reads: bool,
     takes_part: bool,
-) -> Option<String> {
+) -> WorkerPosts {
     let waiting: HashSet<_> = board
         .deliveries
         .iter()
         .filter(|d| d.member_id == me.id && matches!(d.delivery, BoardDeliveryState::Waiting))
         .map(|d| d.post_id)
         .collect();
-    if waiting.is_empty() {
-        return None;
+    if waiting.is_empty() && earlier.is_empty() {
+        return WorkerPosts::default();
     }
     let members: HashMap<_, _> = board.directory.members.iter().map(|m| (m.id, m)).collect();
     let mut titles = HashMap::new();
-    let mut discussions: Vec<IncomingDiscussion<'_>> = Vec::new();
+    // None is the new task. A later full read through a tool leaves the
+    // original task's excerpt in place, with the read in its tool round.
+    let mut batches: HashMap<Option<Uuid>, Vec<IncomingDiscussion<'_>>> = HashMap::new();
     // Keep room for the task. A busy board still gives the worker a link
     // to every update, including those whose text did not fit.
     let mut room = 16_384usize;
@@ -70,9 +80,14 @@ pub(super) fn waiting_posts(
             BoardDestination::Discussion { discussion_id } => *discussion_id,
             BoardDestination::Direct => continue,
         };
-        if !waiting.contains(&post.id) {
+        let (turn, shown) = if waiting.contains(&post.id) {
+            (None, room)
+        } else if let Some(prefix) = earlier.get(&post.id) {
+            (Some(prefix.turn_id), prefix.shown_chars)
+        } else {
             continue;
-        }
+        };
+        let discussions = batches.entry(turn).or_default();
         if discussions
             .last()
             .is_none_or(|d| d.discussion_id != discussion_id)
@@ -87,18 +102,20 @@ pub(super) fn waiting_posts(
         let author = members[&post.author_id];
         let text = &post.post.body;
         let chars = text.chars().count();
-        let body = if chars <= room {
+        let body = if chars <= shown {
             PostBody::Whole(text)
-        } else if room == 0 {
+        } else if shown == 0 {
             PostBody::Withheld { chars }
         } else {
-            let end = text.char_indices().nth(room).expect("more than room").0;
+            let end = text.char_indices().nth(shown).expect("more than room").0;
             PostBody::Beginning {
                 shown: &text[..end],
                 of_chars: chars,
             }
         };
-        room = room.saturating_sub(chars);
+        if turn.is_none() {
+            room = room.saturating_sub(chars);
+        }
         discussions
             .last_mut()
             .expect("discussion")
@@ -118,12 +135,21 @@ pub(super) fn waiting_posts(
                 body,
             });
     }
-    let delivery = IncomingPosts {
-        run_id: board.directory.run_id,
-        address: &me.address,
-        reads,
-        takes_part,
-        discussions,
-    };
-    Some(delivery.text())
+    let mut posts = WorkerPosts::default();
+    for (turn, discussions) in batches {
+        let delivery = IncomingPosts {
+            run_id: board.directory.run_id,
+            address: &me.address,
+            reads: turn.is_none() && reads,
+            takes_part: turn.is_none() && takes_part,
+            discussions,
+        };
+        let prefix = format!("{}\n\n", delivery.text());
+        if let Some(turn) = turn {
+            posts.earlier.insert(turn, prefix);
+        } else {
+            posts.waiting = Some(prefix);
+        }
+    }
+    posts
 }

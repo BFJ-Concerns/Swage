@@ -533,6 +533,28 @@ async fn two_runs() {
         .post(spring, reply(colour, "Try violet instead"))
         .await;
     let revised = gateway.stage(spring, "stage.revise", "stage.finish").await;
+    // The first task survived reopening the store. The correction belongs
+    // to the review task alone, even after leaving the discussion.
+    {
+        let requests = gateway.requests.lock().unwrap();
+        let inputs: Vec<_> = requests[0]
+            .messages
+            .iter()
+            .filter(|m| m.is_from_person())
+            .map(|m| m.text_content())
+            .collect();
+        let draft = inputs.iter().find(|input| input.contains("Draft")).unwrap();
+        assert!(draft.contains("Spring catalogue"));
+        let review = inputs
+            .iter()
+            .find(|input| input.contains("stage.review"))
+            .unwrap();
+        assert_eq!(review.matches("Use three columns").count(), 1);
+        assert!(!review.contains("workflow_inspect") && !review.contains("workflow_control"));
+        let current = inputs.last().unwrap();
+        assert!(current.contains("stage.revise"));
+        assert!(!current.contains("Use three columns"));
+    }
     let revision = gateway.take_inputs(3);
     assert!(!revision[0].contains("Brief amended") && !revision[0].contains("Try violet instead"));
     assert!(follows(&revised, "writer", colour));

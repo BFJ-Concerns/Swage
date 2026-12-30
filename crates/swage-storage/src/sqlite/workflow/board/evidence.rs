@@ -5,7 +5,14 @@ use super::WORKER_CALL;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-use swage_core::board_post::{heading, marked_body};
+use swage_core::board_post::{heading, shown_body};
+
+#[derive(Default)]
+struct Receipt {
+    whole: bool,
+    // None for a tool read alone, zero for a notice with no body.
+    prefix_chars: Option<usize>,
+}
 
 struct Post<'a> {
     run: &'a str,
@@ -28,7 +35,7 @@ impl Post<'_> {
                     .is_some_and(|posts| posts.iter().any(matches)))
     }
 
-    fn evidence(&self, value: &Value) -> Option<bool> {
+    fn evidence(&self, value: &Value, receipt: &mut Receipt) {
         match value {
             Value::String(text)
                 if text.contains(self.id)
@@ -36,18 +43,27 @@ impl Post<'_> {
                     && text.contains(self.discussion) =>
             {
                 if text.contains(&heading(self.id, self.seq)) {
-                    return Some(text.contains(&marked_body(self.id, self.body)));
+                    let shown = shown_body(self.id, text)
+                        .filter(|shown| self.body.starts_with(shown))
+                        .unwrap_or_default();
+                    receipt.prefix_chars = receipt.prefix_chars.max(Some(shown.chars().count()));
+                    receipt.whole |= shown == self.body;
+                } else if let Ok(result) = serde_json::from_str(text) {
+                    receipt.whole |= self.read_whole(&result);
                 }
-                // Providers usually carry a tool result as JSON text.
-                serde_json::from_str(text)
-                    .ok()
-                    .filter(|v| self.read_whole(v))
-                    .map(|_| true)
             }
-            Value::Array(items) => items.iter().filter_map(|v| self.evidence(v)).max(),
-            Value::Object(_) if self.read_whole(value) => Some(true),
-            Value::Object(obj) => obj.values().filter_map(|v| self.evidence(v)).max(),
-            _ => None,
+            Value::Array(items) => {
+                for item in items {
+                    self.evidence(item, receipt);
+                }
+            }
+            Value::Object(_) if self.read_whole(value) => receipt.whole = true,
+            Value::Object(obj) => {
+                for item in obj.values() {
+                    self.evidence(item, receipt);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -61,7 +77,7 @@ pub(in crate::sqlite) fn record_deliveries(
     let mut query = conn.prepare_cached(&format!(
         "WITH recipient AS (SELECT m.run_id,m.id {WORKER_CALL}
             AND s.id=(SELECT th.session_id FROM turns t JOIN threads th ON th.id=t.thread_id WHERE t.id=?1))
-         SELECT d.run_id,d.member_id,d.post_id,p.discussion_id,p.body,p.seq
+         SELECT d.run_id,d.member_id,d.post_id,p.discussion_id,swage_mask(p.body),p.seq
          FROM recipient m JOIN workflow_board_deliveries d ON d.run_id=m.run_id AND d.member_id=m.id
          JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
          WHERE (d.state='waiting' OR d.notice_only=1) AND d.reason='following'"))?;
@@ -133,12 +149,18 @@ pub(in crate::sqlite) fn record_deliveries(
             seq,
             body: &body,
         };
-        if let Some(whole) = requests.iter().filter_map(|v| post.evidence(v)).max() {
+        let mut receipt = Receipt::default();
+        for request in &requests {
+            post.evidence(request, &mut receipt);
+        }
+        if receipt.whole || receipt.prefix_chars.is_some() {
             conn.execute(
-                "UPDATE workflow_board_deliveries SET state='sent',turn_id=?4,notice_only=?5
+                "UPDATE workflow_board_deliveries SET state='sent',turn_id=?4,notice_only=?5,
+                 prefix_turn_id=CASE WHEN state='waiting' AND ?6 IS NOT NULL THEN ?4 ELSE prefix_turn_id END,
+                 prefix_chars=CASE WHEN state='waiting' THEN ?6 ELSE prefix_chars END
                 WHERE run_id=?1 AND member_id=?2 AND post_id=?3
                   AND (state='waiting' OR (notice_only=1 AND NOT ?5))",
-                params![run, member, id, turn, !whole],
+                params![run, member, id, turn, !receipt.whole, receipt.prefix_chars.map(|n| n as i64)],
             )?;
         }
     }

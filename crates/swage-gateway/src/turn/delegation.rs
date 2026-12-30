@@ -765,6 +765,7 @@ impl GatewayDelegatedContextAssembler {
             elements,
             super::history::RebuiltHistory {
                 tell_on: (opening < delegated_history.len()).then_some(opening),
+                inputs: Default::default(),
                 messages: delegated_history,
                 under_opening,
                 told_at,

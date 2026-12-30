@@ -2166,12 +2166,19 @@ async fn coordinate_turn(
             .is_none()
             .then_some(&dispatcher_build.dispatcher);
         match Box::pin(crate::workflow::board_posts(state, session_id, tools)).await {
-            Ok(Some(posts)) => {
-                let prefix = format!("{posts}\n\n");
-                history.prefix_request(&prefix);
-                user_message.insert_str(0, &prefix);
+            Ok(posts) => {
+                for (turn, prefix) in posts.earlier {
+                    if let Some(&index) = history.inputs.get(&turn) {
+                        history.prefix_request(index, &prefix);
+                    }
+                }
+                if let Some(prefix) = posts.waiting {
+                    if let Some(index) = history.tell_on {
+                        history.prefix_request(index, &prefix);
+                    }
+                    user_message.insert_str(0, &prefix);
+                }
             }
-            Ok(None) => {}
             Err(error) => {
                 shutdown_sandbox_guard(&sandbox_guard, "board delivery failed").await;
                 record_failed_state(state, session_id, prepared_turn_id, &error.to_string())

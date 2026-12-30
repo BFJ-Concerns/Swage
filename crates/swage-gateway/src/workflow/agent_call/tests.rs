@@ -4737,7 +4737,7 @@ async fn board_delivery_uses_the_serving_models_tools_and_counts_its_request_onc
         Path(topic.id),
         Json(StartInlineWorkflowRunRequest {
             source: source.into(),
-            args: serde_json::json!({"copy":format!("Print on linen. {}", "more ".repeat(4000))}),
+            args: serde_json::json!({"copy":format!("Print on linen. {}Fold twice.", "more ".repeat(4000))}),
             budget: None,
         }),
     )
@@ -4770,6 +4770,20 @@ async fn board_delivery_uses_the_serving_models_tools_and_counts_its_request_onc
     assert!(!input(1).contains("workflow_inspect") && !input(1).contains("workflow_control"));
     assert!(!input(2).contains("Print on linen."));
     assert!(input(2).contains("Check the trim"));
+    let replay = requests[2]
+        .messages
+        .iter()
+        .filter(|m| m.is_from_person())
+        .map(|m| m.text_content())
+        .find(|text| text.contains("Draft the cover"))
+        .expect("the earlier task");
+    assert_eq!(replay.matches("Print on linen.").count(), 1);
+    assert_eq!(
+        replay.matches("more ").count(),
+        input(1).matches("more ").count()
+    );
+    assert!(!replay.contains("Fold twice."));
+    assert!(!replay.contains("workflow_inspect") && !replay.contains("workflow_control"));
     assert!(board.ended);
     assert!(
         matches!(

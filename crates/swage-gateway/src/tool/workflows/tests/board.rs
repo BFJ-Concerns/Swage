@@ -754,6 +754,7 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
         board_posts(&state, writer, Some(&d))
             .await
             .unwrap()
+            .waiting
             .unwrap_or_default()
     };
     for (outcome, contributed) in [
@@ -930,6 +931,7 @@ async fn board_read_during_a_busy_turn_counts_only_the_posts_sent_to_the_model()
         board_posts(&state, writer, Some(&d))
             .await
             .unwrap()
+            .waiting
             .unwrap_or_default()
     };
     assert!(prompt().await.contains("Try indigo."));
@@ -939,6 +941,14 @@ async fn board_read_during_a_busy_turn_counts_only_the_posts_sent_to_the_model()
     assert!(!next.contains("Try indigo."));
     send_result(page).await;
     assert!(prompt().await.is_empty());
+    // Those reads already have a place in the worker's tool history.
+    assert!(
+        board_posts(&state, writer, Some(&d))
+            .await
+            .unwrap()
+            .earlier
+            .is_empty()
+    );
     let board = store.board_snapshot(run).await.unwrap();
     assert_eq!(board.deliveries.len(), 2);
     for item in board.deliveries {

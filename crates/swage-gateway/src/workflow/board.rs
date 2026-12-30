@@ -382,9 +382,9 @@ pub(crate) async fn board_posts(
     state: &AppState,
     session_id: Uuid,
     dispatcher: Option<&ToolDispatcher>,
-) -> Result<Option<String>, swage_core::GatewayError> {
+) -> Result<delivery::WorkerPosts, swage_core::GatewayError> {
     let Some((run_id, worker_id)) = state.storage.board_worker(session_id).await? else {
-        return Ok(None);
+        return Ok(delivery::WorkerPosts::default());
     };
     let mut board = state.storage.board_snapshot(run_id).await?;
     mask_board(&mut board, state);
@@ -394,11 +394,13 @@ pub(crate) async fn board_posts(
         .iter()
         .find(|m| matches!(m.role, BoardRole::Worker{worker_id:id} if id==worker_id))
     else {
-        return Ok(None);
+        return Ok(delivery::WorkerPosts::default());
     };
-    Ok(delivery::waiting_posts(
+    let earlier = state.storage.board_prefixes(run_id, me.id).await?;
+    Ok(delivery::worker_posts(
         &board,
         me,
+        &earlier,
         dispatcher.is_some_and(|d| d.offers_key(BoardUse::Read.name())),
         dispatcher.is_some_and(|d| d.offers_key(BoardUse::TakePart.name())),
     ))
