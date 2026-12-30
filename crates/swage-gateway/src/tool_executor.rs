@@ -22,6 +22,7 @@ use swage_storage::{SecretRecord, store::Storage};
 use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::{SerializableToolContext, ToolContext, serialise_tool_context};
 use swage_tool::dispatch::{ToolDispatcher, ToolExecutionStrategy};
+use swage_tool::permission::PermissionCheckResult;
 use swage_tool::tool::{SecretDestination, Tool};
 
 use crate::device::RegisteredDevice;
@@ -1072,7 +1073,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         ctx: &dyn ToolContext,
         reviewed: bool,
         refusal: ToolError,
-    ) -> Result<(), ToolError> {
+    ) -> Result<PermissionCheckResult, ToolError> {
         let Some(access) = &self.access else {
             return Err(refusal);
         };
@@ -1094,7 +1095,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             // The turn has a tool, on whichever machine a call of it runs.
             here: true,
         };
-        access.have_tool(reviewed, call).await
+        access.review_for_dispatch(reviewed, call).await
     }
 
     async fn have_granted_tool(
@@ -1103,13 +1104,13 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
         reviewed: bool,
-    ) -> Result<(), ToolError> {
+    ) -> Result<PermissionCheckResult, ToolError> {
         let Some(access) = &self.access else {
-            return Ok(());
+            return Ok(PermissionCheckResult::Allowed);
         };
         let key = swage_tool::operation::permission_name(tool.name(), params)?;
         if !access.granted_tool_waits(key).await {
-            return Ok(());
+            return Ok(PermissionCheckResult::Allowed);
         }
         if !reviewed {
             self.tell_what_else_it_needs(tool, params, ctx, access)
@@ -1121,7 +1122,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             ctx: &self.naming_context(ctx),
             here: true,
         };
-        access.have_granted_tool(reviewed, call).await
+        access.review_for_dispatch(reviewed, call).await
     }
 
     fn tools_taken(&self) -> Vec<String> {

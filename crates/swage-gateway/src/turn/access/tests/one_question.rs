@@ -1283,3 +1283,49 @@ async fn listed_tool_question_says_allow_once_is_for_one_call_only() {
     );
     working.end().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_surface_during_a_turn_keeps_a_remembered_yes_to_one_action() {
+    let Some(turn) = turn_with(
+        PermissionPreset::TakesWhatItNeeds,
+        ATTENDED,
+        None,
+        |config| {
+            config.runtime.tools.permissions.allow = vec!["surface".into()];
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let working = turn
+        .at_work([
+            (Approved, AnswerScope::Session),
+            (Rejected, AnswerScope::Once),
+        ])
+        .await;
+    listed::save(&working.turn.state, json!({"require_approval":["surface"]})).await;
+    for _ in 0..2 {
+        let result = working.call("surface_read", json!({})).await;
+        assert!(!result.is_error, "{}", result.content);
+    }
+    let result = working
+        .call("surface_write", json!({"action":"create","title":"Plan"}))
+        .await;
+    assert!(result.is_error, "{}", result.content);
+    let asked: Vec<_> = working
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|q| q.subject.clone())
+        .collect();
+    assert_eq!(
+        asked,
+        ["list_surfaces", "create_surface"].map(|action| QuestionSubject::ToolCall {
+            tool: "surface".into(),
+            action: Some(action.into())
+        })
+    );
+    working.end().await;
+}

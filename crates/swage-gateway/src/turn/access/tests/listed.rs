@@ -28,7 +28,7 @@ pub(super) async fn take_off_the_list(state: &AppState, name: &str) {
     save(state, json!({ "waits_for_yes": list })).await;
 }
 
-async fn save(state: &AppState, change: Value) {
+pub(super) async fn save(state: &AppState, change: Value) {
     let change: SaveSecuritySettingsRequest = serde_json::from_value(change).unwrap();
     crate::security_settings::save_security_settings(
         state,
