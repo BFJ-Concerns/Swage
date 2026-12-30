@@ -8,22 +8,26 @@
 //! overwrite, `update` merges the named fields over the stored definition so
 //! an omitted field is never silently cleared, and a definition's scope is
 //! read from the calling session rather than taken from the model.
+mod definition;
+
+use std::sync::LazyLock;
+
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use swage_core::{GatewayError, ToolError};
 use swage_protocol::client::context::ToolWithoutEffect;
-use swage_protocol::client::settings_labels::SETTINGS_DOCUMENT;
 use swage_storage::{AgentDefinition, NewAgentDefinition};
 use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
 use swage_tool::normalisation::{IgnoredArguments, without_ignored_arguments};
-use swage_tool::tool::ToolDisplayHints;
+use swage_tool::tool::{AboutOtherTools, ToolDisplayHints};
 use uuid::Uuid;
 
 use crate::service;
 use crate::state::AppState;
 use crate::tool::tools_question::{self, DefinedTools};
 use crate::tool::{Given, Tool};
+use definition::Offered;
 
 pub struct AgentDefinitionTool;
 
@@ -688,43 +692,13 @@ impl Tool for AgentDefinitionTool {
     }
 
     fn description(&self) -> &str {
-        "Create, update, delete or list agent definitions, and choose which agent new \
-         conversations start with. A definition is a named agent a person can choose when \
-         starting a session, with its own instructions, model, tool limits, skills and \
-         form of reply. Use it when the person wants an agent made, changed or removed for \
-         later sessions, asks which agents exist, or wants new conversations to open with \
-         another. Nothing here changes the session you are in, unless it runs under the \
-         definition changed, which then applies from its next turn. `action` says which of \
-         these the call does:\n\n\
-         - `create` needs `id`, `display_name`, `description` and `instructions`. It also \
-         takes `model_id`, `light_work`, `tool_permissions`, `skills`, `output_schema` and \
-         `output_max_retries`.\n\
-         - `update` changes the fields it is given, and null clears an optional one. A \
-         text replaces the whole of the stored one, so `list` first to change part of it.\n\
-         - `delete` is permanent. A session running under the agent falls back to the \
-         configuration's defaults, or, where a topic's definition is deleted, to a global \
-         one with the same id. Its schedules stay but no longer run, and are returned in \
-         `schedules_that_no_longer_run`: tell the person which. Each runs again once the \
-         agent is created again where it was, or can be made anew for another agent with \
-         `schedule`.\n\
-         - `list` gives every definition this session's topic sees, shipped ones included. \
-         `selectable` marks one a session can start as, and `is_default` the one new \
-         conversations in this topic start with.\n\
-         - `set_default` makes the agent `id` the one new conversations start with, and \
-         `clear_default` removes that choice. A topic with no choice of its own follows \
-         the installation's, and the installation without one starts with the built-in \
-         assistant, as anywhere does while the agent chosen is deleted or cannot be \
-         selected.\n\n\
-         `scope` is every topic (`global`) unless you give `topic`, for this session's \
-         topic alone. The built-in assistant and the memory curator cannot be changed or \
-         deleted.\n\n\
-         A definition only narrows the tools the configuration grants. Which tools wait \
-         for the person's yes is not set here, and an agent can ask for a tool it does not \
-         start with unless it is denied. `tools_without_effect` in a result names the \
-         allowed tools that give the agent nothing as the installation stands, and the \
-         note beside it says why, where that is changed and what to tell the person. How \
-         much an agent reasons goes by its model's default effort, which is \
-         `model_provider`'s."
+        static DEFINITIONS: LazyLock<String> =
+            LazyLock::new(|| definition::description(Offered::DEFINITIONS));
+        &DEFINITIONS
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        definition::ABOUT_OTHER_TOOLS
     }
 
     fn display_hints(&self) -> ToolDisplayHints {
@@ -734,95 +708,7 @@ impl Tool for AgentDefinitionTool {
     }
 
     fn parameters(&self) -> Value {
-        let string_array = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
-        let allow_rules = SETTINGS_DOCUMENT.label(&["tools", "allow"]);
-        json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ACTIONS,
-                    "description": "What the call does, as the tool's description sets out: \
-                        `create`, `update` or `delete` a definition, `list` them, or `set_default` \
-                        or `clear_default` for the starting agent. `create` is refused where the \
-                        definition exists at that scope, and `update` where it does not."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "The definition's lasting identifier, in lowercase ASCII \
-                        letters, digits and hyphens. People know the agent by `display_name`, so \
-                        find the id of one they name with `list`. Every action but `list` and \
-                        `clear_default` needs it."
-                },
-                "scope": {
-                    "type": "string",
-                    "enum": SCOPES,
-                    "description": "`global`, the default, or `topic`: where the definition is, or \
-                        whose starting agent is chosen. A topic's definition hides a global one \
-                        with the same id there. The installation's starting agent is a global \
-                        definition or the built-in assistant, and a topic's is any agent `list` \
-                        shows as `selectable`."
-                },
-                "display_name": {
-                    "type": "string",
-                    "description": "The name people see when they choose an agent and in the agent settings."
-                },
-                "description": {
-                    "type": "string",
-                    "description": "One or two sentences on what the agent is for, shown beside its name in the agent settings."
-                },
-                "instructions": {
-                    "type": "string",
-                    "description": "The agent's standing instructions, complete, as it will read them at the start of every session, after the operator's own guidance."
-                },
-                "model_id": {
-                    "type": ["string", "null"],
-                    "description": "The catalogue id of the model its sessions run on, unless the \
-                        person picks another. Without one, a conversation opened under the agent \
-                        starts on the default model, and work delegated to it runs on the model of \
-                        the conversation that delegated. A refusal names the ids there are."
-                },
-                "light_work": {
-                    "type": "boolean",
-                    "description": "True where the work other agents delegate to this one is \
-                        simple enough for a smaller model. It then runs on the Light work model, \
-                        where one is chosen and the definition names no `model_id`. A conversation \
-                        the person opens under the agent is not affected."
-                },
-                "tool_permissions": {
-                    "type": ["object", "null"],
-                    "description": "The tools the agent starts with, and those kept from it throughout. Left out on `create`, it has all that the configuration grants.",
-                    "properties": {
-                        "allow": string_array(&format!("The tools it starts with: tool names, bundles defined in `bundles` here, or `*` for all that the configuration grants. A tool counts only where the applicable {allow_rules} reach it too. A bundle from the installation's settings is not read here.")),
-                        "deny": string_array("Tool names, bundles and patterns kept from it even where allowed. A bundle not defined in `bundles` is the installation's."),
-                        "bundles": {
-                            "type": "object",
-                            "additionalProperties": {"type": "array", "items": {"type": "string"}},
-                            "description": "Each bundle's name with the tools it stands for. Give an empty object where there are none."
-                        }
-                    },
-                    "required": ["allow", "deny", "bundles"],
-                    "additionalProperties": false
-                },
-                "skills": {
-                    "type": ["array", "null"],
-                    "items": {"type": "string"},
-                    "description": "The names of the skills the agent has in use in every session, as the skill catalogue lists them."
-                },
-                "output_schema": {
-                    "type": ["object", "null"],
-                    "description": "A JSON Schema the agent's final reply must satisfy. One that does not is retried. Without it, replies are free-form."
-                },
-                "output_max_retries": {
-                    "type": ["integer", "null"],
-                    "minimum": 0,
-                    "maximum": u32::MAX,
-                    "description": "How many times a reply failing `output_schema` is retried before the turn fails, in place of the configured default."
-                }
-            },
-            "required": ["action"],
-            "additionalProperties": false
-        })
+        definition::parameters(Offered::DEFINITIONS)
     }
 
     fn normalise_call(&self, params: Value) -> Value {
