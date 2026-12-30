@@ -142,6 +142,8 @@ pub struct HostedTurn {
     order: tokio::sync::RwLock<()>,
     /// How many calls the turn has made, the program's own included.
     calls: AtomicU32,
+    /// A program can be doing something itself while calling a session tool.
+    open_ids: std::sync::Mutex<swage_core::tool::CallIds>,
     /// What the program is doing itself, by its own id for it.
     own_calls: std::sync::Mutex<HashMap<String, Begun>>,
 }
@@ -186,6 +188,7 @@ impl HostedTurn {
             progress,
             order: Default::default(),
             calls: AtomicU32::new(0),
+            open_ids: Default::default(),
             own_calls: std::sync::Mutex::default(),
         }
     }
@@ -233,6 +236,12 @@ impl HostedTurn {
         self.cancel_token.cancel();
     }
 
+    fn open_ids(&self) -> std::sync::MutexGuard<'_, swage_core::tool::CallIds> {
+        self.open_ids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     /// Run a call the program's model made of one of the session's tools.
     ///
     /// Once `withdrawn` resolves nobody waits for the result any more: the
@@ -246,8 +255,10 @@ impl HostedTurn {
         round: usize,
         withdrawn: impl Future<Output = ()>,
     ) -> Result<HostedToolResult, AgentError> {
-        let target = self.agent.resolve_call(call);
-        let call = target.as_ref().unwrap_or(call);
+        let mut call = self
+            .agent
+            .resolve_call(call)
+            .unwrap_or_else(|| call.clone());
         tokio::pin!(withdrawn);
         let _slot = tokio::select! {
             biased;
@@ -256,8 +267,10 @@ impl HostedTurn {
                 content: NO_LONGER_WANTED.to_owned(),
                 is_error: true,
             }),
-            slot = self.agent.call_slot(&self.order, call) => slot,
+            slot = self.agent.call_slot(&self.order, &call) => slot,
         };
+        self.open_ids().claim(&mut call.call_id);
+        let call = &call;
         let position = self.next_position();
         let mut scope = self.progress.lock().await.approval_scope.for_call();
         let mut ending = Vec::new();
@@ -288,6 +301,7 @@ impl HostedTurn {
             Err(AgentError::Cancelled) if !self.is_stopped() => {
                 self.settle_withdrawn(&mut scope, ending, call, position)
                     .await?;
+                self.open_ids().release(&call.call_id);
                 return Ok(HostedToolResult {
                     content: NO_LONGER_WANTED.to_owned(),
                     is_error: true,
@@ -299,6 +313,7 @@ impl HostedTurn {
             }
             Ok(settled) => settled,
         };
+        self.open_ids().release(&call.call_id);
         self.progress
             .lock()
             .await
@@ -397,6 +412,9 @@ impl HostedTurn {
         if self.own_calls().contains_key(&call.id) {
             return Ok(());
         }
+        let program_id = call.id.clone();
+        let mut call = call.clone();
+        self.open_ids().claim(&mut call.id);
         let record = self
             .agent
             .storage
@@ -420,7 +438,7 @@ impl HostedTurn {
             })
             .await?;
         self.own_calls().insert(
-            call.id.clone(),
+            program_id,
             Begun {
                 call: call.clone(),
                 record: record.id,
@@ -525,6 +543,7 @@ impl HostedTurn {
             status: status.to_owned(),
             duration_ms: Some(duration_ms),
         });
+        self.open_ids().release(&call.id);
         settled
     }
 

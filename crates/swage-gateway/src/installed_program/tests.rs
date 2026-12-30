@@ -803,7 +803,7 @@ async fn an_installed_program_can_fetch_two_pages_together_over_the_link() {
                 server["url"].as_str().unwrap(),
                 server["headers"]["Authorization"].as_str().unwrap(),
                 "tools/call",
-                json!({"name":"fetch","arguments":{"page":page},"_meta":{"claudecode/toolUseId":page}}),
+                json!({"name":"fetch","arguments":{"page":page},"_meta":{"claudecode/toolUseId":"same"}}),
             );
             let (first, second) = tokio::join!(fetch("first"), fetch("second"));
             for (result, page) in [(first, "first"), (second, "second")] {
@@ -819,6 +819,19 @@ async fn an_installed_program_can_fetch_two_pages_together_over_the_link() {
         .await
         .expect("both fetches must start before either finishes");
     assert_eq!(ran.reply(), "Both fetched.");
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].call_id, calls[1].call_id);
+    for call in calls {
+        assert!(ran.events.iter().any(|event| matches!(event,
+            AgentEvent::ToolEnd { call_id, result, .. } if *call_id == call.call_id
+                && result == &serde_json::from_str::<Value>(&call.arguments).unwrap()
+        )));
+    }
 }
 
 #[tokio::test]

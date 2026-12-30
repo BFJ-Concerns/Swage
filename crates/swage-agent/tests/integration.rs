@@ -5067,6 +5067,102 @@ mod concurrent_calls {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlapping_fetches_with_one_provider_id_keep_their_own_results() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let same = |page| StreamChunk::ToolUse {
+            call_id: "same".into(),
+            name: "fetch".into(),
+            arguments: json!({"page":page}),
+        };
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![
+                same(1),
+                same(2),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Done".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(
+                ToolDispatcher::allow_all([Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>])
+                    .with_call_hook(Arc::new(LabelResults)),
+            )
+            .build()
+            .unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Fetch pages", None);
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let mut waiting = vec![next_page(&mut pages).await, next_page(&mut pages).await];
+        let mut starts = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let AgentEvent::ToolStart {
+                call_id, arguments, ..
+            } = event
+            {
+                starts.push((arguments["page"].as_u64().unwrap(), call_id));
+            }
+        }
+        assert_eq!(starts.len(), 2);
+        assert_ne!(starts[0].1, starts[1].1);
+        // End in start order. Matching by the most recent start would swap results.
+        for (page, id) in &starts {
+            let index = waiting.iter().position(|p| p.number == *page).unwrap();
+            waiting.remove(index).release.send(()).unwrap();
+            assert_eq!(&ended(&mut events).await, id);
+        }
+        let result = turn.await.unwrap().unwrap();
+        let recorded = storage
+            .list_tool_calls_by_turn(result.turn_id)
+            .await
+            .unwrap();
+        starts.sort_by_key(|(page, _)| *page);
+        let ids = starts.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>();
+        let requests = provider.requests();
+        let messages = &requests[1].messages;
+        assert_eq!(
+            messages
+                .iter()
+                .flat_map(ChatMessage::raised_call_ids)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .flat_map(ChatMessage::answered_call_ids)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(recorded.len(), 2);
+        for (i, (page, id)) in starts.iter().enumerate() {
+            let expected = json!({"page":page,"source":id});
+            assert_eq!(&recorded[i].call_id, id);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(recorded[i].result.as_ref().unwrap())
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(replayed_results(messages)[i]).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pages_overlap_but_a_change_and_the_read_after_it_keep_their_places() {
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
         let (opened, mut pages) = mpsc::unbounded_channel();

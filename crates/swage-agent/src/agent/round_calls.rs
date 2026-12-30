@@ -39,6 +39,7 @@ pub(super) struct RoundCalls<'a> {
     turn: Option<&'a mut TurnCalls>,
     stop: CancellationToken,
     order: std::sync::Arc<RwLock<()>>,
+    ids: swage_core::tool::CallIds,
     slots: Vec<Slot>,
     running: FuturesUnordered<BoxFuture<'a, Finished>>,
     results: Vec<(usize, SettledCall)>,
@@ -63,6 +64,7 @@ impl<'a> RoundCalls<'a> {
             turn,
             stop: cancel.child_token(),
             order: Default::default(),
+            ids: Default::default(),
             slots: Vec::new(),
             running: FuturesUnordered::new(),
             results: Vec::new(),
@@ -75,7 +77,8 @@ impl<'a> RoundCalls<'a> {
         if self.turn.is_none() {
             return;
         }
-        let call = self.agent.resolve_call(&call).unwrap_or(call);
+        let mut call = self.agent.resolve_call(&call).unwrap_or(call);
+        self.ids.claim(&mut call.call_id);
         let index = if earlier.is_empty() {
             self.slots
                 .iter()
