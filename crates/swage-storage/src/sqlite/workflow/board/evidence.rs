@@ -70,10 +70,12 @@ impl Post<'_> {
 
 pub(in crate::sqlite) fn record_deliveries(
     conn: &Connection,
-    turn: &str,
+    turn_id: uuid::Uuid,
     report: Option<&str>,
     answered: Option<i64>,
 ) -> rusqlite::Result<()> {
+    let id = turn_id.to_string();
+    let turn = id.as_str();
     let mut query = conn.prepare_cached(&format!(
         "WITH recipient AS (SELECT m.run_id,m.id {WORKER_CALL}
             AND s.id=(SELECT th.session_id FROM turns t JOIN threads th ON th.id=t.thread_id WHERE t.id=?1))
@@ -110,37 +112,7 @@ pub(in crate::sqlite) fn record_deliveries(
     let snapshot: Value = serde_json::from_str(text).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })?;
-    let mut requests: Vec<_> = snapshot["provider_attempts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        // An installed program can still refuse an outstanding prompt
-        // at sign-in. A transport can likewise fail before dispatch.
-        // Count an unsuccessful attempt only if it actually contributed
-        // output, as the turn's serving-model record does.
-        .filter(|a| match a["outcome"].as_str() {
-            Some("succeeded") => true,
-            Some("failed" | "interrupted") => a["contributed_output"] == true,
-            _ => false,
-        })
-        .filter_map(|a| a.get("request"))
-        .collect();
-    // A generic provider can implement stream() without transport-level
-    // attempts. Only a response to this exact round confirms its request.
-    if let Some(round) = answered
-        && snapshot["provider_attempts"]
-            .as_array()
-            .is_none_or(|attempts| !attempts.iter().any(|a| a["round"] == round))
-    {
-        requests.extend(
-            snapshot["provider_visible"]["requests"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|r| r["round"] == round && r["request"]["provider"] == "generic")
-                .map(|r| &r["request"]),
-        );
-    }
+    let requests = crate::request_input::answered_requests(turn_id, &snapshot, answered);
     for (run, member, id, discussion, body, seq) in pending {
         let post = Post {
             run: &run,
@@ -150,8 +122,8 @@ pub(in crate::sqlite) fn record_deliveries(
             body: &body,
         };
         let mut receipt = Receipt::default();
-        for request in &requests {
-            post.evidence(request, &mut receipt);
+        for answer in &requests {
+            post.evidence(answer.request, &mut receipt);
         }
         if receipt.whole || receipt.prefix_chars.is_some() {
             conn.execute(

@@ -237,7 +237,7 @@ export function nameField(key: string): HTMLInputElement {
 // The page a helper here opened, which closes with the installation.
 let opened: MountedComponent | undefined;
 
-export async function editingAcrossReadings(tab: "generation" | "providers" | "tools", initial: SettingsResponse, props: { provider?: string } = {}) {
+export async function editingAcrossReadings(tab: "generation" | "providers" | "tools" | "messages", initial: SettingsResponse, props: { provider?: string } = {}) {
   vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
   const revision = writable(0);
   const current = fromStore(revision);
@@ -303,6 +303,7 @@ export function openInstallation(): void {
     observability: payload.observability ?? held.observability,
     communication: payload.communication ?? held.communication,
     display: payload.display ?? held.display,
+    busy_send: payload.busy_send ?? held.busy_send,
     sessions: payload.sessions ?? held.sessions,
     memory: payload.memory ?? held.memory,
     logins: payload.logins ?? held.logins,

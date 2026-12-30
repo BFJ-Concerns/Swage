@@ -259,6 +259,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::ContextCompaction { .. }
         | ServerEvent::QueueDrained { .. }
         | ServerEvent::MessagesRemoved { .. }
+        | ServerEvent::SteeringAvailable { .. }
         | ServerEvent::TurnStarted { .. }
         | ServerEvent::DelegationStarted { .. }
         | ServerEvent::DelegationCompleted { .. }

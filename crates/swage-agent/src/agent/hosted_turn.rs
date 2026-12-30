@@ -230,6 +230,11 @@ impl HostedTurn {
         &self.agent.config
     }
 
+    /// The same sources the agent loop consults before each model request.
+    pub fn request_inputs(&self) -> impl Iterator<Item = &dyn crate::request_input::RequestInputs> {
+        self.agent.request_inputs.iter().map(AsRef::as_ref)
+    }
+
     pub fn context(&self) -> &[ChatMessage] {
         &self.context
     }
@@ -1177,6 +1182,7 @@ mod tests {
             leak_detector: None,
             approval_registrar: Some(registrar),
             request_judge: None,
+            request_inputs: Vec::new(),
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -1816,6 +1822,7 @@ mod tests {
             leak_detector: None,
             approval_registrar: Some(registrar),
             request_judge: None,
+            request_inputs: Vec::new(),
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,

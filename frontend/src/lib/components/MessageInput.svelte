@@ -1,9 +1,8 @@
 <!--
   The composer: where a message is written, what goes with it, and who it is
   sent to. Images travel with the next message; files and folders register at
-  once as the session's reference material. While a turn runs the composer
-  still takes a message, which the gateway holds for the next turn, and Stop
-  sits beside it.
+  once as the session's reference material. A message can steer the running
+  turn or wait for a new one. Stop remains a separate action.
 -->
 <script lang="ts">
   import { tick, untrack } from "svelte";
@@ -16,6 +15,7 @@
   import type { InheritedModel } from "../protocol/InheritedModel";
   import type { Effort } from "../protocol/Effort";
   import type { EffortChoices } from "../protocol/EffortChoices";
+  import type { BusySend } from "../protocol/BusySend";
   import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
   import { fromStore, get } from "svelte/store";
   import {
@@ -25,7 +25,7 @@
   } from "../stores/drafts";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import SlashSuggestions from "./SlashSuggestions.svelte";
-  import { slashContext } from "../slash-names";
+  import { hasSkillCommand, slashContext } from "../slash-names";
   import { unscopedWebActions, type WebActions } from "../web-actions";
   import CopyMessage from "./CopyMessage.svelte";
   import AgentPicker from "./AgentPicker.svelte";
@@ -36,6 +36,8 @@
   interface Props {
     // Injected by App.svelte once all stores are wired.
     store?: StreamingStore;
+    busySend?: BusySend;
+    connected?: boolean;
     actions?: WebActions;
     selectedModelId?: string | null;
     inheritedModel?: InheritedModel | null;
@@ -73,6 +75,8 @@
 
   let {
     store,
+    busySend = "steer",
+    connected = true,
     actions = unscopedWebActions,
     selectedModelId = null,
     inheritedModel = null,
@@ -761,21 +765,47 @@
     if (!modelUnavailable && !effortChanging) return prepareSendRequest()(text, attachments, source);
   }
 
-  function send() {
+  const retryOf = $derived(draft.retry?.threadId === threadId ? draft.retry.turnId : undefined);
+  const busy = $derived(isStreamingHere || stream?.turnAwaitingAnswer || stream?.savingSend || awaitingConnection);
+  const hasMessage = $derived(Boolean(content.trim()) || images.length > 0);
+  const cannotSend = $derived(!store || Boolean(closed) || !hasMessage || modelUnavailable ||
+    pendingReads > 0 || effortChanging || sending);
+  const queueReason = $derived.by(() => {
+    if (!busy) return null;
+    if (!connected || awaitingFirstSend || (awaitingConnection && !isStreamingHere)) {
+      return "Your message will wait for the connection to return.";
+    }
+    if (stream?.stopRequested) return "This turn is stopping. Your message will wait for the next turn.";
+    if (retryOf) return "A retry needs a new turn.";
+    if (sendingSwitchesModel) return "Changing models needs a new turn.";
+    if (hasSkillCommand(content)) return "A slash command loads a skill at the start of a new turn.";
+    if (!stream?.steerTurnId) return "The agent can’t take messages mid-turn on this thread. Queue sends when the turn ends.";
+    return null;
+  });
+
+  const timingHint = {
+    Steer: "Steer with the next model request",
+    Queue: "Queue for the next turn",
+  };
+  type BusyAction = keyof typeof timingHint;
+  type Action = "Send" | BusyAction;
+  const primary = $derived<Action>(!busy ? "Send" : queueReason || busySend === "queue" ? "Queue" : "Steer");
+  const alternate = $derived<BusyAction | null>(busy && !queueReason ? (primary === "Steer" ? "Queue" : "Steer") : null);
+
+  function send(action: Action) {
+    if (cannotSend) return;
+    const target = stream?.steerTurnId;
+    if (action === "Steer" && (!target || queueReason)) return;
     // The message is sent as typed, its indentation and line breaks
     // included; whitespace alone sends no text.
     const typed = content;
     const text = typed.trim() ? typed : "";
-    // Guard: no-op when there is nothing to send. A turn in progress is not
-    // a reason to refuse: the gateway queues the message for the next turn.
-    if (!store || closed || (!text && images.length === 0) || modelUnavailable || pendingReads > 0 || effortChanging || sending) return;
 
     // At session start the gateway resolves the agent's current preference
     // unless the person explicitly chose a model in the composer.
     const sentFrom = draftKey;
     const sentImages = images.map((image) => image.id);
     // What went is no longer a draft. Anything written since stays.
-    const retryOf = draft.retry && draft.retry.threadId === threadId ? draft.retry.turnId : undefined;
     const releaseDraft = () => {
       const clear = prepareSentDraft(sentFrom, typed, sentImages);
       return () => {
@@ -789,7 +819,12 @@
       };
     };
     const attachments = images.map(({ url }): MessageAttachment => ({ kind: "image_url", url }));
-    const prompt: TurnPrompt = retryOf ? { content: text, retry_of: retryOf } : text;
+    // Capture the turn before a slow draft save or connection can outlive it.
+    const prompt: TurnPrompt = action === "Send" && !retryOf ? text : {
+      content: text,
+      ...(retryOf ? { retry_of: retryOf } : {}),
+      ...(action === "Steer" ? { steer_turn_id: target } : action === "Queue" ? { queue_only: true } : {}),
+    };
     if (!sessionId) creatingSession = true;
     const result = prepareSendRequest()(prompt, attachments, releaseDraft);
     stirField(0.6);
@@ -849,10 +884,24 @@
     if (suggestions?.handleKey(event)) return;
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
-      send();
+      const action = event.altKey && busy ? alternate : primary;
+      if (action) send(action);
     }
   }
 </script>
+
+{#snippet sendButton(action: Action, main: boolean)}
+  <button
+    type="button"
+    class="btn small reactive action {action.toLowerCase()}"
+    class:primary={main}
+    class:quiet={!main}
+    aria-keyshortcuts={main ? "Enter" : "Alt+Enter"}
+    onclick={() => send(action)}
+    disabled={cannotSend}
+    title={action === "Send" ? "Send message" : queueReason ?? timingHint[action]}
+  ><span>{action}</span>{#if main}<Icon name="send" />{/if}</button>
+{/snippet}
 
 {#snippet attachControl(label: string, icon: "attach" | "folder", input: HTMLInputElement | undefined, hint: string)}
   <button
@@ -884,13 +933,14 @@
       bind:value={() => content, (value) => writeDraftText(draftKey, value)}
       placeholder={awaitingFirstSend
         ? "Write another message. It waits until the connection returns."
-        : isStreamingHere
+        : isStreamingHere && !alternate
           ? "Write the next message (sends when this turn ends)."
           : "Write a message. Type / for skills. Shift+Enter for a new line."}
       rows="2"
       onkeydown={handleKeydown}
       onpaste={handlePaste}
       aria-label="Message"
+      aria-describedby={busy || stream?.pendingApproval ? listId + "-timing" : undefined}
     ></textarea>
     <input
       bind:this={fileInput}
@@ -1008,6 +1058,18 @@
       </p>
     {/if}
 
+    {#if busy || stream?.pendingApproval}
+      <p class="feedback" id={listId + "-timing"} role="status">
+        {#if alternate && primary !== "Send"}
+          {timingHint[primary]} (Enter) · {timingHint[alternate]} (Alt+Enter)
+        {:else if queueReason}
+          Queue (Enter). {queueReason}
+        {/if}
+        {#if stream?.pendingApproval}
+          Messages go to the agent. Use the buttons above to answer the question.
+        {/if}
+      </p>
+    {/if}
     <div class="tools">
       {@render attachControl("Attach files", "attach", fileInput, "Images go with your next message. Text files stay with the session for the agent to read.")}
       {@render attachControl("Attach folder", "folder", folderInput, "Its text files stay with the session for the agent to read.")}
@@ -1068,25 +1130,9 @@
           <button type="button" class="btn small danger action stop" onclick={stop} disabled={stopping} title={isStreamingHere && !stream?.stopRequested ? "Stop this turn" : "Take back what has not been sent"}>
             <Icon name="stop" /><span>{stopping ? "Stopping…" : "Stop"}</span>
           </button>
-          {#if content.trim() || images.length > 0}
-            <button
-              type="button"
-              class="btn small primary reactive action queue"
-              onclick={send}
-              disabled={!store || Boolean(closed) || modelUnavailable || pendingReads > 0 || effortChanging || sending}
-              title={awaitingFirstSend || (awaitingConnection && !isStreamingHere)
-                ? "Wait and send this message once the connection returns"
-                : "Hold this message and send it when the turn ends"}
-            ><span>Queue</span><Icon name="send" /></button>
-          {/if}
-        {:else}
-          <button
-            type="button"
-            class="btn small primary reactive action send"
-            onclick={send}
-            disabled={(!content.trim() && images.length === 0) || !store || Boolean(closed) || modelUnavailable || pendingReads > 0 || effortChanging || sending}
-          ><span>Send</span><Icon name="send" /></button>
         {/if}
+        {#if alternate}{@render sendButton(alternate, false)}{/if}
+        {@render sendButton(primary, true)}
       </span>
     </div>
   </div>
@@ -1217,9 +1263,11 @@
     border-top: var(--border);
   }
 
-  /* Stop, Queue and Send keep the row's right-hand end, on whichever line they fall. */
+  /* Keep the actions together at the end of the row. */
   .actions {
     display: inline-flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     gap: var(--space-2);
     margin-left: auto;
   }

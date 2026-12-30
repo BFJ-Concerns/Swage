@@ -845,7 +845,14 @@ async fn announce_ending_rows(
         .iter()
         .any(|message| message.role == swage_core::Role::Assistant);
     let stopped = matches!(turn.state, TurnState::Cancelled | TurnState::Interrupted);
-    let announce_request = !replied || stopped || announce_request_with_reply;
+    let announce_request = !replied
+        || stopped
+        || announce_request_with_reply
+        || !state
+            .storage
+            .steering_receipts(&[turn_id])
+            .await?
+            .is_empty();
     for message in
         crate::service::recorded_turn_message_views(state.storage.as_ref(), turn, messages).await?
     {

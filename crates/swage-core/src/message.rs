@@ -210,15 +210,25 @@ impl ChatMessage {
     ///
     /// Use this when constructing multimodal messages (e.g. text + image).
     pub fn new_parts(role: Role, content: Vec<ContentPart>) -> Self {
+        Self::recorded_parts(Uuid::new_v4(), Utc::now(), role, content)
+    }
+
+    /// Rebuild a message with the identity and time its source recorded.
+    pub fn recorded_parts(
+        id: Uuid,
+        created_at: DateTime<Utc>,
+        role: Role,
+        content: Vec<ContentPart>,
+    ) -> Self {
         assert!(
             !matches!(role, Role::Tool),
             "tool messages must be built with ChatMessage::tool_result"
         );
         Self(ProviderMessage {
-            id: Uuid::new_v4(),
+            id,
             role,
             content,
-            created_at: Utc::now(),
+            created_at,
             name: None,
             tool_call_id: None,
             tool_calls: None,

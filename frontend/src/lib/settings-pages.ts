@@ -29,6 +29,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     title: "Agents",
     pages: [
       { tab: "agents", title: "Agents", summary: "Available agents, their instructions, and what each may use." },
+      { tab: "messages", title: "Messages", summary: "When an agent gets a message you send while it’s working." },
       { tab: "skills", title: "Skills", summary: "Instructions an agent loads when a task calls for them." },
       { tab: "commands", title: "Commands", summary: "Saved prompts started by typing a slash in the composer." },
       { tab: "memory", title: "Memory", summary: "What Swage remembers about you and each topic." },

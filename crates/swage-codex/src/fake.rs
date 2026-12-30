@@ -55,6 +55,8 @@ impl Opened {
 ///
 /// A thread opened under a named permission profile is reported to run under
 /// it, as the real server reports it, unless the scenario says otherwise.
+/// A userMessage with clientId `$client_user_message_id` echoes the id
+/// supplied on the request, including its absence.
 pub async fn run_scenario<R, W>(
     scenario: &Value,
     mut input: R,
@@ -104,6 +106,7 @@ where
             };
             let step = expected.remove(at);
             let request_id = frame.get("id").cloned();
+            let user_message_id = frame.pointer("/params/clientUserMessageId").cloned();
             let profile = frame.pointer("/params/permissions").cloned();
             received.push(frame);
             for scripted in step
@@ -129,6 +132,11 @@ where
                     continue;
                 }
                 let mut frame = scripted.clone();
+                if let Some(client_id) = frame.pointer_mut("/params/item/clientId")
+                    && client_id.as_str() == Some("$client_user_message_id")
+                {
+                    *client_id = user_message_id.clone().unwrap_or(Value::Null);
+                }
                 if frame.get("id").and_then(Value::as_str) == Some("$request_id") {
                     frame["id"] = request_id.clone().unwrap_or(Value::Null);
                     if let Some(profile) = &profile

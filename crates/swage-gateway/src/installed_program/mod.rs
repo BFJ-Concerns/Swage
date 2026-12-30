@@ -41,6 +41,7 @@ use swage_agent::context::TurnExecutionContext;
 use swage_agent::event::SchemaValidationError;
 use swage_agent::extraction::extract_json_values;
 use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
+use swage_agent::request_input::{InputOffer, InputReceipt, ReceivedBy};
 use swage_agent::schema_contract::{output_correction, output_requirements};
 use swage_agent::{AgentError, AgentEvent, HostedTurn, OutboundMessage, ProviderRoundOutcome};
 use swage_core::{ChatMessage, EffortControl, FinishReason, ProviderError, ResolvedEffort, Role};
@@ -584,6 +585,7 @@ async fn run_model<'a>(
         state,
         request,
         worker,
+        has_unconfirmed_input: false,
         place: Place::of(request)?,
         calls: 0,
         own_calls: HashSet::new(),
@@ -736,7 +738,10 @@ async fn run_model<'a>(
     if turn.is_stopped() || ending != TurnState::Completed {
         return Err(AgentError::Cancelled);
     }
-    if let Some(id) = conversation.filter(|_| !history_changed) {
+    // The program may remember a user item it never sent to its model.
+    // The queue still owns that item. Rebuild from the recorded history
+    // next time so it cannot also arrive through the resumed conversation.
+    if let Some(id) = conversation.filter(|_| !history_changed && !work.has_unconfirmed_input) {
         let kept = ProgramConversation {
             id,
             setup: request.setup(worker).to_string(),
@@ -786,6 +791,7 @@ enum Ended {
 
 /// The turn's work across the rounds of it.
 struct Work<'a> {
+    has_unconfirmed_input: bool,
     state: &'a AppState,
     request: &'a ProgramTurn,
     worker: &'a dyn Worker,
@@ -806,6 +812,10 @@ struct Work<'a> {
 #[derive(Default)]
 struct Round {
     number: usize,
+    /// Each new message and the last complete call when the program took
+    /// it. By the time the response ends, more calls may have finished.
+    inputs: Vec<(InputOffer, Option<i32>)>,
+    unconfirmed_inputs: usize,
     /// The model the program works on, by its last word.
     model: Option<TurnServingModel>,
     /// The last model anything has come of, which has served the turn.
@@ -952,6 +962,7 @@ impl Work<'_> {
         let going_on = conversation.clone();
         let (heard, mut hearing) = mpsc::unbounded_channel();
         let task = Task {
+            round,
             launcher: request.launcher.as_ref(),
             command: &request.command,
             directory: self.place.directory(),
@@ -1096,6 +1107,7 @@ impl Work<'_> {
                 Err(Ended::Turn(_)) => ProviderRoundOutcome::Interrupted,
             },
         });
+        self.has_unconfirmed_input |= now.unconfirmed_inputs > 0;
         let whole = now.whole_usage();
         if outcome.is_ok() || now.usage.is_some() || now.unreported {
             self.usage = self.usage.zip(whole).map(|(turn, round)| {
@@ -1184,6 +1196,39 @@ impl Round {
             Heard::WorksOn(what) => attempt.works_on(what),
             Heard::Conversation(id) => *conversation = Some(id),
             Heard::TookUp => self.began = true,
+            Heard::InputSent => self.unconfirmed_inputs += 1,
+            Heard::InputTaken(offer) => {
+                let calls = state.storage.list_tool_calls_by_turn(offer.turn_id).await?;
+                let after = calls
+                    .iter()
+                    .filter(|call| {
+                        call.parent_call_id.is_none()
+                            && usize::try_from(call.provider_round) == Ok(offer.round)
+                            && call.status.is_some()
+                    })
+                    .map(|call| call.position)
+                    .max();
+                self.inputs.push((offer, after));
+            }
+            Heard::InputsAnswered {
+                request_id,
+                sequence,
+            } => {
+                for (offer, after_call_position) in self.inputs.drain(..) {
+                    state
+                        .storage
+                        .confirm_program_steering(InputReceipt {
+                            offer,
+                            request: ReceivedBy::Program {
+                                request_id: request_id.clone(),
+                                sequence,
+                                after_call_position,
+                            },
+                        })
+                        .await?;
+                    self.unconfirmed_inputs -= 1;
+                }
+            }
             Heard::Model { model, provider } => {
                 self.model = Some(TurnServingModel {
                     model_id: model,

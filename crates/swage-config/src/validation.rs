@@ -2,6 +2,7 @@ use crate::error::{ConfigProblem, ConfigProblemKind};
 use crate::merge::PartialConfig;
 use crate::model::{HierarchyLevel, ResolvedConfig};
 use std::path::Path;
+use swage_protocol::client::runtime_settings::BusySend;
 use swage_protocol::client::settings_section::{
     SettingsProblem, SettingsSection, SettingsSectionSchema,
 };
@@ -215,6 +216,7 @@ pub const RETIRED_READ_ONLY_PRESET: &str = "read_only";
 /// Top-level scalar keys (i.e. fields that live above any [section] header).
 /// These are recognised alongside `KNOWN_SECTIONS` during validation.
 const KNOWN_TOP_LEVEL_SCALARS: &[(&str, &str)] = &[
+    ("busy_send", "string"),
     ("dangerously_skip_permissions", "boolean"),
     ("default_agent", "string"),
     ("permission_preset", "string"),
@@ -1162,6 +1164,16 @@ fn validate_toml_at_level(
                     },
                 ));
             }
+            if section_name == "busy_send"
+                && let Some(choice) = section_value.as_str()
+                && let Err(message) = choice.parse::<BusySend>()
+            {
+                problems.push(make_problem(
+                    file_path,
+                    Some(section_name.clone()),
+                    ConfigProblemKind::SemanticError { message },
+                ));
+            }
             if section_name == "default_agent"
                 && (*level == HierarchyLevel::Agent
                     || section_value
@@ -1417,6 +1429,11 @@ struct InstallOnlySetting {
 }
 
 const INSTALL_ONLY_SETTINGS: &[InstallOnlySetting] = &[
+    InstallOnlySetting {
+        field: "busy_send",
+        why: "Send and Enter have the same default in every conversation",
+        is_set: |partial| partial.runtime.busy_send.is_some(),
+    },
     InstallOnlySetting {
         field: "sandbox.environment_passthrough",
         why: "every command the gateway starts takes the same pass-through names, read when the gateway starts",
@@ -2469,6 +2486,7 @@ allowed_fields = ["user"]
                 assert!(parse_and_validate_at_level(body, &path("config.toml"), &level).is_ok());
             }
             for (body, field) in [
+                ("busy_send = 'queue'\n", "busy_send"),
                 (
                     "[sessions]\narchive_after_days = 3\n",
                     "sessions.archive_after_days",

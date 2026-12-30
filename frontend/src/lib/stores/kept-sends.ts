@@ -46,11 +46,12 @@
 import { derived, get, writable, type Readable } from "svelte/store";
 
 import { keepTogether } from "./drafts";
+import type { SendTiming } from "../types";
 import type { MessageAttachment } from "../protocol/MessageAttachment";
 
 /** A message sent while a turn runs (or waiting to be confirmed), kept in view
  *  until the gateway says it holds it for the next turn or runs it. */
-export interface WaitingSend {
+export interface WaitingSend extends SendTiming {
   /** Waiting for the conversation record, with no new send in progress. */
   readonly checkingDelivery?: boolean;
   /** The page that sent this may be frozen and still able to send. */
@@ -60,9 +61,6 @@ export interface WaitingSend {
   readonly attachments?: MessageAttachment[];
   /** The failed turn this message is another try at, where it is one. */
   readonly retry_of?: string;
-  /** The question card on screen when the person pressed Send: a string id,
-   *  null when no card was showing, or absent for retries and older saves. */
-  readonly answering_approval_id?: string | null;
   /** The thread it was sent on; null is the root thread. */
   readonly thread_id: string | null;
   readonly timestamp: string;
@@ -82,7 +80,7 @@ export interface RefusedSend extends WaitingSend {
  * sent until the gateway has answered for it or it is back in the draft,
  * so that a reload of the page does not lose it without a word.
  */
-export interface KeptSend {
+export interface KeptSend extends SendTiming {
   readonly client_id: string;
   readonly conversation_id: string;
   /** The thread it was sent on; null is the root thread. */
@@ -91,9 +89,6 @@ export interface KeptSend {
   readonly attachments?: MessageAttachment[];
   /** The failed turn this message is another try at, where it is one. */
   readonly retry_of?: string;
-  /** The question card on screen when the person pressed Send: a string id,
-   *  null when no card was showing, or absent for retries and older saves. */
-  readonly answering_approval_id?: string | null;
   readonly timestamp: string;
   /**
    * The last state the browser saved, which can lag behind the connection.
@@ -123,7 +118,9 @@ export function isKeptSend(value: unknown): value is KeptSend {
     typeof send.content === "string" && typeof send.timestamp === "string" &&
     (send.attachments === undefined || Array.isArray(send.attachments)) &&
     (send.retry_of === undefined || typeof send.retry_of === "string") &&
-    (send.answering_approval_id === undefined || send.answering_approval_id === null || typeof send.answering_approval_id === "string") &&
+    (send.steer_turn_id == null || typeof send.steer_turn_id === "string") &&
+    (send.queue_only === undefined || typeof send.queue_only === "boolean") &&
+    !(send.queue_only && send.steer_turn_id) &&
     (send.state === "waiting" || send.state === "written" || send.state === "held" || send.state === "returned") &&
     (send.reason === undefined || typeof send.reason === "string") &&
     (send.page === undefined || typeof send.page === "string") &&
@@ -170,7 +167,7 @@ export interface GivenBack {
   readonly threadId: string | null;
 }
 
-export interface TrackedSend {
+export interface TrackedSend extends SendTiming {
   /** The page that sent this may be frozen and still able to send. */
   readonly mayHaveArrived?: boolean;
   readonly client_id: string;
@@ -179,7 +176,6 @@ export interface TrackedSend {
   readonly content: string;
   readonly attachments?: MessageAttachment[];
   readonly retry_of?: string;
-  readonly answering_approval_id?: string | null;
   readonly timestamp: string;
   readonly state: "waiting" | "written" | "held" | "unconfirmed" | "returned";
   /** Why the send came back. For an inherited send still being checked,
@@ -309,6 +305,13 @@ function heardRefused(send: TrackedSend): boolean {
   return send.state === "written" && send.reportedRefused === true;
 }
 
+/** Keep the destination of a send through a reload or an explicit resend.
+ *  Its turn may have ended by then. Only the gateway decides that. */
+export function sendTiming(send?: SendTiming): SendTiming {
+  if (send?.steer_turn_id) return { steer_turn_id: send.steer_turn_id };
+  return send?.queue_only ? { queue_only: true } : {};
+}
+
 function toKeptSend(send: TrackedSend): KeptSend {
   return {
     client_id: send.client_id,
@@ -317,7 +320,7 @@ function toKeptSend(send: TrackedSend): KeptSend {
     content: send.content,
     ...(send.attachments?.length ? { attachments: send.attachments } : {}),
     ...(send.retry_of ? { retry_of: send.retry_of } : {}),
-    ...(send.answering_approval_id !== undefined ? { answering_approval_id: send.answering_approval_id } : {}),
+    ...sendTiming(send),
     timestamp: send.timestamp,
     // What the record lacked is looked for again when the page next opens.
     state: send.state === "unconfirmed" ? send.was ?? "written" : heardRefused(send) ? "returned" : send.state,
@@ -342,7 +345,7 @@ function toWaitingSend(send: TrackedSend): WaitingSend {
     content: send.content,
     ...(send.attachments?.length ? { attachments: send.attachments } : {}),
     ...(send.retry_of ? { retry_of: send.retry_of } : {}),
-    ...(send.answering_approval_id !== undefined ? { answering_approval_id: send.answering_approval_id } : {}),
+    ...sendTiming(send),
     thread_id: send.thread_id,
     timestamp: send.timestamp,
     ...(send.mayHaveArrived ? { mayHaveArrived: true } : {}),
@@ -358,7 +361,7 @@ function toRefusedSend(send: TrackedSend): RefusedSend {
     content: send.content,
     ...(send.attachments?.length ? { attachments: send.attachments } : {}),
     ...(send.retry_of ? { retry_of: send.retry_of } : {}),
-    ...(send.answering_approval_id !== undefined ? { answering_approval_id: send.answering_approval_id } : {}),
+    ...sendTiming(send),
     thread_id: send.thread_id,
     timestamp: send.timestamp,
     reason: givenBackBecause(send),
@@ -366,12 +369,7 @@ function toRefusedSend(send: TrackedSend): RefusedSend {
 }
 
 function shelfSignature(send: KeptSend): string {
-  const card = send.answering_approval_id === undefined
-    ? ""
-    : send.answering_approval_id === null
-      ? "\0"
-      : send.answering_approval_id;
-  return `${send.state}\n${send.reason ?? ""}\n${send.retry_of ?? ""}\n${send.page ?? ""}\n${card}`;
+  return JSON.stringify([send.state, send.reason, send.retry_of, send.page, send.steer_turn_id, send.queue_only]);
 }
 
 /** `page` names this open page, which owns what is sent from it until it goes. */
