@@ -1167,8 +1167,12 @@ pub(crate) fn effective_tool_permissions_record(
     sources: &ToolRuleSources,
     tools: &swage_tool::registry::ToolRegistry,
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
-    let tools: std::collections::BTreeSet<String> =
-        tools.list().into_iter().map(str::to_owned).collect();
+    let tools: std::collections::BTreeSet<String> = tools
+        .list()
+        .into_iter()
+        .flat_map(swage_tool::operation::of_tool)
+        .map(str::to_owned)
+        .collect();
     let allow = if permissions.allow.iter().any(|tool| tool == "*") {
         // A dispatcher with no tools leaves only the wildcard itself to hold
         // against the denials.
@@ -1176,23 +1180,26 @@ pub(crate) fn effective_tool_permissions_record(
         if stands_for.is_empty() {
             stands_for.push("*");
         }
-        let reaches_something = stands_for
+        // A star alone cannot explain an explicit-only grant.
+        let (named, ordinary): (Vec<_>, Vec<_>) = stands_for
             .into_iter()
-            .any(|tool| swage_tool::permission::check_permission(permissions, tool).is_ok());
-        let mut allowed = Vec::new();
-        if reaches_something {
-            allowed.push("*".to_owned());
-            // Keep a named exception where the wildcard alone would
-            // leave a shell denied in the saved account.
-            for shell in swage_tool::permission::LOOKING_SHELLS {
-                if swage_tool::permission::withholds(&[], &permissions.deny, shell, |_, _| false)
-                    && swage_tool::permission::check_permission(permissions, shell).is_ok()
-                {
-                    allowed.push(shell.to_owned());
-                }
-            }
-        }
-        allowed
+            .filter(|tool| swage_tool::permission::check_permission(permissions, tool).is_ok())
+            .partition(|tool| swage_tool::operation::named_only(tool));
+        (!ordinary.is_empty())
+            .then_some("*")
+            .into_iter()
+            .chain(named)
+            .chain(
+                swage_tool::permission::LOOKING_SHELLS
+                    .into_iter()
+                    .filter(|shell| {
+                        swage_tool::permission::withholds(&[], &permissions.deny, shell, |_, _| {
+                            false
+                        }) && swage_tool::permission::check_permission(permissions, shell).is_ok()
+                    }),
+            )
+            .map(str::to_owned)
+            .collect()
     } else {
         let bundles = permissions.bundles.clone().into_iter().collect();
         let named = expanded_grants(permissions.allow.clone(), &bundles, &tools);
@@ -1366,14 +1373,19 @@ fn narrow_permissions(
         config.narrowed_tool_bundles = Some(worker.bundles.clone());
     }
     config.original_denials.extend(denials);
-
-    // Keep the names alongside a wildcard. A named exception is significant
-    // even when the wildcard alone grants every tool.
-    if bound.allow == ["*"] && bound.deny.is_empty() && bound.require_approval.is_empty() {
-        return config;
-    }
     let own = expanded_grants(worker.allow.clone(), &worker.bundles, tools);
     let other = expanded_grants(bound.allow.clone(), &bound.bundles, tools);
+    // A wildcard alone leaves ordinary grants untouched, but cannot
+    // supply an operation that has to be named on both sides.
+    if bound.allow == ["*"]
+        && bound.deny.is_empty()
+        && bound.require_approval.is_empty()
+        && !own
+            .iter()
+            .any(|name| swage_tool::operation::named_only(name))
+    {
+        return config;
+    }
     if config.tool_grant_bounds.is_empty() {
         config.tool_grant_bounds.push(shell_grants(&own));
     }
@@ -1393,6 +1405,12 @@ fn narrow_permissions(
         (false, true) => own.clone(),
         (false, false) => own.intersection(&other).cloned().collect(),
     };
+    allow.retain(|name| !swage_tool::operation::named_only(name));
+    allow.extend(
+        own.intersection(&other)
+            .filter(|name| swage_tool::operation::named_only(name))
+            .cloned(),
+    );
     for shell in LOOKING_SHELLS {
         if !own.contains(shell) && !other.contains(shell) {
             continue;

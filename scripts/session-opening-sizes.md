@@ -4,19 +4,19 @@ The size of each part of a new session's first request, in tokens as the gateway
 estimates them. `just measure-opening --parts` takes the figures again; write them
 over these, and `git diff` sets the two beside each other.
 
-Taken on 29 December 2026, on Linux, from a data root made for the
+Taken on 30 December 2026, on Linux, from a data root made for the
 measurement, with no search service set up:
 
 - **Fresh install**: the shipped settings.
 - **Everything on**: every shipped skill switched on (`--switch-on email`)
-  and `[tools]` with `allow = ["*"]` and `deny = []` (`--settings`). It is told
-  of the same tools as a fresh install, because the tools the wildcard leaves
-  out are given to an agent only by name.
+  and `[tools]` with `allow = ["*", "workflow", "workflow_question"]` and
+  `deny = []` (`--settings`). Those two named grants add operations to the
+  workflow tools. With just the wildcard and email on, tool definitions
+  cost 41,624 tokens and the request costs 43,672.
 
-The seven tools that come with the `workflow-authoring` skill (`workflow`,
-`workflow_hold`, `workflow_list`, `workflow_question`, `workflow_run_account`,
-`workflow_save` and `run_event_post`) are left out where that skill is switched
-off.
+The four workflow tools together cost 3,086 tokens on a fresh install
+and 3,897 with both named grants. The nine tools they replace cost
+4,709. Switching off Workflow Authoring leaves the tools available.
 
 A provider counts its own way, so what it charges for differs from these. The
 orientation gives the path of the data root, so its size moves by a few tokens from
@@ -25,78 +25,73 @@ which each count the start of a request.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,282 | 1,355 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,300 | 1,366 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 62 tools, each below | 43,071 | 43,071 |
-| **everything** | | 45,032 | 45,105 |
+| tool definitions | 57 tools, each below | 41,624 | 42,435 |
+| **everything** |  | 43,603 | 44,480 |
 
 ## The tools
 
-| Tool | Tokens |
-|---|---:|
-| `schedule` | 3,518 |
-| `security_settings` | 2,406 |
-| `model_provider` | 2,257 |
-| `conversation` | 1,752 |
-| `topic` | 1,453 |
-| `agent_definition` | 1,375 |
-| `surface` | 1,250 |
-| `plugin_package` | 1,155 |
-| `pending_question` | 1,154 |
-| `secret` | 1,074 |
-| `shell` | 1,046 |
-| `login` | 1,022 |
-| `settings` | 996 |
-| `workflow_question` | 974 |
-| `task_definition` | 891 |
-| `turn_graph` | 879 |
-| `conversation_turn` | 851 |
-| `delegate` | 849 |
-| `file_edit` | 833 |
-| `administrator_command` | 812 |
-| `workflow` | 790 |
-| `workflow_save` | 744 |
-| `workflow_run_status` | 743 |
-| `browser_act` | 739 |
-| `plugin_settings` | 735 |
-| `surface_write` | 734 |
-| `workflow_run` | 627 |
-| `remembered_answer` | 625 |
-| `python_execute` | 611 |
-| `channel` | 579 |
-| `recovery_export` | 579 |
-| `skill` | 578 |
-| `browser_hand_over` | 545 |
-| `session_effort` | 520 |
-| `url_fetch` | 476 |
-| `model_list` | 435 |
-| `memory_save` | 405 |
-| `file_write` | 401 |
-| `file_read` | 400 |
-| `surface_library` | 384 |
-| `browser_navigate` | 383 |
-| `knowledge_record` | 369 |
-| `memory_edit` | 355 |
-| `tool_result_read` | 319 |
-| `run_event_post` | 297 |
-| `wake_me_later` | 282 |
-| `docs_read` | 255 |
-| `material_read` | 227 |
-| `skill_activate` | 222 |
-| `knowledge_search` | 220 |
-| `workflow_hold` | 220 |
-| `surface_read` | 219 |
-| `memory_read` | 211 |
-| `memory_delete` | 165 |
-| `workflow_run_account` | 161 |
-| `knowledge_curate` | 158 |
-| `knowledge_curate_orientation` | 156 |
-| `workflow_list` | 153 |
-| `knowledge_cite` | 144 |
-| `session_values` | 127 |
-| `knowledge_orient` | 123 |
-| `browser_snapshot` | 108 |
+| Tool | Fresh install | Everything on |
+|---|---:|---:|
+| `schedule` | 3,518 | 3,518 |
+| `security_settings` | 2,406 | 2,406 |
+| `model_provider` | 2,257 | 2,257 |
+| `conversation` | 1,752 | 1,752 |
+| `topic` | 1,453 | 1,453 |
+| `agent_definition` | 1,375 | 1,375 |
+| `surface` | 1,250 | 1,250 |
+| `plugin_package` | 1,155 | 1,155 |
+| `pending_question` | 1,147 | 1,147 |
+| `workflow_inspect` | 1,122 | 1,376 |
+| `secret` | 1,074 | 1,074 |
+| `shell` | 1,046 | 1,046 |
+| `login` | 1,022 | 1,022 |
+| `settings` | 996 | 996 |
+| `file_edit` | 900 | 900 |
+| `task_definition` | 891 | 891 |
+| `turn_graph` | 879 | 879 |
+| `conversation_turn` | 851 | 851 |
+| `delegate` | 849 | 849 |
+| `administrator_command` | 813 | 813 |
+| `browser_act` | 739 | 739 |
+| `workflow_run` | 736 | 731 |
+| `plugin_settings` | 735 | 735 |
+| `surface_write` | 734 | 734 |
+| `workflow_scripts` | 627 | 782 |
+| `remembered_answer` | 625 | 625 |
+| `python_execute` | 611 | 611 |
+| `workflow_control` | 601 | 1,008 |
+| `channel` | 579 | 579 |
+| `recovery_export` | 579 | 579 |
+| `skill` | 578 | 578 |
+| `browser_hand_over` | 545 | 545 |
+| `session_effort` | 520 | 520 |
+| `url_fetch` | 476 | 476 |
+| `file_write` | 468 | 468 |
+| `file_read` | 448 | 448 |
+| `model_list` | 435 | 435 |
+| `memory_save` | 405 | 405 |
+| `surface_library` | 384 | 384 |
+| `browser_navigate` | 383 | 383 |
+| `knowledge_record` | 369 | 369 |
+| `memory_edit` | 355 | 355 |
+| `tool_result_read` | 319 | 319 |
+| `wake_me_later` | 282 | 282 |
+| `docs_read` | 255 | 255 |
+| `material_read` | 227 | 227 |
+| `skill_activate` | 222 | 222 |
+| `knowledge_search` | 220 | 220 |
+| `surface_read` | 219 | 219 |
+| `memory_read` | 211 | 211 |
+| `memory_delete` | 165 | 165 |
+| `knowledge_curate` | 158 | 158 |
+| `knowledge_curate_orientation` | 156 | 156 |
+| `knowledge_cite` | 144 | 144 |
+| `session_values` | 127 | 127 |
+| `knowledge_orient` | 123 | 123 |
+| `browser_snapshot` | 108 | 108 |

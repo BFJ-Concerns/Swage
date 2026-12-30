@@ -2299,9 +2299,9 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Record that `approval_id` was delivered to (or left uncertain on) the
     /// linked chat identified by `(integration, account, conversation)`,
-    /// keeping both the start and finish bounds of a multipart send.
+    /// keeping the timing and exact message IDs of a multipart send.
     #[allow(clippy::too_many_arguments)]
-    async fn record_chat_delivery_range(
+    async fn record_chat_delivery_parts(
         &self,
         approval_id: Uuid,
         integration: &str,
@@ -2310,8 +2310,7 @@ pub trait ApprovalStore: Send + Sync {
         _started_at: chrono::DateTime<chrono::Utc>,
         sent_at: chrono::DateTime<chrono::Utc>,
         status: crate::model::ChatDeliveryStatus,
-        _first_external_message_id: Option<i64>,
-        external_message_id: Option<i64>,
+        external_message_ids: Vec<i64>,
     ) -> Result<(), StorageError> {
         self.record_chat_delivery_outcome(
             approval_id,
@@ -2320,7 +2319,7 @@ pub trait ApprovalStore: Send + Sync {
             conversation,
             sent_at,
             status,
-            external_message_id,
+            external_message_ids.last().copied(),
         )
         .await
     }
@@ -2378,7 +2377,7 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Every question delivery recorded for the linked chat identified by
     /// `(integration, account, conversation)`, including delivery status and
-    /// external message id.
+    /// external message IDs.
     async fn chat_delivery_records_for(
         &self,
         integration: &str,
@@ -2397,8 +2396,7 @@ pub trait ApprovalStore: Send + Sync {
                     started_at: sent_at,
                     sent_at,
                     status: crate::model::ChatDeliveryStatus::Delivered,
-                    first_external_message_id: None,
-                    external_message_id: None,
+                    external_message_ids: Vec::new(),
                     answered_here: false,
                 },
             )
@@ -2963,10 +2961,13 @@ pub trait WorkflowStore: Send + Sync {
         holds: &[Uuid],
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError>;
     /// Accept an external event and make a parked run due in one write.
-    /// Returns the event and whether the run was woken, or None if it ended.
+    /// With a question sequence, post only while that question is still
+    /// open and has no valid answer queued. Return None when it no longer
+    /// takes an answer or the run ended.
     async fn post_external_workflow_run_event(
         &self,
         event: NewWorkflowRunEvent,
+        question_seq: Option<u64>,
     ) -> Result<Option<(WorkflowRunEventRecord, bool)>, StorageError>;
     /// Parked runs whose `wake_at` has arrived, oldest due first.
     async fn list_due_parked_workflow_runs(
@@ -5645,6 +5646,7 @@ mod tests {
         async fn post_external_workflow_run_event(
             &self,
             _: NewWorkflowRunEvent,
+            _: Option<u64>,
         ) -> Result<Option<(WorkflowRunEventRecord, bool)>, StorageError> {
             Ok(None)
         }

@@ -1455,7 +1455,7 @@ async fn default_delegated_child_discovers_topic_workflows() {
         ResolvedConfig::default(),
         swage_gateway::tool::ToolDispatcher::allow_all(vec![
             Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn swage_gateway::tool::Tool>,
-            Arc::new(swage_gateway::tool::workflow_list::WorkflowListTool),
+            Arc::new(swage_gateway::tool::workflows::SCRIPTS),
             Arc::new(swage_gateway::tool::workflow_run::WorkflowRunTool),
         ]),
     )

@@ -325,9 +325,8 @@ async fn nobody_is_asked_to_allow_an_answer_to_the_agents_own_run() {
     assert!(told.contains("Which birds sing at night?"), "{told}");
 }
 
-/// A question `run` asked by event: "Land it?", answered `land` or `park`
-/// by an event that repeats the nonce `triage-1`.
-async fn asked_by_event(state: &AppState, run: &WorkflowRunRecord) {
+/// A question answered by an event that repeats the nonce `triage-1`.
+async fn asked_by_event(state: &AppState, run: &WorkflowRunRecord, options: &[&str]) {
     let entry = journal_entry(state, run, 2, "event", json!({})).await;
     state
         .storage
@@ -341,7 +340,7 @@ async fn asked_by_event(state: &AppState, run: &WorkflowRunRecord) {
             journal_entry_id: entry,
             kind: "decision.needed".into(),
             payload: json!({"nonce": "triage-1", "content": "Land it?",
-                            "options": ["land", "park"]}),
+                            "options": options}),
             source_surface: "script".into(),
             source_agent_id: None,
             source_session_id: None,
@@ -396,7 +395,7 @@ async fn only_an_event_the_run_takes_as_the_answer_is_called_one() {
     let (state, session_id) = sqlite_state_with_session().await;
     let other = persons_conversation(&state).await;
     let run = run_elsewhere(&state, Some(other)).await;
-    asked_by_event(&state, &run).await;
+    asked_by_event(&state, &run, &["land", "park"]).await;
     journal_entry(
         &state,
         &run,
@@ -468,4 +467,145 @@ async fn the_person_is_told_whether_the_run_is_waiting_for_an_event() {
     for told in [&unawaited, &awaited] {
         assert!(told.contains("report.ready"), "{told}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joined_answers_across_topics_wait_for_a_fresh_yes_and_name_the_answerer() {
+    for verdict in ["land", " land", "Approve release ", " ", ""] {
+        answer_across_topics(verdict).await;
+    }
+}
+
+async fn answer_across_topics(verdict: &str) {
+    use crate::tool::{
+        Tool, ToolDispatcher,
+        workflows::{CONTROL, INSPECT},
+    };
+    use std::sync::Arc;
+    use swage_tool::permission::PermissionConfig;
+
+    let (state, session) = sqlite_state_with_session().await;
+    let other = persons_conversation(&state).await;
+    let run = run_elsewhere(&state, Some(other)).await;
+    open_hold(&state, &run).await;
+    asked_by_event(&state, &run, &[verdict, "park"]).await;
+    let all = ToolDispatcher::allow_all([Arc::new(INSPECT) as Arc<dyn Tool>, Arc::new(CONTROL)]);
+    let dispatcher = Arc::new(ToolDispatcher::new(
+        all.registry().clone(),
+        PermissionConfig {
+            allow: vec!["*".into(), "workflow".into(), "workflow_question".into()],
+            ..Default::default()
+        },
+        Arc::default(),
+        Default::default(),
+        Arc::default(),
+        false,
+    ));
+    let ctx = context(&state, session).with_session_dispatcher(Some(dispatcher.clone()));
+    // A hook may ask about the former name before dispatch adapts it.
+    let legacy = event(&run);
+    let subject = dispatcher.approval_subject("workflow_question", &legacy);
+    assert!(dispatcher.asks_each_time(&subject, "workflow_question", &legacy));
+    assert_eq!(
+        subject,
+        swage_protocol::client::question::QuestionSubject::ToolCall {
+            tool: "workflow_question".into(),
+            action: Some("post_workflow_run_event".into())
+        }
+    );
+    assert!(
+        dispatcher
+            .dispatch(
+                "workflow_inspect",
+                json!({"run_id":run.id}),
+                &ctx,
+                "gateway"
+            )
+            .await
+            .is_err()
+    );
+    let detail = dispatcher
+        .dispatch(
+            "workflow_inspect",
+            json!({"run_id":run.id,"any_topic":true}),
+            &ctx,
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    let questions = detail["runs"][0]["questions"].as_array().unwrap();
+    assert_eq!(questions.len(), 2);
+    for question in questions {
+        assert_eq!(question["may_answer"], "for_person");
+        let mut answer = json!({"action":"answer","question_id":question["question_id"],"verdict":question["verdicts"][0]});
+        assert!(
+            dispatcher
+                .dispatch("workflow_control", answer.clone(), &ctx, "gateway")
+                .await
+                .is_err()
+        );
+        answer["for_person"] = json!(true);
+        let swage_core::ToolError::RequiresApproval { call } = dispatcher
+            .dispatch("workflow_control", answer, &ctx, "gateway")
+            .await
+            .unwrap_err()
+        else {
+            panic!("a fresh yes is required")
+        };
+        assert!(dispatcher.asks_each_time(&call.subject, &call.name, &call.arguments));
+        let note = dispatcher
+            .approval_note(&call.name, &call.arguments, &ctx)
+            .await
+            .unwrap();
+        assert!(note.contains(question["asks"].as_str().unwrap()), "{note}");
+        let result = dispatcher
+            .dispatch_approved(&call.name, call.arguments, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(result["answered"], true);
+    }
+    // A script can be cut off between claiming the event and recording
+    // the await as complete. Replaying the approved answer must not put
+    // a second one on the queue in that interval.
+    let reply = state
+        .storage
+        .list_workflow_run_events(run.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "decision.answer")
+        .unwrap();
+    assert_eq!(reply.payload["verdict"], verdict);
+    journal_entry(
+        &state,
+        &run,
+        3,
+        "await_event",
+        json!({"kinds":["decision.answer"]}),
+    )
+    .await;
+    assert!(
+        state
+            .storage
+            .mark_workflow_run_event_delivered(run.id, reply.seq, 3)
+            .await
+            .unwrap()
+    );
+    let event_question = questions.iter().find(|q| q["asks"] == "Land it?").unwrap();
+    let again = json!({"action":"answer","question_id":event_question["question_id"],
+        "for_person":true,"verdict":"park"});
+    assert!(
+        dispatcher
+            .dispatch_approved("workflow_control", again, &ctx, "gateway")
+            .await
+            .is_err()
+    );
+    let acts = stood_in(&state, &run).await;
+    assert_eq!(acts.len(), 2);
+    assert!(
+        acts.iter()
+            .all(|a| a.metadata["source"] == "workflow_question")
+    );
 }

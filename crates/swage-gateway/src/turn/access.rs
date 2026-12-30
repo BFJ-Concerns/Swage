@@ -58,6 +58,7 @@ use swage_protocol::client::resource::{
 };
 use swage_storage::{DecidedFor, Decision, ResourceDecision};
 use swage_tool::context::ToolContext;
+use swage_tool::operation;
 use swage_tool::question::{QuestionError, ToolQuestion};
 use swage_tool::run_access::{
     ABOUT_REFUSED, NEEDS, REFUSED, RunAccess, about_refused, names_needs,
@@ -186,6 +187,10 @@ pub(crate) struct NamingCall<'a> {
 }
 
 impl NamingCall<'_> {
+    fn grant(&self) -> Result<&str, ToolError> {
+        operation::permission_name(self.tool.name(), self.arguments)
+    }
+
     /// Whose record a decision about this call belongs to.
     pub(crate) fn recorded(&self) -> RecordedCall {
         RecordedCall::new(self.tool.name(), self.ctx)
@@ -1024,7 +1029,7 @@ impl TurnAccess {
         reviewed: bool,
         call: NamingCall<'_>,
     ) -> Result<(), ToolError> {
-        let resource = tool_named(call.tool.name());
+        let resource = tool_named(call.grant()?);
         let standing = self.now().await.standing(&resource);
         if reviewed && standing == Standing::MustAsk && call.ctx.questions().is_some() {
             return Ok(());
@@ -1039,7 +1044,7 @@ impl TurnAccess {
         reviewed: bool,
         call: NamingCall<'_>,
     ) -> Result<(), ToolError> {
-        if self.granted_tool_waits(call.tool.name()).await {
+        if self.granted_tool_waits(call.grant()?).await {
             self.have_tool(reviewed, call).await?;
         }
         Ok(())
@@ -1059,6 +1064,13 @@ impl TurnAccess {
                 && self.now().await.standing(&tool_named(name)) != Standing::Has)
     }
 
+    fn installed_grant(&self, name: &str) -> bool {
+        self.state
+            .tool_names()
+            .iter()
+            .any(|tool| operation::of_tool(tool).any(|key| key == name))
+    }
+
     fn waited_for_it_where_handed_on(&self, name: &str) -> bool {
         let Some(handed_on) = &self.handed_on else {
             return false;
@@ -1067,7 +1079,7 @@ impl TurnAccess {
         // A tool made for this turn alone was nobody's to hand on. One that
         // run was given and the person reviews has the review of the call
         // itself, which these limits put it to.
-        self.state.tool_names().contains(name)
+        self.installed_grant(name)
             && handed_on.access.standing(&tool) > Standing::CanTake
             && !handed_on.access.reviews(&tool)
             && !(self.taken().iter()).any(|taken| taken.resource == tool && !taken.by_an_answer)
@@ -1220,7 +1232,7 @@ impl TurnAccess {
                 Ok(Resource::folder(path, *access))
             }
             ResourceItem::Tool { name } => {
-                if name == call.tool.name() || self.state.tool_names().contains(name) {
+                if call.grant().is_ok_and(|key| key == name) || self.installed_grant(name) {
                     Ok(named.clone())
                 } else {
                     Err(RefusedBecause::NotFound)
@@ -1341,7 +1353,7 @@ impl TurnAccess {
         // A question whether the call may have its tool stands for the call,
         // so it says what else the call would ask for.
         let admission = call.ctx.call_admission().filter(|_| {
-            matches!(&subject, QuestionSubject::ToolCall { tool, .. } if tool == call.tool.name())
+            matches!(&subject, QuestionSubject::ToolCall { tool, .. } if call.grant().is_ok_and(|key| key == tool))
         });
         let also_opens = admission
             .map(|admission| admission.to_tell())
@@ -1706,12 +1718,16 @@ impl TurnAccess {
         let asks = self.asks();
         let rules = self.tool_rules();
         // One the person asked to be asked about waits, granted or not.
-        let (reviewed, granted_tools): (Vec<_>, Vec<_>) = self
-            .state
-            .tool_names()
-            .into_iter()
+        let installed = self.state.tool_names();
+        let keys: std::collections::BTreeSet<_> = installed
+            .iter()
+            .flat_map(|tool| operation::of_tool(tool))
+            .collect();
+        let (reviewed, granted_tools): (Vec<_>, Vec<_>) = keys
+            .iter()
+            .copied()
             .filter(|name| permits(&rules.allow, &rules.deny, name, |_, _| false))
-            .map(|name| tool_named(&name))
+            .map(tool_named)
             .partition(|tool| asks.contains(tool));
         let listed_sites = self
             .config
@@ -1768,7 +1784,19 @@ impl TurnAccess {
             .filter_map(|path| folder(path, LocationAccess::Write))
             .chain(worktree)
             .collect();
-        let refused = rules.deny.iter().map(|name| tool_named(name)).collect();
+        // Dispatch has already combined both scopes and escaped literal
+        // bundle members. Keep those same rules when handing work on.
+        let mut refused: Vec<_> = rules.deny.iter().map(|name| tool_named(name)).collect();
+        // An operation that requires an explicit grant cannot be
+        // obtained later through a wildcard.
+        refused.extend(
+            keys.into_iter()
+                .filter(|name| {
+                    operation::named_only(name)
+                        && !permits(&rules.allow, &rules.deny, name, |_, _| false)
+                })
+                .map(tool_named),
+        );
         let confined = super::session_policy(&self.config).requests_sandbox();
         RunAccess {
             agents: vec![self.agent_config.agent_id.clone()],

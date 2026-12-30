@@ -446,6 +446,7 @@ impl swage_storage::WorkflowStore for MockStorage {
     async fn post_external_workflow_run_event(
         &self,
         _: swage_storage::NewWorkflowRunEvent,
+        _: Option<u64>,
     ) -> Result<Option<(swage_storage::WorkflowRunEventRecord, bool)>, StorageError> {
         unimplemented!()
     }
@@ -5432,6 +5433,7 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
                     presented_at: None,
                     sent_at: message.sent_at,
                     external_message_id: message.external_message_id,
+                    reply_to_message_id: message.reply_to_message_id,
                 });
         }
         Ok(count)
