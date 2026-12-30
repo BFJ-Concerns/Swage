@@ -103,6 +103,10 @@ const THE_PERSONS_ALONE: &[(&str, &str)] = &[
 /// agent reaches.
 #[cfg(test)]
 const WITHOUT_A_RESOURCE: &[&str] = &[
+    // These routes act as the signed-in person. Agents go through
+    // workflow_control with a board grant and their own attribution.
+    "post_workflow_board",
+    "follow_workflow_discussion",
     "apply_memory_instruction",
     "install_plugin",
     "remove_plugin",

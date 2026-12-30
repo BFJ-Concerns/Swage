@@ -2,8 +2,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::{BoardPublication, BoardResult, NewBoardPost};
 use swage_core::StorageError;
 use swage_protocol::client::question::{AlsoOpens, QuestionPlace, RememberedAnswer};
+use swage_protocol::client::workflow::{
+    WorkflowRunEventSource,
+    board::{BoardDirectory, BoardFollowRequest, WorkflowBoard},
+};
 use swage_protocol::hosting::SecretProblem;
 
 use crate::model::{
@@ -2312,34 +2317,32 @@ pub trait ApprovalStore: Send + Sync {
         Ok(None)
     }
 
-    /// Record that `approval_id` was sent to the linked chat identified by
-    /// `(integration, account, conversation)` at `sent_at`.
-    /// Like [`Self::decide_session_question`], also discarding `discard_inbox_id`
-    /// atomically in the same transaction when the decision commits.
+    /// Like [`Self::decide_session_question`], also recording the chat
+    /// and consuming its reply in the decision transaction.
     async fn decide_session_question_discarding(
         &self,
         session_id: Uuid,
         id: Uuid,
         decision: crate::model::SessionQuestionDecision,
-        _discard_inbox_id: Option<Uuid>,
+        _answer_source: Option<crate::model::ChatAnswerSource>,
     ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
         self.decide_session_question(session_id, id, decision).await
     }
 
-    /// Like [`Self::update_approval_state`], also discarding `discard_inbox_id`
-    /// atomically in the same transaction when the update commits.
+    /// Like [`Self::update_approval_state`], also recording the chat
+    /// and consuming its reply in the decision transaction.
     async fn update_approval_state_discarding(
         &self,
         id: Uuid,
         state: ApprovalState,
         reason: Option<&str>,
-        _discard_inbox_id: Option<Uuid>,
+        _answer_source: Option<crate::model::ChatAnswerSource>,
     ) -> Result<bool, StorageError> {
         self.update_approval_state(id, state, reason).await
     }
 
-    /// Like [`Self::approve_and_remember`], also discarding `discard_inbox_id`
-    /// atomically in the same transaction when the decision commits.
+    /// Like [`Self::approve_and_remember`], also recording the chat
+    /// and consuming its reply in the decision transaction.
     #[allow(clippy::too_many_arguments)]
     async fn approve_and_remember_discarding(
         &self,
@@ -2348,7 +2351,7 @@ pub trait ApprovalStore: Send + Sync {
         alternative: Option<u32>,
         answer: swage_protocol::client::question::RememberedAnswer,
         login: Option<(Uuid, u32)>,
-        _discard_inbox_id: Option<Uuid>,
+        _answer_source: Option<crate::model::ChatAnswerSource>,
     ) -> Result<Option<bool>, StorageError> {
         self.approve_and_remember(id, reason, alternative, answer, login)
             .await
@@ -2356,9 +2359,9 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Record that `approval_id` was delivered to (or left uncertain on) the
     /// linked chat identified by `(integration, account, conversation)`,
-    /// keeping both the start and finish bounds of a multipart send.
+    /// keeping the timing and exact message IDs of a multipart send.
     #[allow(clippy::too_many_arguments)]
-    async fn record_chat_delivery_range(
+    async fn record_chat_delivery_parts(
         &self,
         approval_id: Uuid,
         integration: &str,
@@ -2367,8 +2370,7 @@ pub trait ApprovalStore: Send + Sync {
         _started_at: chrono::DateTime<chrono::Utc>,
         sent_at: chrono::DateTime<chrono::Utc>,
         status: crate::model::ChatDeliveryStatus,
-        _first_external_message_id: Option<i64>,
-        external_message_id: Option<i64>,
+        external_message_ids: Vec<i64>,
     ) -> Result<(), StorageError> {
         self.record_chat_delivery_outcome(
             approval_id,
@@ -2377,7 +2379,7 @@ pub trait ApprovalStore: Send + Sync {
             conversation,
             sent_at,
             status,
-            external_message_id,
+            external_message_ids.last().copied(),
         )
         .await
     }
@@ -2409,6 +2411,32 @@ pub trait ApprovalStore: Send + Sync {
         Ok(())
     }
 
+    /// Remember exactly which part is going out before handing it to the chat.
+    async fn expect_question_part(
+        &self,
+        _id: Uuid,
+        _chat: &crate::model::PendingChannelOrigin,
+        _digest: [u8; 48],
+        _last: bool,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed(
+            "Cannot track question delivery".into(),
+        ))
+    }
+
+    /// Accept a receipt once, whether from the send or from a native reply
+    /// that carries the original message. Only the last part completes delivery.
+    async fn confirm_question_part(
+        &self,
+        _chat: &crate::model::PendingChannelOrigin,
+        _digest: [u8; 48],
+        _message_id: i64,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed(
+            "Cannot confirm question delivery".into(),
+        ))
+    }
+
     /// Remove a provisional chat delivery row after a clean pre-send failure
     /// where nothing reached the chat.
     async fn remove_chat_delivery(
@@ -2421,21 +2449,9 @@ pub trait ApprovalStore: Send + Sync {
         Ok(())
     }
 
-    /// Record that `approval_id` was answered from the linked chat
-    /// `(integration, account, conversation)`.
-    async fn mark_chat_delivery_answered(
-        &self,
-        _approval_id: Uuid,
-        _integration: &str,
-        _account: &str,
-        _conversation: &str,
-    ) -> Result<(), StorageError> {
-        Ok(())
-    }
-
     /// Every question delivery recorded for the linked chat identified by
     /// `(integration, account, conversation)`, including delivery status and
-    /// external message id.
+    /// external message IDs.
     async fn chat_delivery_records_for(
         &self,
         integration: &str,
@@ -2454,8 +2470,7 @@ pub trait ApprovalStore: Send + Sync {
                     started_at: sent_at,
                     sent_at,
                     status: crate::model::ChatDeliveryStatus::Delivered,
-                    first_external_message_id: None,
-                    external_message_id: None,
+                    external_message_ids: Vec::new(),
                     answered_here: false,
                 },
             )
@@ -2848,6 +2863,47 @@ pub trait ChannelQueueStore: Send + Sync {
 /// Durable saved workflow definitions and detached run state.
 #[async_trait]
 pub trait WorkflowStore: Send + Sync {
+    /// Commit a directory and its journal result together. Return the
+    /// same entry on retry, or None if the opening was refused.
+    async fn open_workflow_board(
+        &self,
+        opening_id: Uuid,
+        board: BoardDirectory,
+    ) -> Result<Option<WorkflowJournalRecord>, StorageError>;
+    async fn workflow_board(&self, run_id: Uuid) -> Result<Option<BoardDirectory>, StorageError>;
+
+    /// Runs whose inputs can contain board material, including attempts
+    /// that failed before creating a directory. For each, identify the
+    /// journal positions that passed inputs to a child on the way to a board.
+    async fn workflow_board_inputs(
+        &self,
+        run_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, std::collections::HashSet<u64>>, StorageError>;
+
+    async fn board_worker(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError>;
+    async fn board_snapshot(&self, run_id: Uuid) -> Result<WorkflowBoard, StorageError>;
+
+    /// Earlier task deliveries by post id, excluding reads already in tool history.
+    async fn board_prefixes(
+        &self,
+        run_id: Uuid,
+        member_id: Uuid,
+    ) -> Result<std::collections::HashMap<Uuid, crate::BoardPrefix>, StorageError>;
+
+    async fn send_board_post(
+        &self,
+        post: NewBoardPost,
+        followers: Vec<String>,
+    ) -> Result<BoardResult<BoardPublication>, StorageError>;
+
+    async fn set_board_following(
+        &self,
+        run_id: Uuid,
+        member_id: Uuid,
+        choice: BoardFollowRequest,
+        source: WorkflowRunEventSource,
+    ) -> Result<BoardResult<WorkflowBoard>, StorageError>;
+
     async fn list_unacknowledged_workflow_runs(
         &self,
         topic_id: Uuid,
@@ -3020,10 +3076,13 @@ pub trait WorkflowStore: Send + Sync {
         holds: &[Uuid],
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError>;
     /// Accept an external event and make a parked run due in one write.
-    /// Returns the event and whether the run was woken, or None if it ended.
+    /// With a question sequence, post only while that question is still
+    /// open and has no valid answer queued. Return None when it no longer
+    /// takes an answer or the run ended.
     async fn post_external_workflow_run_event(
         &self,
         event: NewWorkflowRunEvent,
+        question_seq: Option<u64>,
     ) -> Result<Option<(WorkflowRunEventRecord, bool)>, StorageError>;
     /// Parked runs whose `wake_at` has arrived, oldest due first.
     async fn list_due_parked_workflow_runs(
@@ -5565,6 +5624,59 @@ mod tests {
 
     #[async_trait]
     impl WorkflowStore for StubStorage {
+        async fn board_worker(&self, _: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError> {
+            Ok(None)
+        }
+        async fn board_snapshot(&self, _: Uuid) -> Result<WorkflowBoard, StorageError> {
+            unimplemented!()
+        }
+
+        async fn board_prefixes(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<std::collections::HashMap<Uuid, crate::BoardPrefix>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn send_board_post(
+            &self,
+            _: NewBoardPost,
+            _: Vec<String>,
+        ) -> Result<BoardResult<BoardPublication>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn set_board_following(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: BoardFollowRequest,
+            _: WorkflowRunEventSource,
+        ) -> Result<BoardResult<WorkflowBoard>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn open_workflow_board(
+            &self,
+            _: Uuid,
+            _: BoardDirectory,
+        ) -> Result<Option<WorkflowJournalRecord>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn workflow_board_inputs(
+            &self,
+            _: &[Uuid],
+        ) -> Result<std::collections::HashMap<Uuid, std::collections::HashSet<u64>>, StorageError>
+        {
+            unimplemented!()
+        }
+
+        async fn workflow_board(&self, _: Uuid) -> Result<Option<BoardDirectory>, StorageError> {
+            unimplemented!()
+        }
+
         async fn list_unacknowledged_workflow_runs(
             &self,
             _: Uuid,
@@ -5729,6 +5841,7 @@ mod tests {
         async fn post_external_workflow_run_event(
             &self,
             _: NewWorkflowRunEvent,
+            _: Option<u64>,
         ) -> Result<Option<(WorkflowRunEventRecord, bool)>, StorageError> {
             Ok(None)
         }

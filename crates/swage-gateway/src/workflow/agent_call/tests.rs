@@ -4683,3 +4683,117 @@ async fn a_worker_on_its_fallback_model_records_that_model_during_its_turn() {
         vec![Some("fallback".to_owned())]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn board_delivery_uses_the_serving_models_tools_and_counts_its_request_once() {
+    use crate::tool::workflows::{CONTROL, INSPECT};
+    use swage_protocol::client::workflow::board::BoardDeliveryState;
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let mut config = fallback_test_config();
+    config.runtime.tools.permissions.allow =
+        vec!["workflow_board_read".into(), "workflow_board_post".into()];
+    config
+        .models
+        .entries
+        .get_mut("fallback")
+        .unwrap()
+        .capabilities
+        .supports_tools = Some(false);
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(
+            [
+                vec![swage_core::StreamChunk::Error {
+                    message: "primary refused".into(),
+                }],
+                scripted_text_output("acknowledged"),
+                scripted_text_output("finished"),
+            ]
+            .into(),
+        ),
+        requests: Default::default(),
+    });
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        provider.clone(),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(INSPECT) as Arc<dyn crate::tool::Tool>,
+            Arc::new(CONTROL),
+        ]),
+        None,
+    );
+    let source = r#"
+        const writer = await session({model:"pinned", fallbackModel:"fallback", tools:["workflow_board_read", "workflow_board_post"]});
+        await openBoard({workers:[{worker_id:writer.workerId, address:"writer", responsibility:"Copy"}]});
+        await openDiscussion({title:"Cover", body:args.copy, followers:["writer"]});
+        await send(writer, "Draft the cover");
+        await send(writer, "Check the trim");
+        await close(writer);
+    "#;
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: source.into(),
+            args: serde_json::json!({"copy":format!("Print on linen. {}Fold twice.", "more ".repeat(4000))}),
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_terminal(&state, run.id).await;
+    let board = storage.board_snapshot(run.id).await.unwrap();
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let input = |i: usize| {
+        requests[i]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.is_from_person())
+            .unwrap()
+            .text_content()
+    };
+    assert!(input(0).contains("Print on linen."));
+    assert!(
+        requests[0]
+            .tool_definitions
+            .iter()
+            .any(|t| t["name"] == "workflow_inspect")
+    );
+    assert!(input(0).contains("workflow_inspect"));
+    assert!(requests[1].tool_definitions.is_empty());
+    assert!(input(1).contains("Print on linen."));
+    assert!(input(1).contains("Draft the cover"));
+    assert!(!input(1).contains("workflow_inspect") && !input(1).contains("workflow_control"));
+    assert!(!input(2).contains("Print on linen."));
+    assert!(input(2).contains("Check the trim"));
+    let replay = requests[2]
+        .messages
+        .iter()
+        .filter(|m| m.is_from_person())
+        .map(|m| m.text_content())
+        .find(|text| text.contains("Draft the cover"))
+        .expect("the earlier task");
+    assert_eq!(replay.matches("Print on linen.").count(), 1);
+    assert_eq!(
+        replay.matches("more ").count(),
+        input(1).matches("more ").count()
+    );
+    assert!(!replay.contains("Fold twice."));
+    assert!(!replay.contains("workflow_inspect") && !replay.contains("workflow_control"));
+    assert!(board.ended);
+    assert!(
+        matches!(
+            board.deliveries[0].delivery,
+            BoardDeliveryState::Sent {
+                notice_only: true,
+                ..
+            }
+        ),
+        "{:?}",
+        board.deliveries
+    );
+}

@@ -634,6 +634,9 @@ pub struct ChannelInboundMessage {
     /// `message_id`), when available.
     #[serde(default)]
     pub external_message_id: Option<i64>,
+    /// The message this one replies to, in the same chat.
+    #[serde(default)]
+    pub reply_to_message_id: Option<i64>,
 }
 
 /// A pending channel origin that has messages ready to drain.
@@ -642,6 +645,14 @@ pub struct PendingChannelOrigin {
     pub integration: String,
     pub account: String,
     pub conversation: String,
+}
+
+/// Where a decision came from, including the inbox entry to consume
+/// when the transport queues incoming messages.
+#[derive(Debug, Clone)]
+pub struct ChatAnswerSource {
+    pub chat: PendingChannelOrigin,
+    pub inbox_id: Option<Uuid>,
 }
 
 /// Input for inserting a durable inbound channel message.
@@ -655,6 +666,7 @@ pub struct NewChannelInboundMessage {
     pub content: String,
     pub sent_at: Option<DateTime<Utc>>,
     pub external_message_id: Option<i64>,
+    pub reply_to_message_id: Option<i64>,
 }
 
 /// Whether delivery of a question to a linked chat was confirmed or left
@@ -693,10 +705,9 @@ pub struct ChatQuestionDelivery {
     /// When delivery finished (or started, for an in-flight/uncertain send).
     pub sent_at: DateTime<Utc>,
     pub status: ChatDeliveryStatus,
-    /// Platform message ID of the first delivered chunk (for multipart sends).
-    pub first_external_message_id: Option<i64>,
-    /// Platform message ID of the final delivered chunk.
-    pub external_message_id: Option<i64>,
+    /// Every confirmed part in send order. Other messages in the chat can
+    /// fall between the first and last parts.
+    pub external_message_ids: Vec<i64>,
     /// Whether this question was answered from this linked chat.
     pub answered_here: bool,
 }
@@ -1308,6 +1319,7 @@ impl ExtractionDerivation {
 /// lossy search transformation prevents the passage being located exactly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeSearchHit {
+    pub citable: bool,
     pub observation_id: Uuid,
     pub derivation_version: u32,
     pub origin: ObservationOrigin,
@@ -4323,6 +4335,44 @@ pub struct NewWorkflowRunEvent {
     pub source_turn_id: Option<Uuid>,
 }
 
+/// A participant can distinguish a closed board from an id outside it
+/// without learning whether another run has that id.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BoardRefusal {
+    Closed,
+    Missing,
+    SendIdUsed,
+    UnknownFollower(usize),
+    Unsupported(&'static str),
+}
+
+pub type BoardResult<T> = Result<T, BoardRefusal>;
+
+/// The part of one board post that came with a worker's task.
+pub struct BoardPrefix {
+    pub turn_id: Uuid,
+    pub shown_chars: usize,
+}
+
+/// A script opening commits the journal result with the post.
+/// Other authors have only a receipt.
+pub struct BoardPublication {
+    pub receipt: swage_protocol::client::workflow::board::BoardReceipt,
+    pub journal: Option<WorkflowJournalRecord>,
+}
+
+/// One attributed send. Resolve recipients from this intent in the same
+/// transaction that records the post, including any specialist work due.
+#[derive(Clone, Debug)]
+pub struct NewBoardPost {
+    pub run_id: Uuid,
+    /// Only script openings settle a journal entry with their post.
+    pub journal_entry_id: Option<Uuid>,
+    pub author_id: Uuid,
+    pub source: swage_protocol::client::workflow::WorkflowRunEventSource,
+    pub request: swage_protocol::client::workflow::board::BoardPostRequest,
+}
+
 /// A decision a running script is waiting on. One row per raise, keyed to
 /// the journal entry that raised it so a replayed raise reads its own row
 /// back instead of opening a second decision.
@@ -4350,6 +4400,8 @@ pub struct WorkflowRunHoldRecord {
 /// script asked it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenWorkflowQuestion {
+    /// The event's sequence within its run, stable even when it leaves the queue.
+    pub event_seq: Option<u64>,
     /// The hold to answer, where the question is one.
     pub hold_id: Option<Uuid>,
     /// The nonce an answer repeats, where the question was posted as an event.

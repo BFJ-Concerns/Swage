@@ -29,7 +29,9 @@ use uuid::Uuid;
 
 use super::keep_change::{Change, PutBack, Way};
 use crate::state::AppState;
-use crate::tool::{agent_definition::changed_tools, tools_question::DefinedTools};
+use crate::tool::{
+    agent_definition::changed_tools, tools_question::DefinedTools, workflows::save_parameters,
+};
 
 /// How much of a name or a message a question quotes.
 const QUOTED: usize = 80;
@@ -140,7 +142,7 @@ pub(crate) async fn in_words_for_schedule(
                     None => call_words(state, session_id, name, arguments).await,
                 }
             }
-            Some((name, arguments)) if name == "workflow_save" => {
+            Some((name, params)) if let Some(arguments) = save_parameters(name, params) => {
                 match arguments["action"].as_str() {
                     Some("update") => "update a saved workflow".to_owned(),
                     _ => "save a workflow".to_owned(),
@@ -268,10 +270,8 @@ async fn stored_call_names_act(
         "schedule" => schedule_words(state, arguments).await.is_some(),
         "wake_me_later" => has_text("delay") && has_text("message"),
         "workflow_run" => has_text("name") || has_text("source"),
-        "workflow_save" => matches!(
-            arguments.get("action").and_then(Value::as_str),
-            Some("save" | "update")
-        ),
+        "workflow_save" | "workflow_scripts" => save_parameters(tool, arguments)
+            .is_some_and(|save| matches!(save["action"].as_str(), Some("save" | "update"))),
         "agent_definition" => agent_words(state, session_id, arguments).await.is_some(),
         "task_definition" => task_words(state, arguments).await.is_some(),
         "plugin_package" => has_text("action"),
@@ -1415,6 +1415,25 @@ fn list_changes(before: &[WaitsForYes], after: &[WaitsForYes]) -> Vec<String> {
 
 async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> Option<String> {
     let action = arguments["action"].as_str()?;
+    if let Some(name) = arguments["topic"].as_str() {
+        let topic = crate::tool::agent_definition::named_topic(state, name)
+            .await
+            .ok()?;
+        let place = format!(
+            "new conversations in the topic {}",
+            quoted(topic.display_name())
+        );
+        return match action {
+            "set_default" => {
+                let agent = agent_name_in(state, arguments["id"].as_str()?, topic.id).await;
+                Some(format!("start {place} with {agent}"))
+            }
+            "clear_default" => Some(format!(
+                "start {place} with the installation’s starting agent"
+            )),
+            _ => None,
+        };
+    }
     let place = if arguments["scope"] == "topic" {
         "new conversations in this topic"
     } else {

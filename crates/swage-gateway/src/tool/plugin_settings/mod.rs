@@ -9,10 +9,7 @@ use swage_core::ToolError;
 use swage_protocol::client::plugin::{
     PluginSettingsEdit, PluginSettingsSectionValues, SavePluginSettingsSection,
 };
-use swage_tool::{
-    configuration, context::ToolContext, normalisation::without_ignored_arguments,
-    session_policy::CallEffect,
-};
+use swage_tool::{configuration, context::ToolContext, session_policy::CallEffect};
 
 use crate::config_change::ConfigChangeCaller;
 use crate::plugin::{PluginServiceError, settings};
@@ -55,8 +52,8 @@ impl super::Tool for PluginSettingsTool {
         definition::parameters()
     }
 
-    fn normalise_call(&self, params: Value) -> Value {
-        without_ignored_arguments(params, "action", definition::IGNORED)
+    fn ignored_arguments(&self) -> &[swage_tool::normalisation::IgnoredArguments] {
+        definition::IGNORED
     }
 
     fn requires_device_execution(&self) -> bool {

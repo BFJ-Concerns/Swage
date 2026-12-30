@@ -28,10 +28,14 @@ pub struct FileReadTool {
 
 #[async_trait]
 impl Tool for FileReadTool {
+    fn continuation_fields(&self) -> &[&str] {
+        &["follow_up"]
+    }
+
     fn name(&self) -> &str {
         "file_read"
     }
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 
@@ -265,13 +269,42 @@ fn read_window(
         .seek(SeekFrom::Start((offset - before) as u64))
         .map_err(|e| failure(e.to_string()))?;
     let mut around = Vec::with_capacity(before + max_bytes.min(8192));
-    // Include one byte of lookahead even when a single wide character exceeds the budget.
-    let window_bytes = max_bytes.saturating_add(3).max(5);
-    let wanted = window_bytes.saturating_add(before + AROUND);
+    let wanted = window_size(max_bytes, before);
     source
         .take(wanted as u64)
         .read_to_end(&mut around)
         .map_err(|e| failure(e.to_string()))?;
+    Ok(page(
+        &around,
+        wanted,
+        path,
+        offset,
+        max_bytes,
+        selection.line_count,
+        known_total,
+    ))
+}
+
+/// Always read past the first character, even on a one-byte budget.
+pub(super) fn window_size(limit: usize, before: usize) -> usize {
+    limit
+        .saturating_add(3)
+        .max(5)
+        .saturating_add(before + AROUND)
+}
+
+/// Decode the same byte window whether a file handle or a confined
+/// command read it. The bytes either side are for masking at both cuts.
+pub(super) fn page(
+    around: &[u8],
+    wanted: usize,
+    path: &str,
+    mut offset: usize,
+    max_bytes: usize,
+    line_count: Option<usize>,
+    known_total: Option<u64>,
+) -> Value {
+    let before = offset.min(AROUND);
     let mut begins = before.min(around.len());
     // A place inside a character is read from the start of it: neither half
     // is part of any text, and so of no stored value.
@@ -291,7 +324,7 @@ fn read_window(
     // Keep page offsets in source bytes even when decoding malformed text.
     let mut output = String::new();
     let mut consumed = 0;
-    let mut remaining_lines = selection.line_count;
+    let mut remaining_lines = line_count;
     'window: for chunk in bytes.utf8_chunks() {
         let invalid = (!chunk.invalid().is_empty()).then_some(('\u{fffd}', chunk.invalid().len()));
         for (ch, source_width) in chunk
@@ -325,6 +358,10 @@ fn read_window(
         note_cut(
             &mut result,
             TextCut::Page {
+                replacement_widths: super::cut_edges::replacement_widths(&[
+                    &bytes[..consumed],
+                    after,
+                ]),
                 before: String::from_utf8_lossy(before).into_owned(),
                 after: String::from_utf8_lossy(after).into_owned(),
                 goes_on: around.len() == wanted || after.len() < left.len(),
@@ -344,7 +381,7 @@ fn read_window(
         }
         result["follow_up"] = json!({"tool": "file_read", "arguments": arguments});
     }
-    Ok(result)
+    result
 }
 
 // ---------------------------------------------------------------------------

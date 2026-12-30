@@ -1,5 +1,7 @@
 //! Durable JavaScript workflows and their read-only run traces.
 
+pub mod board;
+
 use crate::client::settings::Effort;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -278,6 +280,13 @@ pub struct WorkflowFindingDisposition {
     pub disposition: WorkflowFindingAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+impl WorkflowFindingDisposition {
+    pub fn list_schema() -> Value {
+        serde_json::to_value(schemars::schema_for!(Vec<Self>))
+            .expect("dispositions schema serialises")
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, JsonSchema)]
@@ -588,6 +597,7 @@ pub enum WorkflowJournalEntryKind {
     /// The working allowance was exhausted. The triggering agent call was
     /// not started; replay returns the same wind-down signal at this point.
     WindDown,
+    Board,
     /// A held worker was opened, closed, or read for staleness. The request
     /// names which of the three; the result carries the worker's identity and,
     /// for a staleness read, the recorded idle gap and route threshold.
@@ -921,6 +931,13 @@ pub enum WorkflowBudgetLedger {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(optional_fields = nullable)]
 pub enum WorkflowJournalResult {
+    Board {
+        run_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        discussion_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_id: Option<Uuid>,
+    },
     AgentCall {
         #[ts(type = "unknown")]
         output: Value,
@@ -1074,6 +1091,9 @@ pub struct WorkflowRunStanding {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct WorkflowRunDetailResponse {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub has_board: bool,
     pub run: WorkflowRun,
     /// The recorded timer deadline when a timer can wake this parked run.
     pub timer_wake_at: Option<DateTime<Utc>>,

@@ -8,22 +8,28 @@
 //! overwrite, `update` merges the named fields over the stored definition so
 //! an omitted field is never silently cleared, and a definition's scope is
 //! read from the calling session rather than taken from the model.
+mod choice;
+mod definition;
+pub(crate) use choice::named_topic;
+
+use std::sync::LazyLock;
+
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use swage_core::{GatewayError, ToolError};
 use swage_protocol::client::context::ToolWithoutEffect;
-use swage_protocol::client::settings_labels::SETTINGS_DOCUMENT;
 use swage_storage::{AgentDefinition, NewAgentDefinition};
 use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
 use swage_tool::normalisation::{IgnoredArguments, without_ignored_arguments};
-use swage_tool::tool::ToolDisplayHints;
+use swage_tool::tool::{AboutOtherTools, ToolDisplayHints};
 use uuid::Uuid;
 
 use crate::service;
 use crate::state::AppState;
 use crate::tool::tools_question::{self, DefinedTools};
 use crate::tool::{Given, Tool};
+use definition::Offered;
 
 pub struct AgentDefinitionTool;
 
@@ -169,12 +175,15 @@ fn agent_id(params: &Value) -> Result<String, ToolError> {
 
 /// The scope a call names, resolved to a stored row's key: `None` for a
 /// global definition, the calling session's topic for `topic`. The topic is
-/// the session's own — a call never names another topic.
+/// the session's own when editing a definition.
 async fn scope(
     params: &Value,
     state: &AppState,
     ctx: &dyn ToolContext,
 ) -> Result<Option<Uuid>, ToolError> {
+    if params.get("scope").is_some_and(|v| !v.is_string()) {
+        return Err(invalid("'scope' must be a string"));
+    }
     match params.get("scope").and_then(Value::as_str) {
         None | Some("global") => Ok(None),
         Some("topic") => {
@@ -688,43 +697,13 @@ impl Tool for AgentDefinitionTool {
     }
 
     fn description(&self) -> &str {
-        "Create, update, delete or list agent definitions, and choose which agent new \
-         conversations start with. A definition is a named agent a person can choose when \
-         starting a session, with its own instructions, model, tool limits, skills and \
-         form of reply. Use it when the person wants an agent made, changed or removed for \
-         later sessions, asks which agents exist, or wants new conversations to open with \
-         another. Nothing here changes the session you are in, unless it runs under the \
-         definition changed, which then applies from its next turn. `action` says which of \
-         these the call does:\n\n\
-         - `create` needs `id`, `display_name`, `description` and `instructions`. It also \
-         takes `model_id`, `light_work`, `tool_permissions`, `skills`, `output_schema` and \
-         `output_max_retries`.\n\
-         - `update` changes the fields it is given, and null clears an optional one. A \
-         text replaces the whole of the stored one, so `list` first to change part of it.\n\
-         - `delete` is permanent. A session running under the agent falls back to the \
-         configuration's defaults, or, where a topic's definition is deleted, to a global \
-         one with the same id. Its schedules stay but no longer run, and are returned in \
-         `schedules_that_no_longer_run`: tell the person which. Each runs again once the \
-         agent is created again where it was, or can be made anew for another agent with \
-         `schedule`.\n\
-         - `list` gives every definition this session's topic sees, shipped ones included. \
-         `selectable` marks one a session can start as, and `is_default` the one new \
-         conversations in this topic start with.\n\
-         - `set_default` makes the agent `id` the one new conversations start with, and \
-         `clear_default` removes that choice. A topic with no choice of its own follows \
-         the installation's, and the installation without one starts with the built-in \
-         assistant, as anywhere does while the agent chosen is deleted or cannot be \
-         selected.\n\n\
-         `scope` is every topic (`global`) unless you give `topic`, for this session's \
-         topic alone. The built-in assistant and the memory curator cannot be changed or \
-         deleted.\n\n\
-         A definition only narrows the tools the configuration grants. Which tools wait \
-         for the person's yes is not set here, and an agent can ask for a tool it does not \
-         start with unless it is denied. `tools_without_effect` in a result names the \
-         allowed tools that give the agent nothing as the installation stands, and the \
-         note beside it says why, where that is changed and what to tell the person. How \
-         much an agent reasons goes by its model's default effort, which is \
-         `model_provider`'s."
+        static DEFINITIONS: LazyLock<String> =
+            LazyLock::new(|| definition::description(Offered::DEFINITIONS));
+        &DEFINITIONS
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        definition::ABOUT_OTHER_TOOLS
     }
 
     fn display_hints(&self) -> ToolDisplayHints {
@@ -734,118 +713,57 @@ impl Tool for AgentDefinitionTool {
     }
 
     fn parameters(&self) -> Value {
-        let string_array = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
-        let allow_rules = SETTINGS_DOCUMENT.label(&["tools", "allow"]);
-        json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ACTIONS,
-                    "description": "What the call does, as the tool's description sets out: \
-                        `create`, `update` or `delete` a definition, `list` them, or `set_default` \
-                        or `clear_default` for the starting agent. `create` is refused where the \
-                        definition exists at that scope, and `update` where it does not."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "The definition's lasting identifier, in lowercase ASCII \
-                        letters, digits and hyphens. People know the agent by `display_name`, so \
-                        find the id of one they name with `list`. Every action but `list` and \
-                        `clear_default` needs it."
-                },
-                "scope": {
-                    "type": "string",
-                    "enum": SCOPES,
-                    "description": "`global`, the default, or `topic`: where the definition is, or \
-                        whose starting agent is chosen. A topic's definition hides a global one \
-                        with the same id there. The installation's starting agent is a global \
-                        definition or the built-in assistant, and a topic's is any agent `list` \
-                        shows as `selectable`."
-                },
-                "display_name": {
-                    "type": "string",
-                    "description": "The name people see when they choose an agent and in the agent settings."
-                },
-                "description": {
-                    "type": "string",
-                    "description": "One or two sentences on what the agent is for, shown beside its name in the agent settings."
-                },
-                "instructions": {
-                    "type": "string",
-                    "description": "The agent's standing instructions, complete, as it will read them at the start of every session, after the operator's own guidance."
-                },
-                "model_id": {
-                    "type": ["string", "null"],
-                    "description": "The catalogue id of the model its sessions run on, unless the \
-                        person picks another. Without one, a conversation opened under the agent \
-                        starts on the default model, and work delegated to it runs on the model of \
-                        the conversation that delegated. A refusal names the ids there are."
-                },
-                "light_work": {
-                    "type": "boolean",
-                    "description": "True where the work other agents delegate to this one is \
-                        simple enough for a smaller model. It then runs on the Light work model, \
-                        where one is chosen and the definition names no `model_id`. A conversation \
-                        the person opens under the agent is not affected."
-                },
-                "tool_permissions": {
-                    "type": ["object", "null"],
-                    "description": "The tools the agent starts with, and those kept from it throughout. Left out on `create`, it has all that the configuration grants.",
-                    "properties": {
-                        "allow": string_array(&format!("The tools it starts with: tool names, bundles defined in `bundles` here, or `*` for all that the configuration grants. A tool counts only where the applicable {allow_rules} reach it too. A bundle from the installation's settings is not read here.")),
-                        "deny": string_array("Tool names, bundles and patterns kept from it even where allowed. A bundle not defined in `bundles` is the installation's."),
-                        "bundles": {
-                            "type": "object",
-                            "additionalProperties": {"type": "array", "items": {"type": "string"}},
-                            "description": "Each bundle's name with the tools it stands for. Give an empty object where there are none."
-                        }
-                    },
-                    "required": ["allow", "deny", "bundles"],
-                    "additionalProperties": false
-                },
-                "skills": {
-                    "type": ["array", "null"],
-                    "items": {"type": "string"},
-                    "description": "The names of the skills the agent has in use in every session, as the skill catalogue lists them."
-                },
-                "output_schema": {
-                    "type": ["object", "null"],
-                    "description": "A JSON Schema the agent's final reply must satisfy. One that does not is retried. Without it, replies are free-form."
-                },
-                "output_max_retries": {
-                    "type": ["integer", "null"],
-                    "minimum": 0,
-                    "maximum": u32::MAX,
-                    "description": "How many times a reply failing `output_schema` is retried before the turn fails, in place of the configured default."
-                }
-            },
-            "required": ["action"],
-            "additionalProperties": false
-        })
+        let mut schema = definition::parameters(Offered {
+            definitions: true,
+            any_topic: true,
+        });
+        // Dispatch validates the canonical call. The projected model schema
+        // never includes the binding that dispatch adds for a topic grant.
+        schema["properties"][swage_tool::operation::agents::VIA_TOPIC] = json!({"type":"boolean"});
+        schema
     }
 
-    fn normalise_call(&self, params: Value) -> Value {
-        without_ignored_arguments(
-            params,
-            "action",
-            &[IgnoredArguments {
-                action: "list",
-                arguments: &[
-                    "id",
-                    "scope",
-                    "display_name",
-                    "description",
-                    "instructions",
-                    "model_id",
-                    "light_work",
-                    "tool_permissions",
-                    "skills",
-                    "output_schema",
-                    "output_max_retries",
-                ],
-            }],
-        )
+    fn describe_operations(
+        &self,
+        ops: &[&swage_tool::operation::Operation],
+    ) -> Option<(String, Value)> {
+        let offered = Offered {
+            definitions: ops.iter().any(|op| op.grant.name == NAME),
+            any_topic: ops.iter().any(|op| op.grant.name == "topic"),
+        };
+        Some((
+            definition::description(offered),
+            definition::parameters(offered),
+        ))
+    }
+
+    fn normalise_call(&self, mut params: Value) -> Value {
+        // Older callers padded list with an empty, formerly unused scope.
+        if params["action"] == "list"
+            && params["scope"] == ""
+            && let Some(fields) = params.as_object_mut()
+        {
+            fields.remove("scope");
+        }
+        without_ignored_arguments(params, "action", self.ignored_arguments())
+    }
+
+    fn ignored_arguments(&self) -> &[IgnoredArguments] {
+        &[IgnoredArguments {
+            action: "list",
+            arguments: &[
+                "id",
+                "display_name",
+                "description",
+                "instructions",
+                "model_id",
+                "light_work",
+                "tool_permissions",
+                "skills",
+                "output_schema",
+                "output_max_retries",
+            ],
+        }]
     }
 
     fn requires_device_execution(&self) -> bool {
@@ -858,78 +776,10 @@ impl Tool for AgentDefinitionTool {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("'action' is required"))?;
+        swage_tool::operation::select(NAME, &params)?;
         match action {
-            "list" => {
-                let (topic_id, _, _) = super::knowledge::session_topic(NAME, gateway, ctx).await?;
-                let definitions =
-                    service::effective_agent_definitions(gateway.storage.as_ref(), topic_id)
-                        .await
-                        .map_err(map)?;
-                let assistant_name_available = !definitions
-                    .iter()
-                    .any(|entry| entry.definition.id == "assistant");
-                let topic = gateway
-                    .topic_store
-                    .get(topic_id)
-                    .await
-                    .map_err(failed)?
-                    .ok_or_else(|| invalid("Topic no longer exists"))?;
-                let choice = service::default_agent::choice(gateway, &topic)
-                    .await
-                    .map_err(map)?;
-                let default_id = choice.effective;
-                let location = topic.location();
-                let definitions = definitions
-                    .into_iter()
-                    .map(|effective| {
-                        let scope = if effective.is_builtin {
-                            "built-in"
-                        } else {
-                            scope_word(effective.definition.topic_id)
-                        };
-                        let mut fields = match serde_json::to_value(&effective.definition) {
-                            Ok(Value::Object(fields)) => fields,
-                            _ => Map::new(),
-                        };
-                        fields.remove("topic_id");
-                        fields.insert(
-                            "is_default".into(),
-                            json!(effective.definition.id == default_id),
-                        );
-                        if effective.definition.id == service::BUILTIN_ASSISTANT_ID
-                            && assistant_name_available
-                        {
-                            fields.insert("id".into(), json!("assistant"));
-                        }
-                        fields.insert("scope".into(), json!(scope));
-                        fields.insert("selectable".into(), json!(effective.selectable));
-                        insert_without_effect(
-                            &mut fields,
-                            &service::tools_without_effect(
-                                gateway,
-                                &location,
-                                &effective.definition,
-                            )?,
-                        );
-                        Ok(Value::Object(fields))
-                    })
-                    .collect::<Result<Vec<_>, GatewayError>>()
-                    .map_err(map)?;
-                Ok(json!({"definitions": definitions}))
-            }
-            "set_default" | "clear_default" => {
-                let topic = scope(&params, gateway, ctx).await?;
-                let id = if action == "set_default" {
-                    Some(agent_id(&params)?)
-                } else {
-                    None
-                };
-                let caller = crate::config_change::ConfigChangeCaller::from_tool(NAME, ctx)?;
-                service::default_agent::save(gateway, topic, id, caller)
-                    .await
-                    .map_err(|error| super::configuration_call_error(NAME, error))?;
-                Ok(json!({"status": "saved"}))
-            }
+            "list" => choice::list(gateway, &params, ctx).await,
+            "set_default" | "clear_default" => choice::save(gateway, &params, ctx).await,
             "create" => {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
                 let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
@@ -1855,48 +1705,5 @@ mod tests {
                 .is_empty()
         );
         assert!(definition_changes(&storage).await.is_empty());
-    }
-
-    fn names_as_a_word(text: &str, word: &str) -> bool {
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|token| token == word)
-    }
-
-    /// The model picks and fills the tool from its text alone, so the
-    /// description names every action and parameter, and every parameter
-    /// says what it means.
-    #[test]
-    fn the_description_names_every_action_and_parameter_the_schema_offers() {
-        let tool = AgentDefinitionTool;
-        let description = tool.description();
-        let schema = tool.parameters();
-        let action_description = schema["properties"]["action"]["description"]
-            .as_str()
-            .unwrap();
-        for action in ACTIONS {
-            assert!(
-                names_as_a_word(action_description, action),
-                "the action parameter names {action}"
-            );
-            assert!(
-                names_as_a_word(description, action),
-                "the description names the action {action}"
-            );
-        }
-        for (parameter, spec) in schema["properties"].as_object().expect("properties") {
-            assert!(
-                names_as_a_word(description, parameter),
-                "the description names the parameter {parameter}"
-            );
-            assert!(
-                spec["description"]
-                    .as_str()
-                    .is_some_and(|text| text.split_whitespace().count() >= 8),
-                "the parameter {parameter} says what it means"
-            );
-        }
-        assert_eq!(schema["properties"]["action"]["enum"], json!(ACTIONS));
-        assert_eq!(schema["properties"]["scope"]["enum"], json!(SCOPES));
-        assert_eq!(tool.display_hints().summary_param, Some("id"));
     }
 }

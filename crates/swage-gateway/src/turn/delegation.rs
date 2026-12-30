@@ -575,7 +575,7 @@ impl GatewayDelegatedContextAssembler {
             .as_ref()
             .map_or_else(|| self.offered_tools.clone(), ToolDispatcher::offered);
         let offered_tools_read_results =
-            offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL);
+            offered_tools.offers_grant("reference_read", "tool_result_read");
         let active_skills = load_active_skills_for_agent(
             &self.state,
             session.id,
@@ -615,7 +615,7 @@ impl GatewayDelegatedContextAssembler {
             session.id,
             &self.topic,
             swage_context::materials::MaterialReach::for_tools(
-                offered_tools.is_offered(crate::tool::material::MATERIAL_READ_TOOL),
+                offered_tools.offers_grant("reference_read", "material_read"),
             ),
             context_choices.material_quoting,
         )
@@ -662,23 +662,6 @@ impl GatewayDelegatedContextAssembler {
             &self.topic.location(),
             Some(&self.agent_id),
         );
-        let lent = super::opening::lent(&workspace_policy, reference_materials.as_ref());
-        let elements = build_assembly_elements(
-            &self.config.instructions,
-            &self.config.instruction_sources,
-            operator_guidance,
-            active_skills.clone(),
-            memory_index,
-            reference_materials,
-            environment,
-            available_skills,
-            offered_tools,
-            self.config.tools_without_effect.clone(),
-            self.config.default_model_id(),
-            context_choices.working_norms_scaffold,
-            &hierarchy,
-            self.composition.elements.as_deref(),
-        );
         // A child that is continued goes on opening as it first did. The
         // history handed over holds its earlier turns as a turn opening
         // afresh is sent them, and this turn's brief, on whose first message
@@ -691,6 +674,48 @@ impl GatewayDelegatedContextAssembler {
             }
             super::opening::OpeningPolicy::BuiltEachTurn => None,
         };
+        let tokeniser = super::assembly_tokeniser(&self.config);
+        let (dispatcher, listing) = match dispatcher {
+            Some(dispatcher) => {
+                let (dispatcher, listing) = super::discovery::prepare(
+                    dispatcher,
+                    context_choices.offer,
+                    &self.config,
+                    standing.as_ref(),
+                    &available_skills,
+                    &tokeniser,
+                )
+                .await;
+                (Some(dispatcher), listing)
+            }
+            None => (
+                None,
+                context_choices.offer.skill_listing(
+                    &available_skills,
+                    &offered_tools.names,
+                    &self.config,
+                    &tokeniser,
+                ),
+            ),
+        };
+        let lent = super::opening::lent(&workspace_policy, reference_materials.as_ref());
+        let elements = build_assembly_elements(
+            &self.config.instructions,
+            &self.config.instruction_sources,
+            operator_guidance,
+            active_skills.clone(),
+            memory_index,
+            reference_materials,
+            environment,
+            available_skills,
+            listing,
+            offered_tools,
+            self.config.tools_without_effect.clone(),
+            self.config.default_model_id(),
+            context_choices.working_norms_scaffold,
+            &hierarchy,
+            self.composition.elements.as_deref(),
+        );
         let (under_opening, told_at) = match &standing {
             Some(standing) => {
                 let rebuilt = super::history::rebuild_history_under_opening(
@@ -740,6 +765,7 @@ impl GatewayDelegatedContextAssembler {
             elements,
             super::history::RebuiltHistory {
                 tell_on: (opening < delegated_history.len()).then_some(opening),
+                inputs: Default::default(),
                 messages: delegated_history,
                 under_opening,
                 told_at,
@@ -747,7 +773,7 @@ impl GatewayDelegatedContextAssembler {
         )
         .await
         .map_err(AgentError::StorageFailed)?;
-        let tokeniser = super::assembly_tokeniser(&self.config);
+
         let scope = self.topic.location();
         let mut context_program = ContextProgram::select(
             &self.state,
@@ -2244,9 +2270,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let existing_child = if let Some(existing) = existing_named_child {
             let name = child.expect("resolved child has a name");
             let retrieval = swage_core::ReplayRetrieval::with_read_tool(
-                target_dispatcher
-                    .offered_tools()
-                    .contains(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
+                target_dispatcher.offers_key("tool_result_read"),
             );
             // A delegated child serves the authored delivered-material frame.
             let history = match super::history::rebuild_thread_history_messages_with_retrieval(

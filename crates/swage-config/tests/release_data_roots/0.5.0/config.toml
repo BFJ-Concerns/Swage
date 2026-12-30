@@ -1,0 +1,33 @@
+[providers]
+default = "local"
+
+[providers.entries.local]
+display_name = "Local llama-swap"
+protocol = "openai"
+base_url = "http://127.0.0.1:38411/v1"
+plaintext_credentials = "warn"
+
+[models]
+default = "local/local-chat"
+
+[models.entries."local/local-chat"]
+provider_id = "local"
+model_id = "local-chat"
+aliases = ["chat"]
+generation_preset = "short"
+
+[models.entries."local/local-small"]
+provider_id = "local"
+model_id = "local-small"
+context_window = 8192
+offered = false
+
+[memory]
+curator_idle_minutes = 25
+
+[tools]
+shell_timeout_secs = 45
+
+[generation.presets.short]
+max_tokens = 1024
+temperature = 0.3

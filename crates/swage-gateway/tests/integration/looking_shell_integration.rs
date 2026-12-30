@@ -281,6 +281,50 @@ fn told_of(request: &CompletionRequest) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_uses_the_exact_name_from_a_listing() {
+    journey(async {
+        let files = Files::new();
+        let project = files.project();
+        for name in [" note ", "note"] {
+            std::fs::write(project.join(name), "same passage").unwrap();
+        }
+        let listing = turn(
+            granted(&["file_list"], &[]),
+            &project,
+            &[("shell_list_only", json!({"command": "ls"}))],
+        )
+        .await;
+        let result = returned(&listing, 0);
+        let name = result["output"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|line| *line == " note ")
+            .expect("listing preserves both spaces");
+        let edits = json!({"changes": [{"path": name, "edits": [
+            {"type": "replace", "old_text": "same passage", "new_text": "changed"}
+        ]}]});
+        let edited = turn(
+            granted(&["file_edit"], &[]),
+            &project,
+            &[("file_edit", edits)],
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(project.join("note")).unwrap(),
+            "same passage"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join(name)).unwrap(),
+            "changed"
+        );
+        assert_eq!(returned(&edited, 0)["files"][0]["path"], name);
+    })
+    .await;
+}
+
 /// Whichever shell an agent has, it finds text inside files by a pattern and
 /// files by name, whether or not the machine has a program for it.
 #[tokio::test(flavor = "multi_thread")]
@@ -462,6 +506,62 @@ async fn an_agent_is_told_of_the_shell_that_serves_it() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_gives_the_default_limit_of_the_machine_running_it() {
+    journey(async {
+        let files = Files::new();
+        let client = ResolvedConfig::default();
+        for shell in ["shell", "shell_read_only", "shell_list_only"] {
+            for paired in [false, true] {
+                let mut config = granted(&[shell], &[]);
+                config.runtime.tools.shell_timeout_secs = 60;
+                let expected = if paired {
+                    client.runtime.tools.shell_timeout_secs
+                } else {
+                    60
+                };
+                let (provider, requests) =
+                    CapturingProvider::new("looks", vec![text_round("Done.")]);
+                let requests = turn_of(
+                    provider,
+                    &requests,
+                    0,
+                    tools_of(&config, true),
+                    paired.then(|| {
+                        swage_gateway::startup::workspace_tools(
+                            &client,
+                            ShellEnvironment::Inherited,
+                        )
+                    }),
+                    config,
+                    &files.project(),
+                )
+                .await;
+                let declaration = requests[0]
+                    .tool_definitions
+                    .iter()
+                    .find(|tool| tool["name"] == shell)
+                    .unwrap_or_else(|| panic!("missing {shell} with paired={paired}"));
+                let limit = &declaration["parameters"]["properties"]["timeout_secs"];
+                let numbers: Vec<_> = limit["description"]
+                    .as_str()
+                    .unwrap()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter_map(|number| number.parse::<u64>().ok())
+                    .collect();
+                assert!(
+                    numbers.contains(&expected),
+                    "{shell} with paired={paired}: {limit}"
+                );
+                if paired {
+                    assert!(!numbers.contains(&60), "{shell}: {limit}");
+                }
+            }
+        }
+    })
+    .await;
+}
+
 /// A tool an agent has and was not told of is told to it once a call names it.
 #[tokio::test(flavor = "multi_thread")]
 async fn naming_a_tool_the_agent_was_not_told_of_has_it_told() {
@@ -478,6 +578,56 @@ async fn naming_a_tool_the_agent_was_not_told_of_has_it_told() {
         .await;
         assert!(!told_of(&requests[0]).contains(&"shell_read_only"));
         assert!(told_of(&requests[1]).contains(&"shell_read_only"));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_can_list_with_a_file_grant_but_cannot_read_after_a_denial() {
+    journey(async {
+        let files = Files::new();
+        let config = granted(&["delegate", "file_write"], &["file_read"]);
+        let mut tools = tools_of(&config, true);
+        tools.push(Arc::new(swage_tool::delegate::DelegateTool));
+        let rounds = vec![
+            call(
+                0,
+                "delegate",
+                json!({"target_agent":"gateway", "task":"Check the project"}),
+            ),
+            call(1, "shell_list_only", json!({"command":"ls src"})),
+            call(
+                2,
+                "shell_read_only",
+                json!({"command":"rg first_error src"}),
+            ),
+            text_round("Finished checking."),
+            text_round("Done."),
+        ];
+        let (provider, requests) = CapturingProvider::new("looks", rounds);
+        let requests = turn_of(
+            provider,
+            &requests,
+            4,
+            tools,
+            None,
+            config,
+            &files.project(),
+        )
+        .await;
+        // The helper sees both results before the parent hears its answer.
+        let helper = &requests[1..4];
+        let listed = returned(helper, 1);
+        assert_eq!(listed["success"], true, "{listed}");
+        assert!(
+            listed["output"].as_str().unwrap().contains("one.rs"),
+            "{listed}"
+        );
+        let read = returned(helper, 2);
+        assert_eq!(
+            read["refused"]["lacks"][0]["standing"], "cannot_have",
+            "{read}"
+        );
     })
     .await;
 }
@@ -774,9 +924,16 @@ async fn the_rest_of_a_long_result_is_read_with_a_tool_the_agent_has() {
         ] {
             for (gateway, paired) in machines {
                 // On a paired machine an ordinary command waits for a yes.
-                if shell == "shell" && paired.is_some() {
-                    continue;
-                }
+                let shell = if shell == "shell" && paired.is_some() {
+                    if allow == ["shell"] {
+                        continue;
+                    }
+                    // The wildcard still permits listing. The paired machine
+                    // cannot run the general shell without asking.
+                    "shell_list_only"
+                } else {
+                    shell
+                };
                 let what = format!("{allow:?}, gateway {gateway}, paired {paired:?}");
                 let mut config = granted(&allow, &deny);
                 config.runtime.tools.max_output_bytes = 3000;
@@ -1382,6 +1539,28 @@ fn held_ripgrep_matches_ordinary_ripgrep_on_readable_ignore_rules() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_tilde_file_leaves_home_paths_readable() {
+    journey(async {
+        let files = Files::new();
+        std::fs::write(files.project().join("~"), "local file").unwrap();
+        let mut env = ProcessEnvGuard::new();
+        env.set_var("HOME", files.elsewhere());
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = files.project();
+        ctx.allowed_paths.push(files.elsewhere());
+        let read = swage_gateway::tool::file_read::FileReadTool {
+            max_output_bytes: 1024,
+        };
+        let result = read
+            .execute(json!({"path": "~/notes.txt"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result["output"], "kept elsewhere\n");
+    })
+    .await;
+}
+
 /// A search or listing in a workspace with a literal `~` directory reports
 /// `./~/...` unambiguously (whether the root is implicit or explicitly named),
 /// passing `~/...` while that folder exists is refused before touching the
@@ -1777,6 +1956,42 @@ async fn file_tools_follow_symlinks_before_dotdot_matching_search() {
                 "{requested}"
             );
         }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_paired_edit_names_the_reader_available_to_the_agent() {
+    journey(async {
+        let files = Files::new();
+        let mut config = granted(&["file_edit"], &[]);
+        config.permission_preset =
+            swage_protocol::client::permission::PermissionPreset::Unrestricted;
+        let edit = json!({"changes": [{
+            "path": "src/two.txt",
+            "edits": [{"type":"replace", "old_text":"missing", "new_text":"updated"}]
+        }]});
+        let (provider, requests) = CapturingProvider::new(
+            "looks",
+            vec![call(0, "file_edit", edit), text_round("Done.")],
+        );
+        let requests = turn_of(
+            provider,
+            &requests,
+            1,
+            tools_of(&config, true),
+            Some(tools_of(&config, true)),
+            config,
+            &files.project(),
+        )
+        .await;
+        let result = answer(&requests, 0);
+        assert!(told_of(&requests[1]).contains(&"shell_read_only"));
+        assert!(result.contains("shell_read_only"), "{result}");
+        assert_eq!(
+            std::fs::read_to_string(files.project().join("src/two.txt")).unwrap(),
+            "fn second_error() {}\n"
+        );
     })
     .await;
 }

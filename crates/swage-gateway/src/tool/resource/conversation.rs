@@ -32,12 +32,14 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         stricter preset stops the turn another conversation is running. Another model, and \
         on some models another effort, loses the provider's prompt cache, so that turn \
         pays for the whole conversation again. Tell the person where they may not expect \
-        it, and for a change of effort get their agreement first. \
-        `effort_change_costs_cache` in `model_provider` says whether a model's effort does \
-        this; count on it where you cannot tell. For this conversation, use \
-        `session_effort`. A new model for this conversation, or for one the person reaches \
-        from a linked chat, is on trial: Swage puts the old one back after ten minutes \
-        unless they say \"keep it\". Tell them so, and do not report it as settled.\n\n\
+        it. For a change of effort, get their agreement first unless you know that the \
+        model's cache survives one. `model_provider` lists that for each model as \
+        `effort_change_costs_cache`, true where the cache is lost. For this \
+        conversation's own effort use `session_effort`; `get_conversation_effort` and \
+        `set_conversation_effort` here are for another conversation's. A new model for \
+        this conversation, or for one the person reaches from a linked chat, is on trial: \
+        Swage puts the old one back after ten minutes unless they say \"keep it\". Tell \
+        them so, and do not report it as settled.\n\n\
         Deleting a conversation deletes its threads and messages, and the folder Swage \
         made for its files unless something else uses it, and cannot be undone. Say so \
         first, unless the person has plainly asked to lose them. This conversation cannot \
@@ -54,8 +56,15 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
                 `security_settings`.",
         },
         AboutOtherTools {
+            tools: &["model_provider"],
+            text: " `model_provider` lists that for each model as `effort_change_costs_cache`, \
+                true where the cache is lost.",
+        },
+        AboutOtherTools {
             tools: &["session_effort"],
-            text: " For this conversation, use `session_effort`.",
+            text: " For this conversation's own effort use `session_effort`; \
+                `get_conversation_effort` and `set_conversation_effort` here are for another \
+                conversation's.",
         },
     ],
     operations: &[

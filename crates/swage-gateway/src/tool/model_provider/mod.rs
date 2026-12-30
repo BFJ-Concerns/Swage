@@ -17,10 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swage_config::{CapabilitySource, InstructionLayout, Sourced};
 use swage_core::{Effort, EffortCapability, ReasoningReplay, ToolError};
-use swage_tool::{
-    configuration, context::ToolContext, normalisation::without_ignored_arguments,
-    session_policy::CallEffect,
-};
+use swage_tool::{configuration, context::ToolContext, session_policy::CallEffect};
 
 use crate::config_change::{AgentCaller, RouteCaller};
 use crate::error::ApiError;
@@ -284,12 +281,36 @@ impl super::Tool for ModelProviderTool {
         definition::DESCRIPTION
     }
 
+    fn about_other_tools(&self) -> &[swage_tool::tool::AboutOtherTools] {
+        definition::ABOUT_OTHER_TOOLS
+    }
+
+    fn describe_with_grants(
+        &self,
+        _: &[&swage_tool::operation::Operation],
+        held: &dyn Fn(&str) -> bool,
+    ) -> Option<(String, Value)> {
+        // The topic grant lists agent_definition but cannot edit an agent.
+        let grant = super::agent_definition::NAME;
+        if held(grant) {
+            return None;
+        }
+        let stretch = self
+            .about_other_tools()
+            .iter()
+            .find(|s| s.tools.contains(&grant))?;
+        Some((
+            self.description().replacen(stretch.text, "", 1),
+            self.parameters(),
+        ))
+    }
+
     fn parameters(&self) -> Value {
         definition::parameters()
     }
 
-    fn normalise_call(&self, params: Value) -> Value {
-        without_ignored_arguments(params, "action", definition::IGNORED)
+    fn ignored_arguments(&self) -> &[swage_tool::normalisation::IgnoredArguments] {
+        definition::IGNORED
     }
 
     fn requires_device_execution(&self) -> bool {

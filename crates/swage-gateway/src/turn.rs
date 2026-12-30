@@ -60,6 +60,7 @@ mod delegated_model;
 mod delegation;
 mod detached_delivery;
 pub(crate) use detached_delivery::{deliver_workflow_arrivals, retry_workflow_notices};
+pub(crate) mod discovery;
 mod dispatcher;
 mod dispatcher_settlement;
 mod entry_points;
@@ -2064,7 +2065,7 @@ async fn coordinate_turn(
         &remembered_answers,
     );
     let replay_retrieval = swage_core::ReplayRetrieval::with_read_tool(
-        offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
+        offered_tools.offers_grant("reference_read", "tool_result_read"),
     );
     let standing_opening = match context_choices.opening {
         opening::OpeningPolicy::KeptAsFirstSent => {
@@ -2080,7 +2081,7 @@ async fn coordinate_turn(
         }
         opening::OpeningPolicy::BuiltEachTurn => None,
     };
-    let history = record_failed_turn_on_error(
+    let mut history = record_failed_turn_on_error(
         state,
         session_id,
         prepared_turn_id,
@@ -2114,7 +2115,7 @@ async fn coordinate_turn(
         session_id,
         &topic,
         swage_context::materials::MaterialReach::for_tools(
-            offered_tools.is_offered(crate::tool::material::MATERIAL_READ_TOOL),
+            offered_tools.offers_grant("reference_read", "material_read"),
         ),
         context_choices.material_quoting,
     )
@@ -2150,11 +2151,47 @@ async fn coordinate_turn(
     if !matches!(settled, Ok(SettledDispatcher::Ready(_))) {
         state.plugins.stop_kept(session_id);
     }
-    let dispatcher_build = match settled? {
+    let mut dispatcher_build = match settled? {
         SettledDispatcher::Ready(build) => *build,
         SettledDispatcher::Ended => return Ok(()),
     };
+    let offered_tools = if runtime_launch::tools_withheld(&config).is_some() {
+        offered_tools
+    } else {
+        dispatcher_build.dispatcher.offered()
+    };
     let sandbox_guard = dispatcher_build.sandbox_guard;
+    // An admitted workflow call may retry the same task on a different
+    // model. Attach waiting posts to the request it will send, once its
+    // own tool offer is known. Keep them out of the stored task so a
+    // failed attempt cannot replay a stale delivery or stale tool hints.
+    let mut user_message = before_inbound.canonical_content.clone();
+    if workflow_run_id.is_some() && agent_call_scope.is_some() {
+        let tools = runtime_launch::tools_withheld(&config)
+            .is_none()
+            .then_some(&dispatcher_build.dispatcher);
+        match Box::pin(crate::workflow::board_posts(state, session_id, tools)).await {
+            Ok(posts) => {
+                for (turn, prefix) in posts.earlier {
+                    if let Some(&index) = history.inputs.get(&turn) {
+                        history.prefix_request(index, &prefix);
+                    }
+                }
+                if let Some(prefix) = posts.waiting {
+                    if let Some(index) = history.tell_on {
+                        history.prefix_request(index, &prefix);
+                    }
+                    user_message.insert_str(0, &prefix);
+                }
+            }
+            Err(error) => {
+                shutdown_sandbox_guard(&sandbox_guard, "board delivery failed").await;
+                record_failed_state(state, session_id, prepared_turn_id, &error.to_string())
+                    .await?;
+                return Err(error);
+            }
+        }
+    }
     let reach = dispatcher_build.reach;
     let access = dispatcher_build.access;
     let mut environment =
@@ -2171,6 +2208,17 @@ async fn coordinate_turn(
     let operator_guidance = operator_guidance_rules(Some(swage_root), &workspace_policy);
     let hierarchy = configuration_hierarchy(swage_root, &scope, Some(&session.agent_id));
 
+    let tokeniser = assembly_tokeniser(&config);
+    let listing;
+    (dispatcher_build.dispatcher, listing) = discovery::prepare(
+        dispatcher_build.dispatcher,
+        context_choices.offer,
+        &config,
+        standing_opening.as_ref(),
+        &available_skills,
+        &tokeniser,
+    )
+    .await;
     let lent = opening::lent(&workspace_policy, reference_materials.as_ref());
     let elements = build_assembly_elements(
         &config.instructions,
@@ -2181,6 +2229,7 @@ async fn coordinate_turn(
         reference_materials,
         environment,
         available_skills,
+        listing,
         offered_tools,
         config.tools_without_effect.clone(),
         config.default_model_id(),
@@ -2212,7 +2261,6 @@ async fn coordinate_turn(
             return Err(error.into());
         }
     };
-    let tokeniser = assembly_tokeniser(&config);
 
     let mut context_program = heap_future::build(|| {
         ContextProgram::select(
@@ -2433,7 +2481,7 @@ async fn coordinate_turn(
                 access,
                 report_json: &mut report_json,
                 ws_tx: &ws_tx,
-                user_message: before_inbound.canonical_content.clone(),
+                user_message,
                 assembled_messages,
                 compaction_summariser,
                 standing_changes: opened.standing_changes,

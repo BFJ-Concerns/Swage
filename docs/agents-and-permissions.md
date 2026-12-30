@@ -191,9 +191,10 @@ outside `allow`; under **Gets what it needs**, **No limits, but asks about the
 short list**, **No limits** or [skipping questions](#skipping-questions), the
 agent gets any non-denied tool by name without asking (unless that tool is on
 **What waits for your yes**, which still waits under **Gets what it needs**
-and **No limits, but asks about the short list**). Once the agent has the
-tool, making the call still waits when the tool is on **What waits for your
-yes** or `require_approval` (in any session that reviews calls), or — for a
+and **No limits, but asks about the short list**). The `workflow` and
+`workflow_question` grants always need naming in the rules. Once the agent
+has the tool, making the call still waits when the tool is on **What waits for
+your yes** or `require_approval` (in any session that reviews calls), or — for a
 call that changes or acts, rather than a read-only observation such as
 `file_read` — whenever **Ask me before it changes anything** is on. **No
 limits** and skipping questions pass over **What waits for your yes** and
@@ -235,9 +236,9 @@ anything** still applies with either choice.
 
 | Tool | What it reads or changes |
 |---|---|
-| `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic, and choose the agent new conversations there start as. |
+| `agent_definition` | List agents and choose or clear who starts new conversations. The `agent_definition` permission covers the installation and this conversation’s topic, including editing definitions. The `topic` permission allows listing and choosing for any topic and the installation, without editing definitions. |
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images, whether it takes tools, whether it can make several tool calls in one reply, and which reasoning control it has. For each value in force it says where it comes from: the model's own setting, the provider's settings, the provider's model listing, what Swage found by asking the model, or the protocol's default. It says so where asking the model settled nothing. It refuses replay changes for Codex, Antigravity, Claude subscription and plugin providers, and a new or changed default effort that no request to the model would carry. |
-| `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
+| `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, and choose the saved surfaces each new session in the topic opens with. The same permission allows choosing a starting agent through `agent_definition`. A topic's security checks are read and changed with `security_settings`, not here. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
 | `security_settings` | The installation or topic security settings, including the preset for new sessions, the sandbox and the list of what waits for your yes. It can change those settings and clear overrides so they inherit again, and a session that asks about limits asks about each change. It reads the permission preset of the session it runs in; `conversation` changes that. The gateway token check is installation-wide. |
 | `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait or to whether Claude Code may run turns on whatever it is set up with follows the same rules as a change to security settings. A change to the default model, to the voice, or to what the model that answers you depends on is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
@@ -313,11 +314,12 @@ sessions that [the changes above](#configuration-in-conversation) are.
   questions with you](#a-question-that-waits) and goes on without the answers.
   It runs within the conversation's limits and [the agent's
   own](#work-an-agent-hands-on), whichever allow less.
-- `workflow_question` answers a question a workflow run is waiting on, in any
+- The `workflow_question` grant lets `workflow_control` answer a question a workflow run is waiting on, in any
   topic: a [decision hold](workflow-engine.md#decision-holds), with one of its
   verdicts, or an event the script is waiting for. An agent refused because
   the work it is doing came from that run can answer once that turn is over.
-  The agent reads what the run asks with `workflow`, so grant it both.
+  For reading those questions across topics with `workflow_inspect`, grant
+  `workflow` too.
 
 Neither changes anything in the agent's own work: the conversation it is
 running in, one that started it, one it started, one started by the same
@@ -339,18 +341,35 @@ run is kept even when the conversation it came from is deleted.
 them, so an agent can tell you what is waiting. It can refuse one where you
 tell it to. No agent can allow one: only you can.
 
-`surface` lists and reads any conversation's surfaces and the surface library,
-and makes the changes the surface panel and the library make: create and
-rename a surface, write, move and remove its modules, leave, edit, resolve and
-delete notes, put a removed module or note back, save a surface to the
-library, change a library entry's name, description or tags, and delete a
-library entry. A note it leaves or edits is recorded as that agent's.
+`surface_read` lists this conversation's surfaces and opens one by title or
+id. `surface_write` creates and changes them, adds and resolves notes and
+saves a fresh copy to the Library. `surface_library` lists saved surfaces
+and adds a copy to this conversation. The `surfaces-read` bundle includes
+that last ability as well as `surface_read`.
 
-`workflow` lists a topic's saved workflows and reads one with its script, so
-that an agent asked to change a workflow can start from what is saved; it
-saves changes with `workflow_save`. It also lists and reads workflow runs as
-Activity shows them, stops a run, and resumes an interrupted one. A Stop an
-agent asks for is recorded as that agent's, in its conversation.
+The separate `surface` permission extends all three tools to other
+conversations. It also lets the agent read resolved notes, edit or remove
+notes, restore a removed module or note, read the content of a saved entry
+and change or delete the entry. Changes are recorded as the agent's.
+Questions about this wider permission still cover one operation at a time.
+
+The workflow tools keep the permissions of each part. You can give
+`workflow_run` to start runs and any of these separately.
+
+| Tool | What a rule gives |
+|---|---|
+| `workflow_scripts` | `workflow_list` lists available workflows and `workflow_save` saves and updates scripts in this topic. |
+| `workflow_inspect` | `workflow_run_status` shows runs and questions in this topic and acknowledges endings. `workflow_run_account` shows how a run ended. |
+| `workflow_control` | `workflow_hold` lists and answers holds and `run_event_post` sends events and answers questions asked by event. Both act as the agent in this topic. |
+
+A rule naming a tool in the left column gives both parts in its row. The
+list of holds appears in `workflow_inspect` for an agent with `workflow_hold`.
+Giving inspection alone lets the agent look without answering.
+
+Two grants must be named separately. `workflow` lets an agent list and
+read scripts and runs across topics, stop a run or resume an interrupted
+one. A Stop is recorded as that agent's, in its conversation.
+`workflow_question` lets it answer in your place as described above.
 
 A graph proposed with `turn_graph` that passes its checks serves at once,
 for every session; one that fails is recorded with the reason, and the
@@ -948,13 +967,18 @@ it on. Settings has no control for it, but **Settings → Security** says
 **Questions: skipped** where it is on.
 
 What you ruled out still holds: a tool you deny stays denied. An agent can
-have any other tool by calling it, on its allow list or not. A session that
+have other tools by calling them. The `workflow` and `workflow_question`
+grants still need naming and acting in your place on a workflow run
+still waits for your yes each time. A session that
 asks before changes still asks. A change an agent makes to a model or a voice
 then stays without your saying so.
 
 ### Default grants
 
-A fresh configuration allows all tools (`allow: ["*"]`). The deny list
+A fresh configuration uses `allow: ["*"]`. This includes the workflow tools
+with their ordinary permissions. Access across topics, reading a script’s
+source, stopping and resuming runs, and answering in your place are
+[granted separately](#tools-outside-the-bundle). The deny list
 and the list of tools to ask about start empty. The session's other
 checks still apply. A tool on the `require_approval` list waits for your yes,
 even if the agent gets it by naming it during the run. **No limits** and
@@ -1058,7 +1082,8 @@ through the matches and Enter takes the one marked.
 A list also takes what no tool is called. Type it and choose the entry that
 adds it as typed, or leave the field. Both lists take bundle names.
 In **Tool allow rules**, `*` includes every tool, even those that change
-settings or act on your behalf. **Tool deny rules** take patterns such as
+settings or act on your behalf. Two workflow permissions still need naming,
+`workflow` and `workflow_question`. **Tool deny rules** take patterns such as
 `browser_*` and take precedence over `*`. An entry that names no
 tool the installation has, such as a tool of a plugin since removed, stays in
 its list and says so until you remove it.
@@ -1147,17 +1172,18 @@ An approval rule tells Swage when to ask. It never overrides a denial.
 ### What happens when an agent restricts its allow list
 
 With the default installation rule `*`, an agent with
-`allow: ["knowledge_search", "knowledge_orient"]` starts with just those
-two tools. With `allow: []` it starts with none. Getting another tool by name
+`allow: ["knowledge_search", "knowledge_orient"]` starts with just
+`knowledge_search`, with both evidence and cards available. With `allow: []` it starts with none. Getting another tool by name
 is separate from permission to make the call. Under **Only what you gave it**
 with questions enabled, Swage asks before the agent gets a non-denied tool
 outside `allow`. Under **Gets what it needs**, **No limits, but asks about the
 short list**, **No limits** or [skipping questions](#skipping-questions), the
 agent gets any non-denied tool by name without asking (unless that tool is on
 **What waits for your yes**, which still waits under **Gets what it needs**
-and **No limits, but asks about the short list**). Once the agent has the
-tool, making the call still waits if the tool is on **What waits for your
-yes** or `require_approval` and the session reviews calls, or — for a call
+and **No limits, but asks about the short list**). The `workflow` and
+`workflow_question` grants always need naming in the rules. Once the agent
+has the tool, making the call still waits if the tool is on **What waits for your
+your yes** or `require_approval` and the session reviews calls, or — for a call
 that changes or acts, rather than a read-only observation such as `file_read`
 — whenever **Ask me before it changes anything** is on. **No limits** and
 skipping questions pass over **What waits for your yes** and
@@ -1689,6 +1715,8 @@ in the branch you are writing in and you have not answered it: then it goes to
 the agent. In a linked chat, if your reply could answer more than one
 question, Swage leaves them all open and asks which one you mean. Add the
 number shown beside that question to your answer, as in “allow #3” or “allow 3”.
+In Telegram you can also use **Reply** on the question itself. Only that
+question can take the answer. If you include a number, it must match.
 A message with other words, or one that starts with a slash, goes to the agent. If a question runs out just as you answer it,
 or cannot be allowed for whom you say, Swage says that your answer changed
 nothing. Asked to use a page yourself, you open it with **Open the page**, since
@@ -1821,7 +1849,9 @@ An agent that makes a schedule for you says what its runs will need, and Swage
 asks you for what of that waits for your yes, once, as the schedule is made. The
 question shows the script the runs start with, where there is one. If the
 schedule changes before you answer, the question changes with it, and it goes
-when the schedule is deleted.
+when the schedule is deleted. If each run opens a fresh conversation, allowing
+something for the conversation that made the schedule leaves the schedule’s
+question open.
 
 For [administrator commands](guides/run-administrator-commands.md), the
 agent can declare several commands and computers together. The question
@@ -2038,7 +2068,7 @@ section of `config.toml` governs the selection.
 On first use, the gateway selects and records the session's variant for that
 location. Experimentation is on as shipped, and each variant registered at a
 location is equally likely, the default among them, unless one is forced.
-`context.opening` and `browser.snapshot_priority` serve their default until
+`context.opening`, `context.tool_offer` and `browser.snapshot_priority` serve their default until
 the configuration has an entry for them. It reuses the recorded choice on
 later turns. If the record cannot be read or written, the default serves.
 Configuration changes — the global switch, a location's `enabled` flag, a
@@ -2106,6 +2136,7 @@ The shipped locations:
 |---|---|---|
 | `context.assembly` | How a turn's context is put together | The assembly `[context] assembly` names, then those in `[context] alternatives`: see [Alternatives](#alternatives) |
 | `context.working_norms` | The working-norms text a model is given | `authored-v1`, `family-fallback` |
+| `context.tool_offer` | How much of the tool list a [new conversation receives](#what-a-conversation-opens-with) | `discover`, and `in-full` once the location has an entry of its own |
 | `context.opening` | Whether a conversation goes on [opening as it was first sent](#what-a-conversation-opens-with) | `kept-as-first-sent`, and `built-each-turn` once the location has an entry of its own |
 | `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
@@ -2231,6 +2262,26 @@ Experimentation settings cascade through the file hierarchy (Global → Topic
 file can force a variant the global file leaves to random selection.
 
 ## What a conversation opens with
+
+By default a conversation starts with common tools and a short list of
+other tools and skills. The agent can search by name or purpose
+(`tool_search`), read the arguments for a tool or just one of its operations
+(`tool_help`) and call a tool by name (`tool_call`). Search covers even the
+names that did not fit. Loading a skill still takes `skill_activate`.
+Permissions, approval and the record of a call follow the tool that runs.
+When a session gets all its tools in full, a long list of skills still
+starts with just the names and descriptions that fit. An agent that can
+load skills can find the rest with search even without tool help. Without
+search it can read the list a page at a time through `skill_activate`.
+
+To compare with sending every definition, start a new conversation after
+setting this in `config.toml`.
+
+```toml
+[experimentation.locations."context.tool_offer"]
+enabled = true
+forced_variant = "in-full"
+```
 
 Every request sends the tools' definitions and the instructions ahead of the
 conversation: the session's place and skills, the working norms, your

@@ -7,4 +7,8 @@ export type LeftOutMiddle = { stream: string, note: { start: number, end: number
 /**
  * The end of what was left out.
  */
-before_rest: string, bytes: number, of: number, };
+before_rest: string,
+/**
+ * Source bytes per U+FFFD in the two shown parts, omitted for valid UTF-8.
+ */
+replacement_widths?: Array<number>, bytes: number, of: number, };

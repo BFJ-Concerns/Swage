@@ -123,9 +123,11 @@ impl<'a> ProgramAction<'a> {
     /// The outer error ends the turn.
     pub(crate) async fn have_the_tool(&self) -> Result<Result<(), ToolError>, AgentError> {
         let access = self.reach.access();
-        if self.has_the_tool.load(Ordering::SeqCst)
-            || !access.granted_tool_waits(self.tool.name()).await
-        {
+        let key = match swage_tool::operation::permission_name(self.tool.name(), &self.arguments) {
+            Ok(key) => key,
+            Err(error) => return Ok(Err(error)),
+        };
+        if self.has_the_tool.load(Ordering::SeqCst) || !access.granted_tool_waits(key).await {
             return Ok(Ok(()));
         }
         // A review that puts the action to the person anyway stands for this

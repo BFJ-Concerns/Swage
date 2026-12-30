@@ -48,6 +48,7 @@ async fn send(state: &AppState, deliveries: &[ChatDelivery]) -> Deliveries {
             },
             target,
             content: &item.content,
+            question: None,
             pending: Some(item),
         });
     }

@@ -659,10 +659,8 @@ mod tests {
         let tool = crate::tool::workflow_save::WorkflowSaveTool;
 
         let mut reg = swage_tool::registry::ToolRegistry::new();
-        reg.register(std::sync::Arc::new(
-            crate::tool::workflow_save::WorkflowSaveTool,
-        ))
-        .unwrap();
+        reg.register_builtin(std::sync::Arc::new(crate::tool::workflows::SCRIPTS))
+            .unwrap();
         let dispatcher = crate::tool::ToolDispatcher::new(
             std::sync::Arc::new(reg),
             swage_tool::permission::PermissionConfig {
@@ -694,14 +692,19 @@ mod tests {
         let admission_a = Admission::default();
         let ctx_a = ctx.clone().with_call_admission(admission_a.clone());
         let paused_a = dispatcher
-            .dispatch("workflow_save", save_a.clone(), &ctx_a, &gateway.agent_id)
+            .dispatch(
+                "workflow_scripts",
+                save_a.clone(),
+                &ctx_a,
+                &gateway.agent_id,
+            )
             .await
             .unwrap_err();
         let swage_core::ToolError::RequiresApproval { call: call_a } = paused_a else {
             panic!("expected RequiresApproval");
         };
         let prompt_a = dispatcher
-            .approval_prompt("workflow_save", None, &save_a, &ctx_a)
+            .approval_prompt("workflow_scripts", None, &save_a, &ctx_a)
             .await;
         assert!(prompt_a.contains("actual-flow"), "{prompt_a}");
         assert!(prompt_a.contains("script-one"), "{prompt_a}");
@@ -709,15 +712,15 @@ mod tests {
         let admission_b = Admission::default();
         let ctx_b = ctx.clone().with_call_admission(admission_b.clone());
         let paused_b = dispatcher
-            .dispatch("workflow_save", save_b, &ctx_b, &gateway.agent_id)
+            .dispatch("workflow_scripts", save_b, &ctx_b, &gateway.agent_id)
             .await
             .unwrap_err();
         let swage_core::ToolError::RequiresApproval { call: call_b } = paused_b else {
             panic!("expected RequiresApproval");
         };
         assert!(matches!(
-            call_a.subject,
-            QuestionSubject::ToolVersion { .. }
+            &call_a.subject,
+            QuestionSubject::ToolVersion { tool, .. } if tool == "workflow_save"
         ));
         assert!(
             !call_a.subject.covers(&call_b.subject),
@@ -736,8 +739,8 @@ mod tests {
         .await
         .unwrap();
 
-        let err = tool
-            .execute(save_a, &ctx_a)
+        let err = dispatcher
+            .dispatch_approved(&call_a.name, call_a.arguments, &ctx_a, &gateway.agent_id)
             .await
             .expect_err("concurrent save must invalidate earlier version review");
         assert!(err.to_string().contains("changed while waiting"), "{err}");
@@ -3370,7 +3373,7 @@ mod tests {
         let tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(crate::tool::schedule::ScheduleTool),
             Arc::new(crate::tool::workflow_run::WorkflowRunTool),
-            Arc::new(crate::tool::workflow_save::WorkflowSaveTool),
+            Arc::new(crate::tool::workflows::SCRIPTS),
             Arc::new(crate::tool::agent_definition::AgentDefinitionTool),
             Arc::new(crate::tool::task_definition::TaskDefinitionTool),
         ];
@@ -3384,8 +3387,11 @@ mod tests {
                 allow: vec!["*".into()],
                 require_approval: tools
                     .iter()
-                    .map(|t| swage_tool::permission::RequireApprovalEntry {
-                        tool_name: t.name().into(),
+                    .flat_map(|tool| swage_tool::operation::of_tool(tool.name()))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|name| swage_tool::permission::RequireApprovalEntry {
+                        tool_name: name.into(),
                         ..Default::default()
                     })
                     .collect(),
@@ -3452,8 +3458,8 @@ mod tests {
             }
         };
 
-        let schema_keys = |tool: &dyn Tool| -> BTreeSet<String> {
-            tool.parameters()["properties"]
+        let schema_keys = |parameters: &Value| -> BTreeSet<String> {
+            parameters["properties"]
                 .as_object()
                 .unwrap()
                 .keys()
@@ -3462,7 +3468,7 @@ mod tests {
         };
 
         // --- 1. `schedule` (create + update + send_again cover every schema property) ---
-        let sched_schema = schema_keys(&crate::tool::schedule::ScheduleTool);
+        let sched_schema = schema_keys(&crate::tool::schedule::ScheduleTool.parameters());
         let sched_base_create = json!({
             "action": "create",
             "message": "Base job",
@@ -3663,7 +3669,7 @@ mod tests {
         }
 
         // --- 2. `workflow_run` ---
-        let wf_run_schema = schema_keys(&crate::tool::workflow_run::WorkflowRunTool);
+        let wf_run_schema = schema_keys(&crate::tool::workflow_run::WorkflowRunTool.parameters());
         // `wait` only controls whether the tool call waits for completion and
         // changes nothing about what runs.
         let wf_run_ignored = ["wait"];
@@ -3703,7 +3709,8 @@ mod tests {
         }
 
         // --- 3. `workflow_save` ---
-        let wf_save_schema = schema_keys(&crate::tool::workflow_save::WorkflowSaveTool);
+        let wf_save_schema =
+            schema_keys(&crate::tool::workflow_save::WorkflowSaveTool.parameters());
         let wf_save_pairs: Vec<(&str, Value, Value)> = vec![
             (
                 "action",
@@ -3743,7 +3750,14 @@ mod tests {
         }
 
         // --- 4. `agent_definition` ---
-        let agent_schema = schema_keys(&crate::tool::agent_definition::AgentDefinitionTool);
+        // Only arguments offered to the caller can vary between requests.
+        // Dispatch adds its own grant binding when validating the call.
+        let offered = dispatcher.tool_definitions();
+        let agent = offered
+            .iter()
+            .find(|tool| tool["name"] == "agent_definition")
+            .unwrap();
+        let agent_schema = schema_keys(&agent["parameters"]);
         let agent_base = json!({
             "action": "create",
             "id": "custom-a",
@@ -3769,6 +3783,11 @@ mod tests {
                 v["id"] = json!("custom-b");
                 v
             }),
+            (
+                "topic",
+                json!({"action": "set_default", "id": "assistant", "topic": general_id}),
+                json!({"action": "set_default", "id": "assistant", "topic": topic_b.id}),
+            ),
             ("scope", agent_base.clone(), {
                 let mut v = agent_base.clone();
                 v["scope"] = json!("topic");
@@ -3837,7 +3856,8 @@ mod tests {
         }
 
         // --- 5. `task_definition` ---
-        let task_schema = schema_keys(&crate::tool::task_definition::TaskDefinitionTool);
+        let task_schema =
+            schema_keys(&crate::tool::task_definition::TaskDefinitionTool.parameters());
         let task_base = json!({
             "action": "upsert",
             "id": "task-a",
@@ -4736,7 +4756,7 @@ mod tests {
         let topic_id = gateway.storage.general_scope().await.unwrap().id;
 
         let mut reg = swage_tool::registry::ToolRegistry::new();
-        reg.register_builtin(Arc::new(crate::tool::workflow_save::WorkflowSaveTool))
+        reg.register_builtin(Arc::new(crate::tool::workflows::SCRIPTS))
             .unwrap();
         reg.register_builtin(Arc::new(crate::tool::schedule::ScheduleTool))
             .unwrap();
@@ -4813,7 +4833,7 @@ mod tests {
             .await
             .unwrap();
         let edit_captured = ask_prompt(
-            "workflow_save",
+            "workflow_scripts",
             json!({
                 "action": "update",
                 "name": "captured-reader",

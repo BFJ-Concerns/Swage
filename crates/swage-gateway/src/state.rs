@@ -189,7 +189,24 @@ impl RunningTurn {
                 }
                 return;
             }
-            ServerEvent::ToolPreparationEnded => self.argument_previews.clear(),
+            ServerEvent::ToolPreparationEnded { index } => {
+                match index {
+                    Some(index) => {
+                        self.argument_previews.remove(index);
+                    }
+                    None => self.argument_previews.clear(),
+                }
+                // A joining view needs only proposals still being written.
+                for i in (0..self.frames.len()).rev() {
+                    if matches!(&self.frames[i], ServerEvent::ToolPreparing { index: at, .. }
+                        if index.is_none_or(|index| index == *at))
+                    {
+                        self.frames.remove(i);
+                        self.kept_at.remove(i);
+                    }
+                }
+                return;
+            }
             // A call's latest word stands in place of what it said before,
             // and its end in place of them all.
             ServerEvent::ToolProgress { call_id, .. } => self.forget_progress(call_id),
@@ -1241,13 +1258,14 @@ impl AppState {
             .clone()
     }
 
-    /// The names of the tools installed here, those plugins provide among
-    /// them, which no dispatcher holds until a turn's own is built.
+    /// Names rules can use here, including grants whose work now belongs
+    /// to several tools and plugin tools installed only for a turn.
     pub(crate) fn tool_names(&self) -> std::collections::BTreeSet<String> {
         self.active_tool_dispatcher()
             .registry()
             .list()
             .into_iter()
+            .flat_map(|name| std::iter::once(name).chain(swage_tool::operation::of_tool(name)))
             .map(str::to_owned)
             .chain(self.plugins.serving_tool_names())
             .collect()
@@ -1625,7 +1643,10 @@ mod tests {
         assert_eq!(turn.frames.len(), 2);
         assert_eq!(turn.previews().count(), 2);
         assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
-        turn.keep(&ServerEvent::ToolPreparationEnded);
+        turn.keep(&ServerEvent::ToolPreparationEnded { index: Some(1) });
+        assert_eq!(turn.previews().count(), 1);
+        assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
+        turn.keep(&ServerEvent::ToolPreparationEnded { index: None });
         assert_eq!(turn.previews().count(), 0);
     }
 

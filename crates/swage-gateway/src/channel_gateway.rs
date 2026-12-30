@@ -218,18 +218,7 @@ async fn handle_inbound(
     let session_id =
         ensure_session_for_origin(state, &origin, SessionResolutionPolicy::AllowDefaultTopic)
             .await?;
-    if let Some(response) = answer_question(
-        state,
-        &origin,
-        session_id,
-        &text,
-        chrono::Utc::now(),
-        None,
-        None,
-        None,
-    )
-    .await?
-    {
+    if let Some(response) = answer_question(state, &origin, session_id, &text, None).await? {
         return Ok(ChannelInboundResponse {
             delivered_to: vec![origin.home_target()],
             response,
@@ -572,24 +561,23 @@ async fn answer_question(
     origin: &ChannelOrigin,
     session_id: Uuid,
     text: &str,
-    received_at: chrono::DateTime<chrono::Utc>,
-    sent_at: Option<chrono::DateTime<chrono::Utc>>,
-    external_message_id: Option<i64>,
-    kept: Option<Uuid>,
+    kept: Option<&ChannelInboundMessage>,
 ) -> Result<Option<String>, GatewayError> {
     let Some(answer) = crate::question::chats::answer_with_origin_meta(
         state,
         origin,
         session_id,
         text,
-        received_at,
-        sent_at,
-        external_message_id,
+        kept.map_or_else(chrono::Utc::now, |row| row.received_at),
+        kept.and_then(|row| row.sent_at),
+        kept.and_then(|row| row.external_message_id),
+        kept.and_then(|row| row.reply_to_message_id),
     )
     .await?
     else {
         return Ok(None);
     };
+    let kept = kept.map(|row| row.id);
     let mut taken = answer.give_discarding(state, kept).await?;
     // For notices or refusals that wrote no approval row, discard the inbox
     // message now (an approval commit already discarded it atomically in the
@@ -659,18 +647,9 @@ async fn resolve_channel_destination(
         }
         Err(error) => return Err(error),
     };
-    if answer_question(
-        state,
-        &origin,
-        session_id,
-        &row.content,
-        row.received_at,
-        row.sent_at,
-        row.external_message_id,
-        Some(row.id),
-    )
-    .await?
-    .is_some()
+    if answer_question(state, &origin, session_id, &row.content, Some(row))
+        .await?
+        .is_some()
     {
         return Ok(None);
     }
@@ -989,6 +968,7 @@ async fn answer_message(
                 DeliveryAttribution::default(),
                 targets,
                 &reply.text,
+                None,
             )
             .await
         };
@@ -1114,24 +1094,28 @@ pub async fn deliver_to_targets(
     targets: &[DeliveryTarget],
     content: &str,
 ) -> Result<(), GatewayError> {
-    send_to_targets(state, session_id.into(), attribution, targets, content)
-        .await
-        .error
-        .map_or(Ok(()), Err)
+    send_to_targets(
+        state,
+        session_id.into(),
+        attribution,
+        targets,
+        content,
+        None,
+    )
+    .await
+    .error
+    .map_or(Ok(()), Err)
 }
 
 /// Result of sending a question card to one linked chat.
 pub(crate) enum QuestionChatDelivery {
-    Delivered {
-        first_external_message_id: Option<i64>,
-        external_message_id: Option<i64>,
-    },
+    Delivered { external_message_ids: Vec<i64> },
     Uncertain,
     Failed(GatewayError),
 }
 
 /// Deliver a question to one linked chat target, distinguishing confirmed
-/// delivery (with its first and final external message IDs where available)
+/// delivery (with the external message IDs of all its parts where available)
 /// from uncertain outcomes (timeouts, redirects, partial chunk failures) and
 /// clean failures.
 pub(crate) async fn deliver_question_to_chat(
@@ -1140,6 +1124,7 @@ pub(crate) async fn deliver_question_to_chat(
     attribution: DeliveryAttribution,
     target: &DeliveryTarget,
     content: &str,
+    question: (Uuid, &str),
 ) -> QuestionChatDelivery {
     let deliveries = send_to_targets(
         state,
@@ -1147,6 +1132,7 @@ pub(crate) async fn deliver_question_to_chat(
         attribution,
         std::slice::from_ref(target),
         content,
+        Some(question),
     )
     .await;
     if !deliveries.uncertain.is_empty() {
@@ -1154,8 +1140,7 @@ pub(crate) async fn deliver_question_to_chat(
     }
     if !deliveries.delivered.is_empty() {
         return QuestionChatDelivery::Delivered {
-            first_external_message_id: deliveries.first_external_message_id,
-            external_message_id: deliveries.last_external_message_id,
+            external_message_ids: deliveries.external_message_ids,
         };
     }
     QuestionChatDelivery::Failed(
@@ -1173,8 +1158,7 @@ struct Deliveries {
     delivered: Vec<DeliveryTarget>,
     uncertain: Vec<DeliveryTarget>,
     failed: Vec<DeliveryTarget>,
-    first_external_message_id: Option<i64>,
-    last_external_message_id: Option<i64>,
+    external_message_ids: Vec<i64>,
     error: Option<GatewayError>,
 }
 
@@ -1184,6 +1168,7 @@ async fn send_to_targets(
     attribution: DeliveryAttribution,
     targets: &[DeliveryTarget],
     content: &str,
+    question: Option<(Uuid, &str)>,
 ) -> Deliveries {
     send_attempts(
         state,
@@ -1194,6 +1179,7 @@ async fn send_to_targets(
                 attribution,
                 target,
                 content,
+                question,
                 pending: None,
             })
             .collect(),
@@ -1206,6 +1192,7 @@ struct Attempt<'a> {
     attribution: DeliveryAttribution,
     target: &'a DeliveryTarget,
     content: &'a str,
+    question: Option<(Uuid, &'a str)>,
     pending: Option<&'a ChatDelivery>,
 }
 
@@ -1217,6 +1204,7 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
         attribution,
         target,
         content,
+        question,
         pending,
     } in attempts
     {
@@ -1244,23 +1232,26 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 confirmed_parts: 0,
             })
         } else {
-            deliver_to_target(state, session_id, &attribution, target, content, || true).await
+            send_to_target(
+                state,
+                session_id,
+                &attribution,
+                target,
+                content,
+                question,
+                || true,
+            )
+            .await
         };
         let (status, delivery_error) = match result {
             Ok(outcome) => {
                 deliveries.delivered.push(target.clone());
                 match outcome {
                     DeliveryOutcome::Sent {
-                        first_external_message_id,
-                        external_message_id,
+                        external_message_ids,
                     } => {
                         deliveries.any_sent = true;
-                        if first_external_message_id.is_some() {
-                            deliveries.first_external_message_id = first_external_message_id;
-                        }
-                        if external_message_id.is_some() {
-                            deliveries.last_external_message_id = external_message_id;
-                        }
+                        deliveries.external_message_ids = external_message_ids;
                         ("sent", None)
                     }
                     DeliveryOutcome::Stopped => unreachable!("this sender always continues"),
@@ -1448,8 +1439,7 @@ pub(crate) enum DeliveryOutcome {
     /// Stopped while preparing the request. No part went out.
     Stopped,
     Sent {
-        first_external_message_id: Option<i64>,
-        external_message_id: Option<i64>,
+        external_message_ids: Vec<i64>,
     },
     /// The destination takes deliveries and sends none, and why.
     NotSent(&'static str),
@@ -1476,6 +1466,27 @@ pub(crate) async fn deliver_to_target(
     content: &str,
     continue_sending: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome, DeliveryFailure> {
+    send_to_target(
+        state,
+        session_id,
+        attribution,
+        target,
+        content,
+        None,
+        continue_sending,
+    )
+    .await
+}
+
+async fn send_to_target(
+    state: &AppState,
+    session_id: Option<Uuid>,
+    attribution: &DeliveryAttribution,
+    target: &DeliveryTarget,
+    content: &str,
+    question: Option<(Uuid, &str)>,
+    continue_sending: impl Fn() -> bool,
+) -> Result<DeliveryOutcome, DeliveryFailure> {
     if !continue_sending() {
         return Ok(DeliveryOutcome::Stopped);
     }
@@ -1487,8 +1498,7 @@ pub(crate) async fn deliver_to_target(
             "development channel target is a deliberate no-op",
         )),
         DeliveryTarget::LocalStorage => Ok(DeliveryOutcome::Sent {
-            first_external_message_id: None,
-            external_message_id: None,
+            external_message_ids: Vec::new(),
         }),
         DeliveryTarget::Surface { surface_id } => {
             let session_id = session_id.ok_or_else(|| {
@@ -1527,8 +1537,7 @@ pub(crate) async fn deliver_to_target(
             )
             .await?;
             Ok(DeliveryOutcome::Sent {
-                first_external_message_id: None,
-                external_message_id: None,
+                external_message_ids: Vec::new(),
             })
         }
         DeliveryTarget::Channel {
@@ -1548,23 +1557,36 @@ pub(crate) async fn deliver_to_target(
             // A schedule or a home address written by hand can name the bot
             // any way its writer liked. Only a chat of a bot Swage has met is
             // known to be out of another's reach.
-            let bot = names_a_known_bot(state, account)
-                .await?
-                .then_some(account.as_str());
-            let sent = telegram
-                .send_while(bot, conversation, &text, continue_sending)
-                .await;
-            let range = sent.map_err(|error| DeliveryFailure {
+            let sent = if let Some((id, label)) = question {
+                telegram
+                    .send_question(
+                        state.storage.as_ref(),
+                        account,
+                        conversation,
+                        &text,
+                        id,
+                        label,
+                    )
+                    .await
+                    .map(Some)
+            } else {
+                let bot = names_a_known_bot(state, account)
+                    .await?
+                    .then_some(account.as_str());
+                telegram
+                    .send_while(bot, conversation, &text, continue_sending)
+                    .await
+            };
+            let sent = sent.map_err(|error| DeliveryFailure {
                 unanswered: error.unanswered,
                 confirmed_parts: error.confirmed_parts,
                 error: error.into(),
             })?;
-            let Some((first, last)) = range else {
+            let Some(external_message_ids) = sent else {
                 return Ok(DeliveryOutcome::Stopped);
             };
             Ok(DeliveryOutcome::Sent {
-                first_external_message_id: Some(first),
-                external_message_id: Some(last),
+                external_message_ids,
             })
         }
         DeliveryTarget::Webhook { url } => {
@@ -1635,8 +1657,7 @@ pub(crate) async fn deliver_to_target(
             }
 
             Ok(DeliveryOutcome::Sent {
-                first_external_message_id: None,
-                external_message_id: None,
+                external_message_ids: Vec::new(),
             })
         }
     }

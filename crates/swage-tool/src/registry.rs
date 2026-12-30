@@ -3,11 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use swage_core::ToolError;
+use serde_json::Value;
+use swage_core::{ToolDefinition, ToolError};
+use swage_protocol::client::conversation::ToolInvocation;
 
 use crate::tool::Tool;
 
-/// The tools a turn offers the model, and which of their parameters resolve
+/// The tools a turn offers, and which of their parameters resolve
 /// a `secret://` reference.
 ///
 /// A reference is resolved at the host boundary only for a parameter a tool
@@ -17,8 +19,11 @@ use crate::tool::Tool;
 /// from one declaration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OfferedTools {
-    /// The offered tools by wire name — the request's own tool list.
+    /// The offered tools by wire name, including any listed for discovery.
     pub names: BTreeSet<String>,
+    /// Independent grants by wire name. A grant may still bear the name
+    /// of a retired tool. Use `names` for the list of tools to call.
+    pub grants: BTreeMap<String, BTreeSet<String>>,
     /// By tool name, the parameters whose values are resolved when they are a
     /// secret reference; only tools declaring at least one appear.
     pub secret_reference_parameters: BTreeMap<String, Vec<String>>,
@@ -28,6 +33,12 @@ impl OfferedTools {
     /// Whether the turn offers the named tool.
     pub fn is_offered(&self, name: &str) -> bool {
         self.names.contains(name)
+    }
+
+    /// Whether this tool offers the work identified by a canonical grant
+    /// name. A sibling operation may be the only reason the tool is listed.
+    pub fn offers_grant(&self, name: &str, key: &str) -> bool {
+        self.grants.get(name).is_some_and(|keys| keys.contains(key))
     }
 }
 
@@ -39,6 +50,9 @@ impl OfferedTools {
 /// ([`crate::configuration::RESOURCES`]) and is not repeated here.
 const PROTECTED_NAMES: &[&str] = &[
     "skill_activate",
+    "tool_search",
+    "tool_help",
+    "tool_call",
     "memory_read",
     "memory_write",
     "memory_save",
@@ -71,17 +85,29 @@ const PROTECTED_NAMES: &[&str] = &[
 /// Every reserved name: the built-in tools above and each configuration
 /// resource's tool.
 fn protected_names() -> impl Iterator<Item = &'static str> {
-    PROTECTED_NAMES.iter().copied().chain(
-        crate::configuration::RESOURCES
-            .iter()
-            .map(|resource| resource.kind()),
-    )
+    PROTECTED_NAMES
+        .iter()
+        .copied()
+        .chain(
+            crate::configuration::RESOURCES
+                .iter()
+                .map(|resource| resource.kind()),
+        )
+        .chain(crate::operation::reserved())
 }
 
 /// Whether `name` is a built-in tool's: reserved on every host, whether or
 /// not that host registers the tool, so no other tool can take it.
 pub fn is_built_in_name(name: &str) -> bool {
     protected_names().any(|protected| protected == name)
+}
+
+/// A way to name a call whose own definition need not be on the request.
+/// Keep the description, schema and decoder together. There is deliberately
+/// no Tool implementation, permission, or execution path for this name.
+pub struct CallRoute {
+    pub definition: ToolDefinition,
+    pub decode: fn(&Value) -> Result<ToolInvocation, ToolError>,
 }
 
 /// Registry of tools available for dispatch.
@@ -91,7 +117,9 @@ pub fn is_built_in_name(name: &str) -> bool {
 ///
 /// The registry is not thread-safe by design — build it at startup, then share
 /// it behind an `Arc<RwLock<ToolRegistry>>` if concurrent access is needed.
+#[derive(Clone)]
 pub struct ToolRegistry {
+    route: Option<Arc<CallRoute>>,
     /// User-registered tools, keyed by tool name.
     tools: HashMap<String, Arc<dyn Tool>>,
     /// Fast membership check for protected built-in names.
@@ -106,11 +134,59 @@ impl ToolRegistry {
     /// Create an empty registry with the protected namespace pre-loaded.
     pub fn new() -> Self {
         Self {
+            route: None,
             tools: HashMap::new(),
             protected: protected_names().collect(),
             unlisted: BTreeSet::new(),
             idle: HashMap::new(),
         }
+    }
+
+    /// Install on the scoped registry before deriving the nested registries.
+    /// A plugin or a built-in with this name must never be intercepted.
+    pub fn set_call_route(&mut self, route: CallRoute) -> Result<(), ToolError> {
+        let name = &route.definition.name;
+        if name.is_empty()
+            || self.route.is_some()
+            || (self.is_protected(name) && name != "tool_call")
+            || self.tools.contains_key(name)
+        {
+            return Err(ToolError::InvalidParameters {
+                name: name.clone(),
+                message: "a call route needs a distinct, unused name".into(),
+            });
+        }
+        self.route = Some(Arc::new(route));
+        Ok(())
+    }
+
+    pub fn call_route(&self) -> Option<&ToolDefinition> {
+        self.route.as_ref().map(|route| &route.definition)
+    }
+
+    /// Resolve at ingress, before even a caller-specific restriction or a
+    /// started record. A direct call passes unchanged. Only dispatch can
+    /// authorise the resulting call, including one named without a search.
+    pub fn resolve_call(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<Option<ToolInvocation>, ToolError> {
+        let Some(route) = self
+            .route
+            .as_ref()
+            .filter(|route| route.definition.name == name)
+        else {
+            return Ok(None);
+        };
+        let target = (route.decode)(arguments)?;
+        if target.tool.is_empty() || target.tool == name {
+            return Err(ToolError::InvalidParameters {
+                name: name.into(),
+                message: "the call needs the name of a tool".into(),
+            });
+        }
+        Ok(Some(target))
     }
 
     /// Leave `names` out of what the model is told of. A grant of one stands:
@@ -171,6 +247,7 @@ impl ToolRegistry {
                 })
                 .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
                 .collect(),
+            route: self.route.clone(),
             protected: self.protected.clone(),
             unlisted: self.unlisted.clone(),
             idle: self.idle.clone(),
@@ -187,10 +264,15 @@ impl ToolRegistry {
                 .filter(|(name, _)| !names.iter().any(|withheld| withheld == *name))
                 .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
                 .collect(),
+            route: self.route.clone(),
             protected: self.protected.clone(),
             unlisted: self.unlisted.clone(),
             idle: self.idle.clone(),
         }
+    }
+
+    fn name_in_use(&self, name: &str) -> bool {
+        self.tools.contains_key(name) || self.call_route().is_some_and(|route| route.name == name)
     }
 
     /// Register a tool by its declared name.
@@ -208,7 +290,7 @@ impl ToolRegistry {
             });
         }
 
-        if self.tools.contains_key(name) {
+        if self.name_in_use(name) {
             return Err(ToolError::InvalidParameters {
                 name: name.to_owned(),
                 message: format!("a tool named '{name}' is already registered"),
@@ -227,7 +309,7 @@ impl ToolRegistry {
     pub fn register_builtin(&mut self, tool: Arc<dyn Tool>) -> Result<(), ToolError> {
         let name = tool.name();
 
-        if self.tools.contains_key(name) {
+        if self.name_in_use(name) {
             return Err(ToolError::InvalidParameters {
                 name: name.to_owned(),
                 message: format!("a tool named '{name}' is already registered"),
@@ -253,27 +335,35 @@ impl ToolRegistry {
         self.tools.get(name).cloned()
     }
 
-    /// The offered set over `names`, each tool's secret-resolving parameters
-    /// read from its own declaration; a name the registry lacks resolves
-    /// nothing.
-    pub fn offered(&self, names: BTreeSet<String>) -> OfferedTools {
-        let secret_reference_parameters = names
-            .iter()
-            .filter_map(|name| {
-                let tool = self.tools.get(name)?;
-                let keys = tool.device_secret_keys();
-                (!keys.is_empty()).then(|| {
-                    (
-                        name.clone(),
-                        keys.iter().map(|key| (*key).to_owned()).collect(),
-                    )
-                })
-            })
-            .collect();
-        OfferedTools {
-            names,
-            secret_reference_parameters,
+    /// Keep the grants that made each tool visible, before any selection
+    /// of definitions to send. `offers_grant` takes the wire name and the
+    /// canonical grant name, in that order. The host filter applies to
+    /// the whole tool.
+    pub fn offered(
+        &self,
+        offers_grant: impl Fn(&str, &str) -> bool,
+        advertise: impl Fn(&dyn Tool) -> bool,
+    ) -> OfferedTools {
+        let mut offered = OfferedTools::default();
+        for (name, tool) in &self.tools {
+            let grants: BTreeSet<_> = crate::operation::of_tool(name)
+                .filter(|key| offers_grant(name, key))
+                .map(str::to_owned)
+                .collect();
+            if grants.is_empty() || !advertise(tool.as_ref()) {
+                continue;
+            }
+            offered.names.insert(name.clone());
+            offered.grants.insert(name.clone(), grants);
+            let keys = tool.device_secret_keys();
+            if !keys.is_empty() {
+                offered.secret_reference_parameters.insert(
+                    name.clone(),
+                    keys.iter().map(|key| (*key).to_owned()).collect(),
+                );
+            }
         }
+        offered
     }
 
     /// Return all registered tool names in sorted order.

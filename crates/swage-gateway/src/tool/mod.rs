@@ -29,6 +29,8 @@ pub mod plugin_package;
 pub mod plugin_settings;
 pub(crate) mod program_output;
 pub mod python_execute;
+pub mod reading_definitions;
+pub mod reference_read;
 pub mod resource;
 pub(crate) mod result_images;
 pub mod run_event;
@@ -45,11 +47,13 @@ pub mod tool_result_read;
 pub(crate) mod tools_question;
 pub mod url_fetch;
 pub mod web_search;
+pub mod workflow_definitions;
 pub mod workflow_list;
 pub mod workflow_run;
 pub mod workflow_run_account;
 pub mod workflow_run_status;
 pub mod workflow_save;
+pub mod workflows;
 pub mod workspace;
 
 // Re-export the canonical Tool trait, ToolRegistry, and ToolDispatcher from swage-tool.

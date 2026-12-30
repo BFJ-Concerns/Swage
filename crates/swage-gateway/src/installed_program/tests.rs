@@ -253,6 +253,7 @@ struct Session {
     here: bool,
     schema: Option<(Value, u32)>,
     answers: Vec<ApprovalDecisionValue>,
+    discover: bool,
     /// Stop the turn once a question is open that nobody answers.
     stops_at_an_open_question: bool,
     /// Withdraw the session's leave to write while a question is open.
@@ -394,6 +395,7 @@ impl Session {
             here: true,
             schema: None,
             answers: Vec::new(),
+            discover: false,
             stops_at_an_open_question: false,
             withdraws_at_an_open_question: false,
             limits: crate::turn::Limits::NONE,
@@ -405,18 +407,27 @@ impl Session {
         self.folder.path().canonicalize().unwrap().join("work")
     }
 
-    fn dispatcher() -> ToolDispatcher {
+    fn dispatcher(discover: bool) -> ToolDispatcher {
         let tools: [Arc<dyn Tool>; 4] = [
             Arc::new(NamedTool::echoing("note")),
             Arc::new(NamedTool::new("shell")),
             Arc::new(NamedTool::new("file_read")),
             Arc::new(NamedTool::new("file_write")),
         ];
+        let base = Arc::new(ToolDispatcher::allow_all(tools));
+        let mut registry = base.registry().withholding(&[]);
+        if discover {
+            crate::turn::discovery::register(&mut registry, base).unwrap();
+        }
         ToolDispatcher::new(
-            Arc::clone(ToolDispatcher::allow_all(tools).registry()),
+            Arc::new(registry),
             PermissionConfig {
                 allow: vec!["*".into()],
-                deny: Vec::new(),
+                deny: if discover {
+                    vec!["file_read".into()]
+                } else {
+                    Vec::new()
+                },
                 bundles: Default::default(),
                 require_approval: ["shell", "file_write"]
                     .map(|name| RequireApprovalEntry {
@@ -450,6 +461,17 @@ impl Session {
         context: Vec<ChatMessage>,
         message: &str,
         parts: impl IntoIterator<Item = Part>,
+    ) -> Ran {
+        self.run_with_dispatcher(context, message, parts, Self::dispatcher(self.discover))
+            .await
+    }
+
+    async fn run_with_dispatcher(
+        &self,
+        context: Vec<ChatMessage>,
+        message: &str,
+        parts: impl IntoIterator<Item = Part>,
+        dispatcher: ToolDispatcher,
     ) -> Ran {
         let turn = {
             use swage_storage::TurnStore;
@@ -496,7 +518,7 @@ impl Session {
                 "the program runs the model",
             )))
             .storage(self.state.storage.clone())
-            .tool_dispatcher(Self::dispatcher())
+            .tool_dispatcher(dispatcher)
             .leak_detector(Arc::new(swage_safety::LeakDetector::default()))
             .approval_registrar(crate::turn::build_approval_registrar(
                 self.state.approval_channels.clone(),
@@ -738,6 +760,78 @@ fn claude_replies(
         claude_says(&mut stage, "m1", reply).await;
         stage.say(claude_done()).await;
     })
+}
+
+#[tokio::test]
+async fn an_installed_program_can_fetch_two_pages_together_over_the_link() {
+    struct Fetch(tokio::sync::Barrier);
+
+    #[async_trait::async_trait]
+    impl Tool for Fetch {
+        fn name(&self) -> &str {
+            "fetch"
+        }
+        fn description(&self) -> &str {
+            "Fetch a page."
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        fn effect(&self, _: &Value) -> swage_tool::session_policy::CallEffect {
+            swage_tool::session_policy::CallEffect::Observe
+        }
+        async fn execute(
+            &self,
+            args: Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            self.0.wait().await;
+            Ok(args)
+        }
+    }
+
+    let session = Session::new(Program::ClaudeCode).await;
+    let run = session.run_with_dispatcher(
+        vec![user("Fetch both pages.")],
+        "Fetch both pages.",
+        [part(|mut stage: Stage| async move {
+            stage.everything_heard().await;
+            stage.say(claude_opens("pages")).await;
+            let config: Value = serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+            let server = &config["mcpServers"]["session"];
+            let fetch = |page: &str| over_the_link(
+                server["url"].as_str().unwrap(),
+                server["headers"]["Authorization"].as_str().unwrap(),
+                "tools/call",
+                json!({"name":"fetch","arguments":{"page":page},"_meta":{"claudecode/toolUseId":"same"}}),
+            );
+            let (first, second) = tokio::join!(fetch("first"), fetch("second"));
+            for (result, page) in [(first, "first"), (second, "second")] {
+                assert_eq!(result["isError"], false);
+                assert!(result["content"][0]["text"].as_str().unwrap().contains(page));
+            }
+            claude_says(&mut stage, "m1", "Both fetched.").await;
+            stage.say(claude_done()).await;
+        })],
+        ToolDispatcher::allow_all([Arc::new(Fetch(tokio::sync::Barrier::new(2))) as Arc<dyn Tool>]),
+    );
+    let ran = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("both fetches must start before either finishes");
+    assert_eq!(ran.reply(), "Both fetched.");
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].call_id, calls[1].call_id);
+    for call in calls {
+        assert!(ran.events.iter().any(|event| matches!(event,
+            AgentEvent::ToolEnd { call_id, result, .. } if *call_id == call.call_id
+                && result == &serde_json::from_str::<Value>(&call.arguments).unwrap()
+        )));
+    }
 }
 
 #[tokio::test]
@@ -2462,7 +2556,7 @@ async fn what_antigravity_lacks_is_settled_as_for_the_session_s_own_tools() {
 #[tokio::test]
 async fn antigravity_waits_once_for_a_tool_the_handing_agent_lacked() {
     let mut session = Session::new(Program::Antigravity).await;
-    (session.state).replace_tool_dispatcher(Session::dispatcher());
+    (session.state).replace_tool_dispatcher(Session::dispatcher(false));
     let workspace = session.workspace().canonicalize().unwrap();
     session.limits = crate::turn::Limits::of(swage_tool::run_access::RunAccess::default());
     session.answers = vec![ApprovalDecisionValue::Approved];
@@ -2856,4 +2950,66 @@ async fn antigravity_cut_short_leaves_the_turn_what_it_had_counted() {
         assert!(ran.result.is_err(), "{:?}", ran.result);
         assert_eq!(session.cost(&ran).await, (Some(107), None), "{cut:?}");
     }
+}
+
+#[tokio::test]
+async fn discovery_calls_over_the_program_link_keep_the_targets_questions_and_denials() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.discover = true;
+    session.answers = vec![
+        ApprovalDecisionValue::Rejected,
+        ApprovalDecisionValue::Approved,
+    ];
+    let ran = session
+        .run(
+            vec![user("Write a file.")],
+            "Write a file.",
+            [part(|mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("with-discovery")).await;
+                let config: Value =
+                    serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                let server = &config["mcpServers"]["session"];
+                let url = server["url"].as_str().unwrap();
+                let key = server["headers"]["Authorization"].as_str().unwrap();
+                for (arguments, failed) in [
+                    (json!({}), true),
+                    (json!({"tool":"file_read","arguments":{"path":"a"}}), true),
+                    (
+                        json!({"tool":"file_write","arguments":{"path":"a","content":"a"}}),
+                        true,
+                    ),
+                    (
+                        json!({"tool":"file_write","arguments":{"path":"b","content":"b"}}),
+                        false,
+                    ),
+                ] {
+                    let reply = over_the_link(
+                        url,
+                        key,
+                        "tools/call",
+                        json!({"name":"tool_call","arguments":arguments}),
+                    )
+                    .await;
+                    assert_eq!(reply["isError"], failed, "{reply}");
+                }
+                claude_says(&mut stage, "m1", "Done.").await;
+                stage.say(claude_done()).await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Done.");
+    assert_eq!(ran.questions(), ["file_write", "file_write"]);
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.tool.as_str())
+            .collect::<Vec<_>>(),
+        ["tool_call", "file_read", "file_write", "file_write"]
+    );
 }
