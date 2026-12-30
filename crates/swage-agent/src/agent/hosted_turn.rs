@@ -245,6 +245,8 @@ impl HostedTurn {
         round: usize,
         withdrawn: impl Future<Output = ()>,
     ) -> Result<HostedToolResult, AgentError> {
+        let target = self.agent.resolve_call(call)?;
+        let call = target.as_ref().unwrap_or(call);
         let progress = &mut *self.progress.lock().await;
         let position = self.next_position();
         let wanted = self.cancel_token.child_token();
@@ -945,6 +947,14 @@ mod tests {
     /// A turn granted `leaky`, asked about where `asks`, whose every question
     /// is given `answer`.
     async fn hosted(asks: bool, answer: ApprovalDecisionValue) -> Hosted {
+        hosted_with_route(asks, answer, None).await
+    }
+
+    async fn hosted_with_route(
+        asks: bool,
+        answer: ApprovalDecisionValue,
+        route: Option<swage_tool::registry::CallRoute>,
+    ) -> Hosted {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         storage
             .registered_secret_values()
@@ -978,6 +988,9 @@ mod tests {
             .unwrap();
         let mut registry = swage_tool::registry::ToolRegistry::new();
         registry.register(Arc::new(Leaky)).unwrap();
+        if let Some(route) = route {
+            registry.set_call_route(route).unwrap();
+        }
         let dispatcher = ToolDispatcher::new(
             Arc::new(registry),
             PermissionConfig {
@@ -1070,6 +1083,53 @@ mod tests {
             note: Some("The program runs it.".to_owned()),
             admission: Admission::default(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_by_another_name_waits_for_the_same_yes_and_has_one_record() {
+        let route = swage_tool::registry::CallRoute {
+            definition: swage_core::ToolDefinition {
+                name: "indirect".into(),
+                description: String::new(),
+                input_schema: json!({"type":"object"}),
+            },
+            decode: |_| {
+                Ok(swage_protocol::client::conversation::ToolInvocation {
+                    tool: "leaky".into(),
+                    arguments: json!({"amount": 2}),
+                })
+            },
+        };
+        let mut hosted =
+            hosted_with_route(true, ApprovalDecisionValue::Rejected, Some(route)).await;
+        let call = ToolCall {
+            call_id: "program-id".into(),
+            name: "indirect".into(),
+            arguments: json!({}),
+        };
+        let result = hosted
+            .turn
+            .call_tool(&call, 0, std::future::pending())
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert!(
+            std::iter::from_fn(|| hosted.events.try_recv().ok())
+                .any(|event| matches!(event, AgentEvent::ApprovalRequired { .. }))
+        );
+        let records = hosted
+            .storage
+            .list_tool_calls_by_turn(hosted.turn.execution().turn_id)
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].call_id, call.call_id);
+        assert_eq!(records[0].tool, "leaky");
+        assert_eq!(
+            serde_json::from_str::<Value>(&records[0].arguments).unwrap(),
+            json!({"amount": 2})
+        );
+        assert_eq!(records[0].execution, Some(ToolExecution::refused()));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

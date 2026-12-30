@@ -1012,6 +1012,10 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             })
     }
 
+    async fn discovery_access(&self) -> Option<swage_tool::run_access::RunAccess> {
+        Some(self.access.as_ref()?.now().await)
+    }
+
     async fn have_tool(
         &self,
         tool: &dyn Tool,

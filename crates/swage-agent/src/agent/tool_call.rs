@@ -99,6 +99,22 @@ fn reason_for_ending(tool: &str, times: u32, all_refused: bool, last: &str) -> S
 }
 
 impl Agent {
+    /// Read a call before the steps after the model call see it. The provider
+    /// owns the id, even when the arguments supply the tool to call.
+    pub(super) fn resolve_call(&self, call: &ToolCall) -> Result<Option<ToolCall>, AgentError> {
+        let Some(dispatcher) = &self.tool_dispatcher else {
+            return Ok(None);
+        };
+        Ok(dispatcher
+            .registry()
+            .resolve_call(&call.name, &call.arguments)?
+            .map(|target| ToolCall {
+                call_id: call.call_id.clone(),
+                name: target.tool,
+                arguments: target.arguments,
+            }))
+    }
+
     /// Run `call`, the turn's `position`th, raised in `round`, over
     /// `current_context`, which a delegate it starts may be handed.
     ///

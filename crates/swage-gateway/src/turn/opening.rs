@@ -430,6 +430,12 @@ impl SentOpening {
 }
 
 impl StandingOpening {
+    /// Reuse the selection, never its authority. A tool that arrives later
+    /// can be found without inserting its schema ahead of the conversation.
+    pub(super) fn sent_tool_names(&self) -> BTreeSet<String> {
+        self.sent.tools.keys().cloned().collect()
+    }
+
     /// Whether what going on from here would send again holds one of the
     /// `values` stored as secrets.
     fn holds_a_secret(&self, values: &[String]) -> bool {

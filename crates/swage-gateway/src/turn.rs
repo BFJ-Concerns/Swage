@@ -60,6 +60,7 @@ mod delegated_model;
 mod delegation;
 mod detached_delivery;
 pub(crate) use detached_delivery::{deliver_workflow_arrivals, retry_workflow_notices};
+pub(crate) mod discovery;
 mod dispatcher;
 mod dispatcher_settlement;
 mod entry_points;
