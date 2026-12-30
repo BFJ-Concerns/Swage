@@ -127,7 +127,7 @@ fn declares(branch: &Value, field: &str) -> bool {
 /// Leave the meaning of those constraints to the JSON Schema validator.
 fn mentions(value: &Value, field: &str) -> bool {
     match value {
-        Value::String(text) => text == field,
+        Value::String(text) => text == field || text.strip_prefix("#/properties/") == Some(field),
         Value::Object(map) => {
             map.contains_key(field) || map.values().any(|child| mentions(child, field))
         }
@@ -167,6 +167,7 @@ fn select_branches(
             .expect("declared selector")
             .retain(|key, _| {
                 key == selector
+                    || mentions(&schema["properties"], &format!("#/properties/{key}"))
                     || schema.as_object().expect("declared selector").iter().any(
                         |(name, constraint)| {
                             name != "properties" && name != keyword && mentions(constraint, key)

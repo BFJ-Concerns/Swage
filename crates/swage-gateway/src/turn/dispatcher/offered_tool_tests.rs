@@ -76,8 +76,9 @@ async fn a_shared_plugin_tool_discloses_its_action_scope_before_it_is_offered() 
             r#", dependentRequired = { verbose = ["item"] }"#,
         ),
     ] {
-        check_plugin_scope_and_help(selector, alternatives, shared, condition).await;
+        check_plugin_scope_and_help(selector, alternatives, shared, condition, false).await;
     }
+    check_plugin_scope_and_help("mode", "oneOf", "", r#", required = ["source"]"#, true).await;
 }
 
 async fn check_plugin_scope_and_help(
@@ -85,11 +86,17 @@ async fn check_plugin_scope_and_help(
     alternatives: &str,
     shared: &str,
     condition: &str,
+    reference: bool,
 ) {
     use serde_json::json;
     use swage_storage::store::Storage;
 
-    let conditional = !shared.is_empty() || !condition.is_empty();
+    let conditional = !reference && (!shared.is_empty() || !condition.is_empty());
+    let source = if reference {
+        r##", source = { "$ref" = "#/properties/item" }"##
+    } else {
+        ""
+    };
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::sqlite::SqliteStorage::in_memory().unwrap());
     let topic = TopicStore::create(
@@ -131,7 +138,7 @@ type = "object"
 required = ["operation"]
 additionalProperties = false
 SHARED
-properties = { operation = { enum = ["read", "clear"] }, item = { type = "string" }, reason = { type = "string", description = "LONG" }, verbose = { type = "boolean" } }
+properties = { operation = { enum = ["read", "clear"] }, item = { type = "string" }, reason = { type = "string", description = "LONG" }, verbose = { type = "boolean" }SOURCE }
 oneOf = [
     { properties = { operation = { const = "read" } }CONDITION },
     { properties = { operation = { enum = ["clear"] }, reason = true }, required = ["item"] },
@@ -145,6 +152,7 @@ parameters = { type = "object" }
             .replace("operation", selector)
             .replace("oneOf", alternatives)
             .replace("SHARED", shared)
+            .replace("SOURCE", source)
             .replace("CONDITION", condition)
             .replace("LONG", &"An item. ".repeat(400)),
     )
@@ -260,13 +268,23 @@ swage.provide.tool("whole_demo", () => null);
         assert_eq!(fields.get("reason").is_some(), operation == "clear");
         assert_eq!(
             fields.get("item").is_some(),
-            operation == "clear" || conditional
+            operation == "clear" || conditional || reference
         );
         let validator = jsonschema::validator_for(schema).unwrap();
         assert_eq!(
             validator.is_valid(&json!({(selector):"read", "verbose": true})),
-            operation == "read" && !conditional
+            operation == "read" && !conditional && !reference
         );
+        if reference {
+            let read = json!({(selector):"read","source":"abc"});
+            assert!(
+                jsonschema::validator_for(&tool.parameters())
+                    .unwrap()
+                    .is_valid(&read)
+            );
+            assert_eq!(validator.is_valid(&read), operation == "read");
+            assert!(!validator.is_valid(&json!({(selector):"read","source":123})));
+        }
         if conditional {
             let verbose = json!({(selector):"read","verbose":true,"item":"a"});
             assert!(
