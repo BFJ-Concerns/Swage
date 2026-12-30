@@ -479,7 +479,7 @@ impl swage_python::PrintoutSink for Printout<'_> {
 pub(super) async fn report_streams(
     ctx: &dyn ToolContext,
     mut stdout: Capture,
-    mut stderr: Capture,
+    stderr: Capture,
     cap: usize,
     result: &mut Value,
 ) {
@@ -490,25 +490,70 @@ pub(super) async fn report_streams(
         result["total_bytes"] = json!(total);
     }
     let (out, err) = share_output_limit(stdout.total_bytes, stderr.total_bytes, cap);
-    let (mut output, out_left) = stdout.report(ctx, "stdout", out, broken_off, result).await;
-    let (errors, err_left) = stderr.report(ctx, "stderr", err, broken_off, result).await;
+    let (output, out_left) = stdout.report(ctx, "stdout", out, broken_off, result).await;
     note_stream(result, 0, output.len(), broken_off, out_left);
-    let mislabelled = labelled_lines(&output);
-    if mislabelled > 0 {
-        result[STDOUT_LINES_LABELLED] = json!(mislabelled);
-    }
-    if !errors.is_empty() {
-        if !output.is_empty() && !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str(STDERR_LABEL);
-        let from = output.len();
-        output.push_str(&errors);
-        note_stream(result, from, output.len(), broken_off, err_left);
-    }
-    result["output"] = Value::String(output);
+    stderr
+        .finish_streams(ctx, err, output, broken_off, result)
+        .await;
     stdout.retain(ctx, "stdout", result);
-    stderr.retain(ctx, "stderr", result);
+}
+
+/// The saved file is already the full stdout artifact. Decode its page
+/// before joining the streams so neither the private context around it
+/// nor a second, truncated copy of the file can reach the caller.
+pub(super) async fn report_page(
+    ctx: &dyn ToolContext,
+    page: super::lone_command::SavedPage,
+    stdout: Capture,
+    stderr: Capture,
+    cap: usize,
+    result: &mut Value,
+) {
+    let interrupted = result["partial"] == true || result["success"] != true;
+    let bytes = stdout.page_bytes();
+    let (out, err) = share_output_limit(page.available(bytes), stderr.total_bytes, cap);
+    let mut fields = page.result(bytes, out, interrupted);
+    let fields = fields.as_object_mut().expect("a file page is an object");
+    let Some(Value::String(output)) = fields.remove("output") else {
+        unreachable!("file pages have text output")
+    };
+    result
+        .as_object_mut()
+        .expect("command results are objects")
+        .append(fields);
+    stderr
+        .finish_streams(ctx, err, output, interrupted, result)
+        .await;
+}
+
+impl Capture {
+    /// Append stderr after the decoded stdout, labelling the two streams
+    /// for scripts and recording any cuts in their final positions.
+    async fn finish_streams(
+        mut self,
+        ctx: &dyn ToolContext,
+        limit: usize,
+        mut output: String,
+        broken_off: bool,
+        result: &mut Value,
+    ) {
+        let (errors, err_left) = self.report(ctx, "stderr", limit, broken_off, result).await;
+        let mislabelled = labelled_lines(&output);
+        if mislabelled > 0 {
+            result[STDOUT_LINES_LABELLED] = json!(mislabelled);
+        }
+        if !errors.is_empty() {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(STDERR_LABEL);
+            let from = output.len();
+            output.push_str(&errors);
+            note_stream(result, from, output.len(), broken_off, err_left);
+        }
+        result["output"] = Value::String(output);
+        self.retain(ctx, "stderr", result);
+    }
 }
 
 /// Say of the stream at `from..to` of the output where it was cut.

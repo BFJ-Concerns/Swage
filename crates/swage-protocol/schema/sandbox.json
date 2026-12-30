@@ -690,6 +690,15 @@
                 "type": "integer"
               },
               "type": "array"
+            },
+            "stdout_bytes": {
+              "description": "For a shell read, where the page ends in output, before any\nnewline and labelled stderr appended by the shell.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
