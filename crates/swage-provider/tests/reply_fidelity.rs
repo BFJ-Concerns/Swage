@@ -1245,3 +1245,68 @@ async fn gemini_counts_thoughts_once_on_whole_and_streamed_replies() {
         assert_eq!(attempt.usage, whole.usage);
     }
 }
+
+#[tokio::test]
+async fn a_complete_call_reaches_the_turn_while_the_provider_holds_the_next_back() {
+    async fn check<P: LlmProvider>(provider: fn(ProviderConfig) -> P, frames: String) {
+        let (config, release, server) = held_open_server(frames);
+        let mut stream = provider(config).stream(request());
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(chunk) = stream.next().await {
+                if let StreamChunk::ToolUse {
+                    name, arguments, ..
+                } = chunk
+                {
+                    return Some((name, arguments));
+                }
+            }
+            None
+        })
+        .await;
+        drop(stream);
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(first.unwrap(), Some(("search".into(), json!({"q":"a"}))));
+    }
+    check(OpenAiProvider::from_config, events(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"search","arguments":"{\"q\":"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]}}]}),
+    ], false)).await;
+    check(AnthropicProvider::from_config, events(&[
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"first","name":"search","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"a\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"first","name":"search","arguments":"{\"q\":\"a\"}"}}),
+    ], true)).await;
+    check(GoogleProvider::from_config, events(&[
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"search","args":{"q":"a"}}}]}}]}),
+    ], false)).await;
+}
+
+#[tokio::test]
+async fn interleaved_chat_calls_arrive_once_in_order_even_when_the_second_finishes_first() {
+    let body = events(
+        &[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"search","arguments":"{\"q\":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"second","function":{"name":"search","arguments":"{}"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        false,
+    ) + "data: [DONE]\n\n";
+    let (config, server) = server("text/event-stream", body);
+    let chunks = reply_chunks(OpenAiProvider::from_config(config).stream(request())).await;
+    server.join().unwrap();
+    let calls: Vec<_> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::ToolUse {
+                call_id, arguments, ..
+            } => Some((call_id.as_str(), arguments.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, [("first", json!({"q":"a"})), ("second", json!({}))]);
+}

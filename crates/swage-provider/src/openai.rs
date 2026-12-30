@@ -1774,9 +1774,28 @@ impl OpenAiProvider {
             chunks.extend(refusal);
 
             for tc in choice.delta.tool_calls.iter().flatten() {
+                if tc.index < tool_acc.sent {
+                    // Trailing whitespace can arrive after the closing brace.
+                    if tc
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.arguments.as_deref())
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        chunks.extend(usage);
+                        chunks.push(StreamChunk::Error {
+                            message: "Chat Completions continued a completed tool call".into(),
+                        });
+                        return chunks;
+                    }
+                    continue;
+                }
                 if let Some(progress) = tool_acc.accumulate(tc) {
                     chunks.push(progress);
                 }
+            }
+            if !*refused && choice.finish_reason.is_none() {
+                tool_acc.send_ready(&mut chunks);
             }
             if let Some(ref reason) = choice.finish_reason {
                 let finish = if *refused {
@@ -2005,8 +2024,10 @@ fn reply_pieces(pieces: Vec<ReplyPiece>) -> impl Iterator<Item = StreamChunk> {
 /// arguments string. This accumulator gathers them into complete ToolCalls.
 struct ToolCallAccumulator {
     calls: Vec<AccumulatingToolCall>,
+    sent: usize,
 }
 
+#[derive(Default)]
 struct AccumulatingToolCall {
     id: String,
     name: String,
@@ -2015,18 +2036,17 @@ struct AccumulatingToolCall {
 
 impl ToolCallAccumulator {
     fn new() -> Self {
-        Self { calls: Vec::new() }
+        Self {
+            calls: Vec::new(),
+            sent: 0,
+        }
     }
 
     /// Report the name once, even if the provider repeats it on every fragment.
     fn accumulate(&mut self, tc: &StreamingToolCall) -> Option<StreamChunk> {
         // Grow the vec if needed.
         while self.calls.len() <= tc.index {
-            self.calls.push(AccumulatingToolCall {
-                id: String::new(),
-                name: String::new(),
-                arguments: String::new(),
-            });
+            self.calls.push(AccumulatingToolCall::default());
         }
 
         let entry = &mut self.calls[tc.index];
@@ -2057,10 +2077,38 @@ impl ToolCallAccumulator {
         })
     }
 
+    /// Chat Completions has no end-of-call frame. An argument object
+    /// closed by its own brace is whole. Fragments can be interleaved,
+    /// so keep later calls behind any unfinished one. An empty string
+    /// could still be the opening fragment and waits for the finish.
+    fn send_ready(&mut self, chunks: &mut Vec<StreamChunk>) {
+        while let Some(call) = self.calls.get_mut(self.sent) {
+            if call.name.is_empty()
+                || call.id.is_empty()
+                || !call.arguments.trim_end().ends_with('}')
+            {
+                break;
+            }
+            let Ok(arguments @ serde_json::Value::Object(_)) =
+                serde_json::from_str(&call.arguments)
+            else {
+                break;
+            };
+            let call = std::mem::take(call);
+            self.sent += 1;
+            chunks.push(StreamChunk::ToolUse {
+                call_id: call.id,
+                name: call.name,
+                arguments,
+            });
+        }
+    }
+
     /// Drain all accumulated tool calls, returning them as complete ToolCalls.
     fn take(&mut self) -> Result<Vec<ToolCall>, ProviderError> {
         self.calls
             .drain(..)
+            .skip(std::mem::take(&mut self.sent))
             .map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments))
             .collect()
     }
@@ -2069,6 +2117,7 @@ impl ToolCallAccumulator {
     fn take_finished(&mut self) -> Vec<ToolCall> {
         self.calls
             .drain(..)
+            .skip(std::mem::take(&mut self.sent))
             .filter_map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments).ok())
             .collect()
     }
