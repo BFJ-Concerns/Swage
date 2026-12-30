@@ -1234,12 +1234,14 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn discovery_help_gives_just_the_fields_the_operation_takes() {
-    use serde_json::json;
+async fn discovery_session() -> (
+    swage_tool::registry::ToolRegistry,
+    crate::tool_executor::GatewayToolContext,
+    tempfile::TempDir,
+) {
     use swage_tool::context::MockToolContext;
 
-    let (state, topic, _root) = install(&allowing(&["*"]), &[], MockProvider::new(vec![])).await;
+    let (state, topic, root) = install(&allowing(&["*"]), &[], MockProvider::new(vec![])).await;
     let session = state
         .storage
         .create_session(new_session(topic.id))
@@ -1254,6 +1256,91 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
     let view = state.active_tool_dispatcher();
     let mut registry = view.registry().withholding(&[]);
     crate::turn::discovery::register(&mut registry, view).unwrap();
+    (registry, ctx, root)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_resource_help_allows_inspection_before_execution_arguments_are_known() {
+    use serde_json::json;
+
+    let (registry, ctx, _root) = discovery_session().await;
+    let help = registry.called("tool_help").unwrap();
+    for (tool, operation, mut call, needs_arguments) in [
+        (
+            "topic",
+            "create_topic",
+            json!({"body":{"name":"Work"}}),
+            true,
+        ),
+        (
+            "topic",
+            "get_topic",
+            json!({"path":{"id":Uuid::new_v4()}}),
+            true,
+        ),
+        (
+            "topic",
+            "update_topic",
+            json!({"path":{"id":Uuid::new_v4()},"body":{"name":"Work"}}),
+            true,
+        ),
+        (
+            "conversation",
+            "search_conversations",
+            json!({"query":{"text":"work"}}),
+            true,
+        ),
+        ("conversation", "create_conversation", json!({}), false),
+        ("topic", "list_directories", json!({}), false),
+        ("topic", "list_topics", json!({}), false),
+    ] {
+        let answer = help
+            .execute(json!({"tool":tool,"operation":operation}), &ctx)
+            .await
+            .unwrap();
+        let validator = jsonschema::validator_for(&answer["arguments_schema"]).unwrap();
+        let inspect = json!({"operation":operation,"explain":true});
+        assert!(validator.is_valid(&inspect), "{operation}");
+        let explained = registry
+            .called(tool)
+            .unwrap()
+            .execute(inspect, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(explained["operation"], operation);
+        assert!(!validator.is_valid(&json!({"explain":true})));
+        assert!(!validator.is_valid(&json!({"operation":"unknown","explain":true})));
+        for bare in [
+            json!({"operation":operation}),
+            json!({"operation":operation,"explain":false}),
+        ] {
+            assert_eq!(validator.is_valid(&bare), !needs_arguments, "{operation}");
+        }
+        call["operation"] = json!(operation);
+        assert!(validator.is_valid(&call), "{operation}");
+        if needs_arguments {
+            for key in ["path", "query", "body"] {
+                if call.get(key).is_some() {
+                    let mut incomplete = call.clone();
+                    incomplete.as_object_mut().unwrap().remove(key);
+                    assert!(!validator.is_valid(&incomplete), "{operation} {key}");
+                    incomplete[key] = json!({});
+                    if operation != "update_topic" || key != "body" {
+                        assert!(!validator.is_valid(&incomplete), "{operation} {key}");
+                    }
+                    incomplete["explain"] = json!(true);
+                    assert!(validator.is_valid(&incomplete), "{operation} {key}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_help_gives_just_the_fields_the_operation_takes() {
+    use serde_json::json;
+
+    let (registry, ctx, _root) = discovery_session().await;
     let help = registry.called("tool_help").unwrap();
     for (tool, operation, fields, needed) in [
         ("login", "list", "action", "action"),

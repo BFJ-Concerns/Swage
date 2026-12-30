@@ -98,7 +98,11 @@ pub(super) fn parameters(operations: &[Route]) -> Value {
 /// references must still resolve from the root of the tool arguments.
 pub(super) fn operation_parameters(route: &Route) -> Value {
     let mut schema = parameters(std::slice::from_ref(route));
-    let mut required = vec![OPERATION];
+    // Inspection returns before the route reads any of these values.
+    // Keep the ordinary argument types for inspection and apply the
+    // route's own constraints only when the caller wants it to run.
+    let mut execution = serde_json::Map::new();
+    let mut required = Vec::new();
     let mut describe = |key: &'static str, fields: Vec<(&str, ParameterType, bool)>| {
         if fields.is_empty() {
             schema["properties"]
@@ -122,9 +126,9 @@ pub(super) fn operation_parameters(route: &Route) -> Value {
         if !needed.is_empty() {
             required.push(key);
         }
-        schema["properties"][key] = json!({
+        execution.insert(key.into(), json!({
             "type":"object", "properties":properties, "required":needed, "additionalProperties":false
-        });
+        }));
     };
     describe(
         "path",
@@ -148,7 +152,7 @@ pub(super) fn operation_parameters(route: &Route) -> Value {
             .expect("request schema")
             .remove("$defs")
             .expect("schema definitions");
-        schema["properties"]["body"] = body;
+        execution.insert("body".into(), body);
         if !route.request_optional {
             required.push("body");
         }
@@ -158,7 +162,12 @@ pub(super) fn operation_parameters(route: &Route) -> Value {
             .expect("declared fields")
             .remove("body");
     }
-    schema["required"] = json!(required);
+    if !execution.is_empty() {
+        schema["if"] = json!({
+            "properties": {"explain": {"const": true}}, "required": ["explain"]
+        });
+        schema["else"] = json!({"properties": execution, "required": required});
+    }
     schema
 }
 
