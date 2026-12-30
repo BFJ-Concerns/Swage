@@ -682,6 +682,7 @@ const HOST_SHIM: &str = r#"
                         const __workerStaleness = (workerId) => __call("workerStaleness", workerId);
                         const __timer = (timerMs, timerId) => __call("timer", timerMs, timerId);
                         const __confirmTimer = (timerId) => __call("confirmTimer", timerId);
+                        const __openBoard = setupJson => __call("openBoard", setupJson);
                         const __postEvent = (kind, payloadJson) => __call("postEvent", kind, payloadJson);
                         const __awaitEvent = (requestJson) => __call("awaitEvent", requestJson);
                         const __hold = (requestJson) => __call("hold", requestJson);
@@ -1424,6 +1425,8 @@ const HOST_SHIM: &str = r#"
                                 }))
                             );
                         }
+                        globalThis.openBoard = async setup =>
+                            unwrapHostResponse(await __openBoard(JSON.stringify(setup)));
                         // The run's durable pending-event queue: completions,
                         // failures, and escalations accumulate as data
                         // between lead wakes. postEvent appends (journalled,

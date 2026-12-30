@@ -1720,7 +1720,7 @@ CREATE TABLE "workflow_journal" (
     run_id            TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
     seq               INTEGER NOT NULL,
     completed_order   INTEGER,
-    kind              TEXT NOT NULL CHECK (kind IN ('agent_call', 'worker_placement', 'effect', 'log', 'phase', 'workflow_call', 'timer', 'event', 'await_event', 'gate', 'hold', 'budget', 'terminal_budget', 'captured_sources', 'wind_down', 'worker')),
+    kind              TEXT NOT NULL CHECK (kind IN ('agent_call', 'worker_placement', 'effect', 'log', 'phase', 'workflow_call', 'timer', 'event', 'await_event', 'gate', 'hold', 'budget', 'terminal_budget', 'captured_sources', 'wind_down', 'worker', 'board')),
     status            TEXT NOT NULL CHECK (status IN ('started', 'completed', 'failed')),
     args_hash         TEXT NOT NULL,
     request_json      TEXT NOT NULL,
@@ -1738,6 +1738,85 @@ CREATE TABLE "workflow_journal" (
 
 CREATE INDEX idx_workflow_journal_run_seq
         ON workflow_journal(run_id, seq);
+
+-- The run owns the board. Only an explicit script command creates one.
+CREATE UNIQUE INDEX idx_workflow_journal_run_id ON workflow_journal(run_id, id);
+
+CREATE TABLE workflow_boards (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    opening_id TEXT NOT NULL,
+    addressed_turns TEXT NOT NULL CHECK (addressed_turns IN ('next_turn', 'when_idle')),
+    FOREIGN KEY (run_id, opening_id) REFERENCES workflow_journal(run_id, id)
+);
+
+CREATE TABLE workflow_board_members (
+    run_id TEXT NOT NULL REFERENCES workflow_boards(run_id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    address TEXT NOT NULL COLLATE NOCASE,
+    responsibility TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('operator', 'workflow', 'worker', 'specialist')),
+    worker_id TEXT,
+    PRIMARY KEY (run_id, id),
+    UNIQUE (run_id, address),
+    UNIQUE (run_id, worker_id),
+    CHECK ((role = 'worker') = (worker_id IS NOT NULL)),
+    FOREIGN KEY (run_id, worker_id) REFERENCES workflow_journal(run_id, id)
+);
+
+-- A discussion is rooted at its opening post. Direct messages have no
+-- discussion. A retry must also match the original request's contents.
+CREATE TABLE workflow_board_posts (
+    run_id TEXT NOT NULL REFERENCES workflow_boards(run_id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    author_id TEXT NOT NULL,
+    source_json TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    discussion_id TEXT,
+    reply_to_id TEXT,
+    title TEXT,
+    body TEXT NOT NULL,
+    posted_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, id),
+    UNIQUE (run_id, seq),
+    UNIQUE (run_id, author_id, request_id),
+    CHECK ((title IS NOT NULL) = (discussion_id IS id)),
+    FOREIGN KEY (run_id, author_id) REFERENCES workflow_board_members(run_id, id),
+    FOREIGN KEY (run_id, discussion_id) REFERENCES workflow_board_posts(run_id, id),
+    FOREIGN KEY (run_id, reply_to_id) REFERENCES workflow_board_posts(run_id, id)
+);
+
+-- Insert with the post, from the followers and explicit targets at send
+-- time. The same key identifies work due after a restart. Keep evidence
+-- even when a turn fails or its temporary session has been cleared.
+CREATE TABLE workflow_board_deliveries (
+    run_id TEXT NOT NULL,
+    post_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK (reason IN ('following', 'mention', 'direct', 'question', 'specialist')),
+    task TEXT,
+    state TEXT NOT NULL CHECK (state IN ('waiting', 'inbox', 'sent', 'missed')),
+    inbox_at TEXT,
+    turn_id TEXT,
+    notice_only INTEGER CHECK (notice_only IN (0, 1)),
+    missed_reason TEXT,
+    -- The sole answer link. Read in reverse for BoardPostRequest.answers.
+    answer_post_id TEXT,
+    PRIMARY KEY (run_id, post_id, member_id),
+    UNIQUE (run_id, answer_post_id),
+    CHECK (answer_post_id IS NULL OR reason IN ('question', 'specialist')),
+    CHECK ((reason = 'specialist') = (task IS NOT NULL)),
+    CHECK ((state = 'inbox') = (inbox_at IS NOT NULL)),
+    CHECK ((state = 'sent') = (turn_id IS NOT NULL)),
+    CHECK ((state = 'sent') = (notice_only IS NOT NULL)),
+    CHECK ((state = 'missed') = (missed_reason IS NOT NULL)),
+    FOREIGN KEY (run_id, post_id) REFERENCES workflow_board_posts(run_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (run_id, member_id) REFERENCES workflow_board_members(run_id, id),
+    FOREIGN KEY (run_id, answer_post_id) REFERENCES workflow_board_posts(run_id, id)
+);
+
+CREATE INDEX idx_workflow_board_waiting ON workflow_board_deliveries(run_id, member_id)
+    WHERE state = 'waiting';
 
 CREATE TABLE provider_rounds (
     id TEXT NOT NULL PRIMARY KEY,

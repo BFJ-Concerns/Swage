@@ -425,6 +425,15 @@ pub trait WorkflowHost: Send + Sync {
     /// Fire-and-forget from the script's point of view.
     fn abandon_timer(&self, _timer_id: u64) {}
 
+    /// Create this run's board with the workers the script selected.
+    async fn open_board(
+        &self,
+        _setup: swage_protocol::client::workflow::board::BoardSetup,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        Err("BoardError: this host does not support workflow discussions".into())
+    }
+
     /// Append an event to the run's durable pending queue (journalled;
     /// exactly-once under replay). Resolves to the stored event
     /// `{seq, kind, payload}`.

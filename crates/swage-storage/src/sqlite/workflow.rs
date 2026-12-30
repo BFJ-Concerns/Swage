@@ -1,6 +1,9 @@
+mod board;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
+use swage_protocol::client::workflow::board::BoardDirectory;
 use uuid::Uuid;
 
 use swage_core::StorageError;
@@ -487,6 +490,20 @@ fn open_event_questions() -> String {
 
 #[async_trait]
 impl WorkflowStore for SqliteStorage {
+    async fn open_workflow_board(
+        &self,
+        opening_id: Uuid,
+        board: BoardDirectory,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(move |conn| board::open(conn, opening_id, board))
+            .await
+    }
+
+    async fn workflow_board(&self, run_id: Uuid) -> Result<Option<BoardDirectory>, StorageError> {
+        self.with_conn(move |conn| board::directory(conn, run_id))
+            .await
+    }
+
     async fn list_unacknowledged_workflow_runs(
         &self,
         topic_id: Uuid,

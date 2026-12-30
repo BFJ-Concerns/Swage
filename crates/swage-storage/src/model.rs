@@ -4316,6 +4316,16 @@ pub struct NewWorkflowRunEvent {
     pub source_turn_id: Option<Uuid>,
 }
 
+/// One attributed send. Resolve recipients from this intent in the same
+/// transaction that records the post, including any specialist work due.
+#[derive(Clone, Debug)]
+pub struct NewBoardPost {
+    pub run_id: Uuid,
+    pub author_id: Uuid,
+    pub source: swage_protocol::client::workflow::WorkflowRunEventSource,
+    pub request: swage_protocol::client::workflow::board::BoardPostRequest,
+}
+
 /// A decision a running script is waiting on. One row per raise, keyed to
 /// the journal entry that raised it so a replayed raise reads its own row
 /// back instead of opening a second decision.
