@@ -490,6 +490,11 @@
     return isGenerating && !preparingTool && last?.type === "reasoning" && /\S/.test(last.text);
   });
   const liveDrawing = $derived.by(() => {
+    // A refresh can bring in the saved reply before the correction's
+    // receipt and the last live frame. Draw that reply only once.
+    const last = messages.at(-1);
+    if (stream?.turnId && last?.turn_id === stream.turnId && last.origin === "assistant"
+        && last.content && !running && !thinking && last.content === textOf(liveParts)) return [];
     const drawn = drawingOf(liveParts);
     return isGenerating && !thinking && !running ? endingOnPassage(drawn) : drawn;
   });

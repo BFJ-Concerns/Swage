@@ -160,6 +160,17 @@ describe("queued input display", () => {
     expect(next.textContent).toContain("Summarise it");
     expect(document.querySelectorAll(group)).toHaveLength(1);
     expect(messageRows("Assistant message")[0].textContent).toContain("The file says");
+
+    // A refreshed record can reach the page before the turn's last frame.
+    flushSync(() => streaming.handleServerEvent({
+      type: "message_appended", session_id: "conv-1", message: {
+        ...correction, id: "saved", role: "assistant", origin: "assistant", position: 2,
+        content: "The file says", parts: [{ type: "text", text: "The file says" }],
+      },
+    }));
+    expect(messageRows("Assistant message")).toHaveLength(1);
+    expect(messageRows("Assistant message")[0].textContent).toContain("The file says");
+    expect(document.querySelectorAll(group)).toHaveLength(1);
   });
 
   it.each(["steered", "drained first", "recorded first"])("reports where a correction arrived once, including replay (%s)", async (order) => {
