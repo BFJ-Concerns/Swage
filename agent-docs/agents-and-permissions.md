@@ -180,7 +180,7 @@ Each configurable domain is one tool whose name is also its grant. It is the
 bundle is `agent_definition`, `model_provider`, `topic`, `security_settings`,
 `settings`, `skill`, `channel` and `turn_graph`.
 
-`*` grants every tool. Whether an agent can change its limits without asking
+`*` grants every tool except the parts requiring `workflow` or `workflow_question` by name. Whether an agent can change its limits without asking
 depends on [how the calling turn runs](#what-waits-for-a-yes).
 
 A tool marked route-made below is made from the routes its page calls
@@ -505,8 +505,10 @@ in the asking session's trail.
 
 ### Answering a workflow run
 
-Read what the run asks with `workflow`'s `get_workflow_run`; this tool has no
-readings.
+`workflow_inspect` reads the questions with the `workflow` grant across
+topics. With `workflow_question`, `workflow_control` accepts `for_person: true`
+on `answer` and `post_event`. The question id selects the route for an
+answer. Both routes require a fresh approval each time.
 
 | Operation | Route | Body |
 |---|---|---|

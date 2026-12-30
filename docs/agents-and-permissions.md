@@ -179,7 +179,8 @@ a topic's own, deletes one. A complete request to `POST`:
 
 `allow` sets only the tools the agent starts with: under every way of running
 except **Only what you gave it**, an agent can name and take any other tool
-that is not denied. Put writing and execution tools (or their bundles) in
+that is not denied. The `workflow` and `workflow_question` grants always
+need naming in the rules. Put writing and execution tools (or their bundles) in
 `deny` to keep an agent read-only under every preset.
 
 `description` is required. `topic_id` scopes the definition to one topic; omit
@@ -292,11 +293,12 @@ sessions that [the changes above](#configuration-in-conversation) are.
   questions with you](#a-question-that-waits) and goes on without the answers.
   It runs within the conversation's limits and [the agent's
   own](#work-an-agent-hands-on), whichever allow less.
-- `workflow_question` answers a question a workflow run is waiting on, in any
+- The `workflow_question` grant lets `workflow_control` answer a question a workflow run is waiting on, in any
   topic: a [decision hold](workflow-engine.md#decision-holds), with one of its
   verdicts, or an event the script is waiting for. An agent refused because
   the work it is doing came from that run can answer once that turn is over.
-  The agent reads what the run asks with `workflow`, so grant it both.
+  For reading those questions across topics with `workflow_inspect`, grant
+  `workflow` too.
 
 Neither changes anything in the agent's own work: the conversation it is
 running in, one that started it, one it started, one started by the same
@@ -325,11 +327,23 @@ delete notes, put a removed module or note back, save a surface to the
 library, change a library entry's name, description or tags, and delete a
 library entry. A note it leaves or edits is recorded as that agent's.
 
-`workflow` lists a topic's saved workflows and reads one with its script, so
-that an agent asked to change a workflow can start from what is saved; it
-saves changes with `workflow_save`. It also lists and reads workflow runs as
-Activity shows them, stops a run, and resumes an interrupted one. A Stop an
-agent asks for is recorded as that agent's, in its conversation.
+The workflow tools keep the permissions of each part. You can give
+`workflow_run` to start runs and any of these separately.
+
+| Tool | What a rule gives |
+|---|---|
+| `workflow_scripts` | `workflow_list` lists available workflows and `workflow_save` saves and updates scripts in this topic. |
+| `workflow_inspect` | `workflow_run_status` shows runs and questions in this topic and acknowledges endings. `workflow_run_account` shows how a run ended. |
+| `workflow_control` | `workflow_hold` lists and answers holds and `run_event_post` sends events and answers questions asked by event. Both act as the agent in this topic. |
+
+A rule naming a tool in the left column gives both parts in its row. The
+list of holds appears in `workflow_inspect` for an agent with `workflow_hold`.
+Giving inspection alone lets the agent look without answering.
+
+Two grants must be named separately. `workflow` lets an agent list and
+read scripts and runs across topics, stop a run or resume an interrupted
+one. A Stop is recorded as that agent's, in its conversation.
+`workflow_question` lets it answer in your place as described above.
 
 A graph proposed with `turn_graph` that passes its checks serves at once,
 for every session; one that fails is recorded with the reason, and the
@@ -927,13 +941,18 @@ it on. Settings has no control for it, but **Settings → Security** says
 **Questions: skipped** where it is on.
 
 What you ruled out still holds: a tool you deny stays denied. An agent can
-have any other tool by calling it, on its allow list or not. A session that
+have other tools by calling them. The `workflow` and `workflow_question`
+grants still need naming and acting in your place on a workflow run
+still waits for your yes each time. A session that
 asks before changes still asks. A change an agent makes to a model or a voice
 then stays without your saying so.
 
 ### Default grants
 
-A fresh configuration allows all tools (`allow: ["*"]`). The deny list
+A fresh configuration uses `allow: ["*"]`. This includes the workflow tools
+with their ordinary permissions. Access across topics, reading a script’s
+source, stopping and resuming runs, and answering in your place are
+[granted separately](#tools-outside-the-bundle). The deny list
 and the list of tools to ask about start empty. The session's other
 checks still apply. A tool on the `require_approval` list waits for your yes,
 even if the agent gets it by naming it during the run. **No limits** and
@@ -1037,7 +1056,8 @@ through the matches and Enter takes the one marked.
 A list also takes what no tool is called. Type it and choose the entry that
 adds it as typed, or leave the field. Both lists take bundle names.
 In **Tool allow rules**, `*` includes every tool, even those that change
-settings or act on your behalf. **Tool deny rules** take patterns such as
+settings or act on your behalf. Two workflow permissions still need naming,
+`workflow` and `workflow_question`. **Tool deny rules** take patterns such as
 `browser_*` and take precedence over `*`. An entry that names no
 tool the installation has, such as a tool of a plugin since removed, stays in
 its list and says so until you remove it.

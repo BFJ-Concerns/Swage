@@ -51,6 +51,7 @@ pub mod workflow_run;
 pub mod workflow_run_account;
 pub mod workflow_run_status;
 pub mod workflow_save;
+pub mod workflows;
 pub mod workspace;
 
 // Re-export the canonical Tool trait, ToolRegistry, and ToolDispatcher from swage-tool.

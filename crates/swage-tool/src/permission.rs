@@ -462,13 +462,18 @@ mod tests {
     }
 
     #[test]
-    fn a_wildcard_reaches_every_tool_and_a_denial_still_withholds_one() {
+    fn a_wildcard_omits_cross_topic_workflow_access_and_respects_denials() {
         let mut permissions = PermissionConfig {
             allow: vec!["*".into()],
             ..Default::default()
         };
         for resource in crate::configuration::RESOURCES {
-            assert!(check_permission(&permissions, resource.kind()).is_ok());
+            let name = resource.kind();
+            assert_eq!(
+                check_permission(&permissions, name).is_ok(),
+                !matches!(name, "workflow" | "workflow_question"),
+                "{name}"
+            );
         }
         permissions.deny.push("security_settings".into());
         assert!(check_permission(&permissions, "security_settings").is_err());

@@ -149,7 +149,7 @@ pub const WORKFLOW_CONTROL: &str = "workflow_control";
 
 /// The stretches of [`WORKFLOW_RUN`]'s description that are only about
 /// `docs_read` and `model_list`, as `Tool::about_other_tools` takes them.
-pub const RUN_ABOUT_DOCS_READ: &str = " Before you write a script, read `workflow-engine` with \
+pub const RUN_ABOUT_DOCS_READ: &str = "Before you write a script, read `workflow-engine` with \
      `docs_read`: it sets out the script's interface.";
 pub const RUN_ABOUT_MODEL_LIST: &str =
     " `model_list` gives the model ids and effort levels its calls can name.";
@@ -266,7 +266,7 @@ fn run(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         " Stopping a run is not among your tools: the person can stop it on its page."
     });
     text.push_str("\n\n");
-    text.push_str(RUN_ABOUT_DOCS_READ.trim_start());
+    text.push_str(RUN_ABOUT_DOCS_READ);
     text.push_str(RUN_ABOUT_MODEL_LIST);
 
     let parameters = json!({
@@ -425,7 +425,7 @@ fn scripts(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
                 "description": if lists {
                     "For `list` and `read`, the id of another topic, to look there in place of this session's topic."
                 } else {
-                    "The id of the topic to look in. `list` needs it. Left out of `read`, this session's topic is read."
+                    "The id of the topic to look in, or `current` for this session’s topic. `list` needs it. Left out of `read`, this session's topic is read."
                 }
             }),
         );
@@ -579,7 +579,7 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
              what survived it. `ending` names the end: `returned`, `threw`, `author_error` \
              (the run was given something its script refuses), `cancelled`, `wound_down` \
              (its token budget ran out) or `interrupted_without_resume`, with the error or \
-             the reason beside it. `final_output` is the value a run returned. `workers` \
+             the reason beside it. `workers` \
              sorts every worker the run dispatched into `done`, `failed`, `cut_short` and \
              `unsettled`, each with the directory it worked in. A worktree made for a \
              worker is still there only where the run ended without returning. Such a run \
@@ -587,6 +587,9 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
              be recovered, and never the run's result. \
              For a run that has not ended it gives the workers' records so far.",
         );
+        if anywhere {
+            text.push_str(" With `any_topic` true, `final_output` is the value the run returned.");
+        }
         if !account {
             text.push_str(" This view takes `any_topic` true.");
         }
@@ -613,6 +616,12 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         if ending {
             views.push("ending");
             about.push("`ending`, with `run_id`: how the run ended and what survived it.");
+        }
+        if anywhere {
+            views.push("journal");
+            about.push(
+                "`journal`, with `run_id` and `any_topic` true: the whole run and its journal.",
+            );
         }
         if questions_view {
             views.push("questions");
@@ -681,7 +690,7 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
             "topic_id".into(),
             json!({
                 "type": "string",
-                "description": "The id of a topic, to list its runs."
+                "description": "The id of a topic, or `current` for this session’s topic, to list its runs."
             }),
         );
         properties.insert(

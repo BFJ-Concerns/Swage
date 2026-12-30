@@ -194,7 +194,9 @@ pub(crate) fn adapt(name: &str, args: Value) -> Result<(&str, Value), ToolError>
 
 pub(crate) fn project(tool: &dyn Tool, visible: impl Fn(&str) -> bool) -> Option<(String, Value)> {
     let Some(join) = joined(tool.name()) else {
-        return Some((tool.description().to_owned(), tool.parameters()));
+        return tool
+            .describe_with_grants(&[], &visible)
+            .or_else(|| Some((tool.description().to_owned(), tool.parameters())));
     };
     let operations: Vec<_> = join
         .operations
@@ -205,7 +207,7 @@ pub(crate) fn project(tool: &dyn Tool, visible: impl Fn(&str) -> bool) -> Option
     if operations.is_empty() {
         return None;
     }
-    tool.describe_operations(&operations)
+    tool.describe_with_grants(&operations, &visible)
 }
 
 /// Expanding a grant a second time must never give more work. A shared

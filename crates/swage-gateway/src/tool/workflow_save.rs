@@ -292,9 +292,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_grant_smuggled_into_the_parameters_is_rejected_by_the_schema() {
-        let dispatcher = crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(WorkflowSaveTool) as Arc<dyn Tool>
-        ]);
+        let dispatcher =
+            crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(crate::tool::workflows::SCRIPTS) as Arc<dyn Tool>
+            ]);
         let context = MockToolContext::new("agent", Uuid::new_v4().to_string());
         let error = dispatcher
             .dispatch(

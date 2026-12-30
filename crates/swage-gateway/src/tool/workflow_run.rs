@@ -1,5 +1,7 @@
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use swage_core::ToolError;
 use swage_protocol::client::workflow::WorkflowBudget;
 use swage_tool::context::ToolContext;
@@ -29,28 +31,28 @@ impl Tool for WorkflowRunTool {
     }
 
     fn description(&self) -> &str {
-        "Start a workflow run. A workflow is a script that carries out a job as many agent \
-         calls, each one recorded, so that an interrupted run carries on from where it \
-         stopped. Where an available workflow already does what is being asked for, start \
-         it instead of carrying the work out by hand in the conversation.\n\n\
-         Give either `name`, for a workflow this session can already see, or `source`, for \
-         a script written in this session, which runs without being saved, can reach no \
-         further than this session can, and delivers nothing outside the run. \
-         `workflow_list` lists the names. Where it is not among your tools, name \
-         `tool:workflow_list` in the `needs` of a call that takes it, such as one of \
-         `shell`, and then call it.\n\n\
-         The call returns the run's `id`, `state` and `view_url` (its page) as soon as it \
-         starts. If this turn needs the result, set `wait` true: it then returns when the \
-         run first leaves `running`, or after ten minutes with the run going on. \
-         `completed` has the script's return value in `final_output`. `parked` means the \
-         run is waiting, and `workflow_run_status` says for what. A later ending, a \
-         failure included, reaches this conversation like a delegated result, without \
-         starting a turn, so do not poll for it. Stopping your reply does not stop the \
-         run. When the person asks to stop it, `workflow` does, which you can have in the \
-         same way as `workflow_list`.\n\n\
-         Before you write a script, read `workflow-engine` with `docs_read`: it sets out \
-         the script's interface. `model_list` gives the model ids and effort levels its \
-         calls can name."
+        &super::workflows::full(self.name()).0
+    }
+    fn describe_with_grants(
+        &self,
+        _: &[&swage_tool::operation::Operation],
+        held: &dyn Fn(&str) -> bool,
+    ) -> Option<(String, Value)> {
+        super::workflows::projected(self.name(), held)
+    }
+    fn about_other_tools(&self) -> &[swage_tool::tool::AboutOtherTools] {
+        use super::workflow_definitions::{RUN_ABOUT_DOCS_READ, RUN_ABOUT_MODEL_LIST};
+        use swage_tool::tool::AboutOtherTools;
+        &[
+            AboutOtherTools {
+                tools: &["docs_read"],
+                text: RUN_ABOUT_DOCS_READ,
+            },
+            AboutOtherTools {
+                tools: &["model_list"],
+                text: RUN_ABOUT_MODEL_LIST,
+            },
+        ]
     }
     fn execution_outcome(
         &self,
@@ -77,39 +79,7 @@ impl Tool for WorkflowRunTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "description": "Which workflow to start, what to hand it, and whether to wait for it.",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "The name of an available workflow, in place of `source`."
-                },
-                "source": {
-                    "type": "string",
-                    "description": "The JavaScript source of a workflow to run once, unsaved."
-                },
-                "args": {
-                    "description": "The JSON value the script reads as `args`, in the shape the workflow asks for."
-                },
-                "budget": {
-                    "type": "object",
-                    "description": "Limits on the run. Each is optional.",
-                    "properties": {
-                        "max_agent_calls": {"type": "integer", "description": "Most agent calls the run may make."},
-                        "max_total_tokens": {"type": "integer", "description": "Most tokens the run's agent calls may use between them."},
-                        "reserved_closing_tokens": {"type": "integer", "description": "Tokens kept back from the run's ordinary work and released to it when it winds down."},
-                        "max_concurrent_agent_calls": {"type": "integer", "description": "Most agent calls in flight at once."}
-                    }
-                },
-                "wait": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "True waits until the run first leaves `running`, for at most ten minutes. Left out or false, the call returns as the run starts."
-                }
-            },
-            "additionalProperties": false
-        })
+        super::workflows::full(self.name()).1.clone()
     }
     fn requires_device_execution(&self) -> bool {
         true
@@ -185,11 +155,18 @@ impl Tool for WorkflowRunTool {
             _ => unreachable!("name/source validation is exhaustive"),
         };
         match result {
-            Ok(value) => Ok(value),
+            Ok(mut value) => {
+                if let Err(error) = super::workflows::parked(state, ctx, &mut value).await {
+                    // A failed reading must not invite a second start.
+                    value["questions_error"] = Value::String(error.to_string());
+                }
+                Ok(value)
+            }
             Err(message)
-                if name.is_some_and(|name| {
-                    message == format!("workflow script {name:?} was not found")
-                }) =>
+                if super::workflows::may_read(ctx, super::workflow_definitions::Grant::List)
+                    && name.is_some_and(|name| {
+                        message == format!("workflow script {name:?} was not found")
+                    }) =>
             {
                 let catalogue = workflows_for_session(state, session_id).await.map_err(|listing_error| ToolError::ExecutionFailed {
                     name: self.name().into(),
@@ -471,7 +448,10 @@ mod tests {
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let context =
             GatewayToolContext::new(&base, ws_tx, Arc::clone(&storage) as Arc<dyn Storage>)
-                .with_app_state(Some(state));
+                .with_app_state(Some(state))
+                .with_session_dispatcher(Some(Arc::new(crate::tool::ToolDispatcher::allow_all([
+                    Arc::new(crate::tool::workflows::SCRIPTS) as Arc<dyn Tool>,
+                ]))));
 
         let error = WorkflowRunTool
             .execute(json!({"name": "not-a-workflow"}), &context)
@@ -484,7 +464,6 @@ mod tests {
         );
         assert!(model_visible.contains("not-a-workflow"));
         assert!(model_visible.contains("15 workflows are available"));
-        assert!(model_visible.contains("`workflow_list`"));
         assert!(model_visible.contains("Showing "));
         assert!(model_visible.contains(" of 15 names"));
         // The preview is character-bounded and alphabetical: the first
