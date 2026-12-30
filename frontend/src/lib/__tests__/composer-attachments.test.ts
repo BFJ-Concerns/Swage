@@ -240,6 +240,17 @@ describe("messages during a turn", () => {
     expect(sentFrames[2].frame.steer_turn_id).toBeUndefined();
   });
 
+  it("keeps a focused Queue action when the running turn starts accepting corrections", async () => {
+    const { sentFrames, fire, turn, type, button } = await working();
+    type("a separate job");
+    button("Queue")!.focus();
+    fire({ type: "steering_available", ...turn });
+    expect(button("Steer")).toBeDefined();
+    flushSync(() => (document.activeElement as HTMLElement).click());
+    expect(sentFrames[1].frame).toMatchObject({ content: "a separate job", queue_only: true });
+    expect(sentFrames[1].frame.steer_turn_id).toBeUndefined();
+  });
+
   it("can interrupt a turn that cannot be steered and take back a refused message with its picture", async () => {
     const { sentFrames, fire, turn, type, button } = await working();
     expect(button("Steer")).toBeUndefined();

@@ -1151,8 +1151,9 @@
               title={interruptHint} disabled={cannotSend} onclick={() => send("Interrupt")}>Interrupt and send</button>
           {/key}
         {/if}
-        {#if alternate}{@render sendButton(alternate, false)}{/if}
-        {@render sendButton(primary, true)}
+        {#each alternate ? [alternate, primary] : [primary] as action (action)}
+          {@render sendButton(action, action === primary)}
+        {/each}
       </span>
     </div>
   </div>

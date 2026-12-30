@@ -1469,9 +1469,13 @@ test("interrupt sends first once even when the connection drops before acknowled
   await expect(inputs).toHaveCount(3);
   await expect(inputs.nth(1)).toContainText(urgent);
   await expect(inputs.nth(2)).toContainText(earlier);
-  const requests = (await providerRequests()).filter(r => [first, urgent, earlier].includes(String(r.prompt)));
-  expect(requests.map(r => r.prompt)).toEqual([first, urgent, earlier]);
+  // The provider groups consecutive user inputs when Stop left no reply.
+  const requests = (await providerRequests()).filter(r => JSON.stringify(r.messages).includes(first));
+  expect(requests).toHaveLength(3);
+  expect(requests[0].prompt).toEqual(first);
+  expect(String(requests[1].prompt).split(urgent)).toHaveLength(2);
   expect(JSON.stringify(requests[1].messages)).not.toContain(earlier);
+  expect(requests[2].prompt).toEqual(earlier);
 });
 
 test("interrupt sends allow as a new request and cancels the pending call", async ({ page }) => {
@@ -1506,6 +1510,7 @@ test("interrupt arriving after normal completion gives back the draft and leaves
   });
   await send(page, `Inspect the directory ${first}`);
   const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await expect(page.getByRole("button", { name: "Steer", exact: true })).toBeVisible();
   await composer.fill(later);
   await page.getByRole("button", { name: "Queue", exact: true }).click();
   await expect(page.getByLabel("Queued message")).toContainText(later);
