@@ -574,6 +574,9 @@ pub struct NewScheduleDeliveries {
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
     pub targets: Vec<serde_json::Value>,
+    /// Positions whose destination was withdrawn from the schedule before this
+    /// run finished, with the explanation shown on the run instead of sending.
+    pub withdrawn: Vec<(u32, String)>,
     pub content: String,
     /// Whether `content` is what the run's work produced, which the run then
     /// keeps, and not word that it went wrong.
@@ -2944,6 +2947,12 @@ pub struct ScheduleRun {
     pub gate: Option<GateDecision>,
     /// The schedule's script as this run ran it, when it has one.
     pub script: Option<ScriptRun>,
+    /// The schedule's instructions as authorised when this run began.
+    #[serde(default)]
+    pub instructions: Option<String>,
+    /// The schedule's delivery routing as authorised when this run began.
+    #[serde(default)]
+    pub delivery_routing: Option<serde_json::Value>,
     pub output_text: Option<String>,
     /// Retrying a notice can never make the work itself successful.
     #[serde(default)]
@@ -3691,6 +3700,8 @@ pub struct NewScheduleRun {
     pub state: ScheduleRunState,
     pub skip_reason: Option<SkipReason>,
     pub scheduled_for: Option<DateTime<Utc>>,
+    pub instructions: Option<String>,
+    pub delivery_routing: Option<serde_json::Value>,
     pub error_message: Option<String>,
 }
 
@@ -3710,6 +3721,18 @@ impl NewScheduleRun {
 
     pub const OVERLAP: &str = "a previous run of this schedule was still in flight";
 
+    /// Record the schedule's instructions and delivery routing as authorised
+    /// when this run began.
+    pub fn with_authorised(
+        mut self,
+        instructions: String,
+        delivery_routing: serde_json::Value,
+    ) -> Self {
+        self.instructions = Some(instructions);
+        self.delivery_routing = Some(delivery_routing);
+        self
+    }
+
     /// A run about to execute: created `Pending`, to be advanced through
     /// [`ScheduleRunUpdate`] as it progresses.
     pub fn pending(
@@ -3723,6 +3746,8 @@ impl NewScheduleRun {
             state: ScheduleRunState::Pending,
             skip_reason: None,
             scheduled_for,
+            instructions: None,
+            delivery_routing: None,
             error_message: None,
         }
     }
@@ -3742,6 +3767,8 @@ impl NewScheduleRun {
             state: ScheduleRunState::Skipped,
             skip_reason: Some(SkipReason::Overlap),
             scheduled_for,
+            instructions: None,
+            delivery_routing: None,
             error_message: Some(error_message.into()),
         }
     }

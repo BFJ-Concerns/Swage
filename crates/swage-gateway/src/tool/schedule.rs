@@ -622,30 +622,27 @@ async fn resolve_stop_script_plan(
             "This schedule is running no script now. It may have just ended.",
         )
     })?;
-    let run_script = state
-        .storage
-        .get_schedule_run(run_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|run| run.script)
-        .map(|script| script.script);
+    let run = state.storage.get_schedule_run(run_id).await.ok().flatten();
+    let run_instructions = run
+        .as_ref()
+        .and_then(|run| run.instructions.as_deref())
+        .unwrap_or(&existing.message);
+    let run_script = run
+        .as_ref()
+        .and_then(|run| run.script.as_ref())
+        .map(|script| &script.script);
+    let effective_script = run_script.or(existing.script.as_ref());
     let identity = json!({
         "action": "stop_script",
         "schedule_id": schedule_id,
         "run_id": run_id,
+        "run_instructions": run_instructions,
+        "run_script": effective_script,
     });
     let mut note = format!(
-        "Schedule: {schedule_id}\nRun: {run_id}\n\nInstructions:\n\n{}",
-        existing.message
+        "Schedule: {schedule_id}\nRun: {run_id}\n\nRun instructions:\n\n{run_instructions}"
     );
-    append_resolved_work(
-        &mut note,
-        run_script.as_ref().or(existing.script.as_ref()),
-        false,
-        None,
-        false,
-    );
+    append_resolved_work(&mut note, effective_script, false, None, false);
     Ok(StopScriptPlan {
         run_id,
         identity,
@@ -683,11 +680,14 @@ async fn resolve_send_again_plan(
     state: &AppState,
     params: &Value,
 ) -> Result<SendAgainPlan, ToolError> {
+    const PREVIEW_CHARS: usize = 2_000;
+
     let (schedule_id, run_id, destination) = parse_send_again_params(params)?;
-    let (schedule, _run, again) =
+    let (schedule, run, again) =
         crate::schedule::resolve_send_again_targets(state, schedule_id, run_id, destination)
             .await
             .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+    let run_instructions = run.instructions.as_deref().unwrap_or(&schedule.message);
     let expected: Vec<wire::ExpectedDelivery> = again
         .iter()
         .map(|delivery| wire::ExpectedDelivery {
@@ -703,6 +703,8 @@ async fn resolve_send_again_plan(
                 "at": delivery.updated_at,
                 "status": delivery.status,
                 "target": delivery.target,
+                "received_bytes": delivery.received_bytes,
+                "content": delivery.content,
             })
         })
         .collect();
@@ -710,35 +712,98 @@ async fn resolve_send_again_plan(
         "action": "send_again",
         "schedule_id": schedule_id,
         "run_id": run_id,
+        "run_instructions": run_instructions,
+        "sending_notice": run.sending_notice,
         "destination": destination,
         "expected": expected_identity,
     });
-    let lines: Vec<String> = again
-        .iter()
-        .map(|delivery| {
-            let label = serde_json::from_value::<DeliveryTarget>(delivery.target.clone())
-                .map(|target| describe_delivery_target(&target))
-                .unwrap_or_else(|_| format!("Destination {}", delivery.position));
-            let state_words = match delivery.status {
-                wire::RunDeliveryStatus::Uncertain => "uncertain — may already have arrived",
-                wire::RunDeliveryStatus::Waiting if delivery.received_bytes > 0 => {
-                    "partly received"
-                }
-                wire::RunDeliveryStatus::Waiting => "not sent yet",
-                wire::RunDeliveryStatus::Failed if delivery.received_bytes > 0 => {
-                    "failed after partial delivery"
-                }
-                wire::RunDeliveryStatus::Failed => "failed",
-                wire::RunDeliveryStatus::Sending => "sending",
-                wire::RunDeliveryStatus::Sent => "sent",
-                wire::RunDeliveryStatus::NotSent => "not sent",
+    let (lines, previews): (Vec<String>, Vec<(String, bool, String)>) = state
+        .storage
+        .registered_secret_values()
+        .with_current(|secrets| {
+            let mut lines = Vec::with_capacity(again.len());
+            let mut previews = Vec::with_capacity(again.len());
+            for delivery in &again {
+                let label = serde_json::from_value::<DeliveryTarget>(delivery.target.clone())
+                    .map(|target| describe_delivery_target(&target))
+                    .unwrap_or_else(|_| format!("Destination {}", delivery.position));
+                let state_words = match delivery.status {
+                    wire::RunDeliveryStatus::Uncertain => "uncertain — may already have arrived",
+                    wire::RunDeliveryStatus::Waiting if delivery.received_bytes > 0 => {
+                        "partly received"
+                    }
+                    wire::RunDeliveryStatus::Waiting => "not sent yet",
+                    wire::RunDeliveryStatus::Failed if delivery.received_bytes > 0 => {
+                        "failed after partial delivery"
+                    }
+                    wire::RunDeliveryStatus::Failed => "failed",
+                    wire::RunDeliveryStatus::Sending => "sending",
+                    wire::RunDeliveryStatus::Sent => "sent",
+                    wire::RunDeliveryStatus::NotSent => "not sent",
+                };
+                let reason = delivery.error.as_deref().map(|error| {
+                    let mut masked = error.to_owned();
+                    swage_core::secret_masking::mask_record_text(&mut masked, secrets);
+                    masked
+                });
+                let line = match reason.as_deref().filter(|text| !text.trim().is_empty()) {
+                    Some(reason) => format!("- {label} ({state_words}: {reason})"),
+                    None => format!("- {label} ({state_words})"),
+                };
+                lines.push(line);
+
+                let partial = delivery.received_bytes > 0
+                    && delivery.received_bytes < delivery.content.len();
+                let mut text = if partial {
+                    delivery
+                        .content
+                        .get(delivery.received_bytes..)
+                        .unwrap_or(&delivery.content)
+                        .to_owned()
+                } else {
+                    delivery.content.clone()
+                };
+                swage_core::secret_masking::mask_record_text(&mut text, secrets);
+                let shown = if text.chars().count() > PREVIEW_CHARS {
+                    let cut: String = text.chars().take(PREVIEW_CHARS).collect();
+                    format!("{cut}…")
+                } else {
+                    text
+                };
+                previews.push((label, partial, shown));
+            }
+            (lines, previews)
+        });
+    let what_label = if run.sending_notice {
+        "Failure notice to send"
+    } else {
+        "Message to send"
+    };
+    let same_content = previews
+        .first()
+        .is_some_and(|first| previews.iter().all(|one| one.1 == first.1 && one.2 == first.2));
+    let content_section = if same_content {
+        let (_, partial, text) = &previews[0];
+        let heading = if *partial {
+            format!("{what_label} (remaining unsent part)")
+        } else {
+            what_label.to_owned()
+        };
+        format!("\n\n{heading}:\n\n{text}")
+    } else {
+        let mut section = format!("\n\n{what_label}:");
+        for (label, partial, text) in &previews {
+            let suffix = if *partial {
+                " (remaining unsent part)"
+            } else {
+                ""
             };
-            format!("- {label} ({state_words})")
-        })
-        .collect();
+            section.push_str(&format!("\n\n{label}{suffix}:\n{text}"));
+        }
+        section
+    };
     let note = format!(
-        "Schedule: {schedule_id}\nRun: {run_id}\n\nInstructions:\n\n{}\n\nWill send again to:\n\n{}",
-        schedule.message,
+        "Schedule: {schedule_id}\nRun: {run_id}\n\nRun instructions:\n\n{run_instructions}\n\nWill send again to:\n\n{}{content_section}",
         lines.join("\n")
     );
     Ok(SendAgainPlan {
@@ -2633,6 +2698,7 @@ mod tests {
                     json!({ "kind": "webhook", "url": "http://127.0.0.1:1/" }),
                     json!({ "kind": "local_storage" }),
                 ],
+                withdrawn: Vec::new(),
                 content: "All done.".into(),
                 is_output: true,
             })

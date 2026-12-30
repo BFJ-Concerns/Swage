@@ -1602,17 +1602,35 @@ async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
         .await
         .ok()
         .flatten()?;
+    let run = match action {
+        "stop_script" => match crate::schedule::running_script_run_id(state, schedule.id) {
+            Some(run_id) => state.storage.get_schedule_run(run_id).await.ok().flatten(),
+            None => None,
+        },
+        "send_again" => match id_of(&arguments["run_id"]) {
+            Some(run_id) => state.storage.get_schedule_run(run_id).await.ok().flatten(),
+            None => None,
+        },
+        _ => None,
+    };
     let act = match action {
         "update" => "change",
         "remove" => "delete",
         "run_now" => "run",
         "stop_script" => "stop the running script of",
+        "send_again" if run.as_ref().is_some_and(|run| run.sending_notice) => {
+            "send the failure notice again for"
+        }
         "send_again" => "send the output again for",
         action => action,
     };
+    let label = run
+        .as_ref()
+        .and_then(|run| run.instructions.as_deref())
+        .unwrap_or(&schedule.message);
     let mut text = format!(
         "{act} the schedule {} ({})",
-        quoted(&schedule.message),
+        quoted(label),
         short_uuid(schedule.id)
     );
     if action == "update" {

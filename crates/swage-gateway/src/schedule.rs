@@ -1928,7 +1928,10 @@ async fn fire(
     let firing = tokio::spawn(async move {
         let run = match state
             .storage
-            .create_schedule_run(NewScheduleRun::pending(schedule.id, trigger, scheduled_for))
+            .create_schedule_run(
+                NewScheduleRun::pending(schedule.id, trigger, scheduled_for)
+                    .with_authorised(schedule.message.clone(), schedule.delivery_routing.clone()),
+            )
             .await
         {
             Ok(run) => run,
@@ -1940,12 +1943,18 @@ async fn fire(
             Err(swage_core::StorageError::ConstraintViolation(_)) => {
                 let skipped = state
                     .storage
-                    .create_schedule_run(NewScheduleRun::skipped_overlap(
-                        schedule.id,
-                        trigger,
-                        scheduled_for,
-                        NewScheduleRun::OVERLAP,
-                    ))
+                    .create_schedule_run(
+                        NewScheduleRun::skipped_overlap(
+                            schedule.id,
+                            trigger,
+                            scheduled_for,
+                            NewScheduleRun::OVERLAP,
+                        )
+                        .with_authorised(
+                            schedule.message.clone(),
+                            schedule.delivery_routing.clone(),
+                        ),
+                    )
                     .await?;
                 notify_schedules_changed(&state);
                 record_firing(&state, &by.caller, &schedule, &skipped).await;
@@ -2508,10 +2517,20 @@ async fn agent_outcome(
             },
         )
         .await?;
+    let instructions = state
+        .storage
+        .get_schedule_run(run_id)
+        .await?
+        .and_then(|run| run.instructions);
     let name = state
         .storage
         .registered_secret_values()
-        .with_current(|secrets| name_in_notice(schedule, secrets));
+        .with_current(|secrets| {
+            name_in_notice_for(
+                instructions.as_deref().unwrap_or(&schedule.message),
+                secrets,
+            )
+        });
     let notice = format!("“{name}”\n\n{explanation} See the run in Swage for details.");
     let delivery_attempted =
         match delivery::send_all(state, schedule, run_id, from, &notice, Sends::Notice).await {
@@ -2587,6 +2606,7 @@ async fn refuse_missing_agent(
     // The brief may have waited in the queue after the script finished.
     // The schedule itself can have been edited since that run began.
     let run = fetch_run(state, run_id).await?;
+    let instructions = run.instructions.clone();
     let progress = if run
         .script
         .is_some_and(|script| script.result == Some(ScriptResult::WakeAgent))
@@ -2605,7 +2625,9 @@ async fn refuse_missing_agent(
         ScheduleTrouble::AgentMissing,
         &message,
         |secrets| {
-            let mut notice = format!("“{}”\n\n{message}", name_in_notice(schedule, secrets));
+            let name =
+                name_in_notice_for(instructions.as_deref().unwrap_or(&schedule.message), secrets);
+            let mut notice = format!("“{name}”\n\n{message}");
             if schedule.kind != ScheduleKind::OneShot {
                 notice.push_str(
                     "\n\nNone of its runs will go ahead until then, and you will not be sent another \
@@ -2628,7 +2650,11 @@ const NOTICE_NAME_CHARS: usize = 120;
 
 /// What a message about a schedule calls it: the opening of its instruction.
 fn name_in_notice(schedule: &Schedule, secrets: &[String]) -> String {
-    let mut message = schedule.message.clone();
+    name_in_notice_for(&schedule.message, secrets)
+}
+
+fn name_in_notice_for(instructions: &str, secrets: &[String]) -> String {
+    let mut message = instructions.to_owned();
     swage_core::secret_masking::mask_record_text(&mut message, secrets);
     excerpt(
         message.lines().next().unwrap_or_default().trim(),
@@ -2880,7 +2906,11 @@ pub(crate) async fn output_targets(
 
 /// Where a schedule's stored routing sends what its runs produce.
 fn schedule_targets(schedule: &Schedule) -> Result<Vec<DeliveryTarget>, GatewayError> {
-    let routing: DeliveryRoutingRequest = serde_json::from_value(schedule.delivery_routing.clone())
+    routing_targets(&schedule.delivery_routing)
+}
+
+fn routing_targets(delivery_routing: &serde_json::Value) -> Result<Vec<DeliveryTarget>, GatewayError> {
+    let routing: DeliveryRoutingRequest = serde_json::from_value(delivery_routing.clone())
         .map_err(|error| {
             GatewayError::ValidationError(format!("invalid stored delivery routing: {error}"))
         })?;

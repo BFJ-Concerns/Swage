@@ -2271,6 +2271,11 @@ impl ChannelLinkStore for MockStorage {
 impl InMemoryDb {
     fn insert_schedule_run(&mut self, run: NewScheduleRun) -> ScheduleRun {
         let terminal = run.state.is_terminal();
+        let (fallback_instructions, fallback_routing) = self
+            .schedules
+            .get(&run.schedule_id)
+            .map(|s| (Some(s.message.clone()), Some(s.delivery_routing.clone())))
+            .unwrap_or((None, None));
         let created = ScheduleRun {
             id: Uuid::new_v4(),
             schedule_id: run.schedule_id,
@@ -2282,6 +2287,8 @@ impl InMemoryDb {
             turn_id: None,
             gate: None,
             script: None,
+            instructions: run.instructions.or(fallback_instructions),
+            delivery_routing: run.delivery_routing.or(fallback_routing),
             sending_notice: false,
             delivery_interruption: None,
             output_text: None,

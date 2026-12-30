@@ -1021,3 +1021,171 @@ async fn a_new_secret_across_a_receipt_never_starts_the_message_over() {
     assert_eq!(statuses(&after), [Uncertain]);
     assert!(after.deliveries[0].partly_received);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_report_never_goes_to_a_destination_added_after_start_and_respects_withdrawals() {
+    use swage_core::{FinishReason, StreamChunk};
+    use swage_storage::ScheduleStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("swage.db");
+    let storage = Arc::new(swage_storage::SqliteStorage::open(&store_path).unwrap());
+    let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
+        vec![
+            StreamChunk::Delta {
+                content: "Report for A".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+        storage.clone(),
+        None,
+    )
+    .await;
+
+    let first = Destination::new([]).await;
+    let second = Destination::new([]).await;
+    let mut create = request("true", ScriptFollowUp::WakeAgent);
+    create.message = "Prepare report A".into();
+    create.script = None;
+    create.session = SessionPolicy::Continuation { session_id };
+    create.routing = Some(to(&[&first]));
+    let id = crate::schedule::create_schedule(&state, create, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+
+    // 1. Replace A with B while the run is queued behind a busy conversation,
+    //    then restart the store before draining.
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let queued = crate::schedule::trigger_schedule(&state, id)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(queued.state, ScheduleRunState::Pending);
+
+    crate::schedule::update_schedule(
+        &state,
+        id,
+        wire::UpdateScheduleRequest {
+            message: Some("Prepare unrelated report B".into()),
+            routing: Some(to(&[&second])),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Reopen the SQLite store to prove the run's authorised destinations and
+    // instructions survive a restart while queued.
+    drop(state);
+    drop(storage);
+    let reopened = Arc::new(swage_storage::SqliteStorage::open(&store_path).unwrap());
+    let (restarted_state, _) = crate::test_support::make_state_with_storage_and_root(
+        vec![
+            StreamChunk::Delta {
+                content: "Report for A".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+        reopened.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reopened
+            .recover_incomplete_schedule_runs(crate::shutdown::SCHEDULE_INTERRUPTION_REASON)
+            .await
+            .unwrap(),
+        0,
+        "a queued run still in turn_queue is left to its drain"
+    );
+
+    let _ = crate::turn_queue::drain_queue(&restarted_state, session_id).await;
+
+    assert!(
+        second.received().is_empty(),
+        "an address added after authorisation must never receive an older run"
+    );
+    assert!(
+        first.received().is_empty(),
+        "a withdrawn destination must not receive the output automatically"
+    );
+    let settled = latest_run(&restarted_state, id).await;
+    assert_eq!(settled.state, ScheduleRunState::Failed);
+    assert_eq!(settled.output_text.as_deref(), Some("Report for A"));
+    assert_eq!(statuses(&settled), [Failed]);
+    let problem = settled.deliveries[0].problem.as_deref().unwrap_or_default();
+    assert!(
+        problem.contains("removed from the schedule"),
+        "withheld delivery must explain why it needs a new decision: {problem}"
+    );
+    let recorded = reopened.get_schedule_run(settled.id).await.unwrap().unwrap();
+    assert_eq!(recorded.instructions.as_deref(), Some("Prepare report A"));
+
+    // An explicit Send again delivers only to the run's original destination A.
+    let resent = send_run_again(
+        &restarted_state,
+        id,
+        settled.id,
+        Default::default(),
+        RouteCaller::PERSON,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resent.state, ScheduleRunState::Completed);
+    assert_eq!(first.received(), ["Report for A"]);
+    assert!(second.received().is_empty());
+
+    // 2. Keep B and add a third destination C while a second run is queued:
+    //    B still receives the report, while newly added C receives nothing.
+    let third = Destination::new([]).await;
+    let (state2, _) = crate::test_support::make_state_with_storage_and_root(
+        vec![
+            StreamChunk::Delta {
+                content: "Report for B".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+        reopened.clone(),
+        None,
+    )
+    .await;
+    state2
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let queued2 = crate::schedule::trigger_schedule(&state2, id)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(queued2.state, ScheduleRunState::Pending);
+
+    crate::schedule::update_schedule(
+        &state2,
+        id,
+        wire::UpdateScheduleRequest {
+            routing: Some(to(&[&second, &third])),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    state2.vacate_session(session_id).await;
+    let _ = crate::turn_queue::drain_queue(&state2, session_id).await;
+
+    assert_eq!(second.received(), ["Report for B"]);
+    assert!(
+        third.received().is_empty(),
+        "an address added beside an existing destination must not receive an older run"
+    );
+    let settled2 = latest_run(&state2, id).await;
+    assert_eq!(settled2.state, ScheduleRunState::Completed);
+    assert_eq!(statuses(&settled2), [Sent]);
+}

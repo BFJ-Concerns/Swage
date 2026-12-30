@@ -209,6 +209,9 @@ CREATE TABLE schedule_runs (
     active_notice  TEXT CHECK (active_notice IN ('script_failed', 'agent_missing')),
     -- The script as this run ran it and what came of it, as JSON.
     script_json    TEXT,
+    -- The schedule's instructions and destinations as authorised when this run began.
+    instructions   TEXT,
+    delivery_json  TEXT,
     output_text    TEXT,
     sending_notice INTEGER NOT NULL DEFAULT 0 CHECK (sending_notice IN (0, 1)),
     delivery_interruption TEXT,

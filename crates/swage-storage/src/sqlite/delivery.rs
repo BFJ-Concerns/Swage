@@ -381,10 +381,20 @@ impl DeliveryStore for SqliteStorage {
             }
             tx.execute("DELETE FROM schedule_deliveries WHERE run_id = ?1", [&run_id])?;
             for (position, target) in (0u32..).zip(&new.targets) {
+                let withdrawn = new
+                    .withdrawn
+                    .iter()
+                    .find(|(pos, _)| *pos == position)
+                    .map(|(_, reason)| reason.as_str());
+                let status = if withdrawn.is_some() {
+                    "failed"
+                } else {
+                    "waiting"
+                };
                 tx.execute(
                     "INSERT INTO schedule_deliveries
-                     (run_id, position, session_id, turn_id, target_json, content, status, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', ?7)",
+                     (run_id, position, session_id, turn_id, target_json, content, status, error, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         run_id,
                         position,
@@ -392,6 +402,8 @@ impl DeliveryStore for SqliteStorage {
                         new.turn_id.map(|id| id.to_string()),
                         target.to_string(),
                         new.content,
+                        status,
+                        withdrawn,
                         Utc::now().to_rfc3339(),
                     ],
                 )?;

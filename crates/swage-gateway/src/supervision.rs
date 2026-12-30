@@ -358,6 +358,8 @@ mod tests {
                 errors: String::new(),
                 problem: None,
             }),
+            instructions: None,
+            delivery_routing: None,
             sending_notice: false,
             delivery_interruption: None,
             output_text: None,

@@ -88,10 +88,16 @@ impl Until<'_> {
     }
 }
 
-/// Send `content` to every destination of `schedule`, as what `run_id` has
-/// to say. `session_id` is the conversation it came from, where it came from
-/// one. Nothing is sent that could not first be recorded. Answers what did
-/// not arrive or may not have, and `None` where all of it did.
+const WITHDRAWN_DESTINATION_REASON: &str =
+    "This destination was removed from the schedule before this run finished.";
+
+/// Send `content` to every destination authorised for `run_id` that is still
+/// configured on its schedule. Destinations added after the run was
+/// authorised are never sent to; destinations removed since are recorded as
+/// unsent so the withdrawal is respected and still visible for a new decision.
+/// `session_id` is the conversation it came from, where it came from one.
+/// Nothing is sent that could not first be recorded. Answers what did not
+/// arrive or may not have, and `None` where all of it did.
 pub(super) async fn send_all(
     state: &AppState,
     schedule: &Schedule,
@@ -100,11 +106,27 @@ pub(super) async fn send_all(
     content: &str,
     sends: Sends,
 ) -> Result<Option<String>, GatewayError> {
-    let targets = super::schedule_targets(schedule)?
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<Result<_, _>>()
-        .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
+    let run = state.storage.get_schedule_run(run_id).await?;
+    let authorised_routing = run
+        .as_ref()
+        .and_then(|run| run.delivery_routing.as_ref())
+        .unwrap_or(&schedule.delivery_routing);
+    let authorised = super::routing_targets(authorised_routing)?;
+    let current = match state.storage.get_schedule(schedule.id).await? {
+        Some(live) => super::schedule_targets(&live)?,
+        None => Vec::new(),
+    };
+    let mut targets = Vec::with_capacity(authorised.len());
+    let mut withdrawn = Vec::new();
+    for (position, target) in authorised.iter().enumerate() {
+        targets.push(
+            serde_json::to_value(target)
+                .map_err(|error| GatewayError::ValidationError(error.to_string()))?,
+        );
+        if !current.contains(target) {
+            withdrawn.push((position as u32, WITHDRAWN_DESTINATION_REASON.to_owned()));
+        }
+    }
     let _sending = SendingRun::begin(state, run_id)?;
     let deliveries = state
         .storage
@@ -113,12 +135,13 @@ pub(super) async fn send_all(
             session_id,
             turn_id,
             targets,
+            withdrawn,
             content: content.to_owned(),
             is_output: sends == Sends::Output,
         })
         .await?
         .into_iter()
-        .filter(ScheduleDelivery::is_unsent)
+        .filter(|delivery| delivery.status == RunDeliveryStatus::Waiting)
         .collect();
     // Deleting the conversation ends the run under the last request, and
     // its answer then settles what the run came to.
