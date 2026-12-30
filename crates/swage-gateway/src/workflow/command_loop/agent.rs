@@ -106,6 +106,7 @@ pub(super) async fn dispatch(
         &run.seq,
         run.inherited_worker_placement.as_ref(),
         &request,
+        &cancellation,
     )
     .await
     {

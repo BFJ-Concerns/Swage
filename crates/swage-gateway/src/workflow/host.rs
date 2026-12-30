@@ -42,6 +42,7 @@ pub(super) enum HostCommand {
         reply: oneshot::Sender<Result<AgentCallResult, WorkflowHostError>>,
     },
     ProvisionWorker {
+        cancellation: CancellationToken,
         cwd: Option<String>,
         isolation: swage_protocol::client::workflow::WorkerIsolation,
         reply: oneshot::Sender<Result<Option<ResolvedWorkerPlacement>, String>>,
@@ -290,7 +291,7 @@ impl WorkflowHost for ChannelWorkflowHost {
     async fn resolve_worker_placement(
         &self,
         request: &AgentCallRequest,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Option<ResolvedWorkerPlacement>, String> {
         let Some(isolation) = request.isolation else {
             let Some(cwd) = request.cwd.as_deref() else {
@@ -307,6 +308,7 @@ impl WorkflowHost for ChannelWorkflowHost {
         };
         let (reply, receive) = oneshot::channel();
         let _unheard = self.ask(HostCommand::ProvisionWorker {
+            cancellation,
             cwd: request.cwd.clone(),
             isolation,
             reply,

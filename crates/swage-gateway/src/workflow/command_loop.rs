@@ -612,12 +612,17 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
             }
             HostCommand::AbandonTimer { timer_id } => timer::abandon(&mut driver.parking, timer_id),
             HostCommand::ProvisionWorker {
+                cancellation,
                 cwd,
                 isolation,
                 reply,
             } => {
                 driver
-                    .inline(heard, reply, placement::provision(&run, cwd, isolation))
+                    .inline(
+                        heard,
+                        reply,
+                        placement::provision(&run, cwd, isolation, &cancellation),
+                    )
                     .await;
             }
             HostCommand::ResolveWorkerDirectory { cwd, reply } => {
