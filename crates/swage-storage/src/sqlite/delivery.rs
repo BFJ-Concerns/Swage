@@ -8,7 +8,10 @@ use swage_protocol::client::schedule::RunDeliveryStatus;
 
 use crate::model::{DeliveryRecord, NewDeliveryRecord, NewScheduleDeliveries, ScheduleDelivery};
 use crate::sqlite::SqliteStorage;
-use crate::store::{ChannelDeliverySummary, DeliveryStore};
+use crate::store::{
+    ChannelDeliverySummary, ChatDelivery, DeliveryStore, DiscardedChatInput, PendingChatTurn,
+    ReplySource,
+};
 
 fn parse_uuid(s: &str) -> rusqlite::Result<Uuid> {
     s.parse::<Uuid>().map_err(|error| {
@@ -28,12 +31,24 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
         })
 }
 
+fn read_json<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<T> {
+    serde_json::from_str(&row.get::<_, String>(index)?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
 fn row_to_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRecord> {
     let id: String = row.get(0)?;
     let session_id: Option<String> = row.get(1)?;
     let run_id: Option<String> = row.get(2)?;
     let turn_id: Option<String> = row.get(3)?;
-    let target_json: String = row.get(4)?;
     let delivered_at: String = row.get(8)?;
 
     Ok(DeliveryRecord {
@@ -41,13 +56,7 @@ fn row_to_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRecord> 
         session_id: session_id.as_deref().map(parse_uuid).transpose()?,
         run_id: run_id.as_deref().map(parse_uuid).transpose()?,
         turn_id: turn_id.as_deref().map(parse_uuid).transpose()?,
-        target: serde_json::from_str(&target_json).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                4,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })?,
+        target: read_json(row, 4)?,
         content: row.get(5)?,
         status: row.get(6)?,
         error: row.get(7)?,
@@ -216,6 +225,134 @@ pub(super) fn settle_interrupted_sends(tx: &rusqlite::Transaction<'_>) -> rusqli
 
 #[async_trait]
 impl DeliveryStore for SqliteStorage {
+    async fn pending_chat_turns(&self) -> Result<Vec<PendingChatTurn>, StorageError> {
+        self.with_conn(|conn| {
+            conn.prepare(&format!(
+                "SELECT h.session_id, t.id, t.reply_pending = 'refused' FROM turns t JOIN threads h ON h.id = t.thread_id
+                 WHERE t.reply_pending IS NOT NULL AND t.state NOT IN {}
+                 ORDER BY t.created_at, t.rowid",
+                super::turn::LIVE_TURN_STATES
+            ))?
+            .query_map([], |row| {
+                Ok(PendingChatTurn {
+                    session_id: parse_uuid(&row.get::<_, String>(0)?)?,
+                    turn_id: parse_uuid(&row.get::<_, String>(1)?)?,
+                    refused_only: row.get(2)?,
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    async fn discarded_chat_inputs(&self) -> Result<Vec<DiscardedChatInput>, StorageError> {
+        self.with_conn(|conn| {
+            conn.prepare(
+                "SELECT id, session_id, targets, message_ids FROM discarded_chat_inputs ORDER BY rowid"
+            )?.query_map([], |row| Ok(DiscardedChatInput {
+                id: parse_uuid(&row.get::<_, String>(0)?)?,
+                session_id: parse_uuid(&row.get::<_, String>(1)?)?,
+                targets: read_json(row, 2)?,
+                message_ids: read_json(row, 3)?,
+            }))?.collect()
+        }).await
+    }
+
+    async fn prepare_chat_deliveries(
+        &self,
+        source: ReplySource,
+        deliveries: &[ChatDelivery],
+    ) -> Result<bool, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let changed = match source {
+                ReplySource::Turn(id) => tx.execute(
+                    "UPDATE turns SET reply_pending = NULL WHERE id = ?1 AND reply_pending IS NOT NULL",
+                    [id.to_string()],
+                )?,
+                ReplySource::Discarded(id) => tx.execute(
+                    "DELETE FROM discarded_chat_inputs WHERE id = ?1", [id.to_string()],
+                )?,
+            };
+            if changed == 0 {
+                return Ok(false);
+            }
+            for delivery in deliveries {
+                tx.execute(
+                    "INSERT INTO pending_chat_deliveries (id, session_id, turn_id, target_json, content)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![delivery.id.to_string(), delivery.session_id.map(|id| id.to_string()),
+                        delivery.turn_id.map(|id| id.to_string()),
+                        serde_json::to_string(&delivery.target).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+                        delivery.content],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        }).await
+    }
+
+    async fn pending_chat_deliveries(&self) -> Result<Vec<ChatDelivery>, StorageError> {
+        self.with_conn(|conn| {
+            conn.prepare(
+                "SELECT id, session_id, turn_id, target_json, content, sending
+                          FROM pending_chat_deliveries ORDER BY rowid",
+            )?
+            .query_map([], |row| {
+                Ok(ChatDelivery {
+                    id: parse_uuid(&row.get::<_, String>(0)?)?,
+                    session_id: row
+                        .get::<_, Option<String>>(1)?
+                        .as_deref()
+                        .map(parse_uuid)
+                        .transpose()?,
+                    turn_id: row
+                        .get::<_, Option<String>>(2)?
+                        .as_deref()
+                        .map(parse_uuid)
+                        .transpose()?,
+                    target: serde_json::from_str(&row.get::<_, String>(3)?).ok(),
+                    content: row.get(4)?,
+                    sending: row.get(5)?,
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    async fn begin_chat_delivery(&self, id: Uuid) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE pending_chat_deliveries SET sending = 1
+                             WHERE id = ?1 AND sending = 0",
+                [id.to_string()],
+            )? > 0)
+        })
+        .await
+    }
+
+    async fn settle_chat_delivery(
+        &self,
+        id: Uuid,
+        status: &str,
+        error: Option<String>,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO delivery_records (id, session_id, turn_id, target_json, content, status, error, delivered_at)
+                 SELECT id, session_id, turn_id,
+                        CASE WHEN json_valid(target_json) THEN target_json ELSE 'null' END,
+                        content, ?2, ?3, ?4
+                 FROM pending_chat_deliveries WHERE id = ?1 AND sending = 1",
+                params![id.to_string(), status, error, Utc::now().to_rfc3339()],
+            )?;
+            tx.execute("DELETE FROM pending_chat_deliveries WHERE id = ?1 AND sending = 1", [id.to_string()])?;
+            tx.commit()
+        }).await
+    }
+
     async fn create_delivery_record(
         &self,
         delivery: NewDeliveryRecord,

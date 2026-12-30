@@ -5325,6 +5325,39 @@ impl ApprovalStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::store::DeliveryStore for MockStorage {
+    async fn pending_chat_turns(
+        &self,
+    ) -> Result<Vec<swage_storage::store::PendingChatTurn>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn discarded_chat_inputs(
+        &self,
+    ) -> Result<Vec<swage_storage::store::DiscardedChatInput>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn prepare_chat_deliveries(
+        &self,
+        _: swage_storage::store::ReplySource,
+        _: &[swage_storage::store::ChatDelivery],
+    ) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+    async fn pending_chat_deliveries(
+        &self,
+    ) -> Result<Vec<swage_storage::store::ChatDelivery>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn begin_chat_delivery(&self, _: Uuid) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+    async fn settle_chat_delivery(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: Option<String>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
     async fn begin_schedule_deliveries(
         &self,
         _: swage_storage::NewScheduleDeliveries,

@@ -257,6 +257,8 @@ CREATE TABLE turns (
     completed_at       TEXT,
     attended           INTEGER NOT NULL DEFAULT 0,
     delivery_targets   TEXT NOT NULL DEFAULT '[]',
+    -- From accepting chat input until its replies have destinations.
+    reply_pending      TEXT CHECK (reply_pending IN ('all', 'refused')),
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
     client_id          TEXT,
@@ -288,6 +290,8 @@ CREATE TABLE turns (
 CREATE INDEX idx_turns_thread_id ON turns(thread_id);
 
 CREATE INDEX idx_turns_agent_id  ON turns(agent_id);
+
+CREATE INDEX idx_turns_reply_pending ON turns(reply_pending) WHERE reply_pending IS NOT NULL;
 
 CREATE INDEX idx_turns_state     ON turns(state);
 
@@ -344,6 +348,24 @@ CREATE TABLE schedule_deliveries (
     error          TEXT,
     updated_at     TEXT NOT NULL,
     PRIMARY KEY (run_id, position)
+);
+
+-- Keep only the return addresses of a message deleted while queued.
+CREATE TABLE discarded_chat_inputs (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    targets TEXT NOT NULL,
+    message_ids TEXT NOT NULL
+);
+
+-- A reply leaves here in the same transaction that logs the receipt.
+CREATE TABLE pending_chat_deliveries (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT REFERENCES turns(id) ON DELETE CASCADE,
+    target_json TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sending INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1))
 );
 
 CREATE TABLE delivery_records (

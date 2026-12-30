@@ -316,7 +316,7 @@ fn delete_topic_rows(tx: &rusqlite::Transaction<'_>, id: Uuid) -> rusqlite::Resu
             parse_uuid(&row.get::<_, String>(0)?)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    crate::sqlite::turn_queue::record_discarded_api_requests(
+    crate::sqlite::turn_queue::record_discarded_requests(
         tx,
         crate::sqlite::turn_queue::QueueRemoval::Topic,
         id,

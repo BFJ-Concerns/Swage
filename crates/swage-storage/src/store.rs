@@ -431,8 +431,65 @@ pub struct ChannelDeliverySummary {
     pub conversation: String,
 }
 
+/// A chat input deleted before a turn took it. Its content went with it.
+pub struct DiscardedChatInput {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub targets: Vec<serde_json::Value>,
+    pub message_ids: Vec<Uuid>,
+}
+
+/// A settled turn still owing its chats an answer.
+pub struct PendingChatTurn {
+    pub session_id: Uuid,
+    pub turn_id: Uuid,
+    /// After a delegation continues, only refused neighbours remain here.
+    pub refused_only: bool,
+}
+
+/// What still needs to be resolved into individual chat deliveries.
+pub enum ReplySource {
+    Turn(Uuid),
+    Discarded(Uuid),
+}
+
+/// One destination of a chat reply. A request already under way when
+/// Swage stopped cannot safely be repeated.
+#[derive(Clone)]
+pub struct ChatDelivery {
+    pub id: Uuid,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+    /// A stored address that can no longer be read must not prevent
+    /// startup or silence the other destinations.
+    pub target: Option<swage_protocol::client::delivery::DeliveryTarget>,
+    pub content: String,
+    pub sending: bool,
+}
+
 #[async_trait]
 pub trait DeliveryStore: Send + Sync {
+    /// Conversations and ended turns whose destinations are still to be resolved.
+    async fn pending_chat_turns(&self) -> Result<Vec<PendingChatTurn>, StorageError>;
+    /// Chat messages that disappeared with a queue.
+    async fn discarded_chat_inputs(&self) -> Result<Vec<DiscardedChatInput>, StorageError>;
+    /// Replace the source with all its destinations in one write. False if the source has gone.
+    async fn prepare_chat_deliveries(
+        &self,
+        source: ReplySource,
+        deliveries: &[ChatDelivery],
+    ) -> Result<bool, StorageError>;
+    /// Replies left over from the previous process, read before sending starts.
+    async fn pending_chat_deliveries(&self) -> Result<Vec<ChatDelivery>, StorageError>;
+    /// Claim a waiting request before it leaves. False if it has already gone.
+    async fn begin_chat_delivery(&self, id: Uuid) -> Result<bool, StorageError>;
+    /// Move an attempt to the delivery log with its outcome.
+    async fn settle_chat_delivery(
+        &self,
+        id: Uuid,
+        status: &str,
+        error: Option<String>,
+    ) -> Result<(), StorageError>;
     async fn create_delivery_record(
         &self,
         delivery: NewDeliveryRecord,
@@ -3743,6 +3800,33 @@ mod tests {
 
     #[async_trait]
     impl DeliveryStore for StubStorage {
+        async fn pending_chat_turns(&self) -> Result<Vec<PendingChatTurn>, StorageError> {
+            unimplemented!()
+        }
+        async fn discarded_chat_inputs(&self) -> Result<Vec<DiscardedChatInput>, StorageError> {
+            unimplemented!()
+        }
+        async fn prepare_chat_deliveries(
+            &self,
+            _: ReplySource,
+            _: &[ChatDelivery],
+        ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn pending_chat_deliveries(&self) -> Result<Vec<ChatDelivery>, StorageError> {
+            unimplemented!()
+        }
+        async fn begin_chat_delivery(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn settle_chat_delivery(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
         async fn create_delivery_record(
             &self,
             _: NewDeliveryRecord,

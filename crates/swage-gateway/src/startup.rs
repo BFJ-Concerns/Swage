@@ -505,6 +505,10 @@ async fn run_admitted(
         }
     }
 
+    let outstanding_replies = crate::channel_gateway::OutstandingReplies::read(&state)
+        .await
+        .map_err(|error| format!("Could not read outstanding chat replies: {error}"))?;
+
     match crate::plugin::reply_control::end_unfinished(&state).await {
         Ok(0) => {}
         Ok(n) => info!("Recorded {n} reply control(s) as interrupted by a previous shutdown"),
@@ -763,6 +767,7 @@ async fn run_admitted(
         let stopping = background_shutdown.clone();
         tokio::spawn(async move {
             if !stopping.is_cancelled() {
+                outstanding_replies.deliver(&state).await;
                 match crate::turn_queue::drain_queues_at_startup(&state).await {
                     Ok(0) => {}
                     Ok(count) => info!(count, "draining turn queues left by the previous process"),

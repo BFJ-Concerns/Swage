@@ -552,3 +552,285 @@ async fn shutdown_allows_a_telegram_request_its_configured_time_to_finish() {
     drop(sending);
     waiting.await;
 }
+
+/// Stop between the recorded ending and the caller sending its reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_sends_a_settled_chats_reply_once_without_running_the_turn_again() {
+    let chat = Chat::open().await;
+    let state = gateway(vec![says("Saved answer")]);
+    let session = chats_session(&state).await;
+    let ended = run_channel_turn(
+        &state,
+        session,
+        "Hello".into(),
+        &[ReplyDestination::Named(chat.target())],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ended.state, TurnState::Completed);
+    assert!(chat.received().is_empty());
+    for _ in 0..2 {
+        OutstandingReplies::read(&state)
+            .await
+            .unwrap()
+            .deliver(&state)
+            .await;
+        assert_eq!(chat.received(), ["Saved answer"]);
+    }
+    assert_eq!(
+        state
+            .storage
+            .list_turns_by_thread(ended.thread_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_conversation_before_its_queue_runs_tells_the_waiting_chat_once() {
+    let state = gateway(vec![]);
+    let chat = Chat::open().await;
+    let session = chats_session(&state).await;
+    send_behind_a_turn(&state, &chat, session, "Hello").await;
+    assert!(state.storage.delete_session(session).await.unwrap());
+    state.vacate_session(session).await;
+    for _ in 0..2 {
+        drain_channel_queue_checked(&state).await.unwrap();
+    }
+    assert_eq!(chat.received(), [reply::Reply::conversation_deleted().text]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_route_cannot_silence_the_other_chats_in_a_batch() {
+    let state = gateway(vec![says("Saved answer")]);
+    let session = chats_session(&state).await;
+    let chat = Chat::open().await;
+    send_behind_a_turn(&state, &chat, session, "First").await;
+    let thread = resolve_thread_for_session(state.storage.as_ref(), session, None)
+        .await
+        .unwrap();
+    state
+        .storage
+        .enqueue_turn_input(swage_storage::model::NewQueuedTurnInput {
+            own_turn: false,
+            requested_model: None,
+            turn_options: None,
+            skill_names: Vec::new(),
+            delivery_targets: vec![serde_json::json!({"kind": "unknown"})],
+            attended: false,
+            client_id: None,
+            session_id: session,
+            thread_id: thread.id,
+            origin: swage_storage::MessageOrigin::User,
+            content: "Other message".into(),
+            attachments: Vec::new(),
+            schedule_run_id: None,
+            channel_message_ids: Vec::new(),
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+    drain(&state, session).await;
+    assert_eq!(chat.received(), ["Saved answer"]);
+    let messages = state
+        .storage
+        .list_messages_by_thread(thread.id)
+        .await
+        .unwrap();
+    assert!(messages.iter().any(|message| message.origin
+        == swage_storage::MessageOrigin::Platform
+        && message.content.contains("destination")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_sends_only_the_outstanding_copy_and_warns_about_the_missing_receipt() {
+    let first = Chat::open().await;
+    let second = Chat::open().await;
+    let state = gateway(vec![says("Saved answer")]);
+    let session = chats_session(&state).await;
+    let targets = [first.target(), second.target()];
+    let ended = run_channel_turn(
+        &state,
+        session,
+        "Hello".into(),
+        &targets.clone().map(ReplyDestination::Named),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let planned = pending::for_targets(Some((session, ended.id)), &targets, "Saved answer");
+    assert!(
+        state
+            .storage
+            .prepare_chat_deliveries(ReplySource::Turn(ended.id), &planned)
+            .await
+            .unwrap()
+    );
+    assert!(
+        state
+            .storage
+            .begin_chat_delivery(planned[0].id)
+            .await
+            .unwrap()
+    );
+    // The first site accepted the POST, but Swage stopped before saving its receipt.
+    assert!(
+        deliver_to_target(
+            &state,
+            Some(session),
+            &DeliveryAttribution {
+                turn_id: Some(ended.id),
+                ..Default::default()
+            },
+            &targets[0],
+            "Saved answer",
+            || true
+        )
+        .await
+        .is_ok()
+    );
+
+    for _ in 0..2 {
+        OutstandingReplies::read(&state)
+            .await
+            .unwrap()
+            .deliver(&state)
+            .await;
+    }
+    assert_eq!(first.received(), ["Saved answer"]);
+    assert_eq!(second.received(), ["Saved answer"]);
+    let log = state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(log.len(), 2);
+    for (target, status) in targets.iter().zip(["uncertain", "sent"]) {
+        let address = serde_json::to_value(target).unwrap();
+        assert!(log.iter().any(|record| record.target == address
+            && record.turn_id == Some(ended.id)
+            && record.status == status));
+    }
+    let messages = state
+        .storage
+        .list_messages_by_thread(ended.thread_id)
+        .await
+        .unwrap();
+    assert!(messages.iter().any(|message| message.origin
+        == swage_storage::MessageOrigin::Platform
+        && message.content.contains("may have arrived")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_tells_a_queued_chat_that_its_turn_failed() {
+    let state = gateway(vec![]);
+    let chat = Chat::open().await;
+    let session = chats_session(&state).await;
+    send_behind_a_turn(&state, &chat, session, "Hello").await;
+    state.vacate_session(session).await;
+    let batch = state
+        .storage
+        .drain_queued_turn_inputs(session, "gateway")
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .storage
+        .update_turn_state(batch.turn.id, TurnState::Failed)
+        .await
+        .unwrap();
+    OutstandingReplies::read(&state)
+        .await
+        .unwrap()
+        .deliver(&state)
+        .await;
+    let replies = chat.received();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].contains("No answer"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_continuation_answers_a_chat_whose_agent_was_delegating() {
+    let state = gateway(vec![says("Finished after restart")]);
+    let chat = Chat::open().await;
+    let session = chats_session(&state).await;
+    let thread = resolve_thread_for_session(state.storage.as_ref(), session, None)
+        .await
+        .unwrap();
+    state
+        .storage
+        .create_attributed_turn(
+            swage_storage::model::NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: TurnState::Delegating,
+                user_input: Some("Ask a colleague".into()),
+                parent_turn_id: None,
+            },
+            swage_storage::model::TurnAttribution {
+                delivery_targets: stored_destinations(&[ReplyDestination::Named(chat.target())])
+                    .unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    crate::shutdown::recover_orphaned_turns_at_startup(&state)
+        .await
+        .unwrap();
+    OutstandingReplies::read(&state)
+        .await
+        .unwrap()
+        .deliver(&state)
+        .await;
+    assert!(chat.received().is_empty());
+    crate::turn_queue::drain_queue(&state, session)
+        .await
+        .unwrap();
+    assert_eq!(chat.received(), ["Finished after restart"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_saved_address_does_not_block_recovery_of_other_copies() {
+    let state = gateway(vec![says("Saved answer")]);
+    let session = chats_session(&state).await;
+    let chat = Chat::open().await;
+    let ended = run_channel_turn(
+        &state,
+        session,
+        "Hello".into(),
+        &[ReplyDestination::Named(chat.target())],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut plan = pending::for_targets(
+        Some((session, ended.id)),
+        &[DeliveryTarget::LocalStorage, chat.target()],
+        "Saved answer",
+    );
+    plan[0].target = None;
+    assert!(
+        state
+            .storage
+            .prepare_chat_deliveries(ReplySource::Turn(ended.id), &plan)
+            .await
+            .unwrap()
+    );
+    OutstandingReplies::read(&state)
+        .await
+        .unwrap()
+        .deliver(&state)
+        .await;
+    assert_eq!(chat.received(), ["Saved answer"]);
+    let log = state.storage.list_delivery_records().await.unwrap();
+    assert!(log.iter().any(|entry| entry.status == "failed"));
+    let messages = state
+        .storage
+        .list_messages_by_thread(ended.thread_id)
+        .await
+        .unwrap();
+    assert!(messages.iter().any(|message| message.origin
+        == swage_storage::MessageOrigin::Platform
+        && message.content.contains("destination")));
+}

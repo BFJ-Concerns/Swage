@@ -54,14 +54,38 @@ impl QueueRemoval {
     }
 }
 
-/// Record each API request the deletion `removal` of `id` takes from the
-/// queue, so polling its turn ID still says what became of it. Call it in
-/// the deleting transaction, before the delete.
-pub(super) fn record_discarded_api_requests(
+/// Keep the outcome of queued requests for chats and for callers polling
+/// a turn ID. Call in the deleting transaction, before the delete.
+pub(super) fn record_discarded_requests(
     tx: &rusqlite::Transaction<'_>,
     removal: QueueRemoval,
     id: Uuid,
 ) -> rusqlite::Result<()> {
+    // Removing the queue must not put the same messages back in the
+    // inbox. Retain only the addresses for a notice, never the question.
+    tx.execute(
+        &format!(
+            "INSERT INTO discarded_chat_inputs (id, session_id, targets, message_ids)
+             SELECT q.id, session_id, delivery_targets,
+                    (SELECT json_group_array(message_id) FROM turn_queue_channel_messages
+                     WHERE queued_id = q.id)
+             FROM turn_queue q WHERE ({}) AND origin = 'user'
+               AND (delivery_targets <> '[]' OR EXISTS (
+                    SELECT 1 FROM turn_queue_channel_messages WHERE queued_id = q.id))",
+            removal.rows(),
+        ),
+        [id.to_string()],
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE channel_inbound_messages SET state = 'discarded', discard_reason = ?2
+             WHERE state = 'pending' AND id IN (
+                 SELECT message_id FROM turn_queue_channel_messages
+                 WHERE queued_id IN (SELECT id FROM turn_queue WHERE {}))",
+            removal.rows(),
+        ),
+        params![id.to_string(), removal.reason()],
+    )?;
     let discarded = {
         let mut stmt = tx.prepare(&format!(
             "WITH claiming AS (
@@ -428,9 +452,14 @@ impl TurnQueueStore for SqliteStorage {
             let tx = conn.unchecked_transaction()?;
             // Consume the recovery mark in the same transaction as the queue
             // write, so a second startup cannot enqueue this parent again.
+            // The continuation answers the admitted inputs. A neighbour
+            // refused at admission still needs its own answer.
             let interrupted = tx.execute(
                 "UPDATE turns SET state = 'interrupted', completed_at = COALESCE(completed_at, ?2),
-                 failure_message = COALESCE(failure_message, ?5), resume_delegation = 0
+                 failure_message = COALESCE(failure_message, ?5), resume_delegation = 0,
+                 reply_pending = CASE WHEN reply_pending IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM turn_input_accounts WHERE batch_turn_id = ?1 AND outcome = 'refused'
+                 ) THEN 'refused' END
                  WHERE id = ?1 AND (state = 'delegating' OR resume_delegation) AND parent_turn_id IS NULL
                    AND thread_id = ?3
                    AND EXISTS (SELECT 1 FROM threads WHERE id = ?3 AND session_id = ?4)",
@@ -584,8 +613,8 @@ impl TurnQueueStore for SqliteStorage {
             let delivery_targets_json = serde_json::to_string(&attribution.delivery_targets)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             match tx.execute(
-                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, parent_turn_id, attended, delivery_targets, automation_owned, limits_handed_on_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10)",
+                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, parent_turn_id, attended, delivery_targets, automation_owned, limits_handed_on_json, reply_pending)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, CASE WHEN ?11 THEN 'all' END)",
                 params![
                     turn_id.to_string(),
                     thread_id.to_string(),
@@ -597,6 +626,8 @@ impl TurnQueueStore for SqliteStorage {
                     &delivery_targets_json,
                     attribution.automation_owned,
                     crate::sqlite::json_text(attribution.limits_handed_on.as_ref()),
+                    queued.iter().any(|item| !item.delivery_targets.is_empty() || !item.channel_message_ids.is_empty()
+                        || item.turn_options.as_ref().is_some_and(|options| !options.resume_schedules.is_empty())),
                 ],
             ) {
                 Ok(_) => {}

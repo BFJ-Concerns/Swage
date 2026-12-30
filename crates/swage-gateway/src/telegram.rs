@@ -1898,6 +1898,11 @@ mod tests {
         )
         .await
         .unwrap();
+        crate::channel_gateway::OutstandingReplies::read(state)
+            .await
+            .unwrap()
+            .deliver(state)
+            .await;
         crate::turn_queue::drain_queues_at_startup(state)
             .await
             .unwrap();
@@ -2484,6 +2489,96 @@ mod tests {
         );
         let sent = telegram.sent.lock().unwrap().clone();
         assert_eq!(sent.last().unwrap().text, "batched reply");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fresh_telegram_message_starts_work_after_stop() {
+        let (base_url, telegram) = start_mock_telegram().await;
+        let client = connect_mock_client(base_url).await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let (started, ready) = oneshot::channel();
+        let (_hold, wait) = oneshot::channel();
+        let (next, _) = oneshot::channel();
+        let (release, go) = oneshot::channel();
+        release.send(()).unwrap();
+        let provider = GatedProvider::new(vec![
+            (started, wait, "stopped reply"),
+            (next, go, "fresh answer"),
+        ]);
+        let state = test_state(storage.clone(), provider, client.clone());
+        Box::pin(link_chat(&state, &client, &telegram, 1, 777)).await;
+        let session = storage
+            .find_session_by_channel_origin("telegram", &client.bot_id().unwrap(), "777")
+            .await
+            .unwrap()
+            .unwrap();
+        telegram.push_update(2, 777, "First");
+        Box::pin(poll_once(&state, &client)).await.unwrap();
+        ready.await.unwrap();
+        crate::turn::cancel_turn(&state, session.id).await.unwrap();
+        telegram
+            .wait_for_reply(
+                "777",
+                "No answer came to your message. The agent was stopped before it finished.",
+            )
+            .await;
+
+        telegram.push_update(3, 777, "Another question");
+        Box::pin(poll_once(&state, &client)).await.unwrap();
+        telegram.wait_for_reply("777", "fresh answer").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_waiting_telegram_message_tells_its_chat_and_retires_the_inbox_row() {
+        let (base_url, telegram) = start_mock_telegram().await;
+        let client = connect_mock_client(base_url).await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = test_state(storage.clone(), MockProvider::new(vec![]), client.clone());
+        Box::pin(link_chat(&state, &client, &telegram, 1, 777)).await;
+        let session = storage
+            .find_session_by_channel_origin("telegram", &client.bot_id().unwrap(), "777")
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .occupy_session(session.id, CancellationToken::new())
+            .await;
+        telegram.push_update(2, 777, "Still waiting");
+        Box::pin(poll_once(&state, &client)).await.unwrap();
+        assert_eq!(
+            state
+                .storage
+                .list_queued_turn_inputs(session.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(storage.delete_session(session.id).await.unwrap());
+        state.vacate_session(session.id).await;
+        assert!(
+            storage
+                .list_pending_channel_origins()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for _ in 0..2 {
+            crate::channel_gateway::drain_channel_queue_checked(&state)
+                .await
+                .unwrap();
+        }
+        let notice = crate::channel_gateway::reply::Reply::conversation_deleted();
+        assert_eq!(
+            telegram
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sent| sent.chat_id == "777" && sent.text == notice.text)
+                .count(),
+            1
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
