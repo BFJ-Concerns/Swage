@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use swage_context::orientation::AvailableSkill;
+use swage_context::orientation::{AvailableSkill, available_skill_list};
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
 use swage_protocol::client::context::ToolDefinitionReport;
 use swage_tool::dispatch::ToolDispatcher;
@@ -227,10 +227,19 @@ pub(super) async fn prepare(
     ) else {
         return full(dispatcher);
     };
-    if plan.listed.is_empty() {
+    let budget = (window / 20).clamp(256, 1500);
+    // A short skills list alone need not introduce three tools or change
+    // how the session learns about a tool added to its full set later.
+    if plan.listed.is_empty()
+        || (standing.is_none()
+            && plan
+                .listed
+                .iter()
+                .all(|entry| matches!(entry, Entry::Skill(_)))
+            && tokeniser.count_text(&available_skill_list(skills, true)) <= budget)
+    {
         return full(dispatcher);
     }
-    let budget = (window / 20).clamp(256, 1500);
     let listing = plan
         .listing(tokeniser, budget, |entries, budget| {
             render(entries, tokeniser, budget)
@@ -244,6 +253,14 @@ fn choose(sizes: &[ToolDefinitionReport], window: usize) -> BTreeSet<String> {
     // These are the tools an agent often needs without being asked for
     // them. Keep space for the listing, the person's message and the reply.
     let mut remaining = (window / 5).min(5750);
+    // A specialist's entire set can cost less than the common tools.
+    // Keep it intact even if none of its tools are on the priority list.
+    let ordinary = sizes
+        .iter()
+        .filter(|tool| !matches!(tool.name.as_str(), SEARCH_TOOL | HELP_TOOL));
+    if ordinary.clone().map(|tool| tool.token_count).sum::<usize>() <= remaining {
+        return ordinary.map(|tool| tool.name.clone()).collect();
+    }
     let mut chosen = BTreeSet::new();
     for name in [
         SKILL_ACTIVATE_TOOL,

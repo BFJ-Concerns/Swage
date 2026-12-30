@@ -125,6 +125,21 @@ pub struct AvailableSkill {
     pub trigger: String,
 }
 
+/// The full skills list, also used to measure whether it fits in the opening.
+pub fn available_skill_list(available: &[AvailableSkill], can_activate: bool) -> String {
+    let mut skills = String::from("## Skills available in this session\n");
+    skills.push_str(if can_activate {
+        SKILL_LOADING
+    } else {
+        "The operator can load a skill by typing a slash and its name."
+    });
+    skills.push('\n');
+    for skill in available {
+        skills.push_str(&format!("- {} — {}\n", skill.name, skill.trigger));
+    }
+    skills
+}
+
 // ── Element ───────────────────────────────────────────────────────────────────
 
 /// Identity, record coverage and platform notes. Every kind of session reads
@@ -731,16 +746,10 @@ impl OrientationElement {
                 listing.as_str(),
             ));
         } else if !self.available_skills.is_empty() {
-            let mut skills = String::from("## Skills available in this session\n");
-            skills.push_str(if self.offered_tools.contains("skill_activate") {
-                SKILL_LOADING
-            } else {
-                "The operator can load a skill by typing a slash and its name."
-            });
-            skills.push('\n');
-            for skill in &self.available_skills {
-                skills.push_str(&format!("- {} — {}\n", skill.name, skill.trigger));
-            }
+            let skills = available_skill_list(
+                &self.available_skills,
+                self.offered_tools.contains("skill_activate"),
+            );
             blocks.push(OpeningPart::new(
                 "available_skills",
                 "Skills available in this session",

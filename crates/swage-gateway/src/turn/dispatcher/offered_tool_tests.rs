@@ -293,29 +293,14 @@ async fn a_tool_that_cannot_work_here_is_not_offered() {
     }
 }
 
-/// The tools in the first request of a new session, and every text of it: the
-/// instructions, and what each tool says of itself and its parameters.
-async fn opening(
-    config: swage_config::ResolvedConfig,
+async fn first_request(
+    config: &swage_config::ResolvedConfig,
     skills: &[(&str, bool)],
-) -> (Vec<serde_json::Value>, Vec<String>) {
-    fn texts(value: &serde_json::Value, found: &mut Vec<String>) {
-        match value {
-            serde_json::Value::String(text) => found.push(text.clone()),
-            serde_json::Value::Array(items) => items.iter().for_each(|item| texts(item, found)),
-            serde_json::Value::Object(fields) => {
-                for (name, field) in fields {
-                    found.push(name.clone());
-                    texts(field, found);
-                }
-            }
-            _ => {}
-        }
-    }
+) -> swage_core::CompletionRequest {
     let (provider, request) = CapturingProvider::new(vec![StreamChunk::Done {
         finish_reason: None,
     }]);
-    let (state, topic, _root) = install(&config, skills, provider).await;
+    let (state, topic, _root) = install(config, skills, provider).await;
     let session = new_session(topic.id);
     let session = state.storage.create_session(session).await.unwrap();
     let thread = NewThread {
@@ -336,7 +321,41 @@ async fn opening(
     )
     .await
     .unwrap();
-    let request = request.lock().unwrap().take().unwrap();
+    request.lock().unwrap().take().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_conversation_leaves_room_for_work_in_a_32k_window() {
+    use swage_context::tokeniser::Tokeniser;
+
+    let config = swage_config::ResolvedConfig::default();
+    let first = first_request(&config, &[("email", true)]).await;
+    let tokeniser = crate::turn::assembly_tokeniser(&config);
+    let tokens = tokeniser.count_messages(&first.messages)
+        + tokeniser.count_text(&serde_json::to_string(&first.tool_definitions).unwrap());
+    assert!(tokens <= 10000, "New conversation takes {tokens} tokens");
+}
+
+/// The tools in the first request of a new session, and every text of it: the
+/// instructions, and what each tool says of itself and its parameters.
+async fn opening(
+    config: swage_config::ResolvedConfig,
+    skills: &[(&str, bool)],
+) -> (Vec<serde_json::Value>, Vec<String>) {
+    fn texts(value: &serde_json::Value, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => found.push(text.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|item| texts(item, found)),
+            serde_json::Value::Object(fields) => {
+                for (name, field) in fields {
+                    found.push(name.clone());
+                    texts(field, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let request = first_request(&config, skills).await;
     let mut said = Vec::new();
     texts(&serde_json::to_value(&request).unwrap(), &mut said);
     (request.tool_definitions, said)
@@ -1004,7 +1023,6 @@ async fn tool_context_working_directory_is_passed_during_tool_execution() {
 async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
     use crate::test_support::CapturingMultiRoundProvider;
     use serde_json::{Value, json};
-    use swage_context::tokeniser::Tokeniser;
     use swage_core::ToolReplayPart;
 
     let mut config = allowing(&["*"]);
@@ -1090,10 +1108,6 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
     }
     let requests = requests.lock().unwrap();
     let first = &requests[0];
-    let tokeniser = crate::turn::assembly_tokeniser(&config);
-    let tokens = tokeniser.count_messages(&first.messages)
-        + tokeniser.count_text(&serde_json::to_string(&first.tool_definitions).unwrap());
-    assert!(tokens < 10500, "New conversation takes {tokens} tokens");
     assert!(
         first
             .tool_definitions

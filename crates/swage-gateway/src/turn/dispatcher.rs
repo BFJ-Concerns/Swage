@@ -2130,7 +2130,7 @@ impl DispatcherEnvironment {
             .with_call_policy(call_policy)
         };
         // Bind to the scope after plugins join, before deriving the nested
-        // registries. A specialist with a short list keeps that list.
+        // registries. The opening decides what fits once it has the schemas.
         let registry = if self.advertisement_filter.is_none()
             && [
                 swage_context::tool_discovery::SEARCH_TOOL,
@@ -2138,15 +2138,6 @@ impl DispatcherEnvironment {
             ]
             .into_iter()
             .all(|name| tool_permission_offers(&permissions, name))
-            && registry
-                .list()
-                .into_iter()
-                .filter(|name| {
-                    registry.is_listed(name) && tool_permission_offers(&permissions, name)
-                })
-                .take(7)
-                .count()
-                > 6
         {
             let mut scoped = registry.withholding(&[]);
             let view = ToolDispatcher::new(
