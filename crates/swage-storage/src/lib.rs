@@ -28,7 +28,7 @@ pub use model::{
     AGENT_SUPPLIED_EXTRACTOR, ActingAgent, ActiveSkillRecord, AgentDefinition, AgentMessage,
     ApprovalRequest, ApprovalState, Attachment, AttachmentKind, AttachmentScopeKind,
     AttachmentStatus, AuditCursor, AuditEvent, AuditEventFilter, BackgroundJob, BackgroundJobKind,
-    BackgroundJobState, BoardRefusal, BoardResult, ChannelInboundMessage,
+    BackgroundJobState, BoardPrefix, BoardRefusal, BoardResult, ChannelInboundMessage,
     ChannelInboundMessageState, ChannelLink, ChatDeliveryStatus, ChatQuestionDelivery,
     ContextSnapshotRecord, CurationAssertion, CurationAssertionKind, DeliveryRecord,
     DrainedTurnQueue, ExtractionDerivation, GateConfig, GateDecision, GateObservation, GateVerdict,

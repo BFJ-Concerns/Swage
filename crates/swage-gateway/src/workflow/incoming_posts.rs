@@ -33,6 +33,7 @@
 use std::fmt::Write as _;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use swage_core::board_post::{heading, marked_body};
 use uuid::Uuid;
 
 /// One delivery to one member worker.
@@ -147,10 +148,9 @@ impl IncomingPost<'_> {
         }
         let _ = write!(
             text,
-            ", {}\npost_id: {}, seq {}",
+            ", {}\n{}",
             self.posted_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-            self.post_id,
-            self.seq
+            heading(self.post_id, self.seq)
         );
         if let Some(answered) = self.reply_to {
             let _ = write!(text, ", in reply to post_id {answered}");
@@ -184,11 +184,8 @@ impl IncomingPost<'_> {
         };
         text.push_str(&note);
         if let Some(body) = shown {
-            let _ = write!(
-                text,
-                "\n<post {id}>\n{body}\n</post {id}>",
-                id = self.post_id
-            );
+            text.push('\n');
+            text.push_str(&marked_body(self.post_id, body));
         }
     }
 }

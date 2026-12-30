@@ -1415,6 +1415,25 @@ fn list_changes(before: &[WaitsForYes], after: &[WaitsForYes]) -> Vec<String> {
 
 async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> Option<String> {
     let action = arguments["action"].as_str()?;
+    if let Some(name) = arguments["topic"].as_str() {
+        let topic = crate::tool::agent_definition::named_topic(state, name)
+            .await
+            .ok()?;
+        let place = format!(
+            "new conversations in the topic {}",
+            quoted(topic.display_name())
+        );
+        return match action {
+            "set_default" => {
+                let agent = agent_name_in(state, arguments["id"].as_str()?, topic.id).await;
+                Some(format!("start {place} with {agent}"))
+            }
+            "clear_default" => Some(format!(
+                "start {place} with the installation’s starting agent"
+            )),
+            _ => None,
+        };
+    }
     let place = if arguments["scope"] == "topic" {
         "new conversations in this topic"
     } else {

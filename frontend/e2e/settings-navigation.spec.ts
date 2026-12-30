@@ -1,6 +1,7 @@
 import { expect, test, type Locator } from "@playwright/test";
 import type { ApiErrorBody } from "../src/lib/protocol/ApiErrorBody";
 import type { SaveSettingsRequest } from "../src/lib/protocol/SaveSettingsRequest";
+import type { SettingsChoicesResponse } from "../src/lib/protocol/SettingsChoicesResponse";
 import type { SettingsResponse } from "../src/lib/protocol/SettingsResponse";
 
 test("describes the Anthropic Base URL from its field", async ({ page }) => {
@@ -276,7 +277,14 @@ test("keeps a number typed into a Settings field when the page is left from insi
 });
 
 test("finds a tool by what it does, withholds it, and keeps a typed pattern beside it", async ({ page }, testInfo) => {
+  const catalogue = page.waitForResponse("/api/settings/choices");
   await page.goto("/settings/tools");
+  const { catalogues }: SettingsChoicesResponse = await (await catalogue).json();
+  const tools = catalogues.find(group => group.catalogue === "tool")?.choices ?? [];
+  const description = tools.find(tool => tool.value === "shell")?.description;
+  if (!description) throw new Error("The gateway gave no description for shell.");
+  const query = description.split(/\s+/).filter(word => !/shell/i.test(word)).slice(0, 5).join(" ");
+  expect(query).not.toBe("");
   const withheld = page.getByRole("group", { name: "Tool deny rules", exact: true });
   const finder = page.getByRole("combobox", { name: "Add to Tool deny rules", exact: true });
   const entries = withheld.getByRole("listitem");
@@ -293,39 +301,37 @@ test("finds a tool by what it does, withholds it, and keeps a typed pattern besi
 
   try {
     // Someone who has never seen the tool's name looks for what it does.
-    await finder.fill("non-interactive command");
-    const found = offered.first();
-    await expect(found.locator("strong")).toHaveText("shell");
-    await expect(found).toContainText("Run a non-interactive command");
+    await finder.fill(query);
+    const found = offered.filter({ has: page.getByText("shell", { exact: true }) });
+    await expect(found).toContainText(description);
+    expect(await offered.count()).toBeLessThan(tools.length);
     await expect(page.getByRole("listbox", { name: "Add to Tool deny rules", exact: true })).toBeInViewport();
     await page.screenshot({ path: testInfo.outputPath("finding-a-tool.png") });
-    let saved = savedWithholding(["shell"]);
-    await finder.press("Enter");
-    await saved;
+    await Promise.all([savedWithholding(["shell"]), found.click()]);
     await expect(entries).toHaveCount(1);
-    await expect(entries.first()).toContainText("Run a non-interactive command");
+    await expect(entries.first()).toContainText(description);
 
     // A pattern is no tool's name, and is added as typed.
     await finder.fill("browser_*");
     await expect(offered).toHaveText(/^Add “browser_\*”/);
-    saved = savedWithholding(["shell", "browser_*"]);
-    await finder.press("Enter");
-    await saved;
+    await Promise.all([savedWithholding(["shell", "browser_*"]), finder.press("Enter")]);
 
     await page.reload();
     await expect(entries).toHaveCount(2);
-    await expect(entries.nth(0)).toContainText("Run a non-interactive command");
+    await expect(entries.nth(0)).toContainText(description);
     await expect(entries.nth(1)).toContainText("A pattern: every tool whose name it matches is withheld.");
     await page.screenshot({ path: testInfo.outputPath("tools-withheld.png"), fullPage: true });
     const persisted = await page.request.get("/api/settings");
     expect(((await persisted.json()) as SettingsResponse).tools.deny).toEqual(["shell", "browser_*"]);
   } finally {
     // The journeys share one gateway: leave it withholding nothing.
-    while (await entries.count() > 0) {
-      const remaining = await entries.count();
+    const added = await entries.count();
+    for (let remaining = added; remaining > 0; remaining--) {
       await entries.first().getByRole("button", { name: /^Remove / }).click();
       await expect(entries).toHaveCount(remaining - 1);
     }
-    await expect(page.getByRole("status").filter({ hasText: /^All changes saved$/ })).toBeVisible();
+    if (added) {
+      await expect(page.getByRole("status").filter({ hasText: /^All changes saved$/ })).toBeVisible();
+    }
   }
 });
