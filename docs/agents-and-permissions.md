@@ -1821,7 +1821,9 @@ An agent that makes a schedule for you says what its runs will need, and Swage
 asks you for what of that waits for your yes, once, as the schedule is made. The
 question shows the script the runs start with, where there is one. If the
 schedule changes before you answer, the question changes with it, and it goes
-when the schedule is deleted.
+when the schedule is deleted. If each run opens a fresh conversation, allowing
+something for the conversation that made the schedule leaves the schedule’s
+question open.
 
 For [administrator commands](guides/run-administrator-commands.md), the
 agent can declare several commands and computers together. The question

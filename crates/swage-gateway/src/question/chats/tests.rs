@@ -30,32 +30,12 @@ async fn put(gateway: &Fixture) -> ApprovalRequest {
 }
 
 async fn put_for(gateway: &Fixture, session_id: Uuid) -> ApprovalRequest {
-    let subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator));
-    let place = crate::question::question_place(&gateway.state, session_id)
+    gateway
+        .ask_for_administrator(
+            session_id,
+            "Let the assistant use administrator rights?".into(),
+        )
         .await
-        .unwrap();
-    let question = gateway
-        .state
-        .storage
-        .create_approval(NewApprovalRequest {
-            alternatives: Vec::new(),
-            owner: QuestionOwner::Session(session_id),
-            agent_id: gateway.agent_id.clone(),
-            offered: subject.offered_scopes(&place),
-            subject,
-            tool_name: Some("shell".into()),
-            tool_arguments: Some(json!({"command": "id"})),
-            hook_name: None,
-            prompt: "Let the assistant use administrator rights?".into(),
-            context: None,
-            timeout_at: None,
-            timeout_policy: Default::default(),
-            place: Some(place),
-        })
-        .await
-        .unwrap();
-    crate::question::waiting::put(&gateway.state, &question).await;
-    question
 }
 
 async fn sent(gateway: &Fixture, content: &str) {
