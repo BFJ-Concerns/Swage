@@ -45,10 +45,10 @@
 //!
 //! # Where the visit before the call sits
 //!
-//! In the agent loop every round is a request, and the visit is the first
-//! thing of its round: before the request is recorded and before the
-//! provider is called. The first round is visited like the rest. Its
-//! messages have by then passed context assembly and the steps after it,
+//! In the agent loop every round is a request. The visit follows the
+//! [arrivals for this request](crate::request_input) and precedes recording
+//! the request and calling the provider. The first round is visited like
+//! the rest. Its messages have passed assembly and the steps after it,
 //! which run once for each assembly and shape the context the turn starts
 //! from; the steps here run once for each round, on everything the round
 //! sends, which includes what the loop itself added after assembly.

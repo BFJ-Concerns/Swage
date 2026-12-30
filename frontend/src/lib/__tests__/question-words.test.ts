@@ -72,16 +72,12 @@ describe("the words for an answer", () => {
   });
 
   it("says how long a yes for this once lasts", () => {
-    const login = { kind: "resource" as const, resource: { item: { kind: "login" as const, name: "Bank" } } };
-    const service = { kind: "resource" as const, resource: { item: { kind: "local_service" as const, path: "/run/x.sock" } } };
-    const untilDone = "until the agent has finished this turn";
-    expect(reachWords("once", { kind: "tool_call", tool: "shell" })).toBe("just this once");
-    expect(reachWords("once", login)).toBe("for this command");
-    expect(reachWords("once", { kind: "location", path: "/srv/notes", access: "write" })).toBe(untilDone);
-    expect(reachWords("once", service)).toBe(untilDone);
-    expect(reachWords("once", { kind: "location", path: "/srv/notes", access: "write" }, true)).toBe("for this action");
-    expect(reachWords("once", service, true)).toBe("for this action");
-    expect(reachWords("session", login)).toBe("for this conversation");
+    expect(reachWords("once")).toBe("just this once");
+    expect(reachWords("once", "command")).toBe("for this command");
+    expect(reachWords("once", "turn")).toBe("until the agent has finished this turn");
+    expect(reachWords("once", "resumed_turn")).toBe("for the turn your answer starts");
+    expect(reachWords("once", "action")).toBe("for this action");
+    expect(reachWords("session", "command")).toBe("for this conversation");
   });
 
   it("describes a website grant as contacting the host, not only using the browser", () => {

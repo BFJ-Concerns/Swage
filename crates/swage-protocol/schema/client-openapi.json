@@ -368,6 +368,17 @@
             },
             "type": "array"
           },
+          "once_duration": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OnceDuration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How long a one-time answer lasts, where it covers more than one use."
+          },
           "prompt": {
             "type": "string"
           },
@@ -2275,6 +2286,14 @@
         ],
         "type": "object"
       },
+      "BusySend": {
+        "description": "When Send or Enter gives a message to an agent already at work.",
+        "enum": [
+          "steer",
+          "queue"
+        ],
+        "type": "string"
+      },
       "CapabilitySource": {
         "description": "Where the value a model is served with comes from. The first of these\nto give a value decides it: a person's own answer wins over anything\nSwage found, a listing's statement over a check, and a check over what\nis known of the protocol.",
         "oneOf": [
@@ -2785,6 +2804,10 @@
                 "description": "True when the view confirmed no question card was showing at send\ntime, so a delayed, reloaded or retried message is never captured\nby a question that appeared afterwards.",
                 "type": "boolean"
               },
+              "queue_only": {
+                "description": "Hold for the next turn even if the words could answer a question.",
+                "type": "boolean"
+              },
               "retry_of": {
                 "description": "The failed turn whose request the person is sending again.\nA matching unanswered attempt stays in the transcript only.",
                 "format": "uuid",
@@ -2794,6 +2817,14 @@
                 ]
               },
               "selected_model_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steer_turn_id": {
+                "description": "Deliver with this turn's next request, or queue if the turn finishes first.\nA message addressed to a turn cannot answer a question.",
+                "format": "uuid",
                 "type": [
                   "string",
                   "null"
@@ -8715,6 +8746,16 @@
         ],
         "type": "object"
       },
+      "OnceDuration": {
+        "description": "What a one-time permission lasts for when it extends beyond one use.",
+        "enum": [
+          "command",
+          "action",
+          "turn",
+          "resumed_turn"
+        ],
+        "type": "string"
+      },
       "OpenAiApi": {
         "description": "Which of OpenAI's two APIs an endpoint is spoken to in. OpenAI's own\nendpoint answers both, and an endpoint compatible with OpenAI's may\nanswer either alone, or one for some of its models and the other for the\nrest.",
         "oneOf": [
@@ -11400,6 +11441,14 @@
             "format": "date-time",
             "type": "string"
           },
+          "steer_turn_id": {
+            "description": "The turn this input should reach if it makes another request.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "thread_id": {
             "format": "uuid",
             "type": "string"
@@ -12554,6 +12603,17 @@
             ],
             "default": null
           },
+          "busy_send": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BusySend"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "communication": {
             "anyOf": [
               {
@@ -13046,6 +13106,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/AttachmentsConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "busy_send": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BusySend"
               },
               {
                 "type": "null"
@@ -15086,6 +15157,29 @@
             "type": "object"
           },
           {
+            "description": "This turn can receive a correction without ending the work in progress.",
+            "properties": {
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "steering_available",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "turn_id",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
             "description": "A message arrived while the session's turn was running and is held\nfor the next turn; open views show it as queued.",
             "properties": {
               "queued": {
@@ -15973,6 +16067,17 @@
                 },
                 "type": "array"
               },
+              "once_duration": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OnceDuration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How long a one-time answer lasts, where it covers more than one use."
+              },
               "prompt": {
                 "description": "Human-readable description of the action to be approved.",
                 "type": "string"
@@ -16610,6 +16715,12 @@
           },
           "attachments": {
             "$ref": "#/components/schemas/AttachmentsConfig"
+          },
+          "busy_send": {
+            "$ref": "#/components/schemas/BusySend",
+            "default": "steer",
+            "x-settings-panel": "none",
+            "x-settings-save-route": "general"
           },
           "can_restart": {
             "type": "boolean"

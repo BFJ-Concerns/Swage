@@ -30,6 +30,12 @@ export const settingsControls = [
     "section": "attachments"
   },
   {
+    "fields": null,
+    "panel": "none",
+    "saveRoute": "general",
+    "section": "busy_send"
+  },
+  {
     "fields": {
       "context_transfer": {
         "additionalProperties": false,

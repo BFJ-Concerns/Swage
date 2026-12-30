@@ -199,6 +199,67 @@ function remove(name: string) {
   flushSync(() => removeButton(name)!.click());
 }
 
+describe("messages during a turn", () => {
+  async function working() {
+    const { stream, sentFrames } = await setup();
+    send("First request");
+    const fire = (event: ServerEvent) => flushSync(() => stream.handleServerEvent(event, "session-one"));
+    const turn = { turn_id: "working", thread_id: "root" };
+    fire({ type: "turn_started", ...turn, client_id: sentFrames[0].frame.client_id as string });
+    const type = (text: string) => flushSync(() => {
+      const field = document.querySelector("textarea")!;
+      field.value = text;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const button = (label: string) => Array.from(document.querySelectorAll("button"))
+      .find((control) => control.textContent?.trim() === label);
+    return { sentFrames, fire, turn, type, button };
+  }
+
+  it("requires this turn and thread to offer steering again on reconnect", async () => {
+    const { sentFrames, fire, turn, type, button } = await working();
+    type("a correction");
+    expect(button("Steer")).toBeUndefined();
+    expect(document.body.textContent).toContain("can’t take messages mid-turn");
+    fire({ type: "steering_available", ...turn, thread_id: "branch" });
+    fire({ type: "steering_available", ...turn, turn_id: "old" });
+    expect(button("Steer")).toBeUndefined();
+    fire({ type: "steering_available", ...turn });
+    expect(button("Steer")).toBeDefined();
+    fire({ type: "turn_replay_started", turn_id: turn.turn_id });
+    expect(button("Steer")).toBeUndefined();
+    fire({ type: "turn_started", ...turn, client_id: sentFrames[0].frame.client_id as string });
+    fire({ type: "steering_available", ...turn });
+    fire({ type: "turn_replay_ended", turn_id: turn.turn_id });
+    send("a correction");
+    expect(sentFrames[1].frame.steer_turn_id).toBe(turn.turn_id);
+    fire({ type: "turn_complete", turn_id: turn.turn_id });
+    fire({ type: "turn_started", ...turn, turn_id: "next" });
+    send("for later");
+    expect(sentFrames[2].frame.queue_only).toBe(true);
+    expect(sentFrames[2].frame.steer_turn_id).toBeUndefined();
+  });
+
+  it("queues a skill, but can steer with code, a path and a picture", async () => {
+    const { sentFrames, fire, turn, type, button } = await working();
+    fire({ type: "steering_available", ...turn });
+    type("Use (/notes) for this.");
+    expect(button("Steer")).toBeUndefined();
+    expect(document.body.textContent).toContain("skill");
+    flushSync(() => button("Queue")!.click());
+    expect(sentFrames[1].frame.queue_only).toBe(true);
+    expect(sentFrames[1].frame.steer_turn_id).toBeUndefined();
+    paste();
+    const [url] = await previews(1);
+    type("See `try /notes here` and /path/file");
+    flushSync(() => button("Steer")!.click());
+    expect(sentFrames[2].frame).toMatchObject({
+      steer_turn_id: turn.turn_id, attachments: [{ kind: "image_url", url }],
+    });
+    expect(previewImages()).toHaveLength(0);
+  });
+});
+
 describe("composer attachments", () => {
   it("sends a chosen image's bytes with the message and clears it once sent", async () => {
     const { sentFrames } = await setup();
@@ -235,7 +296,7 @@ describe("composer attachments", () => {
     const queueButton = () => Array.from(document.querySelectorAll("button"))
       .find((button) => button.textContent?.trim() === "Queue");
     send("first request");
-    expect(queueButton()).toBeUndefined();
+    expect(queueButton()?.disabled).toBe(true);
     paste();
     const [url] = await previews(1);
     const queue = queueButton();
@@ -254,7 +315,7 @@ describe("composer attachments", () => {
     });
     expect(sentFrames[1].frame.answering_approval_id).toBeUndefined();
     expect(previewImages()).toHaveLength(0);
-    expect(queueButton()).toBeUndefined();
+    expect(queueButton()?.disabled).toBe(true);
   });
 
   it("leaves a paste of spreadsheet cells to the textarea when it also carries an image", async () => {

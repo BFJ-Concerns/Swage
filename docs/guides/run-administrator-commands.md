@@ -85,7 +85,8 @@ go ahead or **Don’t allow** to leave the command undone.
 | **Only this version of the script** | The script at that path with those contents. Editing it means the old answer no longer covers it. |
 | **Any administrator command** | Other commands and changed scripts on that computer with that login, within the scope you chose. This choice is available only for a remembered answer. |
 
-You can also [answer in words](../agents-and-permissions.md#approval-flow).
+You can also [answer in words](../agents-and-permissions.md#approval-flow)
+by voice or in a linked chat.
 To widen an answer, say both what and where, for example “allow any
 administrator command for this conversation”. Check remembered answers
 under **Settings → Security → Allowed without asking**.

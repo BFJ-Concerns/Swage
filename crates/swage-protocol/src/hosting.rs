@@ -78,6 +78,9 @@ pub struct ApprovalSummary {
     pub alternatives: Vec<question::QuestionSubject>,
     /// The scopes an allowing answer may be given.
     pub offered: Vec<question::AnswerScope>,
+    /// How long a one-time answer lasts, where it covers more than one use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once_duration: Option<question::OnceDuration>,
     pub tool_name: Option<String>,
     /// That call's parsed arguments, shown with the question.
     #[ts(optional, type = "unknown")]

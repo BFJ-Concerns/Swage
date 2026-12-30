@@ -78,6 +78,7 @@ mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;
 mod sandbox_policy;
+mod steering;
 mod succession;
 mod turn_input;
 pub(crate) mod turn_release;
@@ -1790,6 +1791,7 @@ async fn coordinate_turn(
             }
         }
     }
+    let mut resumed = None;
     // A drained batch runs as the inputs admission let through: attended
     // when one of them is, whatever a neighbour refused at admission was.
     if reuse_persisted_input
@@ -1804,6 +1806,15 @@ async fn coordinate_turn(
             TurnAttendance::Unattended
         };
         validate_attendance_root(attendance)?;
+        let at = std::time::Instant::now();
+        resumed = crate::question::validity::for_resumed_turn(
+            state,
+            session_id,
+            prepared_turn_id,
+            &sources,
+        )
+        .await?
+        .map(|resource| access::Taken::resumed(resource, at));
     }
     if !reuse_persisted_input {
         let recorded = inbound_hooks::admission_write(
@@ -2035,7 +2046,7 @@ async fn coordinate_turn(
             subject.kind() != swage_protocol::client::question::QuestionKind::Location
         });
     }
-    let tool_surface = heap_future::build(|| {
+    let mut tool_surface = heap_future::build(|| {
         dispatcher::session_tool_surface(
             state,
             &config,
@@ -2054,6 +2065,7 @@ async fn coordinate_turn(
         )
     })
     .await;
+    tool_surface.resumed = resumed;
     tool_surface.skill_files.set_active(&active_skills);
     let skill_files = tool_surface.skill_files.clone();
     let offered_tools = dispatcher::turn_offered_tools(
@@ -2463,10 +2475,23 @@ async fn coordinate_turn(
             .as_deref()
             .unwrap_or(&agent_config.working_directory),
     );
+    // A new task for a worker, a channel or a schedule must not inherit a
+    // person's correction. A plugin that admits messages at turn opening
+    // also needs that boundary for vetoes, rewrites and their audit.
+    let corrections = if attendance == TurnAttendance::Attended
+        && origin == swage_storage::MessageOrigin::User
+        && workflow_run_id.is_none()
+        && inbound_plugin_hooks.is_empty()
+    {
+        steering::Corrections::for_turn(state, &config, &ws_tx)
+    } else {
+        None
+    };
     let agent_handle = heap_future::build(|| {
         launch_turn_runtime(
             state,
             RuntimeLaunch {
+                corrections: corrections.clone(),
                 config: &config,
                 session_id,
                 thread_id,
@@ -2510,6 +2535,7 @@ async fn coordinate_turn(
         project_agent_events(
             state,
             TurnProjection {
+                corrections,
                 session_id,
                 workflow_run_id,
                 prepared_turn_id,

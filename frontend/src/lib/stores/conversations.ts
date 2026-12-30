@@ -989,8 +989,8 @@ export function createConversationStore(
       const ended = message.turn_state != null && !liveTurnStates.has(message.turn_state);
       const messages = [...activeConversation.messages];
       // The recorded row's identity, text, attachments and cause. A turn
-      // that has ended brings its account too — its state and tool calls;
-      // one still running keeps the view's, settled by the turn's own ending.
+      // that has ended brings its state, too. While it runs, a later
+      // input may already have moved earlier calls onto this request.
       messages[index] = {
         ...pending,
         id: message.id,
@@ -1009,8 +1009,9 @@ export function createConversationStore(
         step_failure_notices: message.step_failure_notices,
         // The wire parts narrow to the display view the same way the
         // conversation API's fetch does.
-        ...(ended
-          ? { turn_state: message.turn_state, parts: message.parts as unknown as MessageView["parts"] }
+        ...(ended ? { turn_state: message.turn_state } : {}),
+        ...(ended || message.parts.some((part) => part.type !== "text")
+          ? { parts: message.parts as unknown as MessageView["parts"] }
           : {}),
       };
       activeConversationStore.set({ ...activeConversation, messages });

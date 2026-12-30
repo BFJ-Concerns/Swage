@@ -1,6 +1,8 @@
 //! The turn queue: messages accepted while a session's turn was running,
 //! held durably in enqueue order until the next turn takes them as its input.
 
+pub(super) mod steering;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -342,6 +344,67 @@ pub(super) fn session_queue(
 
 #[async_trait]
 impl TurnQueueStore for SqliteStorage {
+    async fn pending_steers(
+        &self,
+        session_id: Uuid,
+        thread_id: Uuid,
+        turn_id: Uuid,
+    ) -> Result<Vec<QueuedTurnInput>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM turn_queue WHERE session_id = ?1 AND thread_id = ?2
+                 AND json_extract(turn_options, '$.steer_turn_id') = ?3
+                 AND origin = 'user' AND attended AND NOT own_turn
+                 AND schedule_run_id IS NULL AND limits_handed_on_json IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM turn_queue_channel_messages WHERE queued_id = turn_queue.id)
+                 ORDER BY seq"
+            ))?;
+            stmt.query_map(params![session_id.to_string(), thread_id.to_string(), turn_id.to_string()], row_to_queued)?.collect()
+        }).await
+    }
+
+    async fn offer_steering(
+        &self,
+        offers: Vec<crate::request_input::InputOffer>,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            for offer in offers {
+                steering::offer(&tx, &offer)?;
+            }
+            tx.commit()
+        })
+        .await
+    }
+
+    async fn confirm_program_steering(
+        &self,
+        receipt: crate::request_input::InputReceipt,
+    ) -> Result<(), StorageError> {
+        use crate::request_input::{InputOrigin, ReceivedBy};
+        if !matches!(&receipt.request, ReceivedBy::Program { request_id, .. } if !request_id.trim().is_empty())
+            || !matches!(receipt.offer.origin, InputOrigin::Person { .. })
+        {
+            return Err(StorageError::ConstraintViolation(
+                "A program must confirm a person's message with its request ID.".into(),
+            ));
+        }
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            steering::settle(&tx, &receipt)?;
+            tx.commit()
+        })
+        .await
+    }
+
+    async fn steering_receipts(
+        &self,
+        turn_ids: &[Uuid],
+    ) -> Result<Vec<crate::request_input::InputReceipt>, StorageError> {
+        self.with_conn(move |conn| steering::receipts(conn, turn_ids))
+            .await
+    }
+
     async fn enqueue_turn_input(
         &self,
         input: NewQueuedTurnInput,
@@ -942,6 +1005,7 @@ impl TurnQueueStore for SqliteStorage {
 
 #[cfg(test)]
 mod tests {
+    mod steering;
     use super::*;
     use crate::fixtures::new_session;
     use crate::model::{NewThread, NewTopic, QueuedMessageRefusal};

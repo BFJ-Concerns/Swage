@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use swage_agent::AgentEvent;
 use swage_core::secret_masking::StreamMasking;
+use swage_protocol::client::question::QuestionOwner;
 use swage_protocol::client::websocket::ServerEvent;
 use swage_storage::Storage;
 use tokio::sync::mpsc;
@@ -204,25 +205,33 @@ impl LiveTurn {
                 offered,
                 tool_name,
                 tool_arguments,
-                hook_name: _, // hook identity is internal — the approval UI doesn't need it
+                hook_name,
                 prompt,
                 context,
                 timeout_at,
                 timeout_policy,
-            } => ServerEvent::ApprovalRequired {
-                approval_id,
-                owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
-                agent_id,
-                subject,
-                alternatives,
-                offered,
-                tool_name,
-                tool_arguments,
-                prompt,
-                context,
-                timeout_at,
-                timeout_policy: timeout_policy.to_string(),
-            },
+            } => {
+                let owner = QuestionOwner::Turn(turn_id);
+                ServerEvent::ApprovalRequired {
+                    approval_id,
+                    owner,
+                    once_duration: subject.once_duration(
+                        Some(owner),
+                        Some(turn_id),
+                        hook_name.as_deref(),
+                    ),
+                    agent_id,
+                    subject,
+                    alternatives,
+                    offered,
+                    tool_name,
+                    tool_arguments,
+                    prompt,
+                    context,
+                    timeout_at,
+                    timeout_policy: timeout_policy.to_string(),
+                }
+            }
             AgentEvent::ApprovalConfirmed {
                 approval_id,
                 decision,

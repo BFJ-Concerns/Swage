@@ -1008,6 +1008,18 @@ describe("ActivityPage", () => {
     expect(operatorApi.approvePendingAction).toHaveBeenCalledWith("weekly", "allowed from the activity page", "schedule", 0);
   });
 
+  it("keeps a schedule's folder question without a run to resume to a single use", async () => {
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(makeOverview({ approvals: [{
+      id: "folder", session_id: "conv-1", agent_id: "gateway", prompt: "Read the notes?",
+      subject: { kind: "location", path: "/notes", access: "read" },
+      schedule_id: "s1", offered: ["schedule", "once"],
+    }] }));
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const once = sectionHeaded("Waiting on you").querySelector('option[value="once"]');
+    expect(once?.textContent).toBe("just this once");
+  });
+
   it("allows a waiting question from the activity page", async () => {
     vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(makeOverview());
     vi.mocked(operatorApi.approvePendingAction).mockResolvedValueOnce();
