@@ -1007,3 +1007,58 @@ async fn tool_context_working_directory_is_passed_during_tool_execution() {
         "working_directory should be an absolute path, got: {path_str}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surface_tools_sent_to_the_provider_cover_only_the_granted_work() {
+    let surface_offer = async |allowed: &[&str]| {
+        let (tools, _) = opening(allowing(allowed), &[]).await;
+        tools
+            .into_iter()
+            .filter(|tool| tool["name"].as_str().unwrap().starts_with("surface"))
+            .map(|tool| {
+                (
+                    tool["name"].as_str().unwrap().to_string(),
+                    tool["parameters"]["properties"].clone(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let read = surface_offer(&["surfaces-read"]).await;
+    assert_eq!(read.len(), 2);
+    assert!(read["surface_read"].get("resolved_notes").is_none());
+    assert!(
+        read.values()
+            .all(|fields| fields.get("session_id").is_none())
+    );
+    assert_eq!(
+        read["surface_library"]["action"]["enum"],
+        serde_json::json!(["list", "add"])
+    );
+    let write = surface_offer(&["surfaces-write"]).await;
+    assert_eq!(write.len(), 1);
+    assert!(write["surface_write"].get("session_id").is_none());
+    let actions = write["surface_write"]["action"]["enum"].as_array().unwrap();
+    assert!(actions.iter().any(|a| a == "edit"));
+    assert!(!actions.iter().any(|a| a == "restore" || a == "edit_note"));
+    let full = surface_offer(&["surface"]).await;
+    assert_eq!(full.len(), 3);
+    assert!(!full.contains_key("surface"));
+    assert!(
+        full.values()
+            .all(|fields| fields.get("session_id").is_some() && fields.get("operation").is_none())
+    );
+    assert!(full["surface_read"].get("resolved_notes").is_some());
+    for (tool, action) in [
+        ("surface_write", "restore_note"),
+        ("surface_library", "open"),
+        ("surface_library", "update"),
+    ] {
+        assert!(
+            full[tool]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == action)
+        );
+    }
+}

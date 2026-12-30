@@ -2694,7 +2694,7 @@ modules in order; each module holds one piece of content, a document
 (`document` is the only module kind). A surface belongs to the session that
 created it and stays with that session's record: another session's surfaces
 pane does not list it, and an agent working there reaches it only if it is
-granted the `surface` tool, which covers every session's surfaces. An agent or
+given the `surface` permission, which covers every session's surfaces. An agent or
 workflow can write to a surface's modules, and users can annotate individual
 modules with notes. A module a run delivers records what delivered it — the
 schedule and its run, the workflow run, or the turn whose response was routed
@@ -2748,8 +2748,9 @@ The audit trail keeps what a deleted module held and the text an edit
 replaced. To find it, open **Activity → Record → Events**, set **Entity type**
 to `surface` and **Entity ID** to the last part of the surface's address, and
 open an event's **Full record**. These events go when the session is deleted.
-Until then an agent that has the `surface` tool can put a deleted module or a
-removed note back for you.
+Until then an agent with the `surface` permission can put a deleted module or a
+removed note back with `surface_write`. It needs the removed item's id, which
+you can find in the event.
 
 ### The shared library
 
@@ -2823,7 +2824,7 @@ more at a time. **Save** adds a tag still in the box to the list and clears
 the box for the next tag. To undo that addition while saving, remove the
 tag from the list. The entry keeps its content and the day it was saved, and
 surfaces already made from it are not changed. An agent makes the same change
-through the `surface` tool when asked to.
+through `surface_library` if it has the `surface` permission.
 
 Several entries can be open for change at once. What you have typed stays
 until you save or cancel it, or reload the page. A change that is refused says
@@ -3865,8 +3866,8 @@ the conversational route and its grant.
 
 **Configuration** — `model_provider`, `topic`, `security_settings`,
 `plugin_settings`, `settings`, `skill`, `channel` and `turn_graph` read and
-change the install's settings from a conversation. `conversation`, `surface`
-and `workflow` work on conversations, surfaces and workflow runs, and
+change the install's settings from a conversation.
+`conversation` and `workflow` work on conversations and workflow runs, and
 `conversation_turn`, `pending_question` and `workflow_question` act in your
 place in another conversation or a workflow run that is waiting. `secret`,
 `remembered_answer` and `recovery_export` manage the stored secrets, the

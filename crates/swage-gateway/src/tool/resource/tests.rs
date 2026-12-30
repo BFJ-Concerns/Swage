@@ -24,6 +24,9 @@ use crate::tool_executor::GatewayToolContext;
 
 /// The tool of the resource of kind `kind`.
 pub(super) fn resource_tool(kind: &str) -> Arc<dyn Tool> {
+    if kind == "surface" {
+        return super::legacy_surface();
+    }
     resource_tools()
         .into_iter()
         .find(|tool| tool.name() == kind)

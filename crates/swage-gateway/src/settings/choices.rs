@@ -87,9 +87,22 @@ fn opening_sentence(description: &str) -> String {
 fn tools(state: &AppState) -> Vec<SettingsChoice> {
     let dispatcher = state.active_tool_dispatcher();
     let registry = dispatcher.registry();
-    let mut names = registry.list();
-    names.sort_unstable();
-    own_tools(registry, names, "Built in")
+    let names = registry.list();
+    // The wider permission has no tool of its own. It still belongs in
+    // the picker alongside the three grants for this conversation.
+    let surfaces = swage_tool::operation::surfaces::ANY;
+    let wider = names
+        .iter()
+        .any(|name| swage_tool::operation::of_tool(name).any(|key| key == surfaces));
+    let mut built_in = own_tools(registry, names, "Built in").collect::<Vec<_>>();
+    if wider {
+        built_in.push(SettingsChoice::named(surfaces)
+            .described("Read and change surfaces in any conversation, restore removed items and read, edit or delete saved Library entries.")
+            .grouped("Built in"));
+        built_in.sort_by(|a, b| a.value.cmp(&b.value));
+    }
+    built_in
+        .into_iter()
         .chain(
             plugin_tools(state.plugins.serving_tools())
                 .into_iter()

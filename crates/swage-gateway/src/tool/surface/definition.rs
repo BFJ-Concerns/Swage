@@ -9,24 +9,11 @@
 //! that may be missing beside it: the form the `surface` grant gives names
 //! the other two, which that grant always brings with it.
 //!
-//! Which grant a call falls under is read from its arguments alone, before
-//! any surface or entry is looked up:
-//!
-//! - A call is the `surface` grant's where it carries one of the tool's
-//!   [`SURFACE_GRANT_ARGUMENTS`] or names an [`Action`] that needs
-//!   [`Offered::SurfaceGrant`]. It is asked about and recorded as that
-//!   action's `operation`.
-//! - Any other call is the called tool's own grant's where the agent holds
-//!   it, and otherwise the `surface` grant's, again as the action's
-//!   `operation`.
-//! - `surface_read` takes no `action`. A call that names a surface is
-//!   [`READ_OPENS`], and one that names none is [`READ_LISTS`].
-//!
-//! A call written before `surface_write` and `surface_library` took
-//! `action` carries none, and every call written since carries one, so the
-//! two are told apart by that argument.
+//! The grant, effect and approval action are selected together in
+//! `swage_tool::operation::surfaces`.
 
 use serde_json::{Value, json};
+use swage_tool::operation::{self, surfaces};
 
 /// How much of a surface tool's work an agent is offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,135 +30,88 @@ pub(super) enum Offered {
 
 /// One thing a tool does, named by its `action`.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Action {
+struct Action {
     /// The value `action` takes.
-    pub(super) name: &'static str,
-    /// The client manifest's `operation_id` for the route that does it.
-    pub(super) operation: &'static str,
-    /// The least an agent is offered before it is told of the action.
-    pub(super) needs: Offered,
+    name: &'static str,
     /// The action's line in the tool's description.
     line: &'static str,
 }
 
-/// The operation a `surface_read` call that names no surface is.
-pub(super) const READ_LISTS: &str = "list_surfaces";
-/// The operation a `surface_read` call that names a surface is.
-pub(super) const READ_OPENS: &str = "get_surface";
-
-/// The arguments that make a call the `surface` grant's whatever its
-/// action, by the tool's name. `resolved_notes` counts where it is true.
-pub(super) const SURFACE_GRANT_ARGUMENTS: &[(&str, &[&str])] = &[
-    ("surface_read", &["session_id", "resolved_notes"]),
-    ("surface_write", &["session_id"]),
-    ("surface_library", &["session_id"]),
-];
-
 /// What `surface_write` does, in the order its description lists it.
-pub(super) const WRITE_ACTIONS: &[Action] = &[
+const WRITE_ACTIONS: &[Action] = &[
     Action {
         name: "create",
-        operation: "create_surface",
-        needs: Offered::OwnGrant,
         line: "start an empty surface called `title`.",
     },
     Action {
         name: "rename",
-        operation: "rename_surface",
-        needs: Offered::OwnGrant,
         line: "give the surface a new `title`.",
     },
     Action {
         name: "append",
-        operation: "write_surface_module",
-        needs: Offered::OwnGrant,
         line: "add `source` as a new module at the end.",
     },
     Action {
         name: "edit",
-        operation: "write_surface_module",
-        needs: Offered::OwnGrant,
         line: "in module `module_id`, put `new_text` where `old_text` stands and leave the \
             rest as it is.",
     },
     Action {
         name: "rewrite",
-        operation: "write_surface_module",
-        needs: Offered::OwnGrant,
         line: "replace the whole of module `module_id` with `source`.",
     },
     Action {
         name: "move",
-        operation: "move_surface_module",
-        needs: Offered::OwnGrant,
         line: "put module `module_id` at `position`.",
     },
     Action {
         name: "remove",
-        operation: "delete_surface_module",
-        needs: Offered::OwnGrant,
         line: "take module `module_id` off the surface, with the notes on it.",
     },
     Action {
         name: "restore",
-        operation: "restore_surface_module",
-        needs: Offered::SurfaceGrant,
         line: "put the removed module `module_id` back where it was, with its notes.",
     },
     Action {
         name: "add_note",
-        operation: "create_surface_annotation",
-        needs: Offered::OwnGrant,
         line: "hang `note` on module `module_id`, with `tags` where they help the person sort \
             notes.",
     },
     Action {
         name: "edit_note",
-        operation: "update_surface_annotation",
-        needs: Offered::SurfaceGrant,
         line: "make note `note_id` say `note` instead. `tags` replaces its tags, and leaving \
             `tags` out clears them.",
     },
     Action {
         name: "resolve_note",
-        operation: "resolve_surface_annotation",
-        needs: Offered::OwnGrant,
         line: "mark note `note_id` as dealt with. It leaves the open notes and stays in the \
             surface's history.",
     },
     Action {
         name: "remove_note",
-        operation: "delete_surface_annotation",
-        needs: Offered::SurfaceGrant,
         line: "take note `note_id` off the surface, for a note that should not be there. One \
             that has been dealt with is `resolve_note`'s.",
     },
     Action {
         name: "restore_note",
-        operation: "restore_surface_annotation",
-        needs: Offered::SurfaceGrant,
         line: "put the removed note `note_id` back on its module, which must still be on the \
             surface.",
     },
     Action {
         name: "save_to_library",
-        operation: "save_surface_to_library",
-        needs: Offered::OwnGrant,
         line: "copy the surface as it stands into the library as a new entry called `name`, \
             with a `description` and any `tags`, for other conversations to start their own \
-            surface from. One started in this conversation's topic, or outside any topic if \
-            this conversation has none, gets this content; one started anywhere else gets \
+            surface from. One started in the source conversation's topic, or outside any topic if \
+            the source conversation has none, gets this content; one started anywhere else gets \
             the same modules empty. Every save adds an entry, even under a name already \
             there, and changes none. The result is the new entry with its `id`.",
     },
 ];
 
 /// What `surface_library` does, in the order its description lists it.
-pub(super) const LIBRARY_ACTIONS: &[Action] = &[
+const LIBRARY_ACTIONS: &[Action] = &[
     Action {
         name: "list",
-        operation: "list_library",
-        needs: Offered::OwnGrant,
         line: "every entry with its `id`, its `name`, its `description` of what the surface \
             does and when to use it, its `tags` and when it was saved, without the surface's \
             content. Entries carrying one of this conversation's topic's tags come first, \
@@ -182,8 +122,6 @@ pub(super) const LIBRARY_ACTIONS: &[Action] = &[
     },
     Action {
         name: "add",
-        operation: "create_surface",
-        needs: Offered::OwnGrant,
         line: "start a new surface from entry `entry_id`, called by the entry's name unless \
             you give a `title`. The copy belongs to the conversation, and changing it leaves \
             the entry as it was. The entry's content comes with it only in the scope the \
@@ -194,15 +132,11 @@ pub(super) const LIBRARY_ACTIONS: &[Action] = &[
     },
     Action {
         name: "open",
-        operation: "get_library_entry",
-        needs: Offered::SurfaceGrant,
         line: "entry `entry_id` with its saved modules, each with its `kind`, `position` and \
             `source`. It starts no surface.",
     },
     Action {
         name: "update",
-        operation: "update_library_entry",
-        needs: Offered::SurfaceGrant,
         line: "relabel entry `entry_id`, which stays the same entry. Give the `name`, \
             `description` or `tags` to change, and what you leave out stays. `tags` replaces \
             the whole list; `add_tags` and `remove_tags`, in its place, change single tags. \
@@ -211,8 +145,6 @@ pub(super) const LIBRARY_ACTIONS: &[Action] = &[
     },
     Action {
         name: "remove",
-        operation: "delete_library_entry",
-        needs: Offered::SurfaceGrant,
         line: "delete entry `entry_id` from the library, which cannot be undone. Surfaces \
             started from it stay as they are.",
     },
@@ -295,7 +227,7 @@ pub(super) fn write_description(offered: Offered) -> String {
          change `action` names, to the surface `surface_id` names or `surface_name` gives by \
          its exact title:",
     );
-    push_actions(&mut text, WRITE_ACTIONS, offered);
+    push_actions(&mut text, surfaces::WRITE, WRITE_ACTIONS, offered);
     text.push_str(
         "\n\n`edit` and `rewrite` take `expected_revision`, the module's `revision` as you \
          last saw it. If the module has changed since, nothing is written and the result is \
@@ -310,7 +242,7 @@ pub(super) fn write_description(offered: Offered) -> String {
         Offered::OwnGrant => ".",
         Offered::SurfaceGrant => {
             ", and `restore` and `restore_note` put a module or a note back by the `id` it \
-             had on the surface. No result lists what has been removed."
+             had on the surface. A removal returns that id. No result lists what has been removed."
         }
     });
     text.push_str(
@@ -340,7 +272,7 @@ pub(super) fn write_parameters(offered: Offered) -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": action_names(WRITE_ACTIONS, offered),
+                "enum": action_names(surfaces::WRITE, WRITE_ACTIONS, offered),
                 "description": "The change to make."
             },
             "surface_id": {
@@ -411,10 +343,10 @@ pub(super) fn write_parameters(offered: Offered) -> Value {
             "description": OTHER_CONVERSATION
         });
         properties["module_id"]["description"] = json!(
-            "The module's `id`, from the opened surface or the result that added it. For `restore`, the `id` it had in a result from before it was removed."
+            "The module's `id`, from the opened surface or the result that added it. For `restore`, the `id` it had before removal or the removal result's `module_id`."
         );
         properties["note_id"]["description"] = json!(
-            "The note's `id`, from its module's `annotations`. For `restore_note`, the `id` it had in a result from before it was removed."
+            "The note's `id`, from its module's `annotations`. For `restore_note`, the `id` it had before removal or the removal result's `note_id`."
         );
     }
     parameters
@@ -436,7 +368,7 @@ pub(super) fn library_description(offered: Offered) -> String {
         " The library keeps surfaces that were saved for any conversation or topic to start \
          from. `action` says what to do:",
     );
-    push_actions(&mut text, LIBRARY_ACTIONS, offered);
+    push_actions(&mut text, surfaces::LIBRARY, LIBRARY_ACTIONS, offered);
     text.push_str("\n\n");
     text.push_str(match offered {
         Offered::OwnGrant => {
@@ -460,7 +392,7 @@ pub(super) fn library_parameters(offered: Offered) -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": action_names(LIBRARY_ACTIONS, offered),
+                "enum": action_names(surfaces::LIBRARY, LIBRARY_ACTIONS, offered),
                 "description": "What to do in the library."
             },
             "tag": {
@@ -512,27 +444,33 @@ pub(super) fn library_parameters(offered: Offered) -> Value {
     parameters
 }
 
-/// Whether an agent offered `offered` is told of an action that needs
-/// `needs`.
-fn offers(offered: Offered, needs: Offered) -> bool {
-    offered == Offered::SurfaceGrant || needs == Offered::OwnGrant
+/// The description and the schema get their actions from the same grants
+/// that dispatch checks. The order here is the order of the explanation.
+fn offered_actions(
+    tool: &str,
+    actions: &'static [Action],
+    offered: Offered,
+) -> impl Iterator<Item = &'static Action> {
+    let grant = match offered {
+        Offered::OwnGrant => tool,
+        Offered::SurfaceGrant => surfaces::ANY,
+    };
+    let operations = operation::operations(tool).expect("a surface tool has operations");
+    actions.iter().filter(move |action| {
+        operations
+            .iter()
+            .any(|op| op.id == action.name && op.grant.name == grant)
+    })
 }
 
-/// The names of the `actions` an agent is offered, for the `action` enum.
-fn action_names(actions: &[Action], offered: Offered) -> Vec<&'static str> {
-    actions
-        .iter()
-        .filter(|action| offers(offered, action.needs))
+fn action_names(tool: &str, actions: &'static [Action], offered: Offered) -> Vec<&'static str> {
+    offered_actions(tool, actions, offered)
         .map(|action| action.name)
         .collect()
 }
 
-/// Add to `text` one line for each of the `actions` an agent is offered.
-fn push_actions(text: &mut String, actions: &[Action], offered: Offered) {
-    for action in actions
-        .iter()
-        .filter(|action| offers(offered, action.needs))
-    {
+fn push_actions(text: &mut String, tool: &str, actions: &'static [Action], offered: Offered) {
+    for action in offered_actions(tool, actions, offered) {
         text.push_str("\n- `");
         text.push_str(action.name);
         text.push_str("`: ");

@@ -1241,13 +1241,14 @@ impl AppState {
             .clone()
     }
 
-    /// The names of the tools installed here, those plugins provide among
-    /// them, which no dispatcher holds until a turn's own is built.
+    /// Names rules can use here, including grants whose work now belongs
+    /// to several tools and plugin tools installed only for a turn.
     pub(crate) fn tool_names(&self) -> std::collections::BTreeSet<String> {
         self.active_tool_dispatcher()
             .registry()
             .list()
             .into_iter()
+            .flat_map(|name| std::iter::once(name).chain(swage_tool::operation::of_tool(name)))
             .map(str::to_owned)
             .chain(self.plugins.serving_tool_names())
             .collect()

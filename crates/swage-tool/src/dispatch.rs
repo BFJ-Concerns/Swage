@@ -537,6 +537,14 @@ impl ToolDispatcher {
         crate::tool::display_summary(&tool.display_hints(), arguments)
     }
 
+    fn canonical_call(&self, tool: &dyn Tool, params: Value, session: &str) -> Value {
+        let mut params = tool.normalise_call(params);
+        operation::surfaces::bind_session(tool.name(), &mut params, session, |key| {
+            self.offers_grant(tool.name(), key)
+        });
+        params
+    }
+
     /// What a person is asked to allow before a call of `tool_name` with
     /// `arguments` runs, for a gate that asks before `dispatch` has the
     /// call: `dispatch` reports the subject of a call it pauses itself
@@ -549,10 +557,14 @@ impl ToolDispatcher {
         tool_name: &str,
         arguments: &Value,
     ) -> swage_protocol::client::question::QuestionSubject {
+        let adapted = operation::adapt(tool_name, arguments.clone()).ok();
+        let (tool_name, arguments) = adapted
+            .as_ref()
+            .map_or((tool_name, arguments), |(name, args)| (*name, args));
         match self.registry.get(tool_name) {
             Some(tool) => crate::approval_subject::approval_subject(
                 tool.as_ref(),
-                &tool.normalise_call(arguments.clone()),
+                &self.canonical_call(tool.as_ref(), arguments.clone(), ""),
             ),
             None => swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: tool_name.to_owned(),
@@ -575,7 +587,7 @@ impl ToolDispatcher {
         let (target, params) = operation::adapt(tool_name, arguments.clone())?;
         match self.registry.get(target) {
             Some(tool) => {
-                let params = tool.normalise_call(params);
+                let params = self.canonical_call(tool.as_ref(), params, ctx.session_id());
                 operation::permission_name(target, &params)?;
                 self.bound_subject(tool.as_ref(), &params, ctx).await
             }
@@ -862,6 +874,11 @@ impl ToolDispatcher {
         tool_name: &str,
         arguments: &Value,
     ) -> bool {
+        // A hook can ask before dispatch translates a former name.
+        let Ok((tool_name, params)) = operation::adapt(tool_name, arguments.clone()) else {
+            return true;
+        };
+        let arguments = &params;
         if operation::select(tool_name, arguments)
             .is_ok_and(|op| op.is_some_and(|op| op.effect == CallEffect::StandIn))
         {
@@ -1063,7 +1080,7 @@ impl ToolDispatcher {
         // The tool's own canonical form of the arguments, taken once, here:
         // every gate below checks it, an approval is asked of it, and it is
         // what is handed to execution (`crate::normalisation`).
-        let params = tool.normalise_call(params);
+        let params = self.canonical_call(tool.as_ref(), params, ctx.session_id());
         let key = operation::permission_name(tool_name, &params)?;
         if raised != tool_name && !operation::matches(raised, key) {
             return Err(operation::invalid(raised));
