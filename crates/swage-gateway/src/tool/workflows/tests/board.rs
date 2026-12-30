@@ -953,6 +953,7 @@ async fn the_starting_conversation_can_speak_for_the_person_on_the_board_only() 
     let (state, session) = sqlite_state_with_session().await;
     let d = dispatcher(&[
         "workflow_run",
+        "workflow_run_status",
         "workflow_question",
         BoardUse::ReadForPerson.name(),
         BoardUse::TakePartForPerson.name(),
