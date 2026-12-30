@@ -116,6 +116,16 @@ pub trait Tool: Send + Sync {
         &[]
     }
 
+    /// Top-level result fields containing calls to continue this tool's work.
+    /// Dispatch may replace each call with a [stand-in](Self::stands_in_for)
+    /// or omit it. Leave fields carrying someone else's data undeclared.
+    ///
+    /// A tool that pages two streams independently would return
+    /// `&["stdout_follow_up", "stderr_follow_up"]` even when only one was cut.
+    fn continuation_fields(&self) -> &[&str] {
+        &[]
+    }
+
     /// The arguments with which this tool does what a call of `tool` with
     /// `arguments` would, if it can. A result that names the call to make next
     /// names this one to an agent that has this tool and not that.

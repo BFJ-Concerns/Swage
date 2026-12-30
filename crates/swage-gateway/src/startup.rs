@@ -5663,7 +5663,7 @@ mod tests {
             storage as Arc<dyn swage_storage::store::Storage>,
         );
         let registry = dispatcher.registry();
-        let offered = registry.offered(registry.list().into_iter().map(str::to_string).collect());
+        let offered = registry.offered(|_, _| true, |_| true);
         assert!(
             !offered.secret_reference_parameters.is_empty(),
             "the gateway ships at least one tool that resolves a secret reference"
