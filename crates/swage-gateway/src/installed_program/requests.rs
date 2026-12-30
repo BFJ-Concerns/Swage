@@ -215,10 +215,14 @@ pub(super) async fn serve(
                 biased;
                 Some(FinishedCall { answer, result }) = running.next(), if !running.is_empty() => {
                     match result {
-                        Ok(result) if !turn.is_stopped() => {
-                            let _ = answer.send(result);
+                        Ok(result) => {
+                            if result.executed {
+                                taken_up.calls.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if !turn.is_stopped() {
+                                let _ = answer.send(result);
+                            }
                         }
-                        Ok(_) => {}
                         Err(error) => {
                             if failure.is_none() || matches!(failure, Some(AgentError::Cancelled)) {
                                 failure = Some(error);
@@ -230,6 +234,7 @@ pub(super) async fn serve(
                     continue;
                 }
                 () = closing.cancelled(), if !closed => None,
+                () = turn.closing(), if !closed => None,
                 next = asked.recv(), if !closed && waiting.is_none() => next,
             }
         };
@@ -241,7 +246,6 @@ pub(super) async fn serve(
         taken_up.any.store(true, Ordering::Relaxed);
         match next {
             Asked::Call { call, mut answer } => {
-                taken_up.calls.fetch_add(1, Ordering::Relaxed);
                 running.push_back(Box::pin(async move {
                     let result = turn.call_tool(&call, round, answer.closed()).await;
                     if result.is_err() {
@@ -256,14 +260,22 @@ pub(super) async fn serve(
                 let mut judging = std::pin::pin!(judge(state, turn, reach, action, &gone));
                 let judged = tokio::select! {
                     biased;
-                    judged = &mut judging => judged?,
+                    judged = &mut judging => judged,
                     () = answer.closed() => {
                         gone.cancel();
                         // Seen to its end, so its record says how it went.
-                        judging.await?
+                        judging.await
                     }
                 };
-                let _ = answer.send(judged);
+                match judged {
+                    Ok(judged) => {
+                        let _ = answer.send(judged);
+                    }
+                    Err(error) => {
+                        turn.stop();
+                        return Err(error);
+                    }
+                }
             }
         }
     }
@@ -380,7 +392,7 @@ async fn judge_as_the_session_s(
     if let [ActionKind::More { shown, named }] = parts {
         let shown = shown.clone();
         let action = ProgramAction::new(turn, reach, COMMAND_TOOL, id, shown, gone, &admission);
-        return have_more(action, named.as_ref()).await;
+        return Box::pin(have_more(action, named.as_ref())).await;
     }
     let Some(proposed) = parts
         .iter()

@@ -1249,7 +1249,7 @@ mod approval_tests {
                 arguments: serde_json::json!({"text": "hi"}),
             };
             let mut scope = TurnApprovalScope::default();
-            let mut ending_calls = Vec::new();
+            let mut ending_calls = tool_call::CallEnding::default();
             let admission = swage_tool::admission::Admission::default();
             let result = agent
                 .dispatch_tool_call_in_turn(
@@ -1939,6 +1939,12 @@ pub(crate) struct TurnApprovalScope {
     allowed: Arc<std::sync::Mutex<Vec<QuestionSubject>>>,
     /// Only one question can own the turn's waiting state at a time.
     question: Arc<tokio::sync::Mutex<()>>,
+    /// Cancelled when the turn stops opening questions (Stop accepted,
+    /// reply failed, or an interrupting approval/question timeout).
+    closed: tokio_util::sync::CancellationToken,
+    /// Optional per-round gate (e.g. provider withdrawal / failed reply)
+    /// that also closes questions for this call without mutating the turn scope.
+    round_closed: Option<tokio_util::sync::CancellationToken>,
     /// The answers given for one time that the call being judged has taken
     /// so far.
     taken: TakenAnswers,
@@ -1994,8 +2000,32 @@ impl TurnApprovalScope {
             unattended: self.unattended,
             allowed: Arc::clone(&self.allowed),
             question: Arc::clone(&self.question),
+            closed: self.closed.clone(),
+            round_closed: self.round_closed.clone(),
             ..Self::default()
         }
+    }
+
+    fn for_call_under(&self, round_closed: &tokio_util::sync::CancellationToken) -> Self {
+        let mut scope = self.for_call();
+        scope.round_closed = Some(round_closed.clone());
+        scope
+    }
+
+    pub(super) fn set_round_closed(&mut self, round_closed: &tokio_util::sync::CancellationToken) {
+        self.round_closed = Some(round_closed.clone());
+    }
+
+    pub(super) fn close(&self) {
+        self.closed.cancel();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
+            || self
+                .round_closed
+                .as_ref()
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
     }
 
     fn remembered(&self) -> std::sync::MutexGuard<'_, Vec<QuestionSubject>> {
@@ -2008,10 +2038,23 @@ impl TurnApprovalScope {
         &self,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, AgentError> {
+        let round_cancelled = async {
+            match &self.round_closed {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             () = stop.cancelled() => Err(AgentError::Cancelled),
-            guard = self.question.clone().lock_owned() => Ok(guard),
+            () = self.closed.cancelled() => Err(AgentError::Cancelled),
+            () = round_cancelled => Err(AgentError::Cancelled),
+            guard = self.question.clone().lock_owned() => {
+                if stop.is_cancelled() || self.is_closed() {
+                    return Err(AgentError::Cancelled);
+                }
+                Ok(guard)
+            }
         }
     }
 
@@ -2024,11 +2067,17 @@ impl TurnApprovalScope {
         stop: &tokio_util::sync::CancellationToken,
         covered: impl Fn(&Self) -> bool,
     ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, AgentError> {
+        if stop.is_cancelled() || self.is_closed() {
+            return Err(AgentError::Cancelled);
+        }
         if covered(self) {
             return Ok(None);
         }
         let guard = self.wait_to_ask(stop).await?;
         self.follow_what_was_taken_back(dispatcher).await;
+        if stop.is_cancelled() || self.is_closed() {
+            return Err(AgentError::Cancelled);
+        }
         Ok((!covered(self)).then_some(guard))
     }
 
@@ -3020,7 +3069,7 @@ impl Agent {
         let mut held_by_stream = swage_core::ReportedHeldText::default();
         let mut finish_reason = swage_core::FinishReason::Unknown;
         let collect_tool_calls = turn_calls.is_some();
-        let mut calls = round_calls::RoundCalls::new(
+        let (calls, runner) = round_calls::open(
             self,
             execution,
             &request.messages,
@@ -3028,522 +3077,569 @@ impl Agent {
             round,
             turn_calls,
             cancel_token,
+            withdrawal,
         );
-        let route = self
-            .tool_dispatcher
-            .as_ref()
-            .and_then(|d| d.registry().call_route());
-        let mut awaiting_target = std::collections::HashSet::new();
-        let mut native_reasoning = Vec::new();
-        let mut incomplete_reason = None;
-        // The provider's own account of why it stopped, as its response witness reports it.
-        let mut provider_stop_reason = None;
-        let mut latest_witness: Option<swage_core::ProviderResponseWitness> = None;
-        let record_witness = |latest: &mut Option<swage_core::ProviderResponseWitness>| {
-            if let Some(witness) = latest.take() {
-                let _ = event_tx.send(AgentEvent::ProviderResponseCaptured {
-                    turn_id: execution.turn_id,
-                    round,
-                    witness,
-                });
-            }
-        };
-        // Plain reasoning deltas arrive token-by-token from streaming providers;
-        // coalesce them into one event per round (or attempt) so downstream
-        // snapshot persistence does not rewrite the context record per token.
-        let mut passages = Vec::<swage_storage::model::ReasoningPassage>::new();
-        let mut pending_reasoning = String::new();
-        let flush_reasoning = |pending: &mut String| {
-            if !pending.is_empty() {
-                let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
-                    turn_id: execution.turn_id,
-                    round,
-                    content: std::mem::take(pending),
-                    details: None,
-                });
-            }
-        };
-        totals.begin_attempt();
-        let mut tokens_dirty = false;
-        let mut last_tokens_flush: Option<std::time::Instant> = None;
-        let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
-        // The attempt settles before the error arrives. Keep the route it
-        // actually used, which can differ from the first one requested.
-        let mut serving_route = None;
-        let failed_request = |route: Option<(Option<String>, String)>,
-                              failure: &AgentError,
-                              cause: &str,
-                              stopped_by_plugin: bool| {
-            let (provider_id, model) = route.unwrap_or_else(|| {
-                (
-                    None,
-                    request
-                        .model
-                        .clone()
-                        .unwrap_or_else(|| self.provider.model_id().to_owned()),
-                )
-            });
-            let provider_id =
-                provider_id.or_else(|| self.provider.configured_provider_id().map(str::to_owned));
-            // A key refusal may have stopped this call locally. In that
-            // case the refusal itself identifies the earlier request.
-            AgentEvent::ProviderFailure(
-                failure
-                    .key_failure(&model, provider_id.as_deref())
-                    .unwrap_or_else(|| swage_protocol::client::conversation::ProviderFailure {
-                        key_failure: false,
-                        stopped_by_plugin,
-                        cause: cause.to_owned(),
-                        provider_id,
-                        model,
-                    }),
-            )
-        };
-        // Whether the open attempt's request has left, where its adapter
-        // says: `Some(false)` from when it is ready until it leaves.
-        let mut attempt_departure: Option<swage_core::RequestDeparture> = None;
-
-        let mut interruption = None;
-        loop {
-            tokio::select! {
-                biased;
-                () = async {
-                    if interruption.is_none() {
-                        cancel_token.cancelled().await;
-                    }
-                } => {
-                    // A stopped turn sends nothing more: dropping the
-                    // stream ends its attempt and any retry it would start,
-                    // before the stop's settlement is written.
-                    let settled_attempt = active_attempt.take()
-                        .map(|record| settle_attempt_on_stop(&mut stream, record, attempt_departure.take()));
-                    drop(stream);
-                    flush_reasoning(&mut pending_reasoning);
-                    record_witness(&mut latest_witness);
-                    if tokens_dirty {
-                        let _ = self
-                            .storage
-                            .update_reported_tokens(
-                                execution.turn_id,
-                                totals.input_tokens.map(i64::from),
-                                totals.output_tokens.map(i64::from),
-                            )
-                            .await;
-                    }
-                    if let Some(record) = settled_attempt {
-                        let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
-                    }
-                    // Where steps after the model call hold the round's
-                    // text, none of it is kept, held text included.
-                    let held_text = if held.is_none() { held_by_stream.text() } else { "" };
-                    self.persist_terminal_reasoning_best_effort(
-                        execution.turn_id,
-                        round,
-                        &text,
-                        reply_events,
-                        &mut passages,
-                        event_tx,
-                    )
-                    .await;
-                    let stopped = calls.interrupt(
-                        interruption.unwrap_or((AgentError::Cancelled, Vec::new())),
-                        &format!("{accumulated_prefix}{text}{held_text}"),
-                        reply_events,
-                    ).await;
-                    let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
+        let round_body = async {
+            // Move `calls` into `round_body` so `cmd_tx` always drops when
+            // `round_body` exits on any return or `?`, letting `runner.run()` end.
+            let calls = calls;
+            let route = self
+                .tool_dispatcher
+                .as_ref()
+                .and_then(|d| d.registry().call_route());
+            let mut awaiting_target = std::collections::HashSet::new();
+            let mut saw_tool_calls = false;
+            let mut native_reasoning = Vec::new();
+            let mut incomplete_reason = None;
+            // The provider's own account of why it stopped, as its response witness reports it.
+            let mut provider_stop_reason = None;
+            let mut latest_witness: Option<swage_core::ProviderResponseWitness> = None;
+            let record_witness = |latest: &mut Option<swage_core::ProviderResponseWitness>| {
+                if let Some(witness) = latest.take() {
+                    let _ = event_tx.send(AgentEvent::ProviderResponseCaptured {
                         turn_id: execution.turn_id,
                         round,
-                        outcome: ProviderRoundOutcome::Interrupted,
+                        witness,
                     });
-                    return Err(stopped);
                 }
-                () = withdrawal.cancelled(), if !withdrawn => withdrawn = true,
-                // Poll a submitted call before asking for another chunk, even
-                // when the provider has a whole reply buffered already.
-                result = calls.finish(), if calls.busy() => interruption = result.err(),
-                chunk = stream.next(), if !withdrawn => {
-                    // A failed reply can still own completed calls. Let
-                    // their records settle before writing its ending.
-                    if matches!(&chunk, Some(
-                        StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
-                        | StreamChunk::ProviderClientUnavailable { .. }
-                        | StreamChunk::ProviderRedirected { .. } | StreamChunk::ProviderCallStopped { .. }
-                        | StreamChunk::ProviderAnomaly { .. }
-                        | StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }
-                    )) && let Err(error) = calls.finish().await {
-                        interruption = Some(error);
-                        continue;
-                    }
-                    if let Some(chunk) = &chunk {
-                        held_by_stream.follow(chunk);
-                    }
-                    match chunk {
-                        Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
-                            flush_reasoning(&mut pending_reasoning);
-                            record_witness(&mut latest_witness);
-                            if tokens_dirty {
-                                self.storage
-                                    .update_reported_tokens(
-                                        execution.turn_id,
-                                        totals.input_tokens.map(i64::from),
-                                        totals.output_tokens.map(i64::from),
-                                    )
-                                    .await?;
-                            }
-                            self.persist_terminal_reasoning(
-                                execution.turn_id,
-                                round,
-                                &text,
-                                reply_events,
-                                &mut passages,
-                            )
-                            .await?;
-                            self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}")).await?;
-                            let reason = provider_stop_reason.as_deref().map_or_else(
-                                || "The model refused this request.".to_owned(),
-                                |reason| format!("The model refused this request. The provider said: {reason}"),
-                            );
-                            self.storage
-                                .end_turn_with_reason(execution.turn_id, TurnState::Refused, &reason)
-                                .await?;
-                            self.storage.update_state(execution.thread_id, ThreadState::Idle).await?;
-                            let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                                turn_id: execution.turn_id,
-                                round,
-                                outcome: ProviderRoundOutcome::Responded { tool_calls: 0 },
-                            });
-                            let _ = event_tx.send(AgentEvent::ProviderRefused { turn_id: execution.turn_id });
-                            return Err(AgentError::ProviderRefused);
+            };
+            // Plain reasoning deltas arrive token-by-token from streaming providers;
+            // coalesce them into one event per round (or attempt) so downstream
+            // snapshot persistence does not rewrite the context record per token.
+            let mut passages = Vec::<swage_storage::model::ReasoningPassage>::new();
+            let mut pending_reasoning = String::new();
+            let flush_reasoning = |pending: &mut String| {
+                if !pending.is_empty() {
+                    let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
+                        turn_id: execution.turn_id,
+                        round,
+                        content: std::mem::take(pending),
+                        details: None,
+                    });
+                }
+            };
+            totals.begin_attempt();
+            let mut tokens_dirty = false;
+            let mut last_tokens_flush: Option<std::time::Instant> = None;
+            let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
+            // The attempt settles before the error arrives. Keep the route it
+            // actually used, which can differ from the first one requested.
+            let mut serving_route = None;
+            let failed_request = |route: Option<(Option<String>, String)>,
+                                  failure: &AgentError,
+                                  cause: &str,
+                                  stopped_by_plugin: bool| {
+                let (provider_id, model) = route.unwrap_or_else(|| {
+                    (
+                        None,
+                        request
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| self.provider.model_id().to_owned()),
+                    )
+                });
+                let provider_id = provider_id
+                    .or_else(|| self.provider.configured_provider_id().map(str::to_owned));
+                // A key refusal may have stopped this call locally. In that
+                // case the refusal itself identifies the earlier request.
+                AgentEvent::ProviderFailure(
+                    failure
+                        .key_failure(&model, provider_id.as_deref())
+                        .unwrap_or_else(|| swage_protocol::client::conversation::ProviderFailure {
+                            key_failure: false,
+                            stopped_by_plugin,
+                            cause: cause.to_owned(),
+                            provider_id,
+                            model,
+                        }),
+                )
+            };
+            // Whether the open attempt's request has left, where its adapter
+            // says: `Some(false)` from when it is ready until it leaves.
+            let mut attempt_departure: Option<swage_core::RequestDeparture> = None;
+
+            let mut interruption: Option<round_calls::CallFailure> = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = async {
+                        if interruption.is_none() {
+                            cancel_token.cancelled().await;
                         }
-                        None => break,
-                        Some(StreamChunk::Done { finish_reason: reported }) => {
-                            incomplete_reason = match reported {
-                                Some(swage_core::FinishReason::Length) => Some("length".to_owned()),
-                                Some(swage_core::FinishReason::ContentFilter) => {
-                                    Some("content_filter".to_owned())
-                                }
-                                _ => None,
-                            };
-                            finish_reason = reported.unwrap_or(finish_reason);
-                            break;
+                    } => {
+                        // A stopped turn sends nothing more: dropping the
+                        // stream ends its attempt and any retry it would start,
+                        // before the stop's settlement is written.
+                        let settled_attempt = active_attempt.take()
+                            .map(|record| settle_attempt_on_stop(&mut stream, record, attempt_departure.take()));
+                        drop(stream);
+                        flush_reasoning(&mut pending_reasoning);
+                        record_witness(&mut latest_witness);
+                        if tokens_dirty {
+                            let _ = self
+                                .storage
+                                .update_reported_tokens(
+                                    execution.turn_id,
+                                    totals.input_tokens.map(i64::from),
+                                    totals.output_tokens.map(i64::from),
+                                )
+                                .await;
                         }
-                        Some(StreamChunk::Delta { content }) => match held.as_mut() {
-                            Some(held) => held.push_str(&content),
-                            None => {
-                                text.push_str(&content);
-                                reply_events.show(&content);
-                            }
-                        },
-                        // Held text is never shown: it may yet turn out
-                        // not to be the reply's. `held_by_stream` keeps it
-                        // for a Stop.
-                        Some(StreamChunk::HeldReplyText { .. }) => {}
-                        Some(StreamChunk::Reasoning { content, details }) => {
-                            if !content.is_empty() {
-                                let after_bytes = reply_events.shown_since_record.len();
-                                if let Some(last) = passages.last_mut()
-                                    && last.after_bytes == after_bytes
-                                {
-                                    last.text.push_str(&content);
-                                } else {
-                                    passages.push(swage_storage::model::ReasoningPassage {
-                                        after_bytes,
-                                        text: content.clone(),
-                                    });
-                                }
-                                let _ = event_tx.send(AgentEvent::Reasoning { content: content.clone() });
-                            }
-                            if details.is_none() {
-                                pending_reasoning.push_str(&content);
-                            } else {
-                                flush_reasoning(&mut pending_reasoning);
-                                let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
-                                    turn_id: execution.turn_id,
-                                    round,
-                                    content,
-                                    details,
-                                });
-                            }
-                        }
-                        Some(StreamChunk::NativeReasoning(kept)) => native_reasoning.push(kept),
-                        Some(StreamChunk::Usage(usage)) => {
-                            totals.add(&usage);
-                            cached_input.add(
-                                swage_protocol::client::runtime_settings::CachedInput::of(&usage),
-                            );
-                            // Persist the first report immediately and coalesce
-                            // rapid per-chunk updates from streaming-usage
-                            // providers (flushing any remainder on round exit).
-                            if last_tokens_flush
-                                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500))
-                            {
-                                if let Err(error) = self.storage
-                                    .update_reported_tokens(
-                                        execution.turn_id,
-                                        totals.input_tokens.map(i64::from),
-                                        totals.output_tokens.map(i64::from),
-                                    )
-                                    .await
-                                {
-                                    interruption = Some((error.into(), Vec::new()));
-                                    continue;
-                                }
-                                last_tokens_flush = Some(std::time::Instant::now());
-                                tokens_dirty = false;
-                            } else {
-                                tokens_dirty = true;
-                            }
-                        }
-                        Some(StreamChunk::Upstream(_)) => {}
-                        Some(StreamChunk::ProviderResponseWitness(witness)) => {
-                            provider_stop_reason = witness.stop_reason.clone();
-                            latest_witness = Some(witness);
-                        }
-                        Some(StreamChunk::ProviderAttempt(mut record)) => {
-                            record.round = round;
-                            let model = record.request.as_ref()
-                                .and_then(requested_model)
-                                .unwrap_or(&record.model_id);
-                            serving_route = Some((record.provider_id.clone(), model.to_owned()));
-                            active_attempt = if record.ended_at_ms.is_none() {
-                                if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
-                                    totals.begin_attempt();
-                                    flush_reasoning(&mut pending_reasoning);
-                                    record_witness(&mut latest_witness);
-                                    provider_stop_reason = None;
-                                    attempt_departure = None;
-                                }
-                                Some(record.clone())
-                            } else {
-                                None
-                            };
+                        if let Some(record) = settled_attempt {
                             let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                         }
-                        // A retry layer folds this into its attempt; reached
-                        // here, it belongs to the attempt still open.
-                        Some(StreamChunk::ProviderRequestSent { request, .. }) => {
-                            if let Some(model) = requested_model(&request) {
-                                let provider = active_attempt.as_ref()
-                                    .and_then(|attempt| attempt.provider_id.clone());
-                                serving_route = Some((provider, model.to_owned()));
-                            }
-                            if let Some(record) = active_attempt.as_mut() {
-                                record.request = Some(request);
-                                let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record: record.clone() });
-                            }
-                        }
-                        // The retry layer settles its attempt by this; the
-                        // attempt records reaching here are already settled.
-                        Some(StreamChunk::ProviderRequestNotSent) => {}
-                        Some(StreamChunk::ProviderRequestRefused { resending, .. }) => {
-                            if resending.is_some() {
-                                attempt_departure = resending;
-                            }
-                        }
-                        Some(StreamChunk::ProviderRequestHeld(departure)) => attempt_departure = Some(departure),
-                        Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {
-                            let _ = event_tx.send(AgentEvent::ProviderRetryStarted {
-                                turn_id: execution.turn_id,
-                                attempt,
-                                max_retries,
-                                provider,
-                                wait_ms,
-                            });
-                        }
-                        Some(StreamChunk::ProviderRetrySettled { attempt, max_retries, provider, success }) => {
-                            let _ = event_tx.send(AgentEvent::ProviderRetrySettled {
-                                turn_id: execution.turn_id,
-                                attempt,
-                                max_retries,
-                                provider,
-                                success,
-                            });
-                        }
-                        Some(chunk @ (
-                            StreamChunk::Error { .. }
-                            | StreamChunk::ProviderFailure(_)
+                        // Where steps after the model call hold the round's
+                        // text, none of it is kept, held text included.
+                        let held_text = if held.is_none() { held_by_stream.text() } else { "" };
+                        self.persist_terminal_reasoning_best_effort(
+                            execution.turn_id,
+                            round,
+                            &text,
+                            reply_events,
+                            &mut passages,
+                            event_tx,
+                        )
+                        .await;
+                        let stopped = calls.interrupt(
+                            self,
+                            execution,
+                            interruption.unwrap_or((AgentError::Cancelled, Vec::new(), Vec::new())),
+                            &format!("{accumulated_prefix}{text}{held_text}"),
+                            reply_events,
+                        ).await;
+                        let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
+                            turn_id: execution.turn_id,
+                            round,
+                            outcome: ProviderRoundOutcome::Interrupted,
+                        });
+                        return Err(stopped);
+                    }
+                    () = calls.error_occurred() => {
+                        interruption = Some((AgentError::Cancelled, Vec::new(), Vec::new()));
+                    }
+                    () = withdrawal.cancelled(), if !withdrawn => {
+                        withdrawn = true;
+                        calls.close_queue();
+                    }
+                    chunk = stream.next(), if !withdrawn => {
+                        // A failed, refused or anomalous reply starts nothing
+                        // more; already-started calls finish and stay kept.
+                        let started_before_failure = if matches!(&chunk, Some(
+                            StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
                             | StreamChunk::ProviderClientUnavailable { .. }
-                            | StreamChunk::ProviderRedirected { .. }
-                            | StreamChunk::ProviderCallStopped { .. }
-                        )) => {
-                            use swage_core::ProviderError;
-                            let stopped_by_plugin = matches!(
-                                &chunk,
-                                StreamChunk::ProviderCallStopped { .. }
-                                    | StreamChunk::ProviderFailure(ProviderError::CallStopped { .. })
-                            );
-                            let (error, message) = match chunk {
-                                StreamChunk::ProviderFailure(error) => {
-                                    let message = error.to_string();
-                                    (error, message)
+                            | StreamChunk::ProviderRedirected { .. } | StreamChunk::ProviderCallStopped { .. }
+                            | StreamChunk::ProviderAnomaly { .. }
+                            | StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }
+                        )) {
+                            match calls.wait_started().await {
+                                Ok(count) => count,
+                                Err(error) => {
+                                    interruption = Some(error);
+                                    continue;
                                 }
-                                StreamChunk::ProviderCallStopped { message, .. }
-                                | StreamChunk::Error { message }
-                                | StreamChunk::ProviderClientUnavailable { message }
-                                | StreamChunk::ProviderRedirected { message } =>
-                                    (ProviderError::StreamError(message.clone()), message),
-                                _ => unreachable!(),
-                            };
-                            flush_reasoning(&mut pending_reasoning);
-                            record_witness(&mut latest_witness);
-                            if tokens_dirty {
-                                let _ = self
-                                    .storage
-                                    .update_reported_tokens(
-                                        execution.turn_id,
-                                        totals.input_tokens.map(i64::from),
-                                        totals.output_tokens.map(i64::from),
-                                    )
-                                    .await;
                             }
-                            let persisted_reasoning = self
-                                .persist_terminal_reasoning(
+                        } else {
+                            0
+                        };
+                        if let Some(chunk) = &chunk {
+                            held_by_stream.follow(chunk);
+                        }
+                        match chunk {
+                            Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
+                                flush_reasoning(&mut pending_reasoning);
+                                record_witness(&mut latest_witness);
+                                if tokens_dirty {
+                                    self.storage
+                                        .update_reported_tokens(
+                                            execution.turn_id,
+                                            totals.input_tokens.map(i64::from),
+                                            totals.output_tokens.map(i64::from),
+                                        )
+                                        .await?;
+                                }
+                                self.persist_terminal_reasoning(
                                     execution.turn_id,
                                     round,
                                     &text,
                                     reply_events,
                                     &mut passages,
                                 )
-                                .await;
-                            let persisted = self.persist_terminal_response(
-                                execution,
-                                &format!("{accumulated_prefix}{text}"),
-                            ).await;
-                            let failure = AgentError::ProviderFailed(error);
-                            let failed = failed_request(serving_route, &failure, &message, stopped_by_plugin);
-                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
-                            let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                                turn_id: execution.turn_id,
-                                round,
-                                outcome: ProviderRoundOutcome::Failed {
-                                    message: message.clone(),
-                                },
-                            });
-                            let _ = event_tx.send(failed);
-                            if let Err(error) = persisted_reasoning {
-                                let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                                    turn_id: execution.turn_id,
-                                    reason: format!("streamed reasoning could not be persisted: {error}"),
-                                });
-                            }
-                            if let Err(error) = persisted {
-                                let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                                    turn_id: execution.turn_id,
-                                    reason: format!("partial response could not be persisted: {error}"),
-                                });
-                            }
-                            return Err(failure);
-                        }
-                        Some(StreamChunk::ProviderAnomaly { message }) => {
-                            flush_reasoning(&mut pending_reasoning);
-                            record_witness(&mut latest_witness);
-                            if tokens_dirty {
+                                .await?;
+                                self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}")).await?;
+                                let reason = provider_stop_reason.as_deref().map_or_else(
+                                    || "The model refused this request.".to_owned(),
+                                    |reason| format!("The model refused this request. The provider said: {reason}"),
+                                );
                                 self.storage
-                                    .update_reported_tokens(
-                                        execution.turn_id,
-                                        totals.input_tokens.map(i64::from),
-                                        totals.output_tokens.map(i64::from),
-                                    )
+                                    .end_turn_with_reason(execution.turn_id, TurnState::Refused, &reason)
                                     .await?;
+                                self.storage.update_state(execution.thread_id, ThreadState::Idle).await?;
+                                let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
+                                    turn_id: execution.turn_id,
+                                    round,
+                                    outcome: ProviderRoundOutcome::Responded { tool_calls: started_before_failure as u32 },
+                                });
+                                let _ = event_tx.send(AgentEvent::ProviderRefused { turn_id: execution.turn_id });
+                                return Err(AgentError::ProviderRefused);
                             }
-                            self.persist_terminal_reasoning(
-                                execution.turn_id,
-                                round,
-                                &text,
-                                reply_events,
-                                &mut passages,
-                            )
-                            .await?;
-                            self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}")).await?;
-                            let failure = AgentError::ProviderFailed(
-                                swage_core::ProviderError::ProviderAnomaly(message.clone()),
-                            );
-                            let failed = failed_request(serving_route, &failure, &message, false);
-                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
-                            let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                                turn_id: execution.turn_id,
-                                round,
-                                outcome: ProviderRoundOutcome::Failed {
-                                    message: format!("provider response anomaly: {message}"),
-                                },
-                            });
-                            let _ = event_tx.send(failed);
-                            return Err(failure);
-                        }
-                        Some(StreamChunk::ToolPreparing { index, name, arguments }) => {
-                            if let Some(name) = &name && steps_after.is_none() {
-                                calls.named(index.into(), name);
+                            None => break,
+                            Some(StreamChunk::Done { finish_reason: reported }) => {
+                                incomplete_reason = match reported {
+                                    Some(swage_core::FinishReason::Length) => Some("length".to_owned()),
+                                    Some(swage_core::FinishReason::ContentFilter) => {
+                                        Some("content_filter".to_owned())
+                                    }
+                                    _ => None,
+                                };
+                                finish_reason = reported.unwrap_or(finish_reason);
+                                break;
                             }
-                            // Argument fragments have no name. Wait for the
-                            // target of an indirect call before showing it.
-                            if let (Some(route), Some(name)) = (route, &name) {
-                                if name == &route.name {
-                                    awaiting_target.insert(index);
+                            Some(StreamChunk::Delta { content }) => match held.as_mut() {
+                                Some(held) => held.push_str(&content),
+                                None => {
+                                    text.push_str(&content);
+                                    reply_events.show(&content);
+                                }
+                            },
+                            // Held text is never shown: it may yet turn out
+                            // not to be the reply's. `held_by_stream` keeps it
+                            // for a Stop.
+                            Some(StreamChunk::HeldReplyText { .. }) => {}
+                            Some(StreamChunk::Reasoning { content, details }) => {
+                                if !content.is_empty() {
+                                    let after_bytes = reply_events.shown_since_record.len();
+                                    if let Some(last) = passages.last_mut()
+                                        && last.after_bytes == after_bytes
+                                    {
+                                        last.text.push_str(&content);
+                                    } else {
+                                        passages.push(swage_storage::model::ReasoningPassage {
+                                            after_bytes,
+                                            text: content.clone(),
+                                        });
+                                    }
+                                    let _ = event_tx.send(AgentEvent::Reasoning { content: content.clone() });
+                                }
+                                if details.is_none() {
+                                    pending_reasoning.push_str(&content);
                                 } else {
-                                    awaiting_target.remove(&index);
+                                    flush_reasoning(&mut pending_reasoning);
+                                    let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
+                                        turn_id: execution.turn_id,
+                                        round,
+                                        content,
+                                        details,
+                                    });
                                 }
                             }
-                            if collect_tool_calls && !awaiting_target.contains(&index) {
-                                let _ = event_tx.send(AgentEvent::ToolPreparing { index, name, arguments });
+                            Some(StreamChunk::NativeReasoning(kept)) => native_reasoning.push(kept),
+                            Some(StreamChunk::Usage(usage)) => {
+                                totals.add(&usage);
+                                cached_input.add(
+                                    swage_protocol::client::runtime_settings::CachedInput::of(&usage),
+                                );
+                                // Persist the first report immediately and coalesce
+                                // rapid per-chunk updates from streaming-usage
+                                // providers (flushing any remainder on round exit).
+                                if last_tokens_flush
+                                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+                                {
+                                    if let Err(error) = self.storage
+                                        .update_reported_tokens(
+                                            execution.turn_id,
+                                            totals.input_tokens.map(i64::from),
+                                            totals.output_tokens.map(i64::from),
+                                        )
+                                        .await
+                                    {
+                                        interruption = Some((error.into(), Vec::new(), Vec::new()));
+                                        continue;
+                                    }
+                                    last_tokens_flush = Some(std::time::Instant::now());
+                                    tokens_dirty = false;
+                                } else {
+                                    tokens_dirty = true;
+                                }
                             }
-                        }
-                        Some(StreamChunk::ToolUse { call_id, name, arguments }) => {
-                            calls.receive(None, Vec::new(), ToolCall { call_id, name, arguments }, steps_after.is_some());
-                        }
-                        Some(StreamChunk::ToolUseAt { index, earlier, call }) => {
-                            calls.receive(Some(index), earlier, call, steps_after.is_some());
+                            Some(StreamChunk::Upstream(_)) => {}
+                            Some(StreamChunk::ProviderResponseWitness(witness)) => {
+                                provider_stop_reason = witness.stop_reason.clone();
+                                latest_witness = Some(witness);
+                            }
+                            Some(StreamChunk::ProviderAttempt(mut record)) => {
+                                record.round = round;
+                                let model = record.request.as_ref()
+                                    .and_then(requested_model)
+                                    .unwrap_or(&record.model_id);
+                                serving_route = Some((record.provider_id.clone(), model.to_owned()));
+                                active_attempt = if record.ended_at_ms.is_none() {
+                                    if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
+                                        totals.begin_attempt();
+                                        flush_reasoning(&mut pending_reasoning);
+                                        record_witness(&mut latest_witness);
+                                        provider_stop_reason = None;
+                                        attempt_departure = None;
+                                    }
+                                    Some(record.clone())
+                                } else {
+                                    None
+                                };
+                                let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
+                            }
+                            // A retry layer folds this into its attempt; reached
+                            // here, it belongs to the attempt still open.
+                            Some(StreamChunk::ProviderRequestSent { request, .. }) => {
+                                if let Some(model) = requested_model(&request) {
+                                    let provider = active_attempt.as_ref()
+                                        .and_then(|attempt| attempt.provider_id.clone());
+                                    serving_route = Some((provider, model.to_owned()));
+                                }
+                                if let Some(record) = active_attempt.as_mut() {
+                                    record.request = Some(request);
+                                    let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record: record.clone() });
+                                }
+                            }
+                            // The retry layer settles its attempt by this; the
+                            // attempt records reaching here are already settled.
+                            Some(StreamChunk::ProviderRequestNotSent) => {}
+                            Some(StreamChunk::ProviderRequestRefused { resending, .. }) => {
+                                if resending.is_some() {
+                                    attempt_departure = resending;
+                                }
+                            }
+                            Some(StreamChunk::ProviderRequestHeld(departure)) => attempt_departure = Some(departure),
+                            Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {
+                                let _ = event_tx.send(AgentEvent::ProviderRetryStarted {
+                                    turn_id: execution.turn_id,
+                                    attempt,
+                                    max_retries,
+                                    provider,
+                                    wait_ms,
+                                });
+                            }
+                            Some(StreamChunk::ProviderRetrySettled { attempt, max_retries, provider, success }) => {
+                                let _ = event_tx.send(AgentEvent::ProviderRetrySettled {
+                                    turn_id: execution.turn_id,
+                                    attempt,
+                                    max_retries,
+                                    provider,
+                                    success,
+                                });
+                            }
+                            Some(chunk @ (
+                                StreamChunk::Error { .. }
+                                | StreamChunk::ProviderFailure(_)
+                                | StreamChunk::ProviderClientUnavailable { .. }
+                                | StreamChunk::ProviderRedirected { .. }
+                                | StreamChunk::ProviderCallStopped { .. }
+                            )) => {
+                                use swage_core::ProviderError;
+                                let stopped_by_plugin = matches!(
+                                    &chunk,
+                                    StreamChunk::ProviderCallStopped { .. }
+                                        | StreamChunk::ProviderFailure(ProviderError::CallStopped { .. })
+                                );
+                                let (error, message) = match chunk {
+                                    StreamChunk::ProviderFailure(error) => {
+                                        let message = error.to_string();
+                                        (error, message)
+                                    }
+                                    StreamChunk::ProviderCallStopped { message, .. }
+                                    | StreamChunk::Error { message }
+                                    | StreamChunk::ProviderClientUnavailable { message }
+                                    | StreamChunk::ProviderRedirected { message } =>
+                                        (ProviderError::StreamError(message.clone()), message),
+                                    _ => unreachable!(),
+                                };
+                                flush_reasoning(&mut pending_reasoning);
+                                record_witness(&mut latest_witness);
+                                if tokens_dirty {
+                                    let _ = self
+                                        .storage
+                                        .update_reported_tokens(
+                                            execution.turn_id,
+                                            totals.input_tokens.map(i64::from),
+                                            totals.output_tokens.map(i64::from),
+                                        )
+                                        .await;
+                                }
+                                let persisted_reasoning = self
+                                    .persist_terminal_reasoning(
+                                        execution.turn_id,
+                                        round,
+                                        &text,
+                                        reply_events,
+                                        &mut passages,
+                                    )
+                                    .await;
+                                let persisted = self.persist_terminal_response(
+                                    execution,
+                                    &format!("{accumulated_prefix}{text}"),
+                                ).await;
+                                let failure = AgentError::ProviderFailed(error);
+                                let failed = failed_request(serving_route, &failure, &message, stopped_by_plugin);
+                                self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
+                                let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
+                                    turn_id: execution.turn_id,
+                                    round,
+                                    outcome: ProviderRoundOutcome::Failed {
+                                        message: message.clone(),
+                                    },
+                                });
+                                let _ = event_tx.send(failed);
+                                if let Err(error) = persisted_reasoning {
+                                    let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
+                                        turn_id: execution.turn_id,
+                                        reason: format!("streamed reasoning could not be persisted: {error}"),
+                                    });
+                                }
+                                if let Err(error) = persisted {
+                                    let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
+                                        turn_id: execution.turn_id,
+                                        reason: format!("partial response could not be persisted: {error}"),
+                                    });
+                                }
+                                return Err(failure);
+                            }
+                            Some(StreamChunk::ProviderAnomaly { message }) => {
+                                flush_reasoning(&mut pending_reasoning);
+                                record_witness(&mut latest_witness);
+                                if tokens_dirty {
+                                    self.storage
+                                        .update_reported_tokens(
+                                            execution.turn_id,
+                                            totals.input_tokens.map(i64::from),
+                                            totals.output_tokens.map(i64::from),
+                                        )
+                                        .await?;
+                                }
+                                self.persist_terminal_reasoning(
+                                    execution.turn_id,
+                                    round,
+                                    &text,
+                                    reply_events,
+                                    &mut passages,
+                                )
+                                .await?;
+                                self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}")).await?;
+                                let failure = AgentError::ProviderFailed(
+                                    swage_core::ProviderError::ProviderAnomaly(message.clone()),
+                                );
+                                let failed = failed_request(serving_route, &failure, &message, false);
+                                self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
+                                let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
+                                    turn_id: execution.turn_id,
+                                    round,
+                                    outcome: ProviderRoundOutcome::Failed {
+                                        message: format!("provider response anomaly: {message}"),
+                                    },
+                                });
+                                let _ = event_tx.send(failed);
+                                return Err(failure);
+                            }
+                            Some(StreamChunk::ToolPreparing { index, name, arguments }) => {
+                                if let Some(name) = &name && steps_after.is_none() {
+                                    calls.named(index.into(), name);
+                                }
+                                // Argument fragments have no name. Wait for the
+                                // target of an indirect call before showing it.
+                                if let (Some(route), Some(name)) = (route, &name) {
+                                    if name == &route.name {
+                                        awaiting_target.insert(index);
+                                    } else {
+                                        awaiting_target.remove(&index);
+                                    }
+                                }
+                                if collect_tool_calls && !awaiting_target.contains(&index) {
+                                    let _ = event_tx.send(AgentEvent::ToolPreparing { index, name, arguments });
+                                }
+                            }
+                            Some(StreamChunk::ToolUse { call_id, name, arguments }) => {
+                                if collect_tool_calls {
+                                    saw_tool_calls = true;
+                                }
+                                calls.receive(None, Vec::new(), ToolCall { call_id, name, arguments }, steps_after.is_some());
+                            }
+                            Some(StreamChunk::ToolUseAt { index, earlier, call }) => {
+                                if collect_tool_calls {
+                                    saw_tool_calls = true;
+                                }
+                                calls.receive(Some(index), earlier, call, steps_after.is_some());
+                            }
                         }
                     }
                 }
             }
-        }
 
-        flush_reasoning(&mut pending_reasoning);
-        record_witness(&mut latest_witness);
-        if tokens_dirty
-            && let Err(error) = self
-                .storage
-                .update_reported_tokens(
-                    execution.turn_id,
-                    totals.input_tokens.map(i64::from),
-                    totals.output_tokens.map(i64::from),
-                )
-                .await
-        {
-            return Err(calls
-                .interrupt(
-                    (error.into(), Vec::new()),
-                    &format!("{accumulated_prefix}{text}"),
-                    reply_events,
-                )
-                .await);
-        }
-        let mut tool_calls = calls.take_calls(steps_after.is_some());
-        let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-            turn_id: execution.turn_id,
-            round,
-            outcome: ProviderRoundOutcome::Responded {
-                tool_calls: tool_calls.len() as u32,
-            },
-        });
-        // The round is settled as the provider answered it. The steps after
-        // the model call now settle the reply the turn goes on with, and the
-        // person is shown the text they return.
-        if let (Some(steps), Some(held)) = (steps_after, held) {
-            let permitted = if collect_tool_calls && incomplete_reason.is_none() {
-                ReplyCalls::Open
-            } else {
-                tool_calls.clear();
-                ReplyCalls::Closed
-            };
-            let reply = ModelReply {
-                text: held,
-                tool_calls,
-                finish_reason,
-            };
-            let reply = tokio::select! {
-                biased;
-                () = cancel_token.cancelled() => {
+            flush_reasoning(&mut pending_reasoning);
+            record_witness(&mut latest_witness);
+            if tokens_dirty
+                && let Err(error) = self
+                    .storage
+                    .update_reported_tokens(
+                        execution.turn_id,
+                        totals.input_tokens.map(i64::from),
+                        totals.output_tokens.map(i64::from),
+                    )
+                    .await
+            {
+                return Err(calls
+                    .interrupt(
+                        self,
+                        execution,
+                        (error.into(), Vec::new(), Vec::new()),
+                        &format!("{accumulated_prefix}{text}"),
+                        reply_events,
+                    )
+                    .await);
+            }
+            // The round is settled as the provider answered it. The steps after
+            // the model call now settle the reply the turn goes on with, and the
+            // person is shown the text they return.
+            if let (Some(steps), Some(held)) = (steps_after, held) {
+                let mut held_calls = calls.take_for_steps().await;
+                let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
+                    turn_id: execution.turn_id,
+                    round,
+                    outcome: ProviderRoundOutcome::Responded {
+                        tool_calls: held_calls.len() as u32,
+                    },
+                });
+                let permitted = if collect_tool_calls && incomplete_reason.is_none() {
+                    ReplyCalls::Open
+                } else {
+                    held_calls.clear();
+                    ReplyCalls::Closed
+                };
+                let reply = ModelReply {
+                    text: held,
+                    tool_calls: held_calls,
+                    finish_reason,
+                };
+                let reply = tokio::select! {
+                    biased;
+                    () = cancel_token.cancelled() => {
+                        self.persist_terminal_reasoning_best_effort(
+                            execution.turn_id,
+                            round,
+                            &text,
+                            reply_events,
+                            &mut passages,
+                            event_tx,
+                        )
+                        .await;
+                        return Err(self
+                            .settle_stopped_turn(
+                                execution.thread_id,
+                                execution.turn_id,
+                                accumulated_prefix,
+                                reply_events,
+                            )
+                            .await);
+                    }
+                    reply = steps.after(round, reply, permitted) => reply,
+                };
+                if self.required_step_error().is_some() {
                     self.persist_terminal_reasoning_best_effort(
                         execution.turn_id,
                         round,
@@ -3553,78 +3649,99 @@ impl Agent {
                         event_tx,
                     )
                     .await;
-                    return Err(self
-                        .settle_stopped_turn(
-                            execution.thread_id,
-                            execution.turn_id,
-                            accumulated_prefix,
+                }
+                self.check_required_step(execution, accumulated_prefix, reply_events)
+                    .await?;
+                text = reply.text;
+                let settled_calls = reply.tool_calls;
+                reply_events.show(&text);
+                // Keep the round's text and reasoning before calls can be interrupted.
+                if !passages.is_empty() || !native_reasoning.is_empty() || !settled_calls.is_empty()
+                {
+                    self.record_round_reply(
+                        execution.turn_id,
+                        round,
+                        &text,
+                        reply_events,
+                        std::mem::take(&mut passages),
+                        native_reasoning.clone(),
+                    )
+                    .await?;
+                }
+                calls.start_direct(settled_calls);
+            } else {
+                // Keep the completed round's text and reasoning before waiting
+                // for calls to settle, so an interruption preserves the round on
+                // reload and in the next model request.
+                if !passages.is_empty() || !native_reasoning.is_empty() || saw_tool_calls {
+                    self.record_round_reply(
+                        execution.turn_id,
+                        round,
+                        &text,
+                        reply_events,
+                        std::mem::take(&mut passages),
+                        native_reasoning.clone(),
+                    )
+                    .await?;
+                }
+            }
+            // `runner.stop` is a child of `cancel_token`, so a Stop cancels every
+            // running call directly and `finish_round` returns its failure with
+            // all collected `ending_calls` settlements intact.
+            let (tool_calls, results) = match calls.finish_round().await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    self.persist_terminal_reasoning_best_effort(
+                        execution.turn_id,
+                        round,
+                        &text,
+                        reply_events,
+                        &mut passages,
+                        event_tx,
+                    )
+                    .await;
+                    let err = calls
+                        .interrupt(
+                            self,
+                            execution,
+                            error,
+                            &format!("{accumulated_prefix}{text}"),
                             reply_events,
                         )
-                        .await);
+                        .await;
+                    if steps_after.is_none() {
+                        let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
+                            turn_id: execution.turn_id,
+                            round,
+                            outcome: ProviderRoundOutcome::Interrupted,
+                        });
+                    }
+                    return Err(err);
                 }
-                reply = steps.after(round, reply, permitted) => reply,
             };
-            if self.required_step_error().is_some() {
-                self.persist_terminal_reasoning_best_effort(
-                    execution.turn_id,
+            if steps_after.is_none() {
+                let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
+                    turn_id: execution.turn_id,
                     round,
-                    &text,
-                    reply_events,
-                    &mut passages,
-                    event_tx,
-                )
-                .await;
+                    outcome: ProviderRoundOutcome::Responded {
+                        tool_calls: tool_calls.len() as u32,
+                    },
+                });
             }
-            self.check_required_step(execution, accumulated_prefix, reply_events)
-                .await?;
-            text = reply.text;
-            tool_calls = reply.tool_calls;
-            reply_events.show(&text);
-            for (index, call) in tool_calls.iter().enumerate() {
-                calls.start(index, call.clone());
-            }
-        }
-        if let Err(error) = calls.finish().await {
-            self.persist_terminal_reasoning_best_effort(
-                execution.turn_id,
-                round,
-                &text,
-                reply_events,
-                &mut passages,
-                event_tx,
-            )
-            .await;
-            return Err(calls
-                .interrupt(error, &format!("{accumulated_prefix}{text}"), reply_events)
-                .await);
-        }
 
-        // Kept with the conversation: the round's reasoning, and the text it
-        // settled on wherever it kept reasoning or called tools, so a later
-        // turn's history sends each tool round back with its own text and
-        // reasoning, as this turn's tool rounds do.
-        if !passages.is_empty() || !native_reasoning.is_empty() || !tool_calls.is_empty() {
-            self.record_round_reply(
-                execution.turn_id,
-                round,
-                &text,
-                reply_events,
-                passages,
-                native_reasoning.clone(),
-            )
-            .await?;
-        }
-
-        let provider_explanation =
-            provider_stop_reason.filter(|_| incomplete_reason.as_deref() == Some("content_filter"));
-        Ok(StreamRoundOutcome {
-            incomplete_reason,
-            provider_explanation,
-            text,
-            tool_calls,
-            results: calls.ordered(),
-            native_reasoning,
-        })
+            let provider_explanation = provider_stop_reason
+                .filter(|_| incomplete_reason.as_deref() == Some("content_filter"));
+            Ok(StreamRoundOutcome {
+                incomplete_reason,
+                provider_explanation,
+                text,
+                tool_calls,
+                results,
+                native_reasoning,
+            })
+        };
+        let ((), outcome) = tokio::join!(runner.run(), round_body);
+        outcome
     }
 }
 
@@ -4188,7 +4305,7 @@ impl Agent {
         ctx: &AgentToolContext,
         reviewed: bool,
         dispatch_started_at: std::time::Instant,
-        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
+        ending_calls: &mut tool_call::CallEnding,
     ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError> {
         let (questions, mut requests) = crate::tool_questions::channel();
         let mut ctx = ctx.clone();
@@ -4292,7 +4409,7 @@ impl Agent {
             let nested = self
                 .unfinished_nested_settlements(dispatcher, execution.turn_id, &ctx.progress)
                 .await;
-            ending_calls.extend(nested);
+            ending_calls.settlements.extend(nested);
             return Err(AgentError::ToolQuestionTimedOut {
                 execution: execution_outcome,
                 account: ctx
@@ -4340,19 +4457,21 @@ impl Agent {
                     Some(record_id),
                 ),
             );
-            ending_calls.push(swage_storage::model::ToolCallSettlement {
-                id: record_id,
-                result: result.clone(),
-                model_result,
-                status: status.to_owned(),
-                duration_ms: duration_ms as i64,
-                truncated: false,
-                total_bytes: None,
-                execution: Some(execution_outcome),
-                admitted_as: admitted_as.clone(),
-            });
+            ending_calls
+                .settlements
+                .push(swage_storage::model::ToolCallSettlement {
+                    id: record_id,
+                    result: result.clone(),
+                    model_result,
+                    status: status.to_owned(),
+                    duration_ms: duration_ms as i64,
+                    truncated: false,
+                    total_bytes: None,
+                    execution: Some(execution_outcome),
+                    admitted_as: admitted_as.clone(),
+                });
         }
-        let _ = event_tx.send(AgentEvent::ToolEnd {
+        ending_calls.events.push(AgentEvent::ToolEnd {
             admitted_as,
             execution: Some(execution_outcome),
             call_id: call.call_id.clone(),
@@ -4574,7 +4693,7 @@ impl Agent {
         timeout_secs: Option<u64>,
         timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
         dispatch_started_at: std::time::Instant,
-        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
+        ending_calls: &mut tool_call::CallEnding,
     ) -> Result<ToolDispatchResult, AgentError> {
         // The call came back from execution having done nothing and waits
         // on the location: a call cut short now ran nothing, so its record
@@ -4751,7 +4870,7 @@ impl Agent {
         subject: QuestionSubject,
         timer: Option<swage_core::QuestionTimer>,
         dispatch_started_at: std::time::Instant,
-        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
+        ending_calls: &mut tool_call::CallEnding,
     ) -> Result<ToolDispatchResult, AgentError> {
         use crate::approval::ApprovalGateOutcome;
 
@@ -4836,7 +4955,7 @@ impl Agent {
         approval_scope: &mut TurnApprovalScope,
         reached_ctx: &AgentToolContext,
         dispatch_started_at: std::time::Instant,
-        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
+        ending_calls: &mut tool_call::CallEnding,
     ) -> Result<ToolDispatchResult, AgentError> {
         let result = self
             .race_tool_dispatch(
@@ -5077,7 +5196,7 @@ impl Agent {
         record_id: Option<Uuid>,
         admission: &swage_tool::admission::Admission,
     ) -> Result<ToolDispatchResult, AgentError> {
-        let mut ending_calls = Vec::new();
+        let mut ending_calls = tool_call::CallEnding::default();
         self.dispatch_tool_call_in_turn(
             call,
             execution,
@@ -5129,7 +5248,7 @@ impl Agent {
         approval_scope: &mut TurnApprovalScope,
         record_id: Option<Uuid>,
         admission: &swage_tool::admission::Admission,
-        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
+        ending_calls: &mut tool_call::CallEnding,
     ) -> Result<ToolDispatchResult, AgentError> {
         approval_scope.taken.cut_off = None;
         let mut ctx = self.tool_context(call, execution, record_id, admission);
@@ -5193,7 +5312,7 @@ impl Agent {
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
         admission: &swage_tool::admission::Admission,
-        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
+        ending_calls: &mut tool_call::CallEnding,
     ) -> Result<ToolDispatchResult, AgentError> {
         // Emit ToolStart — client can render a "running…" indicator.
         let _ = event_tx.send(AgentEvent::ToolStart {
@@ -5973,6 +6092,10 @@ impl Agent {
             offered.retain(swage_protocol::client::question::AnswerScope::is_once);
         }
 
+        if cancel_token.is_cancelled() || approval_scope.is_closed() {
+            return Ok(ApprovalGateOutcome::Interrupted);
+        }
+
         // 1. Register the oneshot channel and transition the turn to
         // AwaitingApproval before the question is stored: whoever reads it
         // may answer at once, and an answer that finds nobody waiting
@@ -6186,6 +6309,7 @@ impl Agent {
                 // of timeout policy. The approval becomes stale. Whoever
                 // stopped the turn may already have recorded why (a person's
                 // Stop does); this reason is kept only where nobody did.
+                approval_scope.close();
                 approval_scope.interrupted = Some((approval.id, asking));
                 self.interrupt_approval_gate(
                     approval.id,
@@ -6314,7 +6438,9 @@ impl Agent {
                         })
                     }
                     swage_core::ApprovalTimeoutPolicy::Interrupt => {
-                        // Turn is interrupted — no further processing.
+                        // Turn is interrupted — close the question slot before
+                        // `asking` drops so no sibling call can open another.
+                        approval_scope.close();
                         self.interrupt_approval_gate(approval.id, reason, false)
                             .await
                     }
@@ -7021,7 +7147,7 @@ mod judge_seam_tests {
                     &tokio::sync::mpsc::unbounded_channel().0,
                     &tokio_util::sync::CancellationToken::new(),
                     &mut scope,
-                    &mut Vec::new(),
+                    &mut tool_call::CallEnding::default(),
                 )
                 .await
                 .unwrap();

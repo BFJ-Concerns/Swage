@@ -43,7 +43,7 @@ use swage_tool::admission::Admission;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::tool_call::IdenticalFailures;
+use super::tool_call::{CallEnding, IdenticalFailures};
 use super::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentToolContext, ChatMessage, NewToolCall,
     PreToolUseOutcome, ReplyEvents, ToolCall, ToolDispatcher, TurnApprovalScope,
@@ -97,6 +97,9 @@ impl ActionReview {
 pub struct HostedToolResult {
     pub content: String,
     pub is_error: bool,
+    /// Whether the call actually started execution (as opposed to being
+    /// withdrawn while still queued for its order slot).
+    pub executed: bool,
 }
 
 /// Something the program does itself, told as a call of the tool of the
@@ -138,6 +141,9 @@ pub struct HostedTurn {
     context: Vec<ChatMessage>,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
     cancel_token: CancellationToken,
+    /// Cancelled when Stop is accepted (before `cancel_token` fires), so no
+    /// queued call or new question starts while Stop is being recorded.
+    withdrawal: CancellationToken,
     progress: Mutex<Progress>,
     order: tokio::sync::RwLock<()>,
     /// How many calls the turn has made, the program's own included.
@@ -162,6 +168,9 @@ struct Progress {
     failures: IdenticalFailures,
     /// Calls the turn ended on, whose records its ending settles.
     ending_calls: Vec<swage_storage::model::ToolCallSettlement>,
+    /// `ToolEnd` events for interrupted calls whose settlements wait for
+    /// `end_turn` to commit.
+    deferred_ends: Vec<AgentEvent>,
 }
 
 impl HostedTurn {
@@ -176,7 +185,10 @@ impl HostedTurn {
             approval_scope: agent.starting_approval_scope(),
             failures: IdenticalFailures::default(),
             ending_calls: Vec::new(),
+            deferred_ends: Vec::new(),
         });
+        let cancel_token = cancel_token.child_token();
+        let withdrawal = cancel_token.child_token();
         Self {
             agent,
             execution,
@@ -184,13 +196,25 @@ impl HostedTurn {
             event_tx,
             // The turn's own, so that ending it stops its calls without
             // stopping whatever else the caller's token reaches.
-            cancel_token: cancel_token.child_token(),
+            cancel_token,
+            withdrawal,
             progress,
             order: Default::default(),
             calls: AtomicU32::new(0),
             open_ids: Default::default(),
             own_calls: std::sync::Mutex::default(),
         }
+    }
+
+    /// Attach the turn's Stop-acceptance withdrawal token so queued calls
+    /// and new questions close as soon as Stop is accepted.
+    pub fn with_withdrawal(mut self, withdrawal: CancellationToken) -> Self {
+        self.progress
+            .get_mut()
+            .approval_scope
+            .set_round_closed(&withdrawal);
+        self.withdrawal = withdrawal;
+        self
     }
 
     /// The place of the turn's next call among its calls.
@@ -230,9 +254,25 @@ impl HostedTurn {
         self.cancel_token.is_cancelled()
     }
 
+    /// Whether accepting Stop or stopping the turn has closed the launch
+    /// and question queue.
+    pub fn is_closing(&self) -> bool {
+        self.withdrawal.is_cancelled() || self.cancel_token.is_cancelled()
+    }
+
+    /// Resolves once Stop is accepted or the turn is stopped.
+    pub async fn closing(&self) {
+        tokio::select! {
+            biased;
+            () = self.cancel_token.cancelled() => {}
+            () = self.withdrawal.cancelled() => {}
+        }
+    }
+
     /// Stop the turn's calls and questions, because the turn is ending. A
     /// call being served hears it, and a question open is withdrawn.
     pub fn stop(&self) {
+        self.withdrawal.cancel();
         self.cancel_token.cancel();
     }
 
@@ -262,18 +302,27 @@ impl HostedTurn {
         tokio::pin!(withdrawn);
         let _slot = tokio::select! {
             biased;
-            () = self.stopped() => return Err(AgentError::Cancelled),
+            () = self.closing() => return Err(AgentError::Cancelled),
             () = &mut withdrawn => return Ok(HostedToolResult {
                 content: NO_LONGER_WANTED.to_owned(),
                 is_error: true,
+                executed: false,
             }),
             slot = self.agent.call_slot(&self.order, &call) => slot,
         };
+        if self.is_closing() {
+            return Err(AgentError::Cancelled);
+        }
         self.open_ids().claim(&mut call.call_id);
         let call = &call;
         let position = self.next_position();
-        let mut scope = self.progress.lock().await.approval_scope.for_call();
-        let mut ending = Vec::new();
+        let mut scope = self
+            .progress
+            .lock()
+            .await
+            .approval_scope
+            .for_call_under(&self.withdrawal);
+        let mut ending = CallEnding::default();
         let wanted = self.cancel_token.child_token();
         let ran = {
             let mut running = std::pin::pin!(self.agent.run_tool_call(
@@ -299,16 +348,26 @@ impl HostedTurn {
         };
         let settled = match ran {
             Err(AgentError::Cancelled) if !self.is_stopped() => {
-                self.settle_withdrawn(&mut scope, ending, call, position)
-                    .await?;
+                self.settle_withdrawn(
+                    &mut scope,
+                    ending.settlements,
+                    ending.events,
+                    call,
+                    position,
+                )
+                .await?;
                 self.open_ids().release(&call.call_id);
                 return Ok(HostedToolResult {
                     content: NO_LONGER_WANTED.to_owned(),
                     is_error: true,
+                    executed: true,
                 });
             }
             Err(error) => {
-                self.progress.lock().await.ending_calls.extend(ending);
+                let mut progress = self.progress.lock().await;
+                progress.approval_scope.close();
+                progress.ending_calls.extend(ending.settlements);
+                progress.deferred_ends.extend(ending.events);
                 return Err(error);
             }
             Ok(settled) => settled,
@@ -322,6 +381,7 @@ impl HostedTurn {
         Ok(HostedToolResult {
             content: settled.content,
             is_error: settled.is_error,
+            executed: true,
         })
     }
 
@@ -331,6 +391,7 @@ impl HostedTurn {
         &self,
         scope: &mut TurnApprovalScope,
         ending: Vec<swage_storage::model::ToolCallSettlement>,
+        deferred_ends: Vec<AgentEvent>,
         call: &ToolCall,
         position: i32,
     ) -> Result<(), AgentError> {
@@ -350,6 +411,9 @@ impl HostedTurn {
                     did.admitted_as,
                 )
                 .await?;
+        }
+        for event in deferred_ends {
+            self.send(event);
         }
         // One stopped at its question never ran, and nothing has said so.
         let turn_id = self.execution.turn_id;
@@ -564,7 +628,14 @@ impl HostedTurn {
         withdrawn: impl Future<Output = ()>,
     ) -> Result<ActionReview, AgentError> {
         let wanted = self.cancel_token.child_token();
-        let _slot = self.order.write().await;
+        let _slot = tokio::select! {
+            biased;
+            () = self.closing() => return Err(AgentError::Cancelled),
+            slot = self.order.write() => slot,
+        };
+        if self.is_closing() {
+            return Err(AgentError::Cancelled);
+        }
         let mut review = std::pin::pin!(self.review_wanted(parts, &wanted));
         let reviewed = tokio::select! {
             biased;
@@ -663,7 +734,14 @@ impl HostedTurn {
     where
         F: Future<Output = T>,
     {
-        let _slot = self.order.write().await;
+        let _slot = tokio::select! {
+            biased;
+            () = self.closing() => return Err(AgentError::Cancelled),
+            slot = self.order.write() => slot,
+        };
+        if self.is_closing() {
+            return Err(AgentError::Cancelled);
+        }
         let progress = &mut *self.progress.lock().await;
         let wanted = self.cancel_token.child_token();
         let settled = {
@@ -899,7 +977,13 @@ impl HostedTurn {
             thread_id, turn_id, ..
         } = self.execution;
         let _slot = self.order.write().await;
-        let calls = std::mem::take(&mut self.progress.lock().await.ending_calls);
+        let (calls, deferred_ends) = {
+            let mut progress = self.progress.lock().await;
+            (
+                std::mem::take(&mut progress.ending_calls),
+                std::mem::take(&mut progress.deferred_ends),
+            )
+        };
         let kept = match (text, &ending) {
             (None, _) => None,
             (Some(text), TurnEnding::Cancelled | TurnEnding::ShutDown(_)) => (!text.is_empty())
@@ -913,9 +997,14 @@ impl HostedTurn {
             sender: &self.event_tx,
             shown_since_record: String::new(),
         };
-        self.agent
+        let ended = self
+            .agent
             .end_turn_with_reply(thread_id, turn_id, kept, calls, ending, &mut views)
-            .await
+            .await;
+        for event in deferred_ends {
+            self.send(event);
+        }
+        ended
     }
 
     /// Show views the next piece of the reply, as the model wrote it. What
@@ -1607,5 +1696,59 @@ mod tests {
             !hosted.caller.is_cancelled(),
             "ending the turn stops nothing else of the caller's"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepting_stop_closes_the_queue_on_hosted_turns() {
+        let withdrawal = CancellationToken::new();
+        let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        let turn = hosted.turn.with_withdrawal(withdrawal.clone());
+        withdrawal.cancel();
+        let call = ToolCall {
+            call_id: "late".into(),
+            name: "leaky".into(),
+            arguments: json!({}),
+        };
+        assert!(matches!(
+            turn.call_tool(&call, 1, std::future::pending()).await,
+            Err(AgentError::Cancelled)
+        ));
+        let recorded = hosted
+            .storage
+            .list_tool_calls_by_turn(turn.execution().turn_id)
+            .await
+            .unwrap();
+        assert!(
+            recorded.is_empty(),
+            "no call should open after Stop is accepted: {recorded:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn withdrawing_a_queued_hosted_call_before_it_runs_marks_it_unexecuted() {
+        let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        // Hold the write lock to simulate an earlier change running.
+        let _hold = hosted.turn.order.write().await;
+        let gone = CancellationToken::new();
+        gone.cancel();
+        let call = ToolCall {
+            call_id: "queued".into(),
+            name: "leaky".into(),
+            arguments: json!({}),
+        };
+        let result = hosted
+            .turn
+            .call_tool(&call, 1, gone.cancelled())
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert!(!result.executed);
+        assert_eq!(result.content, NO_LONGER_WANTED);
+        let recorded = hosted
+            .storage
+            .list_tool_calls_by_turn(hosted.turn.execution().turn_id)
+            .await
+            .unwrap();
+        assert!(recorded.is_empty());
     }
 }

@@ -5608,4 +5608,520 @@ mod concurrent_calls {
             }
         }
     }
+
+    /// A channel-driven provider so tests can step stream chunks precisely.
+    struct ChannelProvider(Mutex<Vec<mpsc::UnboundedReceiver<StreamChunk>>>);
+
+    #[async_trait]
+    impl LlmProvider for ChannelProvider {
+        fn model_id(&self) -> &str {
+            "channel-test"
+        }
+        async fn complete(
+            &self,
+            _: swage_core::CompletionRequest,
+        ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+            unimplemented!()
+        }
+        async fn complete_with_tools(
+            &self,
+            _: swage_core::ToolCompletionRequest,
+        ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+            unimplemented!()
+        }
+        fn stream(
+            &self,
+            _: swage_core::CompletionRequest,
+        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+            let mut rx = self.0.lock().expect("channel provider").remove(0);
+            Box::pin(futures::stream::poll_fn(move |cx| rx.poll_recv(cx)))
+        }
+    }
+
+    /// Item 1 repro: holding the SQLite connection lock while a call queues for
+    /// it and the reply ends with dirty tokens must not hang the turn or store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn holding_the_storage_lock_as_a_reply_ends_with_a_call_waiting_does_not_hang() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (r1_tx, r1_rx) = mpsc::unbounded_channel();
+        let (r2_tx, r2_rx) = mpsc::unbounded_channel();
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let provider = Arc::new(ChannelProvider(Mutex::new(vec![r1_rx, r2_rx])));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider)
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+            ]))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Fetch", None);
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+
+        // First usage flushes immediately, arming the 500ms coalesce window so
+        // the next usage sets `tokens_dirty = true` for the end-of-loop flush.
+        r1_tx
+            .send(StreamChunk::Usage(swage_core::TokenUsage::new(10, 1)))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Hold SQLite's fair mutex on a blocking task.
+        let (held_tx, held_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_storage = storage.clone();
+        let holder = tokio::spawn(async move {
+            lock_storage
+                .with_conn(move |_| {
+                    let _ = held_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        held_rx.await.unwrap();
+
+        // Deliver a call (queues FIRST on SQLite's mutex in create_tool_call).
+        r1_tx.send(fetch(1)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Dirty tokens and close the reply (queues SECOND on SQLite's mutex in
+        // update_reported_tokens).
+        r1_tx
+            .send(StreamChunk::Usage(swage_core::TokenUsage::new(0, 2)))
+            .unwrap();
+        r1_tx
+            .send(StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Release the SQLite lock: both the call and the token flush must move on.
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+
+        let page = tokio::time::timeout(Duration::from_secs(3), pages.recv())
+            .await
+            .expect("turn hung waiting behind an undriven call on the storage lock")
+            .expect("turn ended before running fetch");
+        assert_eq!(page.number, 1);
+        page.release.send(()).unwrap();
+
+        r2_tx
+            .send(StreamChunk::Delta {
+                content: "Done".into(),
+            })
+            .unwrap();
+        r2_tx
+            .send(StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            })
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(3), turn)
+            .await
+            .expect("turn did not finish")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.response, "Done");
+    }
+
+    /// Item 2 repro: on a provider error, refusal or anomaly, already-started
+    /// calls finish and stay kept, while queued changes neither start nor ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_refused_or_anomalous_reply_starts_no_queued_changes() {
+        for terminal in [
+            StreamChunk::Error {
+                message: "stream dropped".into(),
+            },
+            StreamChunk::ProviderAnomaly {
+                message: "cut off".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Refusal),
+            },
+        ] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let (r1_tx, r1_rx) = mpsc::unbounded_channel();
+            let (opened, mut pages) = mpsc::unbounded_channel();
+            let changes = Arc::new(CountingTool::new());
+            let mut tools = swage_tool::registry::ToolRegistry::new();
+            tools.register(Arc::new(Fetch("fetch", opened))).unwrap();
+            tools.register(changes.clone()).unwrap();
+            let dispatcher = dispatcher_requiring_approval(tools, "counting");
+            let (register, mut questions) = mpsc::unbounded_channel();
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(Arc::new(ChannelProvider(Mutex::new(vec![r1_rx]))))
+                .storage(storage.clone())
+                .tool_dispatcher(dispatcher)
+                .approval_registrar(Arc::new(move |_, sender| {
+                    let _ = register.send(sender);
+                    Default::default()
+                }))
+                .build()
+                .unwrap();
+            let (tx, _events) = mpsc::unbounded_channel();
+            let request = test_request(topic.id, session.id, thread.id, "Search then change", None);
+            let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+
+            r1_tx.send(fetch(1)).unwrap();
+            let page = next_page(&mut pages).await;
+            // Queue a change behind the running fetch, then fail the reply.
+            r1_tx.send(change()).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            r1_tx.send(terminal.clone()).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // Let the already-started fetch finish.
+            page.release.send(()).unwrap();
+            let outcome = tokio::time::timeout(Duration::from_secs(3), turn)
+                .await
+                .expect("failed reply hung waiting on a queued approval")
+                .unwrap();
+            assert!(outcome.is_err(), "{outcome:?}");
+            assert!(
+                questions.try_recv().is_err(),
+                "queued change asked for approval after {terminal:?}"
+            );
+            assert_eq!(changes.call_count(), 0);
+            let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+            let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "only the started fetch should be recorded: {calls:?}"
+            );
+            assert_eq!(calls[0].call_id, "page-1");
+            assert_eq!(calls[0].status.as_deref(), Some("success"));
+        }
+    }
+
+    /// Item 3a repro: with 0 unfinished, calls arriving at 2 then 1 must both
+    /// run and keep their distinct provider positions in record and replay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn out_of_order_calls_behind_an_unfinished_one_keep_distinct_positions() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let make =
+            |index: u64, earlier: Vec<(u64, String)>, id: &str, page: u64| StreamChunk::ToolUseAt {
+                index,
+                earlier,
+                call: swage_core::ToolCall {
+                    call_id: id.into(),
+                    name: "fetch".into(),
+                    arguments: json!({"page": page}),
+                },
+            };
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![
+                make(2, vec![(0, "fetch".into())], "at-2", 2),
+                make(1, vec![(0, "fetch".into())], "at-1", 1),
+                make(0, vec![], "at-0", 0),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Done".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+            ]))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Fetch three", None);
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        for _ in 0..3 {
+            let p = next_page(&mut pages).await;
+            p.release.send(()).unwrap();
+        }
+        let result = turn.await.unwrap().unwrap();
+        let recorded = storage
+            .list_tool_calls_by_turn(result.turn_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|c| c.call_id.as_str())
+                .collect::<Vec<_>>(),
+            ["at-0", "at-1", "at-2"]
+        );
+        let requests = provider.requests();
+        assert_eq!(
+            requests[1]
+                .messages
+                .iter()
+                .flat_map(ChatMessage::raised_call_ids)
+                .collect::<Vec<_>>(),
+            ["at-0", "at-1", "at-2"]
+        );
+    }
+
+    /// Item 3b repro: accepting Stop (withdrawal cancelled before cancel_token)
+    /// closes the queue so a queued change cannot start while Stop settles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepting_stop_closes_the_queue_before_turn_cancellation() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (r1_tx, r1_rx) = mpsc::unbounded_channel();
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let changes = Arc::new(CountingTool::new());
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(ChannelProvider(Mutex::new(vec![r1_rx]))))
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                changes.clone(),
+            ]))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let mut request = test_request(topic.id, session.id, thread.id, "Fetch then change", None);
+        let withdrawal = tokio_util::sync::CancellationToken::new();
+        let stop = request.cancellation_token.clone();
+        request.provider_withdrawal = Some(withdrawal.clone());
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+
+        r1_tx.send(fetch(1)).unwrap();
+        let page = next_page(&mut pages).await;
+        r1_tx.send(change()).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Simulate turn/ownership.rs: withdrawal cancels before cancel_token.
+        withdrawal.cancel();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // First fetch ends during Stop's recording window: queued change must NOT start.
+        page.release.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            changes.call_count(),
+            0,
+            "queued change started after Stop was accepted"
+        );
+
+        stop.cancel();
+        assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+        assert_eq!(changes.call_count(), 0);
+    }
+
+    /// Item 3b repro: an interrupting approval timeout must not let a sibling
+    /// call open a second approval question before sibling calls stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupting_timeout_opens_no_second_question() {
+        use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
+
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, _pages) = mpsc::unbounded_channel();
+        let mut tools = swage_tool::registry::ToolRegistry::new();
+        tools.register(Arc::new(Fetch("fetch", opened))).unwrap();
+        let dispatcher = ToolDispatcher::new(
+            Arc::new(tools),
+            PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![RequireApprovalEntry {
+                    tool_name: "fetch".into(),
+                    timeout_secs: Some(1),
+                    timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+                }],
+                ..PermissionConfig::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        );
+        let asked_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_ref = asked_count.clone();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let hold_ref = held.clone();
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(StreamingProvider::new(vec![vec![
+                fetch(1),
+                fetch(2),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ]])))
+            .storage(storage.clone())
+            .tool_dispatcher(dispatcher)
+            .approval_registrar(Arc::new(move |_, sender| {
+                count_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                hold_ref.lock().unwrap().push(sender);
+                Default::default()
+            }))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Two gated fetches", None);
+        let outcome = agent.process_turn_streaming(request, tx).await;
+        assert!(
+            matches!(outcome, Err(AgentError::ApprovalTimedOut)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            asked_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second call opened a question after the first timed out"
+        );
+    }
+
+    /// Item 3b repro (tool question timeout): when a tool's own question times
+    /// out with Interrupt, the call unwinds (`stop_call`) before returning to
+    /// the round; a sibling waiting on the question slot must not open another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupting_tool_question_timeout_opens_no_second_question() {
+        struct SlowTimeoutAsk;
+
+        #[async_trait]
+        impl Tool for SlowTimeoutAsk {
+            fn name(&self) -> &str {
+                "slow_ask"
+            }
+            fn description(&self) -> &str {
+                "Asks a question that times out, then takes a moment to unwind."
+            }
+            fn parameters(&self) -> serde_json::Value {
+                json!({"type":"object"})
+            }
+            fn fixed_effect(&self) -> CallEffect {
+                CallEffect::Observe
+            }
+            async fn execute(
+                &self,
+                params: serde_json::Value,
+                ctx: &dyn swage_tool::context::ToolContext,
+            ) -> Result<serde_json::Value, ToolError> {
+                let mut stop = ctx.call_stop().expect("stop").attend();
+                let _ = ctx
+                    .ask(swage_tool::question::ToolQuestion {
+                        subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                            tool: format!("slow_ask_{}", params["n"]),
+                            action: None,
+                        },
+                        tool_name: "slow_ask".into(),
+                        arguments: params,
+                        prompt: "Allow?".into(),
+                        context: None,
+                        timeout_secs: Some(1),
+                        timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+                        hook_name: None,
+                        under_way: None,
+                        gone: None,
+                    })
+                    .await;
+                // Take a brief moment to clean up after expiry, while the
+                // sibling call is waiting on the turn's question slot.
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+                    _ = stop.raised() => {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                }
+                Ok(json!("done"))
+            }
+        }
+
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let asked_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_ref = asked_count.clone();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let hold_ref = held.clone();
+        let call = |n| StreamChunk::ToolUse {
+            call_id: format!("ask-{n}"),
+            name: "slow_ask".into(),
+            arguments: json!({"n": n}),
+        };
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(StreamingProvider::new(vec![vec![
+                call(1),
+                call(2),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ]])))
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(SlowTimeoutAsk) as Arc<dyn Tool>
+            ]))
+            .approval_registrar(Arc::new(move |_, sender| {
+                count_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                hold_ref.lock().unwrap().push(sender);
+                Default::default()
+            }))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Two asks", None);
+        let outcome = agent.process_turn_streaming(request, tx).await;
+        assert!(
+            matches!(outcome, Err(AgentError::ToolQuestionTimedOut { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            asked_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second call opened a question after the first timed out"
+        );
+    }
+
+    /// Item 3c repro: interrupting a turn after a tool round's stream ended
+    /// must keep that round's recorded text so replay and reload preserve it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_after_stream_end_keeps_completed_round_text() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let provider = Arc::new(StreamingProvider::new(vec![vec![
+            StreamChunk::Delta {
+                content: "Checking page one.".into(),
+            },
+            fetch(1),
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ]]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider)
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+            ]))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Check", None);
+        let stop = request.cancellation_token.clone();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let _page = next_page(&mut pages).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.cancel();
+        assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+        use swage_storage::ProviderRoundStore;
+        let turn_id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+        let rounds = storage.list_provider_round_text(turn_id).await.unwrap();
+        assert!(
+            rounds
+                .iter()
+                .any(|r| r.round == 1 && r.text == "Checking page one."),
+            "completed round text was lost on stop: {rounds:?}"
+        );
+    }
 }
