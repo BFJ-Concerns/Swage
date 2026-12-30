@@ -31,7 +31,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 pub(crate) use page::{ClosedPage, Ending, PersonPage};
-pub(super) use page::{HiddenOnDocument, keep_fields_drawn_again};
+pub(super) use page::{HiddenOnDocument, Size, keep_fields_drawn_again};
 use page::{Leaving, Still, web_address};
 
 use super::session_pages::PageUse;

@@ -7450,6 +7450,68 @@ async fn a_page_slow_to_draw_takes_a_touch_where_its_picture_shows_it() {
     pages.host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_taken_again_keeps_the_new_size_after_a_slow_picture() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let router = &pages.router;
+    let (_, session) = http(router, "POST", "/api/conversations").await;
+    let take = json!({"session_id": session["id"]});
+    let (_, first) = send_json(
+        router,
+        "/api/browser-pages",
+        json!({"session_id": session["id"], "address": pages.site.url("/touch-once-free")}),
+    )
+    .await;
+    let first = first["id"].as_str().unwrap();
+    view_until(router, first, |view| part(view, "button", "Press").is_some()).await;
+    act(
+        router,
+        first,
+        json!([{"kind": "resize", "width": 600, "height": 480, "scale": 2.0}]),
+    )
+    .await;
+    // Start a picture in the first spell of work and leave while it is pending.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let looking = watching(router, first);
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    drop(looking);
+    let (status, closed) = close_page(router, first, true).await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    let (_, again) = send_json(router, "/api/browser-pages", take).await;
+    let again = again["id"].as_str().unwrap();
+    act(
+        router,
+        again,
+        json!([{"kind": "resize", "width": 390, "height": 600, "scale": 2.0}]),
+    )
+    .await;
+    view_until(router, again, |view| {
+        parts(view).any(|part| part["text"].to_string().contains("Free again"))
+            && view["picture"]["width"] == 390
+    })
+    .await;
+    act(
+        router,
+        again,
+        json!([
+            {"kind": "pointer", "phase": "down", "x": 340.0, "y": 30.0},
+            {"kind": "pointer", "phase": "up", "x": 340.0, "y": 30.0},
+        ]),
+    )
+    .await;
+    view_until(router, again, |view| {
+        parts(view).any(|part| part["text"] == "Touched 1")
+            && parts(view).any(|part| part["text"] == "390 wide")
+    })
+    .await;
+    close_page(router, again, false).await;
+    pages.host.shutdown().await;
+}
+
 /// A page taken again while it is still being handed back is the person's
 /// from then on, and nobody else's page waits for it meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

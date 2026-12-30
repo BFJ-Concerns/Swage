@@ -91,10 +91,16 @@ const AGENTS_SIZE: Size = Size {
 
 /// The room a page lays itself out in.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Size {
+pub(in super::super) struct Size {
     width: u32,
     height: u32,
     scale: f64,
+}
+
+impl Default for Size {
+    fn default() -> Self {
+        AGENTS_SIZE
+    }
 }
 
 impl Size {
@@ -137,7 +143,9 @@ pub(crate) struct PersonPage {
     /// to it. The browser gives a page another scale while it draws it, and
     /// then puts back the size the page had. A pointer that came meanwhile
     /// would miss, and a size set meanwhile would be undone.
-    drawing: Arc<Mutex<()>>,
+    /// Shared across handovers so even the last picture of a previous
+    /// visit restores the size in use when Chromium finally answers.
+    drawing: Arc<Mutex<Size>>,
     now: std::sync::Mutex<Now>,
     changed: Notify,
     closed: CancellationToken,
@@ -145,7 +153,6 @@ pub(crate) struct PersonPage {
 
 /// How the page stands.
 struct Now {
-    size: Size,
     /// The windows the page has opened, newest last, which is on top.
     popups: Vec<Window>,
     /// The windows that were closed here and that the browser still lists.
@@ -380,11 +387,10 @@ impl PersonPage {
                     (told.number, reply)
                 })
                 .collect(),
+            drawing: Arc::clone(&session.drawing),
             session: Mutex::new(Some(session)),
             acting: Arc::default(),
-            drawing: Arc::default(),
             now: std::sync::Mutex::new(Now {
-                size: AGENTS_SIZE,
                 popups: Vec::new(),
                 closed: Vec::new(),
                 setting_up: None,
@@ -792,7 +798,10 @@ impl PersonPage {
     /// after both.
     async fn draw(self: &Arc<Self>, page: &Page) -> Result<BrowserPagePicture, CdpError> {
         let drawing = Arc::clone(&self.drawing).lock_owned().await;
-        let Size { width, height, .. } = self.now().size;
+        if self.closed.is_cancelled() {
+            return Err(CdpError::msg("the person has left the page"));
+        }
+        let Size { width, height, .. } = *drawing;
         let person = Arc::clone(self);
         let page = page.clone();
         // The browser goes on drawing though nobody waits for the picture, so
@@ -826,7 +835,7 @@ impl PersonPage {
                 }
                 // The browser takes this as it comes, though a busy page
                 // answers later.
-                let _ = tokio::time::timeout(SIZE_WAIT, person.set_size(&page)).await;
+                let _ = tokio::time::timeout(SIZE_WAIT, Self::set_size(&page, *drawing)).await;
                 let (person, page) = (Arc::clone(&person), page.clone());
                 tokio::spawn(async move {
                     if matches!(asked.await, Ok(Ok(_))) {
@@ -847,13 +856,12 @@ impl PersonPage {
 
     /// Give `page` the room the person has for it.
     async fn lay_out(&self, page: &Page) -> Result<(), CdpError> {
-        let _still = self.drawing.lock().await;
-        self.set_size(page).await
+        let size = self.drawing.lock().await;
+        Self::set_size(page, *size).await
     }
 
     /// Do that in the turn at drawing the caller already has.
-    async fn set_size(&self, page: &Page) -> Result<(), CdpError> {
-        let size = self.now().size;
+    async fn set_size(page: &Page, size: Size) -> Result<(), CdpError> {
         page.execute(SetDeviceMetricsOverrideParams::new(
             size.width,
             size.height,
@@ -1077,11 +1085,8 @@ impl PersonPage {
                 scale,
             } => {
                 let size = Size::within_reason(width, height, scale);
-                let popups = {
-                    let mut now = self.now();
-                    now.size = size;
-                    now.windows()
-                };
+                let popups = self.now().windows();
+                *self.drawing.lock().await = size;
                 for page in std::iter::once(&self.page).chain(&popups) {
                     self.answer(self.lay_out(page)).await;
                 }
@@ -1884,8 +1889,11 @@ impl PersonPage {
         if typed.anything() {
             hide(session, typed).await?;
         }
-        self.now().size = AGENTS_SIZE;
-        self.lay_out(&session.page).await?;
+        {
+            let mut drawing = self.drawing.lock().await;
+            *drawing = AGENTS_SIZE;
+            Self::set_size(&session.page, *drawing).await?;
+        }
         session
             .page
             .execute(SetFocusEmulationEnabledParams::new(false))
