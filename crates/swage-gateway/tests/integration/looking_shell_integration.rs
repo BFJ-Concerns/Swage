@@ -1843,3 +1843,38 @@ async fn file_tools_follow_symlinks_before_dotdot_matching_search() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_paired_edit_names_the_reader_available_to_the_agent() {
+    journey(async {
+        let files = Files::new();
+        let mut config = granted(&["file_edit"], &[]);
+        config.permission_preset = swage_protocol::client::permission::PermissionPreset::Unrestricted;
+        let edit = json!({"changes": [{
+            "path": "src/two.txt",
+            "edits": [{"type":"replace", "old_text":"missing", "new_text":"updated"}]
+        }]});
+        let (provider, requests) = CapturingProvider::new(
+            "looks",
+            vec![call(0, "file_edit", edit), text_round("Done.")],
+        );
+        let requests = turn_of(
+            provider,
+            &requests,
+            1,
+            tools_of(&config, true),
+            Some(tools_of(&config, true)),
+            config,
+            &files.project(),
+        )
+        .await;
+        let result = answer(&requests, 0);
+        assert!(told_of(&requests[1]).contains(&"shell_read_only"));
+        assert!(result.contains("shell_read_only"), "{result}");
+        assert_eq!(
+            std::fs::read_to_string(files.project().join("src/two.txt")).unwrap(),
+            "fn second_error() {}\n"
+        );
+    })
+    .await;
+}
