@@ -31,6 +31,8 @@
 //!   captured.
 //! - `hold`: decisions a run raises and waits on.
 //! - `board`: membership and discussions within a single run.
+//! - `incoming_posts`: what a member worker reads around the posts its
+//!   run's board sends it.
 //! - `run_event`: events posted to a run, awaited and delivered.
 //! - `wake_gate`: the model's verdict on whether pending events are worth a
 //!   wake.
@@ -75,6 +77,7 @@ mod handover;
 mod held_worker;
 mod hold;
 mod host;
+pub mod incoming_posts;
 mod journal;
 mod launcher;
 mod parking;
@@ -115,7 +118,9 @@ pub(crate) use journal::{
     has_workflow_worker, journal_with_live_workers, resolve_agent_call_attempt,
 };
 pub(crate) use resumption::spawn_workflow_wake_loop;
-pub(crate) use run_event::{RunEventSource, post_external_run_event};
+pub(crate) use run_event::{
+    RunEventSource, awaits_event, post_external_run_event, post_for_person,
+};
 pub(crate) use run_naming::{ListedNames, RunName, question_line};
 pub(crate) use run_projection::{dispatching_session, ending_notice, originating_run};
 pub(crate) use scripts::list_scripts_for_session;

@@ -4353,6 +4353,8 @@ pub struct WorkflowRunHoldRecord {
 /// script asked it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenWorkflowQuestion {
+    /// The event's sequence within its run, stable even when it leaves the queue.
+    pub event_seq: Option<u64>,
     /// The hold to answer, where the question is one.
     pub hold_id: Option<Uuid>,
     /// The nonce an answer repeats, where the question was posted as an event.

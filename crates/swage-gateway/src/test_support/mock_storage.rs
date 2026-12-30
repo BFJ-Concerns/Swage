@@ -455,6 +455,7 @@ impl swage_storage::WorkflowStore for MockStorage {
     async fn post_external_workflow_run_event(
         &self,
         _: swage_storage::NewWorkflowRunEvent,
+        _: Option<u64>,
     ) -> Result<Option<(swage_storage::WorkflowRunEventRecord, bool)>, StorageError> {
         unimplemented!()
     }

@@ -449,22 +449,31 @@ fn json_column(
         })
 }
 
-/// Whether the script has taken an answer to its question `q`, posted at the
-/// journal entry `asked`. An answer still queued, one read before the question
-/// was asked, a verdict the question did not offer and a note that is not text
-/// each leave it open. A null note is one left out.
-const ANSWERED_QUESTION: &str = "EXISTS (
-    SELECT 1 FROM workflow_run_events a
-    JOIN workflow_journal j ON j.run_id = a.run_id AND j.seq = a.delivered_wake_seq
-    WHERE a.run_id = q.run_id AND a.kind = 'decision.answer'
-      AND j.kind = 'await_event' AND j.status = 'completed' AND j.seq > asked.seq
-      AND json_type(a.payload_json,'$.nonce') = 'text'
-      AND json_type(a.payload_json,'$.verdict') = 'text'
-      AND json_extract(a.payload_json,'$.nonce') = json_extract(q.payload_json,'$.nonce')
-      AND coalesce(json_type(a.payload_json,'$.note'),'null') IN ('text','null')
-      AND (json_type(q.payload_json,'$.options') IS NULL
-           OR json_extract(a.payload_json,'$.verdict') IN
-              (SELECT value FROM json_each(q.payload_json,'$.options'))))";
+/// A valid answer to the question `q` posted at the journal entry
+/// `asked`. The script has its answer only once the await is complete.
+/// When accepting a reply by question id, also count a queued answer
+/// and one claimed by an await between its two writes.
+fn has_answer(include_pending: bool) -> String {
+    let delivery = if include_pending {
+        "(a.delivered_at IS NULL OR (j.kind = 'await_event' AND j.seq > asked.seq
+           AND j.status IN ('started','completed')))"
+    } else {
+        "j.kind = 'await_event' AND j.status = 'completed' AND j.seq > asked.seq"
+    };
+    format!(
+        "EXISTS (
+        SELECT 1 FROM workflow_run_events a
+        LEFT JOIN workflow_journal j ON j.run_id = a.run_id AND j.seq = a.delivered_wake_seq
+        WHERE a.run_id = q.run_id AND a.kind = 'decision.answer' AND {delivery}
+          AND json_type(a.payload_json,'$.nonce') = 'text'
+          AND json_type(a.payload_json,'$.verdict') = 'text'
+          AND json_extract(a.payload_json,'$.nonce') = json_extract(q.payload_json,'$.nonce')
+          AND coalesce(json_type(a.payload_json,'$.note'),'null') IN ('text','null')
+          AND (json_type(q.payload_json,'$.options') IS NULL
+               OR json_extract(a.payload_json,'$.verdict') IN
+                  (SELECT value FROM json_each(q.payload_json,'$.options'))))"
+    )
+}
 
 /// A run nothing will run again: it has ended, or it was interrupted and its
 /// account says it cannot resume. It keeps the state it was interrupted in,
@@ -475,7 +484,7 @@ const NEVER_GOES_ON: &str =
 
 /// The questions run `?1` posted as events that nobody has answered, `q` the
 /// event and `asked` the journal entry that posted it.
-fn open_event_questions() -> String {
+fn open_event_questions(include_pending: bool) -> String {
     format!(
         "workflow_run_events q
          JOIN workflow_journal asked ON asked.id = q.journal_entry_id
@@ -484,7 +493,7 @@ fn open_event_questions() -> String {
            AND json_extract(q.payload_json,'$.nonce') <> ''
            AND json_array_length(q.payload_json,'$.options') > 0
            AND NOT EXISTS (SELECT 1 FROM json_each(q.payload_json,'$.options') WHERE type <> 'text')
-           AND NOT {ANSWERED_QUESTION}"
+           AND NOT {}", has_answer(include_pending)
     )
 }
 
@@ -774,7 +783,8 @@ impl WorkflowStore for SqliteStorage {
                 "SELECT q.seq FROM workflow_run_events q
                  JOIN workflow_journal asked ON asked.id = q.journal_entry_id
                  WHERE q.run_id = ?1 AND q.kind = 'decision.needed' AND q.source_surface = 'script'
-                   AND {ANSWERED_QUESTION} ORDER BY q.seq"
+                   AND {} ORDER BY q.seq",
+                has_answer(false)
             ))?
             .query_map([run_id.to_string()], |row| Ok(row.get::<_, i64>(0)? as u64))?
             .collect()
@@ -790,7 +800,7 @@ impl WorkflowStore for SqliteStorage {
                     (SELECT COUNT(*) FROM workflow_run_holds WHERE run_id = ?1 AND state = 'open') +
                     (SELECT COUNT(*) FROM {})
                  END FROM workflow_runs r WHERE r.id = ?1",
-                    open_event_questions()
+                    open_event_questions(false)
                 ),
                 [id.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -822,8 +832,15 @@ impl WorkflowStore for SqliteStorage {
                     .map(str::to_owned)
             };
             let verdicts = |value: &serde_json::Value| -> Vec<String> {
-                let offered = value.as_array().into_iter().flatten();
-                offered.filter_map(&text).collect()
+                // Event options are literal strings, including the empty
+                // string. Holds have already validated their choices.
+                value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
             };
             let mut questions = conn
                 .prepare(
@@ -836,6 +853,7 @@ impl WorkflowStore for SqliteStorage {
                     Ok((
                         row.get::<_, Option<i64>>(3)?,
                         OpenWorkflowQuestion {
+                            event_seq: None,
                             hold_id: Some(uuid(row.get(0)?)?),
                             nonce: None,
                             stage: None,
@@ -847,14 +865,15 @@ impl WorkflowStore for SqliteStorage {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let posted = conn
                 .prepare(&format!(
-                    "SELECT q.payload_json, asked.seq FROM {} ORDER BY q.seq",
-                    open_event_questions()
+                    "SELECT q.payload_json, asked.seq, q.seq FROM {} ORDER BY q.seq",
+                    open_event_questions(false)
                 ))?
                 .query_map([run_id.to_string()], |row| {
                     let mut payload: serde_json::Value = json_column(row, 0)?.unwrap_or_default();
                     Ok((
                         row.get::<_, Option<i64>>(1)?,
                         OpenWorkflowQuestion {
+                            event_seq: Some(row.get::<_, i64>(2)? as u64),
                             hold_id: None,
                             nonce: text(&payload["nonce"]),
                             stage: text(&payload["stage"]),
@@ -1276,6 +1295,7 @@ impl WorkflowStore for SqliteStorage {
     async fn post_external_workflow_run_event(
         &self,
         event: NewWorkflowRunEvent,
+        question_seq: Option<u64>,
     ) -> Result<Option<(WorkflowRunEventRecord, bool)>, StorageError> {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
@@ -1290,6 +1310,24 @@ impl WorkflowStore for SqliteStorage {
             let Some("running" | "parked" | "interrupted") = state.as_deref() else {
                 return Ok(None);
             };
+            if let Some(seq) = question_seq {
+                let query = format!(
+                    "SELECT EXISTS(SELECT 1 FROM {} AND q.seq=?2
+                       AND json_extract(q.payload_json,'$.nonce')=?3
+                       AND NOT EXISTS (
+                          SELECT 1 FROM workflow_runs r WHERE r.id=q.run_id AND {NEVER_GOES_ON}
+                       ))",
+                    open_event_questions(true)
+                );
+                let available: bool = tx.query_row(
+                    &query,
+                    params![id, seq as i64, event.payload["nonce"].as_str()],
+                    |row| row.get(0),
+                )?;
+                if !available {
+                    return Ok(None);
+                }
+            }
             let record = insert_run_event(&tx, event)?;
             let woken = tx.execute(
                 "UPDATE workflow_runs SET wake_at=?2 WHERE id=?1 AND state='parked'",

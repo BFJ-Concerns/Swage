@@ -126,8 +126,13 @@ async fn forgetting_a_looking_shell_yes_asks_again_with_the_chosen_wait_and_expi
 #[tokio::test(flavor = "multi_thread")]
 async fn handed_on_account_follows_looking_shell_denials_and_reviews() {
     let Some(turn) = turn_with(PermissionPreset::Workspace, None, None, |config| {
-        config.runtime.tools.permissions.allow = vec!["*".into()];
-        config.runtime.tools.permissions.deny = vec!["file_read".into()];
+        let rules = &mut config.runtime.tools.permissions;
+        rules.allow = vec!["*".into()];
+        rules.deny = vec!["file_read".into(), "hidden".into()];
+        // A bundle member stays literal when the run hands its access on.
+        rules
+            .bundles
+            .insert("hidden".into(), vec!["shell_*".into()]);
     })
     .await
     else {

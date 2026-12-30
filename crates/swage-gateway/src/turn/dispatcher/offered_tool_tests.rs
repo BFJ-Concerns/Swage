@@ -342,12 +342,10 @@ async fn opening(
     (request.tool_definitions, said)
 }
 
-/// Nothing a new session is sent sends the model to a tool that is left out:
-/// one that cannot work here, or one that comes with a skill that is off,
-/// unless it says how to have it.
+/// A new session does not refer the model to a tool that cannot work here.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_in_an_opening_names_a_tool_left_out_of_it() {
-    let groups: [&[&str]; 4] = [
+    let groups: [&[&str]; 3] = [
         &["web_search"],
         &["python_execute"],
         &[
@@ -355,15 +353,6 @@ async fn nothing_in_an_opening_names_a_tool_left_out_of_it() {
             "browser_snapshot",
             "browser_act",
             "browser_hand_over",
-        ],
-        &[
-            "workflow",
-            "workflow_list",
-            "workflow_save",
-            "workflow_hold",
-            "workflow_question",
-            "workflow_run_account",
-            "run_event_post",
         ],
     ];
     let opening_without = async |left_out: &[usize]| {
@@ -387,15 +376,10 @@ async fn nothing_in_an_opening_names_a_tool_left_out_of_it() {
         } else {
             std::env::current_exe().unwrap().display().to_string()
         });
-        let skills: &[_] = if left_out.contains(&3) {
-            &[("email", true), ("workflow-authoring", false)]
-        } else {
-            &[("email", true)]
-        };
-        Box::pin(opening(config, skills)).await
+        Box::pin(opening(config, &[("email", true)])).await
     };
     let mut wrong = Vec::new();
-    for left_out in [&[][..], &[0], &[1], &[2], &[3], &[0, 1, 2, 3]] {
+    for left_out in [&[][..], &[0], &[1], &[2], &[0, 1, 2]] {
         let (tools, said) = opening_without(left_out).await;
         for (index, group) in groups.iter().enumerate() {
             let is_left_out = left_out.contains(&index);
@@ -406,20 +390,10 @@ async fn nothing_in_an_opening_names_a_tool_left_out_of_it() {
             if !is_left_out {
                 continue;
             }
-            // `workflow` is an ordinary word too, and a family is named by
-            // what its names begin with.
-            let names = group.iter().map(|tool| match *tool {
-                "workflow" => "`workflow`".to_owned(),
-                tool => format!(r"\b{tool}\b"),
-            });
+            let names = group.iter().map(|tool| format!(r"\b{tool}\b"));
             let names = names.chain((index == 2).then(|| r"\bbrowser_\*".to_owned()));
             let names = regex::Regex::new(&names.collect::<Vec<_>>().join("|")).unwrap();
             for text in &said {
-                // Naming it so has it listed, which would not make one work
-                // that cannot work here.
-                if index == 3 && text.contains("`tool:workflow_") {
-                    continue;
-                }
                 let paragraphs = text.split("\n\n").filter(|text| names.is_match(text));
                 wrong.extend(paragraphs.map(|text| format!("without {left_out:?}: {text}")));
             }
@@ -486,33 +460,46 @@ async fn a_tool_whose_program_may_not_be_run_is_not_offered() {
     }
 }
 
-/// The tools for writing and tending a workflow are sent with the skill that
-/// explains them, so switching it off leaves them out, except for an agent set
-/// up with them.
 #[tokio::test(flavor = "multi_thread")]
-async fn tools_for_writing_workflows_come_with_the_skill_or_by_name() {
-    let writing = [
-        "workflow",
-        "workflow_list",
-        "workflow_save",
-        "workflow_hold",
-        "workflow_question",
-        "workflow_run_account",
-        "run_event_post",
-    ];
-    let switched_off = &[("workflow-authoring", false)];
-    let told = told_of(allowing(&["*"]), &[]).await;
-    let without = told_of(allowing(&["*"]), switched_off).await;
-    let named = told_of(allowing(&writing), switched_off).await;
-    let has = |told: &[String], tool: &str| told.iter().any(|name| name == tool);
-    for tool in writing {
-        assert!(has(&told, tool), "{tool}");
-        assert!(!has(&without, tool), "{tool}");
-        assert!(has(&named, tool), "{tool}");
+async fn workflow_tools_follow_grants_with_or_without_the_guide() {
+    for on in [false, true] {
+        let (tools, _) = opening(allowing(&["*"]), &[("workflow-authoring", on)]).await;
+        let names = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .filter(|n| n.starts_with("workflow") || *n == "run_event_post")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "workflow_control",
+                "workflow_inspect",
+                "workflow_run",
+                "workflow_scripts"
+            ]
+        );
     }
-    for tool in ["workflow_run", "workflow_run_status"] {
-        assert!(has(&without, tool), "{tool}");
-    }
+    let (tools, _) = opening(
+        allowing(&["workflow_list", "workflow_hold"]),
+        &[("workflow-authoring", false)],
+    )
+    .await;
+    let schema =
+        |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["parameters"]["properties"];
+    assert_eq!(
+        schema("workflow_scripts")["action"]["enum"],
+        serde_json::json!(["list"])
+    );
+    assert_eq!(
+        schema("workflow_control")["action"]["enum"],
+        serde_json::json!(["answer"])
+    );
+    assert_eq!(
+        schema("workflow_inspect")["view"]["enum"],
+        serde_json::json!(["questions"])
+    );
+    assert!(schema("workflow_control").get("for_person").is_none());
+    assert!(schema("workflow_scripts").get("source").is_none());
 }
 
 /// What a call may name as its needs is long, and the same for every tool that
@@ -1006,4 +993,50 @@ async fn tool_context_working_directory_is_passed_during_tool_execution() {
         std::path::Path::new(path_str).is_absolute(),
         "working_directory should be an absolute path, got: {path_str}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn denying_workflow_names_still_offers_the_event_grant() {
+    let mut config = allowing(&["run_event_post", "workflow_hold"]);
+    config.runtime.tools.permissions.deny = vec!["workflow_*".into()];
+    let (tools, _) = opening(config, &[]).await;
+    let control = tools
+        .iter()
+        .find(|t| t["name"] == "workflow_control")
+        .unwrap();
+    let properties = &control["parameters"]["properties"];
+    assert!(
+        properties["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("post_event"))
+    );
+    assert!(properties.get("for_person").is_none());
+    assert!(!tools.iter().any(|t| t["name"] == "workflow_inspect"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_separately_reviewed_read_keeps_the_questions_view_in_the_opening() {
+    for reader in ["workflow_run_status", "workflow"] {
+        let mut config = allowing(&["workflow_hold", reader]);
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple(reader.into())];
+        let (tools, _) = Box::pin(opening(config, &[])).await;
+        let inspect = tools
+            .iter()
+            .find(|t| t["name"] == "workflow_inspect")
+            .unwrap();
+        swage_tool::validation::validate_tool_schema(
+            "workflow_inspect",
+            &inspect["parameters"],
+            &serde_json::json!({"view":"questions"}),
+        )
+        .unwrap();
+        assert!(
+            inspect["parameters"]["properties"]["view"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("questions"))
+        );
+    }
 }

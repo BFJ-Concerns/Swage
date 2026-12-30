@@ -989,14 +989,27 @@ pub fn take_needs(tool: &dyn Tool, params: &mut Value) -> Result<Vec<Resource>, 
         name: tool.name().to_owned(),
         message,
     };
-    serde_json::from_value::<Vec<String>>(needs)
-        .map_err(|_| invalid(format!("`{NEEDS}` is a list of names")))?
-        .iter()
-        .map(|name| {
-            name.parse::<Resource>()
-                .map_err(|error| invalid(error.to_string()))
-        })
-        .collect()
+    let names = serde_json::from_value::<Vec<String>>(needs)
+        .map_err(|_| invalid(format!("`{NEEDS}` is a list of names")))?;
+    let mut resources = Vec::new();
+    for name in names {
+        let resource = name
+            .parse::<Resource>()
+            .map_err(|error| invalid(error.to_string()))?;
+        if let ResourceItem::Tool { name } = &resource.item {
+            resources.extend(
+                crate::operation::keys(name)
+                    .into_iter()
+                    .map(|key| Resource {
+                        machine: resource.machine.clone(),
+                        item: ResourceItem::Tool { name: key.into() },
+                    }),
+            );
+        } else {
+            resources.push(resource);
+        }
+    }
+    Ok(resources)
 }
 
 #[cfg(test)]
