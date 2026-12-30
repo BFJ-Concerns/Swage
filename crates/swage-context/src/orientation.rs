@@ -126,12 +126,15 @@ pub struct AvailableSkill {
 }
 
 /// The full skills list, also used to measure whether it fits in the opening.
+/// Where it does not fit, [`crate::tool_discovery::skill_listing`] writes as
+/// much of it as there is room for under the same heading and framing, and
+/// says what it leaves out.
 pub fn available_skill_list(available: &[AvailableSkill], can_activate: bool) -> String {
-    let mut skills = String::from("## Skills available in this session\n");
+    let mut skills = format!("{SKILLS_HEADING}\n");
     skills.push_str(if can_activate {
         SKILL_LOADING
     } else {
-        "The operator can load a skill by typing a slash and its name."
+        OPERATOR_LOADS_SKILLS
     });
     skills.push('\n');
     for skill in available {
@@ -213,6 +216,14 @@ or a refusal is a decision about that action, not a fault to retry: carry on \
 with the task in a way that does not need the action, or say what could not \
 be done. Relative paths in tool calls resolve against the directory \"Where \
 you are\" names, unless a tool's description says otherwise.";
+
+/// The heading of a session's list of skills, whole or shortened.
+pub(crate) const SKILLS_HEADING: &str = "## Skills available in this session";
+
+/// What a session that cannot load a skill is told above the skills its
+/// operator can load. It names no tool, since the session has none for them.
+pub(crate) const OPERATOR_LOADS_SKILLS: &str =
+    "The operator can load a skill by typing a slash and its name.";
 
 /// What a session is told above the skills it can load, where it can load
 /// them itself. The full list and the short one both say it, so that a skill
