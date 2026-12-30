@@ -158,9 +158,11 @@ pub(super) const WRITE_ACTIONS: &[Action] = &[
         operation: "save_surface_to_library",
         needs: Offered::OwnGrant,
         line: "copy the surface as it stands into the library as a new entry called `name`, \
-            with a `description` and any `tags`, for other conversations and topics to start \
-            from. Every save adds an entry, even under a name already there, and changes \
-            none.",
+            with a `description` and any `tags`, for other conversations to start their own \
+            surface from. One started in this conversation's topic, or outside any topic if \
+            this conversation has none, gets this content; one started anywhere else gets \
+            the same modules empty. Every save adds an entry, even under a name already \
+            there, and changes none. The result is the new entry with its `id`.",
     },
 ];
 
@@ -307,7 +309,8 @@ pub(super) fn write_description(offered: Offered) -> String {
     text.push_str(match offered {
         Offered::OwnGrant => ".",
         Offered::SurfaceGrant => {
-            ", and a removed module or note keeps its `id`, for `restore` and `restore_note`."
+            ", and `restore` and `restore_note` put a module or a note back by the `id` it \
+             had on the surface. No result lists what has been removed."
         }
     });
     text.push_str(
@@ -402,10 +405,17 @@ pub(super) fn write_parameters(offered: Offered) -> Value {
         "additionalProperties": false
     });
     if offered == Offered::SurfaceGrant {
-        parameters["properties"]["session_id"] = json!({
+        let properties = &mut parameters["properties"];
+        properties["session_id"] = json!({
             "type": "string",
             "description": OTHER_CONVERSATION
         });
+        properties["module_id"]["description"] = json!(
+            "The module's `id`, from the opened surface or the result that added it. For `restore`, the `id` it had in a result from before it was removed."
+        );
+        properties["note_id"]["description"] = json!(
+            "The note's `id`, from its module's `annotations`. For `restore_note`, the `id` it had in a result from before it was removed."
+        );
     }
     parameters
 }
@@ -459,7 +469,7 @@ pub(super) fn library_parameters(offered: Offered) -> Value {
             },
             "entry_id": {
                 "type": "string",
-                "description": "The entry's `id`, from `list`."
+                "description": "The entry's `id`, from `list` or any other result that gives the entry."
             },
             "title": {
                 "type": "string",
