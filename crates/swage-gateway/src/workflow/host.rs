@@ -89,6 +89,7 @@ pub(super) enum HostCommand {
     },
     Board {
         action: BoardAction,
+        cancellation: CancellationToken,
         reply: oneshot::Sender<Result<Value, String>>,
     },
     PostEvent {
@@ -209,9 +210,17 @@ impl HostCommand {
 }
 
 impl ChannelWorkflowHost {
-    async fn board(&self, action: BoardAction) -> Result<Value, String> {
+    async fn board(
+        &self,
+        action: BoardAction,
+        cancellation: CancellationToken,
+    ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::Board { action, reply })?;
+        let _unheard = self.ask(HostCommand::Board {
+            action,
+            cancellation,
+            reply,
+        })?;
         receive
             .await
             .map_err(|_| "workflow host dropped board reply".to_string())?
@@ -421,17 +430,18 @@ impl WorkflowHost for ChannelWorkflowHost {
     async fn open_board(
         &self,
         setup: BoardSetup,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Value, String> {
-        self.board(BoardAction::Open { setup }).await
+        self.board(BoardAction::Open { setup }, cancellation).await
     }
 
     async fn open_discussion(
         &self,
         discussion: DiscussionOpen,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Value, String> {
-        self.board(BoardAction::OpenDiscussion(discussion)).await
+        self.board(BoardAction::OpenDiscussion(discussion), cancellation)
+            .await
     }
 
     async fn post_run_event(

@@ -589,9 +589,13 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 let outcome = events::await_event(&run, request).await;
                 driver.question(heard, reply, outcome).await;
             }
-            HostCommand::Board { action, reply } => {
+            HostCommand::Board {
+                action,
+                cancellation,
+                reply,
+            } => {
                 driver
-                    .inline(heard, reply, board::execute(&run, action))
+                    .inline(heard, reply, board::execute(&run, action, cancellation))
                     .await;
             }
             HostCommand::PostEvent { event, reply } => {
