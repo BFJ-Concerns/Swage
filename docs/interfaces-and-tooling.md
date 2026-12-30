@@ -3719,32 +3719,37 @@ name. It passes over hidden files and those a `.gitignore` names unless given
 `--hidden` or `--no-ignore`, but takes in any of them that a `-g` pattern
 matches.
 
-`shell_read_only` runs commands that look and change nothing, for an agent
-that isn't granted `shell`. Every agent granted a file tool has it. Its
-commands read the folders the turn may read and the machine's own programs
-and settings. They can't write or delete a file anywhere, change a file's
-permissions, or reach the network or another program. It asks about a further
-folder first when the call names it in `needs`, as `folder.read:/path`. An agent that
-has `shell` is told of `shell_read_only` only where its `shell` calls wait for
-your yes, so that it can look without asking you.
+An agent granted `file_read`, `file_write` or `file_edit` also gets two
+shells for looking at files, subject to your deny rules. A denied file
+tool gives neither shell. Where a helper and its sender have different
+file tools, the helper starts with the shells both can use.
 
-`shell_list_only` lists what files and folders are called in the turn's
-folders without reading the files inside them. It can still read the
-session's own saved tool output (for example, to continue a long listing or
-another saved result), and on Linux where the kernel holds a full shell it
-can also read the machine's own programs and system files, as in `/usr` and
-`/etc`, so commands can run. It is for an agent that may list files and not
-read them: one you grant `shell_list_only` alone, or one you deny `file_read`
-or `shell_read_only`.
+`shell_read_only` can read files in the folders the turn may read. To
+open another folder, the agent names it in `needs` as `folder.read:/path`.
 
-To withhold either, put its name on a deny list. Denying `file_read`, or
-`file_list` (the tool `shell_list_only` replaced), withholds
-`shell_read_only` as well — including where every tool is granted with `*` —
-unless the rules explicitly allow `file_search` or `shell_read_only`.
-Denying `file_read` alone still leaves `shell_list_only`. Where Swage is to
-ask you about `file_read`, `file_list` or `shell_list_only`, it asks about
-`shell_read_only` too; each tool keeps its own remembered answers, so
-allowing `file_read` does not lift the question on `shell_read_only`.
+`shell_list_only` can list names in those folders. It can also read the
+session’s saved tool output, including results from other calls in that
+session. That lets it continue a long listing. Neither shell can write
+files, change permissions or reach the network. On Linux with Landlock
+both can also read programs and system files such as those in `/usr` and
+`/etc`. Swage leaves a narrower shell off the list it shows the agent
+when a wider one can run without asking you.
+
+To withhold either shell, put its name on a deny list. The former names
+`file_list` and `file_search` still stand for `shell_list_only` and
+`shell_read_only` respectively. Denying `file_read` or `file_list` also
+withholds `shell_read_only`, even under `*`, unless you explicitly allow
+`shell_read_only` or `file_search` by name or in a bundle.
+
+Denying `file_read` leaves listing available only if another grant covers
+it, such as `file_write`, `file_edit`, `file_list`, `shell_list_only` or
+`*`. If `file_read` was the only grant, neither shell remains. Denying
+`shell` alone leaves both of these rules unchanged.
+
+Where Swage is to ask you about `file_read`, `file_list` or
+`shell_list_only`, it asks about `shell_read_only` too. Each tool keeps
+its own remembered answers. A helper keeps its own approval timer and
+expiry rule when the sender also requires approval.
 
 The Linux kernel holds these limits through Landlock, whether or not the
 sandbox is on. A folder closed to reading (such as a private place inside a

@@ -22,6 +22,114 @@ fn lacks(answer: Result<Value, ToolError>) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_shared_shell_keeps_the_installations_denial_through_handover() {
+    let strict = PermissionPreset::Workspace;
+    let Some(mut sender) = turn_with(strict, None, None, |config| {
+        config.runtime.tools.permissions.deny = vec!["file_read".into()];
+    })
+    .await
+    else {
+        return;
+    };
+    let scope = swage_core::ScopeLocation::topic("edits");
+    let folder = scope.data_dir(&sender.state.config_root);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("config.toml"),
+        r#"[tools]
+allow = ["file_edit"]
+deny = []
+"#,
+    )
+    .unwrap();
+    let scoped = crate::turn::load_session_config(&sender.state, &scope, "gateway").unwrap();
+    sender.config = crate::turn::apply_workflow_call_tools(
+        scoped,
+        Some(&["file_write".into()]),
+        &sender.state.tool_names(),
+    );
+    let sender = sender.next().await;
+    let record = crate::turn::ToolRuleSources::new(&sender.config, &sender.state.active_config())
+        .record(&sender.dispatcher);
+    assert_eq!(record.allow, ["shell_list_only"]);
+    assert!(record.deny.iter().any(|name| name == "shell_read_only"));
+    let limits = sender.reach.as_ref().unwrap().access().hand_on().await;
+    let saved = Limits::from_stored(limits.stored().as_ref()).unwrap();
+    let helper = turn_under(saved, strict, None, None, |config| {
+        config.runtime.tools.permissions.allow = vec!["*".into(), "file_search".into()];
+    })
+    .await
+    .unwrap();
+    for turn in [sender, helper] {
+        std::fs::write(turn.own.join("note"), "inside").unwrap();
+        let listed = turn
+            .call("shell_list_only", json!({"command":"ls"}))
+            .await
+            .unwrap();
+        assert!(
+            listed["output"].as_str().unwrap().contains("note"),
+            "{listed}"
+        );
+        let read = turn
+            .call("shell_read_only", json!({"command":"rg inside note"}))
+            .await;
+        assert_eq!(lacks(read)[0]["standing"], "cannot_have");
+        turn.end().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_shell_questions_keep_the_helpers_wait_and_expiry() {
+    use swage_config::model::{RequireApprovalEntry, RequireApprovalOptions};
+    use swage_core::ApprovalTimeoutPolicy;
+
+    let strict = PermissionPreset::Workspace;
+    let Some(sender) = turn_with(strict, None, None, |config| {
+        config.runtime.tools.permissions.require_approval =
+            vec![RequireApprovalEntry::Simple("file_list".into())];
+    })
+    .await
+    else {
+        return;
+    };
+    let limits = sender.reach.as_ref().unwrap().access().hand_on().await;
+    sender.end().await;
+    let helper = turn_under(limits, strict, Some(ONCE), None, |config| {
+        let rules = &mut config.runtime.tools.permissions;
+        rules.allow = vec!["file_write".into()];
+        rules
+            .bundles
+            .insert("listing".into(), vec!["file_list".into()]);
+        rules.require_approval = vec![RequireApprovalEntry::WithOptions(RequireApprovalOptions {
+            tool: "listing".into(),
+            timeout: Some(43),
+            timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
+        })];
+    })
+    .await
+    .unwrap();
+    for (tool, command) in [
+        ("shell_list_only", "ls"),
+        ("shell_read_only", "rg inside note"),
+    ] {
+        let error = helper
+            .call(tool, json!({"command":command}))
+            .await
+            .unwrap_err();
+        let ToolError::RequiresApproval { call } = error else {
+            panic!("{tool}: {error:?}")
+        };
+        assert_eq!(call.timeout_secs, Some(43), "{tool}");
+        assert_eq!(
+            call.timeout_policy,
+            Some(ApprovalTimeoutPolicy::Interrupt),
+            "{tool}"
+        );
+    }
+    helper.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_tool_only_the_conversation_was_given_is_had_as_the_sender_would_have_it() {
     let given = |config: &mut swage_config::ResolvedConfig| {
         config.runtime.tools.permissions.allow = vec!["file_write".into()];

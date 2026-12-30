@@ -1652,15 +1652,15 @@ impl TurnAccess {
     /// What the turn's calls of tools are checked against, before a remembered
     /// answer or how freely the agent runs is counted.
     fn tool_rules(&self) -> swage_tool::permission::PermissionConfig {
-        super::expanded_permissions(
-            &self.config.runtime.tools.permissions,
+        super::turn_permissions(
+            &self.config,
             &self.state.active_config().runtime.tools.permissions,
             &self.state.tool_names(),
         )
     }
 
     fn before_answers(&self, policy: &TrustedWorkspacePolicy) -> RunAccess {
-        use swage_tool::permission::{denies_name, permits, withholds};
+        use swage_tool::permission::permits;
         let folder = |path: &Path, access| {
             path_text(&sandbox_path(path)).map(|path| Resource::folder(path, access))
         };
@@ -1768,36 +1768,7 @@ impl TurnAccess {
             .filter_map(|path| folder(path, LocationAccess::Write))
             .chain(worktree)
             .collect();
-        // A denied bundle refuses each tool in it.
-        let refused_by = |rules: &swage_config::ToolPermissionConfig| {
-            rules
-                .deny
-                .iter()
-                .chain(
-                    rules
-                        .deny
-                        .iter()
-                        .filter_map(|entry| rules.bundles.get(entry))
-                        .flatten(),
-                )
-                .map(|name| tool_named(name))
-                .collect::<Vec<_>>()
-        };
-        let mut refused = refused_by(&self.config.runtime.tools.permissions);
-        refused.extend(refused_by(
-            &self.state.active_config().runtime.tools.permissions,
-        ));
-        // One that no denial names is withheld with a tool whose work it does.
-        refused.extend(
-            self.state
-                .tool_names()
-                .iter()
-                .filter(|name| {
-                    withholds(&rules.allow, &rules.deny, name, |_, _| false)
-                        && !denies_name(&rules.deny, name, |_, _| false)
-                })
-                .map(|name| tool_named(name)),
-        );
+        let refused = rules.deny.iter().map(|name| tool_named(name)).collect();
         let confined = super::session_policy(&self.config).requests_sandbox();
         RunAccess {
             agents: vec![self.agent_config.agent_id.clone()],

@@ -390,7 +390,8 @@ pub fn enforced_approvals(
     let mut named;
     let permissions = if policy.is_some() && !permissions.allow.iter().any(|name| name == "*") {
         named = permissions.clone();
-        named.allow = vec!["*".into()];
+        // A wildcard alone would lose exceptions the person named.
+        named.allow.push("*".into());
         &named
     } else {
         permissions
