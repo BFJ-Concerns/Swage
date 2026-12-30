@@ -191,12 +191,7 @@ impl Tool for ShellTool {
                     "type": "string",
                     "description": "Shell source for `sh`. Standard input is empty unless redirected."
                 },
-                "timeout_secs": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_SHELL_TIMEOUT_SECS,
-                    "description": format!("Time limit in whole seconds, from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit for {} seconds here, or a paired device's own setting.", self.timeout.as_secs())
-                },
+                "timeout_secs": super::call_limits::timeout_schema(Some(self.timeout)),
                 (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },
             "additionalProperties": false,

@@ -170,10 +170,12 @@ pub(super) async fn session_tool_surface(
 ) -> SessionToolSurface {
     let device = crate::device::resolve_device(state, session_metadata).await;
     let active = state.active_config();
+    let runs_here = runs_here(device.as_ref());
     let mut base_registry = scoped_builtin_registry(
         state.active_tool_dispatcher().registry(),
         &active.runtime.tools,
         config,
+        runs_here,
         browser,
     );
     let permissions = build_permission_config(
@@ -186,9 +188,6 @@ pub(super) async fn session_tool_surface(
     let unlisted =
         tools_of_skills_not_in_use(state, config, agent_id, topic_id, &base_registry).await;
     base_registry.leave_unlisted(unlisted);
-    let runs_here = device
-        .as_ref()
-        .is_none_or(|device| device.kind == crate::device::DeviceKind::Local);
     // An agent this one hands work to starts from the same tools.
     if runs_here {
         base_registry = base_registry.working_here();
@@ -1711,6 +1710,7 @@ fn scoped_builtin_registry(
     base: &swage_tool::registry::ToolRegistry,
     installed: &swage_config::ToolConfig,
     config: &swage_config::ResolvedConfig,
+    runs_here: bool,
     browser: Option<Arc<crate::browser::BrowserTurn>>,
 ) -> swage_tool::registry::ToolRegistry {
     use crate::tool::web_search::WebSearchTool;
@@ -1718,26 +1718,33 @@ fn scoped_builtin_registry(
     let mut replacements: Vec<Arc<dyn swage_tool::tool::Tool>> = browser
         .map(|browser| crate::tool::browser::browser_tools(Some(browser)))
         .unwrap_or_default();
-    // The advertised deadline and the host executor follow the same
-    // session settings as the sandbox child.
     let settings = &config.runtime.tools;
-    if settings.shell_timeout_secs != installed.shell_timeout_secs
-        || settings.max_output_bytes != installed.max_output_bytes
+    // The host and sandbox use the session settings. The paired client
+    // builds its workspace tools from the defaults in cli/device.rs.
+    let paired;
+    let shells = if runs_here {
+        settings
+    } else {
+        paired = swage_config::ToolConfig::default();
+        &paired
+    };
+    if shells.shell_timeout_secs != installed.shell_timeout_secs
+        || shells.max_output_bytes != installed.max_output_bytes
     {
         use crate::tool::looking_shell::{LookingShellTool, Sees};
         use crate::tool::shell::{ShellEnvironment, ShellTool};
-        replacements.push(Arc::new(
-            crate::tool::administrator::AdministratorTool::new(settings),
-        ));
         replacements.push(Arc::new(ShellTool::new(
-            settings,
+            shells,
             ShellEnvironment::Constructed,
         )));
         for sees in [Sees::Contents, Sees::Names] {
-            replacements.push(Arc::new(LookingShellTool::new(sees, settings)));
+            replacements.push(Arc::new(LookingShellTool::new(sees, shells)));
         }
     }
     if settings.max_output_bytes != installed.max_output_bytes {
+        replacements.push(Arc::new(
+            crate::tool::administrator::AdministratorTool::new(settings),
+        ));
         replacements.push(Arc::new(crate::tool::file_read::FileReadTool {
             max_output_bytes: settings.max_output_bytes,
         }));

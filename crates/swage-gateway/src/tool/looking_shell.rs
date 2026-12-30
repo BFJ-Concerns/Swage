@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
-use swage_sandbox::{LookOnly, MAX_SHELL_TIMEOUT_SECS, shell_timeout};
+use swage_sandbox::{LookOnly, shell_timeout};
 use swage_tool::context::ToolContext;
 use swage_tool::permission::{LISTING_SHELL, READ_ONLY_SHELL};
 use swage_tool::tool::AboutOtherTools;
@@ -209,12 +209,7 @@ impl Tool for LookingShellTool {
                     "type": "string",
                     "description": "Shell source for `sh`."
                 },
-                "timeout_secs": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_SHELL_TIMEOUT_SECS,
-                    "description": format!("Time limit in whole seconds, from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit for {} seconds here, or a paired device's own setting.", self.timeout.as_secs())
-                },
+                "timeout_secs": super::call_limits::timeout_schema(Some(self.timeout)),
                 (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },
             "additionalProperties": false,
