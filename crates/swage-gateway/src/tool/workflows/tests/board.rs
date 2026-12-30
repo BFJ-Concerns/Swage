@@ -835,3 +835,122 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
             .unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_board_inputs_stay_private_in_the_callers_journal_and_run_list() {
+    let (state, session) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(session).await.unwrap().unwrap().topic_id;
+    let _root = crate::skill::TestSkillRootGuard::empty(topic);
+    for (name, source) in [
+        (
+            "publish",
+            r#"await openBoard({workers:[]});
+          await openDiscussion({title:"Proof", body:args.copy});
+          return "sent";"#,
+        ),
+        ("ordinary", "return args.issue;"),
+    ] {
+        store
+            .create_workflow_script(swage_storage::NewWorkflowScript {
+                topic_id: topic,
+                name: name.into(),
+                description: String::new(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: false,
+                authoring_session_id: None,
+                limits_handed_on: None,
+                held_by: None,
+            })
+            .await
+            .unwrap();
+    }
+    let tools = dispatcher(&["workflow_run", "workflow"]);
+    let ctx = context(&state, session, &tools);
+    let call = async |name: &str, p: Value| {
+        tools
+            .dispatch(name, p, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    let run = call(
+        WORKFLOW_RUN,
+        json!({
+            "source":r#"await workflow("ordinary", {issue:"August"});
+                        return await workflow("publish", {copy:args.copy + " on ivory"});"#,
+            "args":{"copy":"Unpublished draft"},"wait":true
+        }),
+    )
+    .await;
+    assert_eq!(run["state"], "completed", "{run}");
+    let id = &run["id"];
+    let run_id = serde_json::from_value(id.clone()).unwrap();
+    assert!(store.workflow_board(run_id).await.unwrap().is_none());
+    let journal = store.list_workflow_journal(run_id).await.unwrap();
+    let sent = journal
+        .iter()
+        .find(|e| e.request["name"] == "publish")
+        .unwrap();
+    let child = store
+        .find_child_workflow_run(run_id, sent.seq)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.board_snapshot(child.id).await.unwrap().posts[0]
+            .post
+            .body,
+        "Unpublished draft on ivory"
+    );
+    assert_eq!(sent.request["args"], child.args);
+    let person = crate::workflow::get_run(
+        axum::extract::State(state.clone()),
+        crate::error::Path(run_id),
+    )
+    .await
+    .unwrap()
+    .0;
+    let original = person
+        .journal
+        .iter()
+        .find(|entry| entry.id == sent.id)
+        .unwrap();
+    assert_eq!(original.request["args"], child.args);
+
+    let inspect = call(
+        WORKFLOW_INSPECT,
+        json!({"view":"journal","any_topic":true,"run_id":id}),
+    )
+    .await;
+    let entries = inspect["journal"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["request"]["args"]["issue"] == "August"),
+        "{inspect}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["request"]["name"] == "publish" && e["result"]["output"] == "sent")
+    );
+    for view in [
+        inspect,
+        call(
+            "workflow",
+            json!({"operation":"get_workflow_run","path":{"id":id}}),
+        )
+        .await,
+        call(
+            "workflow",
+            json!({"operation":"list_workflow_runs","path":{"id":topic}}),
+        )
+        .await,
+    ] {
+        for word in ["Unpublished draft", "on ivory"] {
+            assert!(!view.to_string().contains(word), "{view}");
+        }
+    }
+}

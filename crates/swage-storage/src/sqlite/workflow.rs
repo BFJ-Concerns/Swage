@@ -518,20 +518,37 @@ impl WorkflowStore for SqliteStorage {
             .await
     }
 
-    async fn workflow_runs_with_board_calls(
+    async fn workflow_board_inputs(
         &self,
         run_ids: &[Uuid],
-    ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
+    ) -> Result<std::collections::HashMap<Uuid, std::collections::HashSet<u64>>, StorageError> {
         let ids = serde_json::to_string(run_ids)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         self.with_conn(move |conn| {
-            conn.prepare_cached(
-                "SELECT r.value FROM json_each(?1) r
+            // Walk only the requested subtrees. Keep the first call's
+            // position even if the board belongs to a grandchild.
+            let mut query = conn.prepare_cached(
+                "WITH RECURSIVE calls(root, run, first_call) AS (
+                   SELECT value, value, NULL FROM json_each(?1)
+                   UNION ALL
+                   SELECT c.root, child.id, COALESCE(c.first_call, child.parent_seq)
+                   FROM calls c JOIN workflow_runs child ON child.parent_run_id=c.run
+                 )
+                 SELECT DISTINCT root, first_call FROM calls
                  WHERE EXISTS (SELECT 1 FROM workflow_journal j
-                               WHERE j.run_id=r.value AND j.kind='board')",
-            )?
-            .query_map([ids], |row| uuid(row.get(0)?))?
-            .collect()
+                               WHERE j.run_id=calls.run AND j.kind='board')",
+            )?;
+            let mut inputs = std::collections::HashMap::new();
+            let mut rows = query.query([ids])?;
+            while let Some(row) = rows.next()? {
+                let calls = inputs
+                    .entry(uuid(row.get(0)?)?)
+                    .or_insert_with(std::collections::HashSet::new);
+                if let Some(seq) = row.get::<_, Option<i64>>(1)? {
+                    calls.insert(seq as u64);
+                }
+            }
+            Ok(inputs)
         })
         .await
     }
