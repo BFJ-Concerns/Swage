@@ -916,7 +916,7 @@ an empty or malformed name. Events are journalled (exactly-once under replay)
 and assigned a monotonic `seq`. `journal_entry_id` names the journal entry of
 an event the script posted; one posted from outside carries a UUID that
 matches none. The same validation applies to an event posted from an agent
-worker through `run_event_post`. Pass `{action: "post", run_id, kind,
+worker through `workflow_control` with `run_event_post`. Pass `{action: "post_event", run_id, kind,
 payload}` with the target run UUID. The tool reaches only runs in the calling
 session's topic: `post_external_run_event` takes that topic as its scope and
 answers a run outside it as not found.
@@ -965,10 +965,13 @@ Only a `decision.needed` the script itself posted, with a nonce and at least
 one option, counts as a question. It is answered once a later `await_event`
 entry records a `decision.answer` with its nonce, an offered verdict and, if
 there is a note, text. An optional field given as null is one left out.
-`workflow_run_status` gives the newest unanswered question as
-`latest_decision_seq`, and shows `answered` on the event, which stays readable
-until the script retires it. For a run that has ended it gives no question, and no
-wait of any kind.
+`workflow_inspect` gives each open question a `question_id`, with its
+`asks`, `verdicts`, any extra `answer_fields` and `may_answer`. Pass the id
+with the run id for a question whose details were omitted. Give
+`workflow_control` the same id with `action: "answer"` and a `verdict`.
+The gateway supplies the nonce for an event question and checks that
+a valid reply is neither queued nor delivered when it posts the answer.
+An ended run lists no open questions.
 
 `WorkflowStore::open_workflow_questions` lists a run's open holds and event
 questions together, first asked first by the journal entry that asked each,
@@ -1028,10 +1031,9 @@ accepts — at least two distinct strings; a hold with fewer is refused at raise
 and never reaches a decider. The hold is registered on the run: the run page
 shows it under *Decisions* with a control for each verdict and a field for a
 note, and shows the answer once it is given (`WorkflowRunView.svelte`, reading
-`workflow-decisions.ts`); an agent granted the `workflow_hold` tool lists the
-open holds in its topic (`action: "list"`) and answers one (`action: "answer"`
-with the `hold_id` and a `verdict` from the set, optionally with a text
-`note`), the answering session recorded. The script names no decider.
+`workflow-decisions.ts`); an agent with `workflow_hold` lists the open holds
+in its topic with `workflow_inspect` and answers one with
+`workflow_control`, the answering session recorded. The script names no decider.
 
 `POST /api/workflow-runs/{id}/holds` accepts answers from the person’s
 client in any topic. An agent with `workflow_question` can answer on the
@@ -1458,15 +1460,11 @@ Three surfaces expose the terminal account:
    the ending, worker partition and partial results, and
    `WorkflowRunDetail.svelte`, which lists the journal's agent calls and
    refusals. No page shows the other journal entries.
-3. **`workflow_run_account` tool** — a gateway tool
-   (`crates/swage-gateway/src/tool/workflow_run_account.rs`) that reads
-   the terminal account for one run. Scoped to the caller's session
-   topic: a run in another topic reads as absent. Returns
-   `{ run_id, script_name, state, ended: true, account }` when the
-   terminal account is recorded. Without an account it returns
-   `{ run_id, script_name, state, ended: false, note, workers }`.
-   `workers` contains the available journal entries with agent-call
-   detail, including live worker activity.
+3. **`workflow_inspect` with `view: "ending"`** reads the terminal account
+   by `run_id`. The `workflow_run_account` grant sees the session's topic.
+   With `any_topic: true` the `workflow` grant reaches any run and includes
+   `final_output`. Before the account is recorded, `ended` is false and
+   `workers` contains the available journal entries with agent-call detail.
 
 ### Worker directory retention
 
@@ -1509,7 +1507,7 @@ activated. Discovery leaves out a skill switched off
 (`skill::switches::SkillSwitches::is_on`), so its workflows are not listed and
 do not start. `research` and `workflow-authoring` ship on and `email` off
 (`ShippedSkill::on_by_default`): switch one in Settings → Skills or with the
-`skill` tool's `switch_skill`. `workflow_list`
+`skill` tool's `switch_skill`. `workflow_scripts` with `action: "list"`
 projects that list, and `workflow_run` starts any entry by `name`. Starting a
 carried workflow with `workflow_run` activates its skill in the calling
 session. `activated_skill` in the result names the skill when this start

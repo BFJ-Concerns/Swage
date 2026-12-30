@@ -883,9 +883,8 @@ and cites them, and `workflow-authoring`, for writing workflows of your own,
 start switched on. `email`, described below, starts switched off. Switch one on
 or off there, or ask an agent granted `skill` to.
 
-A skill can bring tools with it. Agents are told of the tools for writing
-workflows, answering their questions and reading their accounts while a skill
-that uses them is on. See [Workflow tools](#gateway-tools).
+Workflow Authoring is a guide. Switching it off leaves the
+[workflow tools](#gateway-tools) available under the same rules.
 
 ### Email
 
@@ -3830,28 +3829,29 @@ the secret and the page (see
 **Knowledge base** — `knowledge_search`, `knowledge_record`, `knowledge_curate`,
 `knowledge_cite`, `knowledge_orient`, and `knowledge_curate_orientation`.
 
-**Workflow** — `workflow_run` (start a workflow), `workflow_list` (list the
-workflows the session can start by name), `workflow_hold` (list and answer
-decisions runs wait on), and `workflow_save` (save a script).
-`workflow_run_status` lists open runs and what they are waiting for, or
-reads one run in any state. Each worker has a short activity record. Giving
-its `id` as `worker_id` alongside `run_id` retrieves that worker's
-instructions and result. `workflow_run_account` reads the
-[terminal account](workflow-engine.md#terminal-account).
-Agents are told of `workflow_run` and `workflow_run_status` from the start.
-They are told of the others, and of `run_event_post`, `workflow` and
-`workflow_question`, while a skill that uses them is on, as
-`workflow-authoring` is unless you switch it off. An agent whose allow list
-names one always has it.
-`workflow_run_status` and `workflow_run_account` are scoped to the caller's
-session topic: a run in another topic reads as absent rather than forbidden.
+**Workflow** — Agents have the parts their rules allow, whether or not
+Workflow Authoring is on.
+
+- `workflow_run` starts a saved workflow by name or runs a script once.
+- `workflow_scripts` lists workflows, reads a script and saves or updates it.
+- `workflow_inspect` lists runs, reads one run and its questions and shows
+  its [terminal account](workflow-engine.md#terminal-account) with
+  `view: "ending"`. A worker's `worker_id` alongside the `run_id` retrieves
+  its instructions and result.
+- `workflow_control` answers by `question_id`, posts an event, stops a run
+  or resumes an interrupted one. Answering in your place needs your yes
+  each time.
+
+See [workflow permissions](agents-and-permissions.md#tools-outside-the-bundle)
+for access across topics.
+
 `model_list` lists the models the catalogue serves to the session — each id,
 its aliases, the provider's name for it, its vendor family where the name
 shows one, and the effort levels it serves as asked — for a workflow call's
 `model` and `minEffort` or an agent definition's model. It also says which
 model the conversation is on, which work naming no model runs on.
 
-**Surfaces and delivery** — `surface_read`, `surface_write`, `surface_library`, and `run_event_post`.
+**Surfaces and delivery** — `surface_read`, `surface_write` and `surface_library`.
 
 **Scheduling** — `schedule` and `wake_me_later`.
 
@@ -3865,10 +3865,9 @@ the conversational route and its grant.
 
 **Configuration** — `model_provider`, `topic`, `security_settings`,
 `plugin_settings`, `settings`, `skill`, `channel` and `turn_graph` read and
-change the install's settings from a conversation. `conversation`, `surface`
-and `workflow` work on conversations, surfaces and workflow runs, and
-`conversation_turn`, `pending_question` and `workflow_question` act in your
-place in another conversation or a workflow run that is waiting. `secret`,
+change the install's settings from a conversation. `conversation` and `surface`
+work on conversations and surfaces. `conversation_turn` and `pending_question`
+act in your place in another conversation. `secret`,
 `remembered_answer` and `recovery_export` manage the stored secrets, the
 remembered answers and the recovery exports; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).

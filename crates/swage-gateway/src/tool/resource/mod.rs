@@ -176,6 +176,15 @@ pub fn resource_tools() -> Vec<Arc<dyn Tool>> {
         .collect()
 }
 
+pub(super) fn workflow_route(name: &str) -> Option<Arc<dyn Tool>> {
+    static ROUTES: std::sync::LazyLock<[Arc<dyn Tool>; 2]> = std::sync::LazyLock::new(|| {
+        let manifest = routes();
+        [&workflow::WORKFLOW, &workflow_question::WORKFLOW_QUESTION]
+            .map(|resource| Arc::new(ResourceTool::new(resource, &manifest)) as Arc<dyn Tool>)
+    });
+    ROUTES.iter().find(|tool| tool.name() == name).cloned()
+}
+
 impl ResourceTool {
     fn new(resource: &ResourceRoutes, manifest: &[Route]) -> Self {
         let operations: Vec<Route> = resource
@@ -253,6 +262,30 @@ impl Tool for ResourceTool {
 
     fn description(&self) -> &str {
         &self.description
+    }
+
+    fn describe_with_grants(
+        &self,
+        _: &[&swage_tool::operation::Operation],
+        held: &dyn Fn(&str) -> bool,
+    ) -> Option<(String, Value)> {
+        // An agent allowed to read only the terminal account has
+        // workflow_inspect, but cannot see questions through it.
+        if self.kind == "pending_question"
+            && !["workflow_run_status", "workflow", "workflow_hold"]
+                .into_iter()
+                .any(held)
+        {
+            let stretch = self
+                .about_other_tools
+                .iter()
+                .find(|s| s.tools.contains(&"workflow_inspect"))?;
+            return Some((
+                self.description.replacen(stretch.text, "", 1),
+                self.parameters(),
+            ));
+        }
+        None
     }
 
     fn about_other_tools(&self) -> &[AboutOtherTools] {

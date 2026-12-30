@@ -2963,10 +2963,13 @@ pub trait WorkflowStore: Send + Sync {
         holds: &[Uuid],
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError>;
     /// Accept an external event and make a parked run due in one write.
-    /// Returns the event and whether the run was woken, or None if it ended.
+    /// With a question sequence, post only while that question is still
+    /// open and has no valid answer queued. Return None when it no longer
+    /// takes an answer or the run ended.
     async fn post_external_workflow_run_event(
         &self,
         event: NewWorkflowRunEvent,
+        question_seq: Option<u64>,
     ) -> Result<Option<(WorkflowRunEventRecord, bool)>, StorageError>;
     /// Parked runs whose `wake_at` has arrived, oldest due first.
     async fn list_due_parked_workflow_runs(
@@ -5645,6 +5648,7 @@ mod tests {
         async fn post_external_workflow_run_event(
             &self,
             _: NewWorkflowRunEvent,
+            _: Option<u64>,
         ) -> Result<Option<(WorkflowRunEventRecord, bool)>, StorageError> {
             Ok(None)
         }

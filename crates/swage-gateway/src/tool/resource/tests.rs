@@ -2015,7 +2015,11 @@ pub(super) async fn put_to_the_person(
         Arc::clone(&state.storage) as Arc<dyn Storage>,
         Some(state.clone()),
     );
-    let tools = crate::tool::ToolDispatcher::allow_all([resource_tool(kind)]);
+    let tools = crate::tool::ToolDispatcher::allow_all([if kind == "workflow_question" {
+        Arc::new(crate::tool::workflows::CONTROL)
+    } else {
+        resource_tool(kind)
+    }]);
     let dispatcher = crate::tool::ToolDispatcher::new(
         Arc::clone(tools.registry()),
         swage_tool::permission::PermissionConfig {
@@ -2042,7 +2046,7 @@ pub(super) async fn put_to_the_person(
     let context = context(state, session_id).with_call_admission(Default::default());
     match dispatcher.dispatch(kind, call, &context, "gateway").await {
         Err(ToolError::RequiresApproval { call }) => Ok(dispatcher
-            .approval_note(kind, &call.arguments, &context)
+            .approval_note(&call.name, &call.arguments, &context)
             .await),
         Err(refused) => Err(refused.to_string()),
         Ok(done) => panic!("nobody was asked: {:?}", done.result),

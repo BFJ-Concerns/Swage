@@ -549,6 +549,10 @@ impl ToolDispatcher {
         tool_name: &str,
         arguments: &Value,
     ) -> swage_protocol::client::question::QuestionSubject {
+        let adapted = operation::adapt(tool_name, arguments.clone()).ok();
+        let (tool_name, arguments) = adapted
+            .as_ref()
+            .map_or((tool_name, arguments), |(name, args)| (*name, args));
         match self.registry.get(tool_name) {
             Some(tool) => crate::approval_subject::approval_subject(
                 tool.as_ref(),
@@ -877,6 +881,11 @@ impl ToolDispatcher {
         tool_name: &str,
         arguments: &Value,
     ) -> bool {
+        // A hook can ask before dispatch translates a former name.
+        let Ok((tool_name, params)) = operation::adapt(tool_name, arguments.clone()) else {
+            return true;
+        };
+        let arguments = &params;
         if operation::select(tool_name, arguments)
             .is_ok_and(|op| op.is_some_and(|op| op.effect == CallEffect::StandIn))
         {
@@ -977,6 +986,31 @@ impl ToolDispatcher {
         }
     }
 
+    /// Whether the session has this part of an offered tool.
+    pub fn offers_key(&self, key: &str) -> bool {
+        self.registry.list().into_iter().any(|tool| {
+            operation::of_tool(tool).any(|k| k == key)
+                && self.offers_grant(tool, key)
+                && self.offered_tool(tool).is_some()
+        })
+    }
+
+    /// A result may include another reading only if that reading can go
+    /// ahead without a separate decision.
+    pub fn may_include_reading(&self, key: &str) -> bool {
+        self.offers_key(key)
+            && matches!(
+                review_grant(
+                    &self.permissions,
+                    key,
+                    crate::session_policy::CallEffect::Observe,
+                    self.call_policy.as_ref().map(|p| (&p.session, p.sandboxed)),
+                    || false
+                ),
+                Ok(PermissionCheckResult::Allowed)
+            )
+    }
+
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
         if !operation::of_tool(tool_name).any(|key| self.offers_grant(tool_name, key)) {
             return None;
@@ -1022,8 +1056,12 @@ impl ToolDispatcher {
         offered
             .iter()
             .filter_map(|tool| {
-                let (mut description, mut parameters) =
-                    operation::project(tool.as_ref(), |key| self.offers_grant(tool.name(), key))?;
+                let (mut description, mut parameters) = operation::project(tool.as_ref(), |key| {
+                    offered.iter().any(|other| {
+                        operation::of_tool(other.name()).any(|k| k == key)
+                            && self.offers_grant(other.name(), key)
+                    })
+                })?;
                 for stretch in tool.about_other_tools() {
                     if !stretch.tools.iter().all(|name| listed(name)) {
                         description = description.replacen(stretch.text, "", 1);
