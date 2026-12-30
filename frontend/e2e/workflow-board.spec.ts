@@ -104,9 +104,10 @@ test("a phone keeps team discussions, inbox deliveries and drafts with the right
   const unfinished = "Check the closing time with the printer.";
   try {
     await other.goto(page.url());
-    await expect(other.getByRole("article").filter({ hasText: correction })).toHaveCount(1);
-    await expect(other.getByRole("textbox", { name: "Reply" })).toHaveValue("");
-    await other.getByRole("textbox", { name: "Reply" }).fill(unfinished);
+    const otherBoard = other.getByRole("region", { name: "Team discussions" });
+    await expect(otherBoard.getByRole("article").filter({ hasText: correction })).toHaveCount(1);
+    await expect(otherBoard.getByRole("textbox", { name: "Reply" })).toHaveValue("");
+    await otherBoard.getByRole("textbox", { name: "Reply" }).fill(unfinished);
     await expect(reply).toHaveValue(unfinished);
   } finally {
     release.resolve();
