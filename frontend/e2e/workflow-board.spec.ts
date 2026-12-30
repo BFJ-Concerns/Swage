@@ -64,35 +64,66 @@ test("a phone keeps team discussions, inbox deliveries and drafts with the right
   await expect(board.getByText(/Followers .*editor/)).toBeVisible();
   await expect(button("Follow")).toBeVisible();
 
-  // Lose the first request, then lose the acknowledgement of the retry.
-  // The successful request passes through to the real gateway.
+  // Lose a request, then its retry's receipt and the next read. On
+  // reopening, the last available snapshot still lacks the saved reply.
+  const endpoint = `/api${first}/board`;
+  const before = await (await request.get(endpoint)).json();
   const attempts: string[] = [];
-  await page.route(`**/api${first}/board`, async route => {
-    if (route.request().method() !== "POST") return route.continue();
-    attempts.push(route.request().postDataJSON().request_id);
-    if (attempts.length === 2) {
-      const result = await route.fetch();
-      expect(result.ok()).toBe(true);
+  let reopening = false;
+  const saved = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route(`**${endpoint}`, async route => {
+    if (route.request().method() === "GET") {
+      if (attempts.length < 2) return route.continue();
+      if (!reopening) return route.abort();
+      return route.fulfill({ json: before });
     }
-    await route.abort();
+    attempts.push(route.request().postDataJSON().request_id);
+    if (attempts.length === 1) return route.abort();
+    if (attempts.length === 3) return route.fulfill({ status: 429, body: "Try again later" });
+    const response = await route.fetch();
+    expect(response.ok()).toBe(true);
+    if (attempts.length === 2) return route.abort();
+    saved.resolve();
+    await release.promise;
+    await route.fulfill({ response });
   });
   const correction = "The printer needs it by eleven.";
   await reply.fill(correction);
   await button("Post reply").click();
+  await button("Retry post").click();
+  await expect(board.getByText(/Could not update discussions/)).toBeVisible();
+  reopening = true;
+  await page.reload();
   await expect(reply).toHaveValue(correction);
   await button("Retry post").click();
+  await expect(board.getByText(/Try again later/)).toBeVisible();
+  await button("Retry post").click();
+  await saved.promise;
+  const other = await page.context().newPage();
+  const unfinished = "Check the closing time with the printer.";
+  try {
+    await other.goto(page.url());
+    await expect(other.getByRole("article").filter({ hasText: correction })).toHaveCount(1);
+    await expect(other.getByRole("textbox", { name: "Reply" })).toHaveValue("");
+    await other.getByRole("textbox", { name: "Reply" }).fill(unfinished);
+    await expect(reply).toHaveValue(unfinished);
+  } finally {
+    release.resolve();
+    await other.close();
+  }
+  await expect(button("Post reply")).toBeEnabled();
+  expect(attempts).toHaveLength(4);
+  expect(new Set(attempts).size).toBe(1);
+  await page.unroute(`**${endpoint}`);
+  await page.reload();
   await expect(board.getByRole("article").filter({ hasText: correction })).toHaveCount(1);
-  await expect(reply).toHaveValue("");
-  expect(attempts).toHaveLength(2);
-  expect(attempts[1]).toBe(attempts[0]);
-  await page.unroute(`**/api${first}/board`);
+  await expect(reply).toHaveValue(unfinished);
   await expect(button("Follow")).toBeVisible();
   await button("Follow").click();
   await expect(button("Leave")).toBeVisible();
   const original = await board.getByRole("article").filter({ hasText: correction }).getByRole("link").getAttribute("href");
   expect(original).toContain(first);
-  const unfinished = "Check the closing time with the printer.";
-  await reply.fill(unfinished);
 
   await signal(second, "issue.start");
   await signal(second, "issue.publish");
