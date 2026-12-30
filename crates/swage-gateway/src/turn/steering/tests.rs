@@ -23,6 +23,10 @@ impl swage_tool::tool::Tool for HeldTool {
     fn parameters(&self) -> Value {
         json!({"type":"object"})
     }
+    // The test and this tool share the two notifications in memory.
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
     async fn execute(
         &self,
         _: Value,
