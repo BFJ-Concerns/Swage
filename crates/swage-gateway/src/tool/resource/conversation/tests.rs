@@ -1690,3 +1690,53 @@ async fn a_delivery_keeps_its_frame_on_the_outline_search_and_speech_reads() {
     assert_eq!(waiting["queued"][0]["content"], "Wait for my call");
     assert!(waiting.get("messages").is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_a_read_does_not_move_the_reader_of_their_own_thread() {
+    use swage_storage::NewToolCall;
+    use swage_tool::context::MockToolContext;
+    let (state, _) = super::super::tests::sqlite_state_with_session().await;
+    let (session, thread, _, turn) = busy_thread(&state).await;
+    let mut base = MockToolContext::new("gateway", session.to_string());
+    base.turn_id = Some(turn);
+    let ctx = crate::tool_executor::GatewayToolContext::new(
+        &base,
+        tokio::sync::mpsc::unbounded_channel().0,
+        state.storage.clone(),
+    )
+    .with_app_state(Some(state.clone()));
+    let tool = resource_tool("conversation");
+    let request = json!({
+        "operation":"get_thread","path":{"id":thread},"view":{"max_output_bytes":1024}
+    });
+    let first = tool.execute(request.clone(), &ctx).await.unwrap();
+    let count = first["messages"].as_array().unwrap().len();
+    state
+        .storage
+        .create_tool_call(NewToolCall {
+            turn_id: turn,
+            agent_id: "gateway".into(),
+            call_id: "read-1".into(),
+            tool: "conversation".into(),
+            arguments: request.to_string(),
+            result: Some(first.to_string()),
+            model_result: None,
+            execution: None,
+            status: Some("success".into()),
+            duration_ms: None,
+            truncated: false,
+            total_bytes: None,
+            provider_round: 51,
+            position: 51,
+            parent_call_id: None,
+            display_summary: None,
+        })
+        .await
+        .unwrap();
+    let next = tool
+        .execute(first["follow_up"]["arguments"].clone(), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(next["messages"][0]["position"], count);
+    assert!(!next.to_string().contains("Check warehouse"));
+}

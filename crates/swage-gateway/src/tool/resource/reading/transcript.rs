@@ -185,6 +185,21 @@ impl View for Thread {
             fields.remove("arriving");
             fields.remove("view");
         }
+        // Every read is itself a new call on the current turn. Its growing
+        // account must not move a reader paging through earlier messages.
+        // Keep message identities and text, and inspect the current account
+        // only when explicitly selected.
+        if own && let Some(turn_id) = answer.caller.turn_id {
+            let turn = json!(turn_id);
+            for message in value["messages"].as_array_mut().ok_or_else(bad)? {
+                if message["turn_id"] == turn
+                    && !(detail == "message" && one == Some(&message["id"]))
+                {
+                    message["parts"] = json!([]);
+                    message["current_turn_calls_omitted"] = json!(true);
+                }
+            }
+        }
         let source = swage_core::replay_digest(&value.to_string());
         let mut messages = value["messages"].take();
         let messages = messages.as_array_mut().expect("thread");
@@ -292,7 +307,9 @@ impl Selection<'_> {
         };
         let count = parts.iter().filter(|p| p.get("call").is_some()).count();
         row.retain(|_, v| !v.is_null());
-        row.insert("call_count".into(), json!(count));
+        if !row.contains_key("current_turn_calls_omitted") {
+            row.insert("call_count".into(), json!(count));
+        }
         if count > 0 && !self.focused && self.number.is_none() {
             row.insert("call_results_omitted".into(), json!(true));
         }
@@ -328,6 +345,8 @@ impl Selection<'_> {
                 "position"
                     | "id"
                     | "origin"
+                    | "role"
+                    | "current_turn_calls_omitted"
                     | "turn_id"
                     | "timestamp"
                     | "turn_state"
