@@ -135,7 +135,7 @@ async fn a_worker_grant_only_reaches_the_board_that_admitted_the_session() {
         call(
             WORKFLOW_INSPECT,
             json!({
-                "view":"discussions","post_id":id,"discussion_id":id,"run_id":run
+                "view":"discussions","post_id":id,"discussion_id":id,"run_id":run,"any_topic":true
             })
         )
         .await
@@ -143,6 +143,10 @@ async fn a_worker_grant_only_reaches_the_board_that_admitted_the_session() {
     let other_ctx = context(&state, colleague, &d);
     for (name, args) in [
         (WORKFLOW_INSPECT, json!({"view":"discussions","run_id":run})),
+        (
+            WORKFLOW_INSPECT,
+            json!({"view":"discussions","any_topic":true,"run_id":run}),
+        ),
         (WORKFLOW_INSPECT, json!({"view":"discussions","post_id":id})),
         (
             WORKFLOW_INSPECT,
@@ -171,7 +175,7 @@ async fn a_worker_grant_only_reaches_the_board_that_admitted_the_session() {
     for (name, args) in [
         (
             WORKFLOW_INSPECT,
-            json!({"view":"discussions","any_topic":true,"run_id":run}),
+            json!({"view":"discussions","topic_id":topic,"run_id":run}),
         ),
         (
             WORKFLOW_INSPECT,
@@ -249,6 +253,96 @@ async fn a_worker_grant_only_reaches_the_board_that_admitted_the_session() {
     let stored = state.storage.board_snapshot(run).await.unwrap();
     assert_eq!(stored.posts.len(), 3);
     assert!(!stored.posts[2].post.body.contains(first));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_topic_keeps_board_reads_in_the_persons_place_on_the_named_run() {
+    let (state, session) = sqlite_state_with_session().await;
+    let other = state
+        .topic_store
+        .create(swage_storage::NewTopic {
+            name: "Print".into(),
+            slug: "print".into(),
+        })
+        .await
+        .unwrap();
+    let (run, writer) = team(&state, other.id).await;
+    let member = Arc::new(ToolDispatcher::allow_all(vec![
+        Arc::new(CONTROL.for_board_member()) as Arc<dyn Tool>,
+    ]));
+    let opening = member
+        .dispatch(
+            WORKFLOW_CONTROL,
+            open(),
+            &context(&state, writer, &member),
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    let id = &opening["discussion_id"];
+    let d = dispatcher(&["workflow", BoardUse::ReadForPerson.name()]);
+    let ctx = context(&state, session, &d);
+    let read = async |mut args: Value| {
+        args["view"] = json!("discussions");
+        args["run_id"] = json!(run);
+        args["for_person"] = json!(true);
+        d.dispatch(WORKFLOW_INSPECT, args, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    let list = read(json!({"any_topic":true})).await;
+    assert_eq!(list["reading_as"], "operator");
+    assert_eq!(&list["discussions"][0]["discussion_id"], id);
+    assert_eq!(list, read(json!({})).await);
+    assert_eq!(list, read(json!({"any_topic":false})).await);
+    let changed = read(json!({"any_topic":true,"after_post_seq":0})).await;
+    assert_eq!(changed["discussions"][0]["new_post_count"], 1);
+    let page = read(json!({"any_topic":true,"discussion_id":id,"after_post_seq":0})).await;
+    let post = read(json!({"any_topic":true,"post_id":id})).await;
+    assert_eq!(post["post"]["body"], "Two columns?");
+    assert_eq!(page["posts"][0], post["post"]);
+    assert_eq!(
+        post,
+        read(json!({"any_topic":true,"post_id":id,"discussion_id":id})).await
+    );
+
+    for invalid in [
+        json!({"view":"discussions","for_person":true,"any_topic":true}),
+        json!({"view":"discussions","for_person":true,"run_id":run,"any_topic":"true"}),
+    ] {
+        assert!(
+            d.dispatch(WORKFLOW_INSPECT, invalid, &ctx, "gateway")
+                .await
+                .is_err()
+        );
+    }
+
+    let inspector = dispatcher(&["workflow"]);
+    let args = json!({"view":"discussions","run_id":run,"for_person":true,"any_topic":true});
+    assert!(matches!(
+        inspector
+            .dispatch(
+                WORKFLOW_INSPECT,
+                args.clone(),
+                &context(&state, session, &inspector),
+                "gateway"
+            )
+            .await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    // The hint cannot turn the worker into the person on its own run.
+    assert!(
+        d.dispatch(
+            WORKFLOW_INSPECT,
+            args,
+            &context(&state, writer, &d),
+            "gateway"
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

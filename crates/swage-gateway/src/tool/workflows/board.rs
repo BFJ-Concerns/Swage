@@ -93,8 +93,11 @@ impl<'a> Call<'a> {
         };
         let only = |fields: &[&str]| {
             if p.as_object().is_some_and(|obj| {
-                obj.keys().all(|key| {
+                obj.iter().all(|(key, value)| {
                     matches!(key.as_str(), "run_id" | "for_person")
+                        // A board read already targets one run. The topic
+                        // hint neither selects a board nor grants access.
+                        || (name == WORKFLOW_INSPECT && key == "any_topic" && value.is_boolean())
                         || fields.contains(&key.as_str())
                 })
             }) {
