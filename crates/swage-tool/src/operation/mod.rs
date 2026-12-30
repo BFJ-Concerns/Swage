@@ -192,7 +192,11 @@ pub(crate) fn adapt(name: &str, args: Value) -> Result<(&str, Value), ToolError>
     Ok(target)
 }
 
-pub(crate) fn project(tool: &dyn Tool, visible: impl Fn(&str) -> bool) -> Option<(String, Value)> {
+pub(crate) fn project(
+    tool: &dyn Tool,
+    part: Option<&str>,
+    visible: impl Fn(&str) -> bool,
+) -> Option<(String, Value)> {
     let Some(join) = joined(tool.name()) else {
         return Some((tool.description().to_owned(), tool.parameters()));
     };
@@ -200,7 +204,7 @@ pub(crate) fn project(tool: &dyn Tool, visible: impl Fn(&str) -> bool) -> Option
         .operations
         .iter()
         .copied()
-        .filter(|op| visible(op.grant.name))
+        .filter(|op| visible(op.grant.name) && part.is_none_or(|id| op.id == id))
         .collect();
     if operations.is_empty() {
         return None;

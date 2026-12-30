@@ -38,10 +38,6 @@ impl Tool for RunEventPostTool {
         TOOL
     }
 
-    fn comes_with_a_skill(&self) -> bool {
-        true
-    }
-
     fn description(&self) -> &str {
         "Post an event to a workflow run in this session's topic. Use action=post with the \
          target run, a namespaced kind, and a JSON payload. Only a run in this session's topic \

@@ -132,7 +132,7 @@ fn parse_delay(tool: &str, text: &str) -> Result<Duration, ToolError> {
 
 pub struct ScheduleTool;
 
-const SCHEDULE_TOOL: &str = swage_tool::configuration::SCHEDULE.kind();
+pub(crate) const SCHEDULE_TOOL: &str = swage_tool::configuration::SCHEDULE.kind();
 
 const ADMINISTRATOR_COMMANDS_DESCRIPTION: &str = "For create and update, give one `administrator_command` argument object per command \
      and destination, with that machine's `login` where needed. Swage asks about all \
@@ -545,6 +545,27 @@ impl Tool for ScheduleTool {
             )),
         }
     }
+}
+
+/// Keep just the arguments the chosen action takes in the tool's schema.
+pub(crate) fn select_action(schema: &mut Value, action: &str) {
+    let fields = schema["properties"]
+        .as_object_mut()
+        .expect("declared properties");
+    fields.retain(|name, _| match name.as_str() {
+        "action" => true,
+        "schedule_id" => !matches!(action, "list" | "create"),
+        "run_id" | "destination" => action == "send_again",
+        "session" | "topic_id" | "agent_id" | "continuation_session_id" => action == "create",
+        "gate_action" | "remove_script" => action == "update",
+        _ => matches!(action, "create" | "update"),
+    });
+    schema["required"] = match action {
+        "create" => json!(["action", "message", "timing", "session"]),
+        "list" => json!(["action"]),
+        "send_again" => json!(["action", "schedule_id", "run_id"]),
+        _ => json!(["action", "schedule_id"]),
+    };
 }
 
 /// The limits the calling agent hands on with a schedule's runs.

@@ -245,7 +245,7 @@ impl HostedTurn {
         round: usize,
         withdrawn: impl Future<Output = ()>,
     ) -> Result<HostedToolResult, AgentError> {
-        let target = self.agent.resolve_call(call)?;
+        let target = self.agent.resolve_call(call);
         let call = target.as_ref().unwrap_or(call);
         let progress = &mut *self.progress.lock().await;
         let position = self.next_position();

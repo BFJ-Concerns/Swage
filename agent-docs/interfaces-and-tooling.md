@@ -4180,13 +4180,8 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 ### Workflow
 
-A tool that serves the users of a skill says so (`Tool::comes_with_a_skill`)
-and is unlisted unless a skill that is on names it in its frontmatter's
-`tools` or the agent's allow list names it; its grant stands, a call reaches
-it, and a run that names it in `needs` is told of it. `workflow_list`,
-`workflow_save`, `workflow_hold`, `workflow_run_account`, `run_event_post`,
-`workflow` and `workflow_question` are such tools, named by
-`workflow-authoring`, which ships on.
+The workflow tools are available under the session's usual permissions
+even when the Workflow Authoring skill is off. The skill supplies guidance.
 
 | Tool | Use |
 |---|---|

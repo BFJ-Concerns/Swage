@@ -3838,11 +3838,9 @@ reads one run in any state. Each worker has a short activity record. Giving
 its `id` as `worker_id` alongside `run_id` retrieves that worker's
 instructions and result. `workflow_run_account` reads the
 [terminal account](workflow-engine.md#terminal-account).
-Agents are told of `workflow_run` and `workflow_run_status` from the start.
-They are told of the others, and of `run_event_post`, `workflow` and
-`workflow_question`, while a skill that uses them is on, as
-`workflow-authoring` is unless you switch it off. An agent whose allow list
-names one always has it.
+The workflow tools are available under the session's usual permissions
+even when the Workflow Authoring skill is off. The skill supplies guidance.
+
 `workflow_run_status` and `workflow_run_account` are scoped to the caller's
 session topic: a run in another topic reads as absent rather than forbidden.
 `model_list` lists the models the catalogue serves to the session — each id,

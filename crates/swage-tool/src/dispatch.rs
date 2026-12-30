@@ -199,6 +199,15 @@ pub trait ToolExecutionStrategy: Send + Sync {
         None
     }
 
+    /// A model given a short list can ask for help with a wrong call.
+    async fn explain_call_error(
+        &self,
+        _view: &ToolDispatcher,
+        _ctx: &dyn ToolContext,
+        _error: &mut ToolError,
+    ) {
+    }
+
     /// Have `tool` for this call of it, which the grants gave `refusal` for:
     /// `Ok` where the turn now has it. `reviewed` says that the call goes on
     /// to a question of its own.
@@ -995,74 +1004,114 @@ impl ToolDispatcher {
         if let SentDefinitions::Fixed(sent) = &self.sent_definitions {
             return sent.clone();
         }
-        self.definitions_for(|name| self.offered_tool(name), also_listed)
+        self.definitions_for(|name, key| self.offers_grant(name, key), also_listed, None)
     }
 
-    /// Search and exact lookup share this view of the scoped registry.
-    /// A tool the run can obtain by naming it is discoverable too. Keep
-    /// explicit denials, device limits and deliberate omissions in force.
-    pub async fn discoverable_definitions(&self) -> Vec<Value> {
-        use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
+    /// Keep a full offer free of controls used only for discovery.
+    pub fn without_advertising(mut self, names: &'static [&'static str]) -> Self {
+        let previous = self.advertisement_filter.take();
+        self.with_advertisement_filter(Arc::new(move |tool| {
+            !names.contains(&tool.name()) && previous.as_ref().is_none_or(|filter| filter(tool))
+        }))
+    }
 
+    /// A grant the run may obtain by naming it is discoverable too. Use
+    /// that same test to select the tool and to project its operations.
+    pub async fn discoverable_definitions(&self) -> Vec<Value> {
+        self.discover(None).await
+    }
+
+    /// Ask a joined tool to describe only one of its available operations.
+    pub async fn discover_operation(&self, name: &str, id: &str) -> Option<Value> {
+        self.discover(Some((name, id)))
+            .await
+            .into_iter()
+            .find(|tool| tool["name"] == name)
+    }
+
+    async fn discover(&self, part: Option<(&str, &str)>) -> Vec<Value> {
+        use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
         let access = match &self.execution_strategy {
             Some(strategy) => strategy.discovery_access().await,
             None => None,
         };
         self.definitions_for(
-            |name| {
+            |name, key| {
                 let Some(access) = &access else {
-                    return self.offered_tool(name);
+                    return self.offers_grant(name, key);
                 };
                 if !self.registry.is_listed(name)
-                    || access.standing(&Resource::here(ResourceItem::Tool { name: name.into() }))
+                    || access.standing(&Resource::here(ResourceItem::Tool { name: key.into() }))
                         == Standing::CannotHave
                 {
-                    return None;
+                    return false;
                 }
-                match check_permission(&self.permissions, name) {
-                    Ok(_)
-                    | Err(ToolError::PermissionDenied {
+                match check_permission(&self.permissions, key) {
+                    Ok(_) => true,
+                    Err(ToolError::PermissionDenied {
                         reason: swage_core::PermissionDeniedReason::NotAllowed,
                         ..
-                    }) => self.available_tool(name),
-                    Err(_) => None,
+                    }) => !operation::named_only(key),
+                    Err(_) => false,
                 }
             },
             |_| false,
+            part,
         )
     }
 
     fn definitions_for(
         &self,
-        include: impl Fn(&str) -> Option<Arc<dyn Tool>>,
+        visible: impl Fn(&str, &str) -> bool,
         also_listed: impl Fn(&str) -> bool,
+        part: Option<(&str, &str)>,
     ) -> Vec<Value> {
         let offered: Vec<_> = self
             .registry
             .list()
             .into_iter()
-            .filter_map(include)
+            .filter_map(|name| {
+                let tool = self.available_tool(name)?;
+                if !operation::of_tool(name).any(|key| visible(name, key)) {
+                    return None;
+                }
+                let selected = part.filter(|(target, _)| *target == name).map(|(_, id)| id);
+                let (description, parameters) =
+                    operation::project(tool.as_ref(), selected, |key| visible(name, key))?;
+                Some((tool, description, parameters))
+            })
             .collect();
         let listed =
-            |name: &str| also_listed(name) || offered.iter().any(|tool| tool.name() == name);
+            |name: &str| also_listed(name) || offered.iter().any(|(tool, ..)| tool.name() == name);
         offered
             .iter()
-            .filter_map(|tool| {
-                let (mut description, mut parameters) =
-                    operation::project(tool.as_ref(), |key| self.offers_grant(tool.name(), key))?;
+            .filter(|(tool, ..)| part.is_none_or(|(name, _)| name == tool.name()))
+            .map(|(tool, description, parameters)| {
+                let mut description = description.clone();
+                let mut parameters = parameters.clone();
                 for stretch in tool.about_other_tools() {
                     if !stretch.tools.iter().all(|name| listed(name)) {
                         description = description.replacen(stretch.text, "", 1);
                     }
                 }
                 crate::run_access::explain_needs_once(tool.as_ref(), &mut parameters, listed);
-                Some(serde_json::json!({
+                serde_json::json!({
                     "name": tool.name(),
                     "description": description,
                     "parameters": parameters,
-                }))
+                })
             })
             .collect()
+    }
+
+    /// Keep a refusal or an execution failure exactly as the tool gave it.
+    /// Only a mistaken name or arguments can be put right through help.
+    pub async fn explain_call_error(&self, ctx: &dyn ToolContext, error: &mut ToolError) {
+        if matches!(self.sent_definitions, SentDefinitions::Fixed(_))
+            && let Some(strategy) = &self.execution_strategy
+        {
+            strategy.explain_call_error(self, ctx, error).await;
+        }
     }
 
     /// Run the tool invocation pipeline for a single call.

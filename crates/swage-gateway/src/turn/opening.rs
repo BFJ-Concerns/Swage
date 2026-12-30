@@ -429,7 +429,19 @@ impl SentOpening {
     }
 }
 
+fn opening_model(config: &swage_config::ResolvedConfig) -> [String; 2] {
+    config
+        .models
+        .default_model()
+        .map(|model| [model.provider_id.clone(), model.model_id.clone()])
+        .unwrap_or_default()
+}
+
 impl StandingOpening {
+    pub(super) fn for_model(&self, config: &swage_config::ResolvedConfig) -> bool {
+        self.sent.model == opening_model(config)
+    }
+
     /// Reuse the selection, never its authority. A tool that arrives later
     /// can be found without inserting its schema ahead of the conversation.
     pub(super) fn sent_tool_names(&self) -> BTreeSet<String> {
@@ -731,12 +743,7 @@ pub(super) async fn settle(
         .collect();
     let tools = offered_tools(&turn, |_| false);
     let afresh = SentOpening {
-        model: turn
-            .config
-            .models
-            .default_model()
-            .map(|model| [model.provider_id.clone(), model.model_id.clone()])
-            .unwrap_or_default(),
+        model: opening_model(turn.config),
         elements: now.clone(),
         left_out: BTreeSet::new(),
         tools: tools

@@ -1707,6 +1707,19 @@ mod tests {
                     crate::tool::shell::ShellEnvironment::Constructed,
                 ),
             ));
+            let mut registry = dispatcher.registry().withholding(&[]);
+            crate::turn::discovery::register(&mut registry, dispatcher).unwrap();
+            let dispatcher = Arc::new(crate::tool::ToolDispatcher::new(
+                Arc::new(registry),
+                swage_tool::permission::PermissionConfig {
+                    allow: vec!["*".into()],
+                    ..Default::default()
+                },
+                Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+                swage_tool::rate_limit::RateLimitConfig::default(),
+                Arc::new(swage_safety::LeakDetector::default()),
+                false,
+            ));
             let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
             let mut context = parent_context(turn_id);
             context.session_id = session.id.to_string();
@@ -1726,6 +1739,22 @@ mod tests {
                     json!({"path": "probe.txt", "content": "written"}),
                 )
                 .await;
+            let routed = runtime
+                .dispatch_tool(
+                    "tool_call",
+                    json!({"tool":"file_write","arguments":{"path":"other.txt","content":"also written"}}),
+                )
+                .await;
+            assert_eq!(
+                root.path().join("other.txt").exists(),
+                writable,
+                "{routed:?}"
+            );
+            if writable {
+                assert!(routed.is_ok(), "{routed:?}");
+            } else {
+                assert!(routed.unwrap_err().message.contains("read-only access"));
+            }
             let edit = runtime
                 .dispatch_tool(
                     "file_edit",
@@ -1771,7 +1800,7 @@ mod tests {
             }
             assert_eq!(
                 statuses,
-                vec![if writable { "success" } else { "error" }; 2]
+                vec![if writable { "success" } else { "error" }; 3]
             );
         }
     }

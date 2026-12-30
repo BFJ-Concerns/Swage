@@ -3481,15 +3481,8 @@ impl Agent {
         });
         if incomplete_reason.is_none() {
             for call in &mut tool_calls {
-                match self.resolve_call(call) {
-                    Ok(Some(target)) => *call = target,
-                    Ok(None) => {}
-                    Err(error) => {
-                        let partial = format!("{accumulated_prefix}{text}");
-                        self.fail_reply(execution, &partial, reply_events, &error)
-                            .await;
-                        return Err(error);
-                    }
+                if let Some(target) = self.resolve_call(call) {
+                    *call = target;
                 }
             }
         }
@@ -4003,7 +3996,7 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
         ),
         ToolError::InvalidParameters { name, message } => format!(
             "Tool error: invalid parameters for `{name}`: {}. Correct the arguments and retry.",
-            compact_tool_error_detail(message)
+            compact_tool_error_detail(message).trim_end_matches('.')
         ),
         ToolError::ExecutionFailed { name, message } => format!(
             "Tool error: `{name}` failed: {}. Use the error detail to adjust the request or retry if appropriate.",
@@ -4182,7 +4175,12 @@ impl Agent {
                 tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => break false,
-                    result = &mut dispatch => return Ok(result),
+                    mut result = &mut dispatch => {
+                        if let Err(error) = &mut result {
+                            dispatcher.explain_call_error(&ctx, error).await;
+                        }
+                        return Ok(result);
+                    }
                     Some(request) = requests.recv() => {
                         match self.answer_tool_question(request, &ctx.stop, execution, event_tx, cancel_token, approval_scope).await {
                             Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break false,

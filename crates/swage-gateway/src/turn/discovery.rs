@@ -163,13 +163,11 @@ impl Plan<'_> {
         if size > budget { Err(size) } else { Ok(text) }
     }
 
-    pub(super) fn portable(
-        self,
-        dispatcher: ToolDispatcher,
-    ) -> Result<ToolDispatcher, swage_core::GatewayError> {
-        let route = dispatcher.registry().call_route().ok_or_else(|| {
-            swage_core::GatewayError::ConfigError("Tool discovery needs a call route".into())
-        })?;
+    pub(super) fn portable(self, dispatcher: ToolDispatcher) -> ToolDispatcher {
+        let route = dispatcher
+            .registry()
+            .call_route()
+            .expect("discovery was installed");
         let mut definitions: Vec<_> = self.definitions.into_iter().cloned().collect();
         definitions.push(json!({
             "name": route.name,
@@ -177,6 +175,182 @@ impl Plan<'_> {
             "parameters": route.input_schema,
         }));
         definitions.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        Ok(dispatcher.with_fixed_definitions(definitions))
+        dispatcher.with_fixed_definitions(definitions)
     }
+}
+
+mod help;
+mod readers;
+
+pub(crate) use readers::{explain_call_error, register};
+use swage_context::tool_discovery::{
+    self as words, CALL_TOOL, HELP_TOOL, Kind, Listed, SEARCH_TOOL,
+};
+
+/// Short lists cost less than teaching the model to use three more tools.
+/// Keep an already small offer intact, including a specialist's own tools.
+pub(super) async fn prepare(
+    dispatcher: ToolDispatcher,
+    policy: Policy,
+    config: &swage_config::ResolvedConfig,
+    standing: Option<&StandingOpening>,
+    skills: &[AvailableSkill],
+    tokeniser: &TiktokenTokeniser,
+) -> (ToolDispatcher, Option<String>) {
+    let full = |dispatcher: ToolDispatcher| {
+        (
+            dispatcher.without_advertising(&[SEARCH_TOOL, HELP_TOOL]),
+            None,
+        )
+    };
+    if matches!(policy, Policy::InFull) || dispatcher.registry().call_route().is_none() {
+        return full(dispatcher);
+    }
+    let catalogue = Catalogue::current(&dispatcher, skills.to_vec()).await;
+    let window = config
+        .models
+        .default_model()
+        .and_then(|model| model.context_window_in_force())
+        .map_or(32768, |limit| limit.value as usize);
+    let standing = standing.filter(|opening| {
+        opening.for_model(config) && opening.sent_tool_names().contains(CALL_TOOL)
+    });
+    let Some(plan) = catalogue.plan(
+        standing,
+        tokeniser,
+        window,
+        DiscoveryTools {
+            search: SEARCH_TOOL,
+            describe: HELP_TOOL,
+        },
+        choose,
+    ) else {
+        return full(dispatcher);
+    };
+    if plan.listed.is_empty() {
+        return full(dispatcher);
+    }
+    let budget = (window / 20).clamp(256, 1500);
+    let listing = plan
+        .listing(tokeniser, budget, |entries, budget| {
+            render(entries, tokeniser, budget)
+        })
+        .expect("the listing always fits with both groups omitted");
+    (plan.portable(dispatcher), Some(listing))
+}
+
+fn choose(sizes: &[ToolDefinitionReport], window: usize) -> BTreeSet<String> {
+    use swage_tool::permission::{LISTING_SHELL, READ_ONLY_SHELL};
+    // These are the tools an agent often needs without being asked for
+    // them. Keep space for the listing, the person's message and the reply.
+    let mut remaining = (window / 5).min(5750);
+    let mut chosen = BTreeSet::new();
+    for name in [
+        SKILL_ACTIVATE_TOOL,
+        "memory_save",
+        "delegate",
+        "file_read",
+        "shell",
+        READ_ONLY_SHELL,
+        LISTING_SHELL,
+        "knowledge_search",
+        "web_search",
+        "url_fetch",
+        "file_edit",
+        "file_write",
+        "python_execute",
+        "memory_read",
+        "browser_navigate",
+        "browser_snapshot",
+    ] {
+        if let Some(tool) = sizes.iter().find(|tool| tool.name == name)
+            && (tool.token_count <= remaining || name == SKILL_ACTIVATE_TOOL)
+        {
+            chosen.insert(name.to_owned());
+            remaining = remaining.saturating_sub(tool.token_count);
+        }
+    }
+    chosen
+}
+
+/// Keep whole words where possible. A long word or a script with no
+/// spaces must still fit. Never split a UTF-8 character.
+fn brief(text: &str, limit: usize) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    let Some((end, _)) = line.char_indices().nth(limit) else {
+        return line.to_owned();
+    };
+    let prefix = &line[..end];
+    let end = prefix
+        .rfind(char::is_whitespace)
+        .filter(|i| *i > end / 2)
+        .unwrap_or(end);
+    format!("{}…", &prefix[..end])
+}
+
+fn render(entries: &[Entry<'_>], tokeniser: &dyn Tokeniser, budget: usize) -> String {
+    let mut tools = Vec::new();
+    let mut skills = Vec::new();
+    for entry in entries {
+        let (kind, name, text) = entry.fields();
+        let group = if kind == Kind::Tool {
+            &mut tools
+        } else {
+            &mut skills
+        };
+        group.push((name, brief(text, 72)));
+    }
+    // Keep names before spending the remaining space on descriptions.
+    // Measure the final framing too. Search still sees the entire catalogue.
+    let total = entries.len();
+    let show = |count: usize| {
+        let described = count.saturating_sub(total);
+        let included = count.min(total);
+        // Skills need their trigger to be recognisable. Give their
+        // descriptions room before expanding the tool names.
+        let mut described_tools = Vec::new();
+        let mut described_skills = Vec::new();
+        let mut named_tools = Vec::new();
+        let mut named_skills = Vec::new();
+        let tool_count = tools.len().min(included);
+        let skill_count = included - tool_count;
+        for (i, (name, text)) in tools.iter().take(tool_count).enumerate() {
+            if i < described.saturating_sub(skill_count) {
+                described_tools.push((*name, text.as_str()));
+            } else {
+                named_tools.push(*name);
+            }
+        }
+        for (i, (name, text)) in skills.iter().take(skill_count).enumerate() {
+            if i < described {
+                described_skills.push((*name, text.as_str()));
+            } else {
+                named_skills.push(*name);
+            }
+        }
+        words::listing(
+            &Listed {
+                described: &described_tools,
+                named: &named_tools,
+                omitted: tools.len() - tool_count,
+            },
+            &Listed {
+                described: &described_skills,
+                named: &named_skills,
+                omitted: skills.len() - skill_count,
+            },
+        )
+        .expect("at least one tool or skill")
+    };
+    let mut low = 0;
+    let mut high = 2 * total;
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if tokeniser.count_text(&show(mid)) <= budget {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    show(low)
 }

@@ -41,6 +41,9 @@ impl OfferedTools {
 /// ([`crate::configuration::RESOURCES`]) and is not repeated here.
 const PROTECTED_NAMES: &[&str] = &[
     "skill_activate",
+    "tool_search",
+    "tool_help",
+    "tool_call",
     "memory_read",
     "memory_write",
     "memory_save",
@@ -135,7 +138,7 @@ impl ToolRegistry {
         let name = &route.definition.name;
         if name.is_empty()
             || self.route.is_some()
-            || self.is_protected(name)
+            || (self.is_protected(name) && name != "tool_call")
             || self.tools.contains_key(name)
         {
             return Err(ToolError::InvalidParameters {
