@@ -674,7 +674,8 @@ impl PersonPage {
             None if address.is_none() => (None, None),
             None => tokio::join!(
                 self.answer(self.draw(&page)),
-                self.answer(reading::read(&page))
+                // Reserve time to return the main controls before answer expires.
+                self.answer(reading::read(&page, ANSWER_WAIT * 4 / 5))
             ),
         };
         // A page that was still loading may have got to its own address before

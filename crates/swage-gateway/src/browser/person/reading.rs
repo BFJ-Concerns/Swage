@@ -5,6 +5,8 @@
 //! control's reference names that world, so a later input finds the control
 //! again, and finds nothing once its document has gone.
 
+use std::time::Duration;
+
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::dom::{BackendNodeId, ResolveNodeParams};
 use chromiumoxide::cdp::browser_protocol::page::{
@@ -17,6 +19,7 @@ use chromiumoxide::error::CdpError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_protocol::client::browser_page::BrowserPagePart;
+use tokio::time::{Instant, timeout_at};
 use tracing::debug;
 
 const KNOWN_CONTROLS: &str = include_str!("known_controls.js");
@@ -53,13 +56,33 @@ struct DocumentReading {
 
 /// Read `page`: its own document, then those of the frames in it. A frame
 /// whose site Chromium keeps in a process of its own is not among them.
-pub(super) async fn read(page: &Page) -> Result<Reading, CdpError> {
+pub(super) async fn read(page: &Page, budget: Duration) -> Result<Reading, CdpError> {
+    let until = Instant::now() + budget;
     let tree = page
         .execute(GetFrameTreeParams::default())
         .await?
         .result
         .frame_tree;
     let main = read_document(page, &tree.frame.id, MOST_PARTS).await?;
+    Ok(
+        including_frames(main, frames_inside(&tree), until, |frame, room| {
+            read_document(page, frame, room)
+        })
+        .await,
+    )
+}
+
+/// Each frame gets what remains of one deadline. Keep every document
+/// already read if another site is still loading when time runs out.
+async fn including_frames<'a, F>(
+    main: DocumentReading,
+    frames: Vec<&'a FrameId>,
+    until: Instant,
+    mut read: impl FnMut(&'a FrameId, usize) -> F,
+) -> Reading
+where
+    F: Future<Output = Result<DocumentReading, CdpError>>,
+{
     let mut reading = Reading {
         title: main.title,
         parts: main.parts,
@@ -67,11 +90,16 @@ pub(super) async fn read(page: &Page) -> Result<Reading, CdpError> {
     };
     let mut frames_shown = main.frames;
     let mut frames_read = 0;
-    for frame in frames_inside(&tree) {
+    for frame in frames {
         let room = MOST_PARTS.saturating_sub(reading.parts.len());
-        // A frame can go while the page is being read.
-        let Ok(inside) = read_document(page, frame, room).await else {
-            continue;
+        if room == 0 || Instant::now() >= until {
+            break;
+        }
+        let inside = match timeout_at(until, read(frame, room)).await {
+            Ok(Ok(inside)) => inside,
+            // A frame can go while the page is being read.
+            Ok(Err(_)) => continue,
+            Err(_) => break,
         };
         if !inside.shown {
             continue;
@@ -82,7 +110,7 @@ pub(super) async fn read(page: &Page) -> Result<Reading, CdpError> {
         reading.parts_missing |= inside.missing;
     }
     reading.parts_missing |= frames_shown > frames_read;
-    Ok(reading)
+    reading
 }
 
 fn frames_inside(tree: &FrameTree) -> Vec<&FrameId> {
@@ -430,6 +458,24 @@ impl<'a> Reference<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_loading_frame_leaves_the_main_controls_available() {
+        let main: DocumentReading = serde_json::from_value(json!({
+            "title": "Shop", "missing": false, "frames": 1, "shown": true,
+            "parts": [{"kind": "button", "reference": "1-a-4", "text": "Checkout"}]
+        }))
+        .unwrap();
+        let frame = FrameId::new("advert");
+        let until = Instant::now() + Duration::from_millis(10);
+        let reading = including_frames(main, vec![&frame], until, |_, _| std::future::pending());
+        let reading = tokio::time::timeout(Duration::from_secs(1), reading)
+            .await
+            .expect("the view does not wait for the advert");
+        assert!(reading.parts_missing);
+        assert_eq!(reading.parts.len(), 1);
+        assert_eq!(json!(reading.parts)[0]["text"], "Checkout");
+    }
 
     #[test]
     fn a_reference_names_the_world_and_the_control() {
