@@ -1038,6 +1038,8 @@ struct ToolUseAccumulator {
     /// An empty opening input can be a placeholder. Use it only at
     /// block stop if the provider never streamed arguments.
     inputs: std::collections::BTreeMap<u32, Option<serde_json::Value>>,
+    /// Tool block indexes already closed by `content_block_stop`.
+    closed: std::collections::BTreeSet<u32>,
     tools: crate::provider::ToolBlocks,
     /// Why a closed tool_use block's arguments did not parse. It is reported
     /// once the stream ends, unless the stop reason shows the output limit
@@ -1050,6 +1052,7 @@ impl ToolUseAccumulator {
         Self {
             next_index: 0,
             inputs: Default::default(),
+            closed: Default::default(),
             tools: Default::default(),
             unparsed: None,
         }
@@ -1111,7 +1114,17 @@ impl ToolUseAccumulator {
                             };
                             return Some(self.tools.finished(index.into(), call));
                         }
-                        input => input,
+                        Some(serde_json::Value::Object(fields)) => {
+                            Some(serde_json::Value::Object(fields))
+                        }
+                        Some(serde_json::Value::Null) | None => None,
+                        Some(_) => {
+                            return Some(StreamChunk::Error {
+                                message: format!(
+                                    "Anthropic tool_use block {index} carried non-object input"
+                                ),
+                            });
+                        }
                     };
                     pending.call_id = call_id;
                     pending.name.clone_from(&name);
@@ -1125,7 +1138,7 @@ impl ToolUseAccumulator {
                 None
             }
             Some("content_block_delta") => {
-                if !self.inputs.is_empty() {
+                if !self.inputs.is_empty() || !self.tools.is_empty() {
                     let payload: ContentBlockDeltaPayload = match serde_json::from_str(&event.data)
                     {
                         Ok(payload) => payload,
@@ -1137,18 +1150,41 @@ impl ToolUseAccumulator {
                             });
                         }
                     };
-                    if payload.delta.block_type == "input_json_delta"
-                        && let Some(fragment) = payload.delta.partial_json
-                    {
-                        let index = self.block_index(payload.index)?;
-                        self.inputs.get(&index)?;
-                        if self.tools.emitted(index.into()).is_some() {
+                    if payload.delta.block_type == "input_json_delta" {
+                        let Some(fragment) = payload.delta.partial_json else {
+                            return Some(StreamChunk::Error {
+                                message: "Anthropic input_json_delta is missing partial_json"
+                                    .into(),
+                            });
+                        };
+                        let Some(index) = self.block_index(payload.index) else {
+                            if fragment.trim().is_empty() {
+                                return None;
+                            }
+                            return Some(StreamChunk::Error {
+                                message: "Anthropic stream sent tool arguments without an open tool_use block"
+                                    .into(),
+                            });
+                        };
+                        if self.tools.emitted(index.into()).is_some()
+                            || self.closed.contains(&index)
+                        {
                             if fragment.trim().is_empty() {
                                 return None;
                             }
                             return Some(StreamChunk::Error {
                                 message: format!(
                                     "Anthropic stream sent extra tool arguments after block {index} completed"
+                                ),
+                            });
+                        }
+                        if !self.inputs.contains_key(&index) {
+                            if fragment.trim().is_empty() {
+                                return None;
+                            }
+                            return Some(StreamChunk::Error {
+                                message: format!(
+                                    "Anthropic stream sent tool arguments for unknown block {index}"
                                 ),
                             });
                         }
@@ -1173,6 +1209,7 @@ impl ToolUseAccumulator {
                 let stop = serde_json::from_str::<Stop>(&event.data).ok()?;
                 let index = self.block_index(stop.index)?;
                 let input = self.inputs.remove(&index)?;
+                self.closed.insert(index);
                 let pending = self.tools.pending(index.into())?;
                 let arguments = if pending.arguments.is_empty() {
                     input.unwrap_or_else(|| serde_json::json!({}))

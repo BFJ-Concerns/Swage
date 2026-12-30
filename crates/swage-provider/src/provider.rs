@@ -51,8 +51,26 @@ pub(crate) enum BlockSlot {
 pub(crate) struct ToolBlocks(std::collections::BTreeMap<u64, BlockSlot>);
 
 impl ToolBlocks {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn get(&self, index: u64) -> Option<&BlockSlot> {
         self.0.get(&index)
+    }
+
+    pub fn slot_identity(&self, index: u64) -> Option<(&str, &str)> {
+        match self.0.get(&index)? {
+            BlockSlot::Pending(call) => Some((call.call_id.as_str(), call.name.as_str())),
+            BlockSlot::Emitted(call) => Some((call.call_id.as_str(), call.name.as_str())),
+        }
+    }
+
+    pub fn emitted_entries(&self) -> impl Iterator<Item = (u64, &ToolCall)> {
+        self.0.iter().filter_map(|(&index, slot)| match slot {
+            BlockSlot::Emitted(call) => Some((index, call)),
+            BlockSlot::Pending(_) => None,
+        })
     }
 
     pub fn emitted(&self, index: u64) -> Option<&ToolCall> {

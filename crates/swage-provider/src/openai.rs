@@ -1777,14 +1777,23 @@ impl OpenAiProvider {
             chunks.extend(refusal);
 
             for tc in choice.delta.tool_calls.iter().flatten() {
-                if tool_acc.calls.get(tc.index).is_some_and(|call| call.sent) {
+                if let Some(call) = tool_acc.calls.get(tc.index).filter(|call| call.sent) {
+                    let bad_id = tc
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| !id.is_empty() && id != call.id);
+                    let bad_name = tc
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.name.as_deref())
+                        .is_some_and(|name| !name.trim().is_empty() && name != call.name);
                     // Trailing whitespace can arrive after the closing brace.
-                    if tc
+                    let extra_args = tc
                         .function
                         .as_ref()
                         .and_then(|f| f.arguments.as_deref())
-                        .is_some_and(|s| !s.trim().is_empty())
-                    {
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if bad_id || bad_name || extra_args {
                         chunks.extend(usage);
                         chunks.push(StreamChunk::Error {
                             message: "Chat Completions continued a completed tool call".into(),

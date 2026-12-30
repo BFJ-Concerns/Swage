@@ -466,6 +466,7 @@ impl OutputPositions {
         payload: &Value,
         opening: bool,
         done: bool,
+        tools: Option<&crate::provider::ToolBlocks>,
     ) -> Result<Option<u64>, String> {
         let id = payload["item_id"]
             .as_str()
@@ -501,6 +502,71 @@ impl OutputPositions {
             }
             (None, Some(id)) => {
                 if let Some(&idx) = self.by_id.get(id) {
+                    idx
+                } else if done && !self.open_unnamed.is_empty() {
+                    // An item can open without an item id and supply it for the
+                    // first time on output_item.done without output_index. Bind
+                    // it to the open unnamed slot when unambiguous so we confirm
+                    // rather than duplicate the call.
+                    let matched = if let Some(tools) = tools {
+                        let is_fn = payload["item"]["type"].as_str() == Some("function_call");
+                        let candidates: Vec<u64> = self
+                            .open_unnamed
+                            .iter()
+                            .copied()
+                            .filter(|&idx| tools.get(idx).is_some() == is_fn)
+                            .collect();
+                        if candidates.len() == 1 {
+                            Some(candidates[0])
+                        } else if candidates.len() > 1 && is_fn {
+                            let item_call_id = payload["item"]["call_id"].as_str().unwrap_or("");
+                            let item_name = payload["item"]["name"].as_str().unwrap_or("");
+                            let any_missing_id = candidates.iter().any(|&idx| {
+                                tools
+                                    .slot_identity(idx)
+                                    .is_some_and(|(stored_id, _)| stored_id.is_empty())
+                            });
+                            let matches: Vec<u64> = if !item_call_id.is_empty() && !any_missing_id {
+                                candidates
+                                    .iter()
+                                    .copied()
+                                    .filter(|&idx| {
+                                        tools.slot_identity(idx).is_some_and(
+                                            |(stored_id, stored_name)| {
+                                                stored_id == item_call_id
+                                                    && (stored_name.is_empty()
+                                                        || item_name.is_empty()
+                                                        || stored_name == item_name)
+                                            },
+                                        )
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            if matches.len() == 1 {
+                                Some(matches[0])
+                            } else {
+                                return Err(format!(
+                                    "Responses output_item.done for item '{id}' omitted output_index while multiple unnamed calls were open"
+                                ));
+                            }
+                        } else if candidates.len() > 1 {
+                            return Err(format!(
+                                "Responses output_item.done for item '{id}' omitted output_index while multiple unnamed items were open"
+                            ));
+                        } else {
+                            None
+                        }
+                    } else if self.open_unnamed.len() == 1 {
+                        self.open_unnamed.iter().next().copied()
+                    } else {
+                        None
+                    };
+                    let idx = matched.unwrap_or(self.next);
+                    self.by_id.insert(id.to_owned(), idx);
+                    self.by_index.insert(idx, id.to_owned());
+                    self.open_unnamed.remove(&idx);
                     idx
                 } else if !opening && !done && !self.open_unnamed.is_empty() {
                     // Ambiguous: one or more unnamed blocks are open, so an
@@ -554,6 +620,38 @@ impl OutputPositions {
             .copied()
             .unwrap_or(index)
     }
+
+    fn final_index_for_tool(
+        &self,
+        index: u64,
+        item: &Value,
+        tools: &crate::provider::ToolBlocks,
+    ) -> u64 {
+        if let Some(idx) = item["id"]
+            .as_str()
+            .and_then(|id| self.by_id.get(id))
+            .copied()
+        {
+            return idx;
+        }
+        if tools.get(index).is_some() {
+            return index;
+        }
+        if let Some(call_id) = item["call_id"].as_str().filter(|s| !s.is_empty()) {
+            let name = item["name"].as_str().unwrap_or("");
+            let matches: Vec<u64> = tools
+                .emitted_entries()
+                .filter_map(|(idx, call)| {
+                    (call.call_id == call_id && (name.is_empty() || call.name == name))
+                        .then_some(idx)
+                })
+                .collect();
+            if matches.len() == 1 {
+                return matches[0];
+            }
+        }
+        index
+    }
 }
 
 /// One output item can have several summary parts. A part's deltas are
@@ -580,17 +678,41 @@ impl SeenOutput {
         let opening = kind == "response.output_item.added";
         if opening && payload["item"]["type"] != "function_call" {
             // Still track non-function items in positions so indices stay accurate.
-            let _ = self.positions.resolve(payload, true, false);
+            let _ = self
+                .positions
+                .resolve(payload, true, false, Some(&self.tools));
             return Vec::new();
         }
         let item = if opening { &payload["item"] } else { payload };
         if item["status"] == "incomplete" {
-            let _ = self.positions.resolve(payload, opening, false);
+            let _ = self
+                .positions
+                .resolve(payload, opening, false, Some(&self.tools));
             return Vec::new();
         }
-        let index = match self.positions.resolve(payload, opening, false) {
+        let index = match self
+            .positions
+            .resolve(payload, opening, false, Some(&self.tools))
+        {
             Ok(Some(index)) => index,
             Ok(None) => {
+                // Reject malformed argument fields even before the item binds.
+                if kind == "response.function_call_arguments.delta"
+                    && let Some(raw_delta) = payload.get("delta")
+                    && !raw_delta.is_null()
+                    && !raw_delta.is_string()
+                {
+                    return vec![StreamChunk::Error {
+                        message: "Responses stream sent non-string tool argument delta".to_owned(),
+                    }];
+                }
+                if kind == "response.function_call_arguments.done"
+                    && !payload.get("arguments").is_some_and(Value::is_string)
+                {
+                    return vec![StreamChunk::Error {
+                        message: "Responses stream sent non-string arguments in function_call_arguments.done".to_owned(),
+                    }];
+                }
                 // Buffer arguments keyed by item_id until an unambiguous match arrives.
                 if let Some(id) = payload["item_id"].as_str().filter(|s| !s.is_empty()) {
                     if kind == "response.function_call_arguments.delta"
@@ -624,8 +746,16 @@ impl SeenOutput {
         let mut chunks = Vec::new();
         let (name, fragment) = match kind {
             "response.function_call_arguments.delta" => {
-                let Some(delta) = payload["delta"].as_str() else {
-                    return chunks;
+                let delta = match payload.get("delta") {
+                    Some(Value::String(delta)) => delta.as_str(),
+                    Some(Value::Null) | None => return chunks,
+                    Some(_) => {
+                        return vec![StreamChunk::Error {
+                            message: format!(
+                                "Responses stream sent non-string tool argument delta at index {index}"
+                            ),
+                        }];
+                    }
                 };
                 let Some(call) = self.tools.pending(index) else {
                     return chunks;
@@ -639,6 +769,25 @@ impl SeenOutput {
                 (None, delta)
             }
             _ => {
+                if kind == "response.function_call_arguments.done"
+                    && !item.get("arguments").is_some_and(Value::is_string)
+                {
+                    return vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream sent non-string arguments in function_call_arguments.done at index {index}"
+                        ),
+                    }];
+                }
+                if let Some(raw_args) = item.get("arguments")
+                    && !raw_args.is_null()
+                    && !raw_args.is_string()
+                {
+                    return vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream sent non-string tool arguments at index {index}"
+                        ),
+                    }];
+                }
                 let Some(call) = self.tools.pending(index) else {
                     return chunks;
                 };
@@ -711,99 +860,168 @@ impl SeenOutput {
         item: &Value,
     ) -> Vec<StreamChunk> {
         match kind {
-            "response.function_call_arguments.delta" => {
-                let delta = payload["delta"].as_str().unwrap_or_default();
-                if delta.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    vec![StreamChunk::Error {
-                        message: format!(
-                            "Responses stream sent extra tool arguments after call '{}' at index {index} completed",
-                            emitted.name
-                        ),
-                    }]
-                }
-            }
+            "response.function_call_arguments.delta" => match payload.get("delta") {
+                Some(Value::String(delta)) if delta.trim().is_empty() => Vec::new(),
+                Some(Value::String(_)) => vec![StreamChunk::Error {
+                    message: format!(
+                        "Responses stream sent extra tool arguments after call '{}' at index {index} completed",
+                        emitted.name
+                    ),
+                }],
+                _ => vec![StreamChunk::Error {
+                    message: format!(
+                        "Responses stream sent malformed tool argument delta after call '{}' at index {index} completed",
+                        emitted.name
+                    ),
+                }],
+            },
             "response.function_call_arguments.done" => {
-                if let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty())
-                    && id != emitted.call_id
+                if let Some(raw_id) = item.get("call_id")
+                    && !raw_id.is_null()
                 {
-                    return vec![StreamChunk::Error {
-                        message: format!(
-                            "Responses stream confirmed conflicting call_id '{id}' for call at index {index}"
-                        ),
-                    }];
-                }
-                if let Some(name) = item["name"].as_str().filter(|s| !s.is_empty())
-                    && name != emitted.name
-                {
-                    return vec![StreamChunk::Error {
-                        message: format!(
-                            "Responses stream confirmed conflicting tool name '{name}' for call at index {index}"
-                        ),
-                    }];
-                }
-                if let Some(raw) = item["arguments"].as_str() {
-                    match serde_json::from_str::<Value>(raw) {
-                        Ok(parsed) if parsed == emitted.arguments => Vec::new(),
-                        Ok(_) => vec![StreamChunk::Error {
-                            message: format!(
-                                "Responses stream confirmed conflicting arguments for '{}' at index {index}",
-                                emitted.name
-                            ),
-                        }],
-                        Err(error) => vec![StreamChunk::Error {
-                            message: format!(
-                                "Responses stream sent malformed arguments confirmation for '{}' at index {index}: {error}",
-                                emitted.name
-                            ),
-                        }],
-                    }
-                } else {
-                    Vec::new()
-                }
-            }
-            _ => {
-                if let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty())
-                    && id != emitted.call_id
-                {
-                    return vec![StreamChunk::Error {
-                        message: format!(
-                            "Responses stream confirmed conflicting call_id '{id}' for call at index {index}"
-                        ),
-                    }];
-                }
-                if let Some(name) = item["name"].as_str().filter(|s| !s.is_empty())
-                    && name != emitted.name
-                {
-                    return vec![StreamChunk::Error {
-                        message: format!(
-                            "Responses stream confirmed conflicting tool name '{name}' for call at index {index}"
-                        ),
-                    }];
-                }
-                if let Some(raw) = item["arguments"].as_str()
-                    && !raw.is_empty()
-                    && !serde_json::from_str::<serde_json::Map<String, Value>>(raw)
-                        .is_ok_and(|fields| fields.is_empty())
-                {
-                    match serde_json::from_str::<Value>(raw) {
-                        Ok(parsed) if parsed == emitted.arguments => {}
-                        Ok(_) => {
+                    match raw_id.as_str() {
+                        Some(id) if !id.is_empty() && id != emitted.call_id => {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream confirmed conflicting arguments for '{}' at index {index}",
+                                    "Responses stream confirmed conflicting call_id '{id}' for call at index {index}"
+                                ),
+                            }];
+                        }
+                        Some(_) => {}
+                        None => {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream sent non-string call_id confirmation for '{}' at index {index}",
                                     emitted.name
                                 ),
                             }];
                         }
-                        Err(error) => {
+                    }
+                }
+                if let Some(raw_name) = item.get("name")
+                    && !raw_name.is_null()
+                {
+                    match raw_name.as_str() {
+                        Some(name) if !name.is_empty() && name != emitted.name => {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream sent malformed arguments confirmation for '{}' at index {index}: {error}",
+                                    "Responses stream confirmed conflicting tool name '{name}' for call at index {index}"
+                                ),
+                            }];
+                        }
+                        Some(_) => {}
+                        None => {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream sent non-string tool name confirmation for '{}' at index {index}",
                                     emitted.name
                                 ),
                             }];
+                        }
+                    }
+                }
+                let Some(raw) = item.get("arguments").and_then(Value::as_str) else {
+                    return vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream sent non-string arguments confirmation for '{}' at index {index}",
+                            emitted.name
+                        ),
+                    }];
+                };
+                match serde_json::from_str::<Value>(raw) {
+                    Ok(parsed) if parsed == emitted.arguments => Vec::new(),
+                    Ok(_) => vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream confirmed conflicting arguments for '{}' at index {index}",
+                            emitted.name
+                        ),
+                    }],
+                    Err(error) => vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream sent malformed arguments confirmation for '{}' at index {index}: {error}",
+                            emitted.name
+                        ),
+                    }],
+                }
+            }
+            _ => {
+                if let Some(raw_id) = item.get("call_id")
+                    && !raw_id.is_null()
+                {
+                    match raw_id.as_str() {
+                        Some(id) if !id.is_empty() && id != emitted.call_id => {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream confirmed conflicting call_id '{id}' for call at index {index}"
+                                ),
+                            }];
+                        }
+                        Some(_) => {}
+                        None => {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream sent non-string call_id confirmation for '{}' at index {index}",
+                                    emitted.name
+                                ),
+                            }];
+                        }
+                    }
+                }
+                if let Some(raw_name) = item.get("name")
+                    && !raw_name.is_null()
+                {
+                    match raw_name.as_str() {
+                        Some(name) if !name.is_empty() && name != emitted.name => {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream confirmed conflicting tool name '{name}' for call at index {index}"
+                                ),
+                            }];
+                        }
+                        Some(_) => {}
+                        None => {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream sent non-string tool name confirmation for '{}' at index {index}",
+                                    emitted.name
+                                ),
+                            }];
+                        }
+                    }
+                }
+                if let Some(raw_args) = item.get("arguments")
+                    && !raw_args.is_null()
+                {
+                    let Some(raw) = raw_args.as_str() else {
+                        return vec![StreamChunk::Error {
+                            message: format!(
+                                "Responses stream sent non-string arguments confirmation for '{}' at index {index}",
+                                emitted.name
+                            ),
+                        }];
+                    };
+                    if !raw.is_empty()
+                        && !serde_json::from_str::<serde_json::Map<String, Value>>(raw)
+                            .is_ok_and(|fields| fields.is_empty())
+                    {
+                        match serde_json::from_str::<Value>(raw) {
+                            Ok(parsed) if parsed == emitted.arguments => {}
+                            Ok(_) => {
+                                return vec![StreamChunk::Error {
+                                    message: format!(
+                                        "Responses stream confirmed conflicting arguments for '{}' at index {index}",
+                                        emitted.name
+                                    ),
+                                }];
+                            }
+                            Err(error) => {
+                                return vec![StreamChunk::Error {
+                                    message: format!(
+                                        "Responses stream sent malformed arguments confirmation for '{}' at index {index}: {error}",
+                                        emitted.name
+                                    ),
+                                }];
+                            }
                         }
                     }
                 }
@@ -833,7 +1051,10 @@ impl SeenOutput {
     }
 
     fn summary_event(&mut self, kind: &str, payload: &Value) -> Option<StreamChunk> {
-        let item = self.positions.resolve(payload, false, false).ok()??;
+        let item = self
+            .positions
+            .resolve(payload, false, false, Some(&self.tools))
+            .ok()??;
         if let Some(index) = payload["summary_index"].as_u64() {
             self.current_part.insert(item, index);
         }
@@ -1375,14 +1596,19 @@ impl ResponsesProvider {
                     let Some(item) = payload.get("item") else {
                         return Vec::new();
                     };
-                    let index = match seen.positions.resolve(&payload, false, true) {
-                        Ok(Some(index)) => index,
-                        Ok(None) => return Vec::new(),
-                        Err(message) => return vec![StreamChunk::Error { message }],
-                    };
-                    if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
-                        seen.unplaced_args.remove(id);
-                    }
+                    let index =
+                        match seen
+                            .positions
+                            .resolve(&payload, false, true, Some(&seen.tools))
+                        {
+                            Ok(Some(index)) => index,
+                            Ok(None) => return Vec::new(),
+                            Err(message) => return vec![StreamChunk::Error { message }],
+                        };
+                    let buffered = item["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .and_then(|id| seen.unplaced_args.remove(id));
                     if item.get("type").and_then(Value::as_str) != Some("function_call") {
                         return seen.finished_summary(index, item);
                     }
@@ -1399,6 +1625,27 @@ impl ResponsesProvider {
                         return Vec::new();
                     }
                     if let Some(emitted) = seen.tools.emitted(index) {
+                        if let Some(buffered) = buffered {
+                            match serde_json::from_str::<Value>(&buffered) {
+                                Ok(parsed) if parsed == emitted.arguments => {}
+                                Ok(_) => {
+                                    return vec![StreamChunk::Error {
+                                        message: format!(
+                                            "Responses stream sent conflicting arguments for '{}' at index {index}",
+                                            emitted.name
+                                        ),
+                                    }];
+                                }
+                                Err(error) => {
+                                    return vec![StreamChunk::Error {
+                                        message: format!(
+                                            "Responses stream sent malformed arguments for '{}' at index {index}: {error}",
+                                            emitted.name
+                                        ),
+                                    }];
+                                }
+                            }
+                        }
                         return match Self::parse_function_call_item(item) {
                             Ok(parsed) if parsed == *emitted => Vec::new(),
                             Ok(_) => vec![StreamChunk::Error {
@@ -1448,13 +1695,45 @@ impl ResponsesProvider {
                 // A failed response still reports what it spent; the counts
                 // go ahead of the outcome so the account keeps them.
                 let mut chunks = Vec::new();
+                let mut output_error: Option<String> = None;
                 if let Some(items) = response["output"].as_array() {
-                    chunks.extend(
-                        items
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(index, item)| seen.finished_summary(index as u64, item)),
-                    );
+                    for (index, item) in items.iter().enumerate() {
+                        chunks.extend(seen.finished_summary(index as u64, item));
+                        if output_error.is_none()
+                            && item.get("type").and_then(Value::as_str) == Some("function_call")
+                        {
+                            let resolved = seen.positions.final_index_for_tool(
+                                index as u64,
+                                item,
+                                &seen.tools,
+                            );
+                            if let Some(emitted) = seen.tools.emitted(resolved) {
+                                if item["status"] == "incomplete" {
+                                    output_error = Some(format!(
+                                        "Responses {kind} marked already-completed call '{}' at index {resolved} as incomplete",
+                                        emitted.name
+                                    ));
+                                } else {
+                                    match Self::parse_function_call_item(item) {
+                                        Ok(parsed) if parsed == *emitted => {}
+                                        Ok(_) => {
+                                            output_error = Some(format!(
+                                                "Responses {kind} confirmed conflicting function_call for '{}' at index {resolved}",
+                                                emitted.name
+                                            ));
+                                        }
+                                        Err(message) => output_error = Some(message),
+                                    }
+                                }
+                            } else if kind == "response.completed"
+                                && seen.tools.get(resolved).is_some()
+                                && item["status"] != "incomplete"
+                                && let Err(message) = Self::parse_function_call_item(item)
+                            {
+                                output_error = Some(message);
+                            }
+                        }
+                    }
                 }
                 if let Some(usage) = response.get("usage").and_then(ResponsesUsage::from_event) {
                     chunks.push(StreamChunk::Usage(usage));
@@ -1475,6 +1754,10 @@ impl ResponsesProvider {
                                 .to_owned()
                         },
                     ));
+                    return chunks;
+                }
+                if let Some(message) = output_error {
+                    chunks.push(StreamChunk::Error { message });
                     return chunks;
                 }
                 let status = response.get("status").and_then(Value::as_str);
@@ -1971,6 +2254,7 @@ impl ResponsesStreamWitness {
                         &payload,
                         kind == "response.output_item.added",
                         kind == "response.output_item.done",
+                        None,
                     )
                 {
                     let item_type = item_type(item);
@@ -1981,7 +2265,7 @@ impl ResponsesStreamWitness {
             }
             "response.function_call_arguments.done" => {
                 if let Some(args) = payload["arguments"].as_str()
-                    && let Ok(Some(index)) = self.positions.resolve(&payload, false, false)
+                    && let Ok(Some(index)) = self.positions.resolve(&payload, false, false, None)
                 {
                     let tally = self.item(index, "function_call");
                     tally.bytes = tally.bytes.max(args.len() as u64);
@@ -2011,7 +2295,7 @@ impl ResponsesStreamWitness {
             }
             delta if delta.rsplit('.').next() == Some("delta") => {
                 if let Some(text) = payload.get("delta").and_then(Value::as_str)
-                    && let Ok(Some(index)) = self.positions.resolve(&payload, false, false)
+                    && let Ok(Some(index)) = self.positions.resolve(&payload, false, false, None)
                 {
                     self.item(index, delta_item_type(delta)).bytes += text.len() as u64;
                 }
