@@ -1426,6 +1426,28 @@ fn held_ripgrep_matches_ordinary_ripgrep_on_readable_ignore_rules() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_tilde_file_leaves_home_paths_readable() {
+    journey(async {
+        let files = Files::new();
+        std::fs::write(files.project().join("~"), "local file").unwrap();
+        let mut env = ProcessEnvGuard::new();
+        env.set_var("HOME", files.elsewhere());
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = files.project();
+        ctx.allowed_paths.push(files.elsewhere());
+        let read = swage_gateway::tool::file_read::FileReadTool {
+            max_output_bytes: 1024,
+        };
+        let result = read
+            .execute(json!({"path": "~/notes.txt"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result["output"], "kept elsewhere\n");
+    })
+    .await;
+}
+
 /// A search or listing in a workspace with a literal `~` directory reports
 /// `./~/...` unambiguously (whether the root is implicit or explicitly named),
 /// passing `~/...` while that folder exists is refused before touching the

@@ -1749,7 +1749,7 @@ fn named_path_with_home(
         ));
     };
     let home_target = PathBuf::from(home).join(rest.trim_start_matches('/'));
-    if std::fs::symlink_metadata(working_directory.join("~")).is_ok() {
+    if working_directory.join("~").is_dir() {
         let local = working_directory.join(requested);
         return Err(format!(
             "Ambiguous path `{requested}`: the working directory contains a folder named `~` \
