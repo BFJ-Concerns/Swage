@@ -275,8 +275,8 @@ fn refusal(run_id: Uuid, error: BoardRefusal) -> ApiError {
         }
         BoardRefusal::SendIdUsed => ApiError::validation("Send id already used.".into()),
         BoardRefusal::Missing => ApiError::not_found("discussion or post on workflow run", run_id),
-        BoardRefusal::UnknownFollower(address) => {
-            ApiError::validation(format!("No available member has the address {address}."))
+        BoardRefusal::UnknownFollower(index) => {
+            ApiError::validation(format!("Follower {index} is not an available member."))
         }
         BoardRefusal::Unsupported(kind) => {
             ApiError::validation(format!("{kind} are unavailable. Nothing was posted."))

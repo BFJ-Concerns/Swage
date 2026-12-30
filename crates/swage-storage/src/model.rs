@@ -4323,7 +4323,7 @@ pub enum BoardRefusal {
     Closed,
     Missing,
     SendIdUsed,
-    UnknownFollower(String),
+    UnknownFollower(usize),
     Unsupported(&'static str),
 }
 

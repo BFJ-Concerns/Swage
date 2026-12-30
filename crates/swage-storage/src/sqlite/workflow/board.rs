@@ -449,7 +449,7 @@ pub(super) fn send(
     if title.is_some() {
         subscribe(&tx, &run, &discussion, &author, true, &source)?;
         let mut seen = std::collections::HashSet::new();
-        for address in enrol {
+        for (index, address) in enrol.into_iter().enumerate() {
             let member: Option<String> = tx
                 .query_row(
                     "SELECT id FROM workflow_board_members
@@ -459,10 +459,10 @@ pub(super) fn send(
                 )
                 .optional()?;
             let Some(member) = member else {
-                return Ok(Err(BoardRefusal::UnknownFollower(address)));
+                return Ok(Err(BoardRefusal::UnknownFollower(index + 1)));
             };
             if !available(&tx, &run, &member)? {
-                return Ok(Err(BoardRefusal::UnknownFollower(address)));
+                return Ok(Err(BoardRefusal::UnknownFollower(index + 1)));
             }
             if seen.insert(member.clone()) {
                 subscribe(&tx, &run, &discussion, &member, true, &source)?;

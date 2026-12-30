@@ -418,3 +418,97 @@ fn a_worker_notice_only_names_the_board_tools_that_survive_the_rules() {
         BoardUse::ReadForPerson.name()
     ));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_inspector_cannot_read_a_teams_board_through_the_journal() {
+    let (state, session) = sqlite_state_with_session().await;
+    let topic = state
+        .storage
+        .get_session(session)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let starter = dispatcher(&["workflow_run"]);
+    let script = r#"
+        const worker = await session();
+        await openBoard({workers:[{
+            worker_id:worker.workerId, address:"layout-editor", responsibility:"Ink proofs"
+        }]});
+        try {
+            await openDiscussion({title:"Wrong team",body:"Reject this",followers:["absent-editor"]});
+        } catch (error) {
+            if (error.name !== "BoardError") throw error;
+        }
+        await openDiscussion({title:"Edition colour",body:args.copy,followers:["layout-editor"]});
+        await awaitEvent({kinds:["press.ready"]});
+    "#;
+    let run = starter
+        .dispatch(
+            WORKFLOW_RUN,
+            json!({"source":script,"args":{"copy":"Use magenta"},"wait":true}),
+            &context(&state, session, &starter),
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(run["state"], "parked", "{run}");
+    let id = &run["id"];
+    let run_id = serde_json::from_value(id.clone()).unwrap();
+    let team = state.storage.board_snapshot(run_id).await.unwrap();
+    assert_eq!(team.posts.len(), 1);
+    assert_eq!(team.posts[0].post.body, "Use magenta");
+    let observer = state
+        .storage
+        .create_session(fixtures::new_session(topic))
+        .await
+        .unwrap();
+    let tools = dispatcher(&["workflow"]);
+    let ctx = context(&state, observer.id, &tools);
+    let call = async |name: &str, args: Value| {
+        tools
+            .dispatch(name, args, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    let journal = call(
+        WORKFLOW_INSPECT,
+        json!({"view":"journal","any_topic":true,"run_id":id}),
+    )
+    .await;
+    assert_eq!(&journal["run"]["id"], id);
+    assert!(journal.to_string().contains("press.ready"));
+    let previous = call(
+        "workflow",
+        json!({"operation":"get_workflow_run","path":{"id":id}}),
+    )
+    .await;
+    let listing = call(
+        "workflow",
+        json!({"operation":"list_workflow_runs","path":{"id":topic}}),
+    )
+    .await;
+    let stopped = call(
+        "workflow",
+        json!({"operation":"cancel_workflow_run","path":{"id":id}}),
+    )
+    .await;
+    for view in [journal, previous, listing, stopped] {
+        let text = view.to_string();
+        assert!(text.contains(&run_id.to_string()));
+        for private in [
+            "layout-editor",
+            "Ink proofs",
+            "absent-editor",
+            "Wrong team",
+            "Reject this",
+            "Edition colour",
+            "Use magenta",
+            &team.posts[0].id.to_string(),
+        ] {
+            assert!(!text.contains(private), "{private} in {text}");
+        }
+    }
+}

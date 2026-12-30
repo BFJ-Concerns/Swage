@@ -17,6 +17,7 @@ use super::hold::run_hold_projections;
 use super::internal;
 use super::journal::journal_with_live_workers;
 
+use crate::config_change::RouteCaller;
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
 
@@ -132,6 +133,67 @@ pub async fn get_run_standing(
         state: run_state(&state)?,
         open_decisions,
     }))
+}
+
+// A workflow grant covers the run, not its board. Inline source and
+// arguments can contain the very text and addresses the script posted.
+// Keep the person's own run page intact. Even a member reads board data
+// through the separately authorised discussions view.
+fn hide_board_inputs(run: &mut WorkflowRun) {
+    run.source = None;
+    run.args = Value::Null;
+}
+
+pub(super) async fn for_run_reader(state: &AppState, caller: &RouteCaller, run: &mut WorkflowRun) {
+    if caller.agent().is_none() {
+        return;
+    }
+    // A stop or resume may have committed already. Keep its outcome
+    // even if the directory is unavailable.
+    match state.storage.workflow_board(run.id).await {
+        Ok(None) => return,
+        Ok(Some(_)) => (),
+        Err(error) => tracing::warn!(%error, "withholding run inputs without a board lookup"),
+    }
+    hide_board_inputs(run);
+}
+
+pub(crate) async fn get_run_for_caller(
+    state: State<AppState>,
+    caller: RouteCaller,
+    path: Path<Uuid>,
+) -> Result<Json<WorkflowRunDetailResponse>, ApiError> {
+    use swage_protocol::client::workflow::WorkflowJournalEntryKind;
+    let Json(mut detail) = get_run(state, path).await?;
+    if caller.agent().is_some() {
+        let mut board = detail.has_board;
+        for entry in &mut detail.journal {
+            if entry.kind == WorkflowJournalEntryKind::Board {
+                // A result links to the post. An error can name an address
+                // even if the script caught it and went on without a board.
+                entry.result = None;
+                entry.error_message = None;
+                board = true;
+            }
+        }
+        if board {
+            hide_board_inputs(&mut detail.run);
+        }
+    }
+    Ok(Json(detail))
+}
+
+pub(crate) async fn list_runs_for_caller(
+    state: State<AppState>,
+    caller: RouteCaller,
+    path: Path<Uuid>,
+    query: Query<WorkflowRunListQuery>,
+) -> Result<Json<WorkflowRunListResponse>, ApiError> {
+    let Json(mut list) = list_runs(state.clone(), path, query).await?;
+    for run in &mut list.runs {
+        for_run_reader(&state, &caller, run).await;
+    }
+    Ok(Json(list))
 }
 
 pub async fn get_run(
