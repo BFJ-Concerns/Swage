@@ -62,8 +62,9 @@
 //!   subject and looks for a remembered answer to it. A gate that asks
 //!   before the dispatcher has the call, such as a pre-tool hook's request,
 //!   gets the subject from `ToolDispatcher::review_subject`.
-//! - **The name stays the name.** The subject's `tool` is the registered
-//!   name whatever the action, and the name and arguments still travel
+//! - **Joined tools keep the grant's original subject** (see
+//!   [`crate::operation`]). Other subjects use the registered name.
+//!   The called name and arguments still travel
 //!   beside the subject for the question's text, the call's record and its
 //!   dispatch. The action is never folded into the name.
 //! - **A tool asked about by action is never asked about as a whole.**
@@ -143,6 +144,12 @@ pub fn approval_subject(tool: &dyn Tool, params: &Value) -> QuestionSubject {
     if tool.changes_limits(params) {
         return QuestionSubject::for_resource(&Resource::the_limits());
     }
+    if let Ok(Some(op)) = crate::operation::select(tool.name(), params) {
+        return QuestionSubject::ToolCall {
+            tool: op.grant.name.to_owned(),
+            action: op.action.map(str::to_owned),
+        };
+    }
     let action = tool.approval_action_argument().map(|argument| {
         params
             .get(argument)
@@ -165,7 +172,7 @@ pub fn approval_subject(tool: &dyn Tool, params: &Value) -> QuestionSubject {
 /// tool's name, before any call exists, stays in force for such a tool
 /// whatever has been remembered.
 pub fn asked_about_by_action(tool: &dyn Tool) -> bool {
-    tool.approval_action_argument().is_some()
+    tool.approval_action_argument().is_some() || crate::operation::grant(tool.name()).is_some()
 }
 
 #[cfg(test)]
