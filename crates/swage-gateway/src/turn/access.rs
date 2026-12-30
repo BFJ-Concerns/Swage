@@ -44,7 +44,7 @@ mod logins;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -102,7 +102,7 @@ pub(crate) struct TurnAccess {
 /// What has come of a turn's calls since it began.
 pub(super) struct SinceItBegan {
     began: Instant,
-    judge: Option<JudgeSlot>,
+    judge: Option<Arc<JudgeSlot>>,
     /// What the turn took or was allowed.
     resources: Mutex<Vec<Taken>>,
     /// What the record already says the turn has only by how it runs.
@@ -117,7 +117,7 @@ pub(super) struct SinceItBegan {
 
 impl SinceItBegan {
     /// A turn that begins with `unreviewed` let through by an answer.
-    pub(super) fn new(judge: Option<JudgeSlot>, unreviewed: Vec<String>) -> Self {
+    pub(super) fn new(judge: Option<Arc<JudgeSlot>>, unreviewed: Vec<String>) -> Self {
         Self {
             judge,
             unreviewed,
@@ -280,7 +280,12 @@ impl TurnAccess {
             handed_on: None,
             delegated_session: Default::default(),
             taken: SinceItBegan::new(
-                JudgeSlot::selected(state, None, &state.turn_graph.active()),
+                JudgeSlot::selected(
+                    state,
+                    None,
+                    &state.turn_graph.active(),
+                    &crate::plugin::invocation::TurnStop::current(&Default::default()),
+                ),
                 vec![],
             ),
             logins: Default::default(),
