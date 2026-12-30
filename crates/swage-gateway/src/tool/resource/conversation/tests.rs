@@ -329,12 +329,15 @@ async fn a_branch_an_agent_makes_or_closes_is_told_to_the_open_conversation() {
         "a reading changes nothing, and tells no view to read again"
     );
 
-    call(json!({
+    let receipt = call(json!({
         "operation": "abandon_thread",
         "path": {"id": branch["child_thread_id"]},
     }))
     .await
     .expect("the branch is closed");
+    let read = &receipt["follow_up"]["arguments"];
+    assert_eq!(read["operation"], "get_thread");
+    assert_eq!(call(read.clone()).await.unwrap()["state"], "abandoned");
     assert!(
         told_the_session_changed(&mut events, other),
         "a view open on the conversation is told the branch is closed"
@@ -834,12 +837,57 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         )
         .await
         .unwrap();
-    assert!(whole.to_string().contains("start of file"));
-    assert!(whole.to_string().contains("unrelated delivery"));
-    assert!(whole.to_string().contains("later round"));
-    assert!(whole.to_string().contains("Monday echo"));
+    assert!(!whole.to_string().contains("start of file"));
+    assert!(!whole.to_string().contains("unrelated delivery"));
+    assert_eq!(whole["messages"][0]["tools"]["lookup"], 3);
+    let indexed = tool
+        .execute(
+            json!({
+                "operation":"get_thread","path":{"id":thread},"view":{"message_id":reply.id}
+            }),
+            &context,
+        )
+        .await
+        .unwrap();
+    let calls = indexed["messages"][0]["parts"].as_array().unwrap();
+    let history = calls
+        .iter()
+        .find(|part| part["call_id"] == "history")
+        .unwrap()["number"]
+        .clone();
+    let mut expected = vec![
+        "start of file",
+        "unrelated delivery",
+        "later round",
+        "Monday echo",
+    ];
+    for part in calls
+        .iter()
+        .filter(|part| part["tool"] == "lookup" || part["call_id"] == "history")
+    {
+        let call = tool
+            .execute(
+                json!({
+                    "operation":"get_thread","path":{"id":thread},
+                    "view":{"message_id":reply.id,"call":part["number"]}
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+        let result = call["messages"][0]["parts"][0]["call"]["result"]
+            .as_str()
+            .unwrap();
+        assert!(!result.contains("parcel-secret"));
+        let at = expected
+            .iter()
+            .position(|text| result.contains(text))
+            .unwrap();
+        expected.remove(at);
+    }
+    assert!(expected.is_empty());
     // Record what the reader actually received in a newer conversation.
-    // The whole reads include an earlier search answer inside the reply.
+    // The individual call read includes an earlier search answer inside the reply.
     store
         .update_response(turn.id, "Expected Monday")
         .await
@@ -874,6 +922,7 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
     let requests = [
         search("monday"),
         open("lookup-1", "monday"),
+        json!({"operation":"get_thread","path":{"id":thread},"view":{"message_id":reply.id,"call":history}}),
         json!({"operation":"get_thread","path":{"id":thread},"query":{"around_message_id":reply.id}}),
         json!({"operation":"get_thread","path":{"id":thread}}),
         json!({"operation":"get_conversation","path":{"id":session.id}}),
@@ -896,7 +945,12 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
             .execute(request.clone(), &reader_context)
             .await
             .unwrap();
-        assert!(answer.to_string().contains("Monday"), "{request}: {answer}");
+        if request["operation"] == "abandon_thread" {
+            assert_eq!(answer["state"], "abandoned");
+            assert!(answer.get("messages").is_none());
+        } else {
+            assert!(answer.to_string().contains("Monday"), "{request}: {answer}");
+        }
         store
             .create_tool_call(NewToolCall {
                 turn_id: reading.id,
@@ -925,7 +979,7 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         .unwrap();
     let mut account = append_message(reader_thread, Role::Assistant, "I looked it up.");
     account.turn_id = Some(reading.id);
-    store.append_message(account).await.unwrap();
+    let account = store.append_message(account).await.unwrap();
     store
         .update_turn_state(reading.id, TurnState::Completed)
         .await
@@ -937,7 +991,7 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
     assert_eq!(again, page);
     let read_back = tool
         .execute(
-            json!({"operation":"get_thread","path":{"id":reader_thread}}),
+            json!({"operation":"get_thread","path":{"id":reader_thread},"view":{"message_id":account.id,"call":3}}),
             &reader_context,
         )
         .await
@@ -1357,4 +1411,282 @@ async fn how_long_searches_of_a_large_store_take() {
             assert_eq!(page["matches"].as_array().unwrap().len(), matches);
         }
     }
+}
+
+/// One busy reply with repeated provider ids. The relevant report is near the end.
+async fn busy_thread(
+    state: &crate::state::AppState,
+) -> (uuid::Uuid, uuid::Uuid, uuid::Uuid, uuid::Uuid) {
+    use swage_core::Role;
+    use swage_storage::{
+        NewToolCall, NewTurn, TurnState,
+        fixtures::{append_message, new_session},
+    };
+    let store = &state.storage;
+    let topic = state.topic_store.general_scope().await.unwrap();
+    let session = store
+        .create_conversation_session(new_session(topic.id), None)
+        .await
+        .unwrap();
+    let thread = store.list_by_session(session.id).await.unwrap()[0].id;
+    for i in 0..13 {
+        store
+            .append_message(append_message(
+                thread,
+                Role::User,
+                format!("Check warehouse {i}."),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_message(append_message(
+                thread,
+                Role::Assistant,
+                "Checked stock levels.",
+            ))
+            .await
+            .unwrap();
+    }
+    let turn = store
+        .create_turn(NewTurn {
+            thread_id: thread,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    for i in 0..50 {
+        let line = if i == 48 {
+            format!(
+                "{}The Juniper shipment left from quay 74. {}🔩private-sample-value{}fin",
+                "Containers inspected. ".repeat(120),
+                "é".repeat(220),
+                "螺".repeat(600)
+            )
+        } else {
+            format!(
+                "Warehouse {i} report. {}",
+                "Stored in section D. ".repeat(24)
+            )
+        };
+        store
+            .create_tool_call(NewToolCall {
+                turn_id: turn.id,
+                agent_id: session.agent_id.clone(),
+                call_id: format!("lookup-{}", i % 3),
+                tool: "lookup".into(),
+                arguments: json!({"warehouse":i}).to_string(),
+                result: Some(json!({"report":line}).to_string()),
+                model_result: None,
+                execution: None,
+                status: Some("success".into()),
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: i,
+                position: i,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut reply = append_message(
+        thread,
+        Role::Assistant,
+        "All fifty warehouse reports checked.",
+    );
+    reply.turn_id = Some(turn.id);
+    let reply = store.append_message(reply).await.unwrap();
+    store
+        .update_response(turn.id, &"long reply private-sample-value ".repeat(420))
+        .await
+        .unwrap();
+    store
+        .update_turn_state(turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+    store
+        .registered_secret_values()
+        .replace(vec!["private-sample-value".into()]);
+    (session.id, thread, reply.id, turn.id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_can_find_one_call_and_read_past_the_match_without_replaying_the_thread() {
+    use swage_core::Role;
+    use swage_storage::fixtures::append_message;
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let (session, thread, reply, turn) = busy_thread(&state).await;
+    let tool = resource_tool("conversation");
+    let ctx = context(&state, caller);
+    let read = async |args: serde_json::Value| {
+        swage_tool::validation::validate_tool_schema(tool.name(), &tool.parameters(), &args)
+            .unwrap();
+        let page = tool.execute(args, &ctx).await.unwrap();
+        assert!(!page.to_string().contains("private-sample"));
+        page
+    };
+    let request = json!({"operation":"get_thread","path":{"id":thread}});
+    let own = tool
+        .execute(request.clone(), &context(&state, session))
+        .await
+        .unwrap();
+    assert!(!own.to_string().contains("Check warehouse"));
+    let mut page = read(json!({
+        "operation":"get_conversation","path":{"id":session},"view":{"max_output_bytes":1024}
+    }))
+    .await;
+    assert_eq!(page["message_count"], 27);
+    let mut ids = Vec::new();
+    loop {
+        assert!(!page.to_string().contains("Containers inspected"));
+        let messages = page["messages"].as_array().unwrap();
+        ids.extend(messages.iter().map(|m| m["id"].clone()));
+        let Some(next) = page["follow_up"].get("arguments") else {
+            assert_eq!(messages.last().unwrap()["tools"]["lookup"], 50);
+            break;
+        };
+        page = read(next.clone()).await;
+    }
+    assert_eq!(ids.len(), 27);
+    assert_eq!(ids.last(), Some(&json!(reply)));
+    let words =
+        read(json!({"operation":"search_conversations","query":{"text":"warehouse 12."}})).await;
+    let found = read(words["matches"][0]["open"]["arguments"].clone()).await;
+    assert_eq!(found["messages"][0]["content"], "Check warehouse 12.");
+    // Four of the first twelve hits share a provider id. Each link has
+    // to reach its own report even when all four contain the search text.
+    let many = read(json!({"operation":"search_conversations","query":{"text":"section D"}})).await;
+    let first = read(many["matches"][0]["open"]["arguments"].clone()).await;
+    let matches = first["messages"][0]["parts"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["call"]["number"], 1);
+    let search = read(json!({"operation":"search_conversations","query":{"text":"Juniper"}})).await;
+    let mut next = search["matches"][0]["open"]["arguments"].clone();
+    next["view"]["max_output_bytes"] = json!(850);
+    let mut page = read(next.clone()).await;
+    assert!(page.to_string().contains("quay 74"));
+    let continuation = page["follow_up"]["arguments"].clone();
+    let mut output = String::new();
+    let frame = swage_core::DeliveredMaterialFrame::authored();
+    for _ in 0..12 {
+        let fragment = page["output"].as_str().unwrap();
+        let payload = fragment
+            .strip_prefix(&format!("{}\n\n", frame.opening))
+            .unwrap()
+            .strip_suffix(&format!("\n\n{}", frame.closing))
+            .unwrap();
+        assert!(payload.len() <= 850);
+        output.push_str(payload);
+        let Some(next) = page["follow_up"].get("arguments") else {
+            break;
+        };
+        page = read(next.clone()).await;
+    }
+    let answer: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let call = &answer["parts"][0]["call"];
+    assert_eq!(call["number"], 49);
+    assert!(call["result"].as_str().unwrap().contains("fin"));
+    let single = read(json!({
+        "operation":"get_thread","path":{"id":thread},"view":{"message_id":reply,"call":49}
+    }))
+    .await;
+    assert!(single.to_string().contains("Containers inspected"));
+    assert!(!single.to_string().contains("section D"));
+    let turned = resource_tool("conversation_turn")
+        .execute(
+            json!({"operation":"get_turn","path":{"id":turn},"view":{"max_output_bytes":300}}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(turned["follow_up"].is_object());
+    assert!(!turned.to_string().contains("private-sample"));
+    let mut branch_read = read(
+        json!({"operation":"get_thread","path":{"id":thread},"view":{"max_output_bytes":1024}}),
+    )
+    .await["follow_up"]["arguments"]
+        .clone();
+    let branch = state
+        .storage
+        .create_branch_beside(thread, reply.id, false, None, None)
+        .await
+        .unwrap();
+    branch_read["path"]["id"] = json!(branch.child_thread_id);
+    assert_eq!(read(branch_read).await["changed"], true);
+    state
+        .storage
+        .append_message(append_message(thread, Role::User, "Revised the request"))
+        .await
+        .unwrap();
+    let stale = read(continuation).await;
+    assert_eq!(stale["changed"], true);
+    assert!(stale.get("output").is_none());
+    assert!(
+        read(stale["follow_up"]["arguments"].clone())
+            .await
+            .get("output")
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_keeps_its_frame_on_the_outline_search_and_speech_reads() {
+    use swage_storage::{MessageOrigin, NewQueuedTurnInput, fixtures::append_message};
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let session = super::super::tests::started_conversation(&state, caller).await;
+    let thread = state.storage.list_by_session(session).await.unwrap()[0].id;
+    let mut delivery = append_message(thread, swage_core::Role::User, "Packing slip 802");
+    delivery.origin = MessageOrigin::Delegation;
+    delivery.delivered = true;
+    state.storage.append_message(delivery).await.unwrap();
+    state
+        .storage
+        .enqueue_turn_input(NewQueuedTurnInput {
+            session_id: session,
+            thread_id: thread,
+            client_id: None,
+            content: "Wait for my call".into(),
+            origin: MessageOrigin::User,
+            attended: true,
+            own_turn: false,
+            delivery_targets: vec![],
+            requested_model: None,
+            turn_options: None,
+            skill_names: vec![],
+            attachments: vec![],
+            schedule_run_id: None,
+            channel_message_ids: vec![],
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+
+    let ctx = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let read = async |args| tool.execute(args, &ctx).await.unwrap();
+    let outline = read(json!({"operation":"get_conversation","path":{"id":session}})).await;
+    let speech =
+        read(json!({"operation":"get_thread","path":{"id":thread},"view":{"detail":"speech"}}))
+            .await;
+    let search =
+        read(json!({"operation":"search_conversations","query":{"text":"slip 802"}})).await;
+    let frame = swage_core::DeliveredMaterialFrame::authored();
+    for text in [
+        &outline["messages"][0]["content"],
+        &speech["messages"][0]["content"],
+        &search["matches"][0]["excerpt"],
+    ] {
+        assert_eq!(text.as_str().unwrap(), frame.wrap("Packing slip 802"));
+    }
+    assert_eq!(outline["queued_count"], 1);
+    assert!(!outline.to_string().contains("Wait for my call"));
+    let waiting =
+        read(json!({"operation":"get_thread","path":{"id":thread},"view":{"detail":"queued"}}))
+            .await;
+    assert_eq!(waiting["queued"][0]["content"], "Wait for my call");
+    assert!(waiting.get("messages").is_none());
 }

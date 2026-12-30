@@ -12,11 +12,39 @@ use swage_tool::context::ToolContext;
 use super::{Call, reads};
 use crate::config_change::AgentCaller;
 
-pub(super) const READINGS: &[Reading] = &[];
+mod transcript;
+
+pub(super) const READINGS: &[Reading] = &[
+    Reading {
+        operation: "get_thread",
+        summary: None,
+        present: Presentation::Read(&transcript::Thread),
+    },
+    Reading {
+        operation: "get_conversation",
+        summary: None,
+        present: Presentation::Read(&transcript::Thread),
+    },
+    Reading {
+        operation: "abandon_thread",
+        summary: None,
+        present: Presentation::Change(&transcript::Thread),
+    },
+    Reading {
+        operation: "search_conversations",
+        summary: None,
+        present: Presentation::Read(&transcript::Search),
+    },
+    Reading {
+        operation: "get_turn",
+        summary: None,
+        present: Presentation::Read(&transcript::Turn),
+    },
+];
 
 pub(super) struct Reading {
     pub operation: &'static str,
-    pub summary: &'static str,
+    pub summary: Option<&'static str>,
     pub present: Presentation,
 }
 
@@ -81,7 +109,8 @@ impl Operation {
 
     pub fn summary(&self) -> &'static str {
         self.reading
-            .map_or(self.route.summary, |reading| reading.summary)
+            .and_then(|reading| reading.summary)
+            .unwrap_or(self.route.summary)
     }
 
     pub fn view(&self) -> Option<Value> {

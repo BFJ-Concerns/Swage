@@ -131,16 +131,15 @@ pub async fn get_conversation(
     // begins is met in at least one of the three.
     let view = state.view_holds.view_of(id);
     let arriving = state.arrivals.of(id);
+    let (detail, delivered) = svc.conversation_with_deliveries(id).await?;
     let detail = ConversationDetail {
         view,
         arriving,
-        ..svc.get_conversation(id).await?
+        ..detail
     };
-    Ok(typed_response(
-        state.storage.as_ref(),
-        detail,
-        mask_conversation_detail,
-    ))
+    let mut response = typed_response(state.storage.as_ref(), detail, mask_conversation_detail);
+    response.extensions_mut().insert(delivered);
+    Ok(response)
 }
 
 /// `GET /api/conversations/:id/permission-preset` — the preset the
@@ -326,16 +325,29 @@ pub async fn search_conversations(
     Query(query): Query<ConversationSearchQuery>,
 ) -> Result<Response, ApiError> {
     let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
-    let page = svc.search_conversations(query).await?;
-    Ok(typed_response(
+    let (page, hits) = svc.search_conversations(query).await?;
+    let mut response = typed_response(
         state.storage.as_ref(),
         page,
         crate::answer_masking::mask_conversation_search,
-    ))
+    );
+    response.extensions_mut().insert(hits);
+    Ok(response)
+}
+
+/// Position of a focused answer within the authorised thread. Kept off
+/// the wire so a client still sees exactly its usual neighbourhood.
+#[derive(Clone)]
+pub(crate) struct ThreadWindow {
+    pub total: usize,
+    pub first: usize,
+    pub last_id: Option<Uuid>,
+    pub calls: Vec<usize>,
 }
 
 /// `GET /api/threads/:id` — fetch a single thread with messages and lineage.
 pub async fn get_thread_detail(
+    caller: RouteCaller,
     State(state): State<AppState>,
     Query(query): Query<ThreadQuery>,
     Path(thread_id): Path<Uuid>,
@@ -354,9 +366,15 @@ pub async fn get_thread_detail(
         // A new value may cross either the branch preview or the focused
         // passage. Retry the complete read, including the decision to match.
         let secrets = registry.current();
-        let mut resp = svc.get_thread_detail(thread_id).await?;
+        let (mut resp, delivered) = svc.thread_with_deliveries(thread_id).await?;
         #[cfg(test)]
         let _ = REGISTER_DURING_READ.try_with(|value| registry.replace(vec![value.clone()]));
+        let mut window = ThreadWindow {
+            total: resp.messages.len(),
+            first: 0,
+            last_id: resp.messages.last().map(|m| m.id),
+            calls: Vec::new(),
+        };
         if let Some(id) = query.around_message_id {
             let index = resp
                 .messages
@@ -369,17 +387,21 @@ pub async fn get_thread_detail(
                     call,
                     text,
                     secrets.clone(),
+                    caller.agent().is_some(),
                 );
                 if registry.current() != secrets {
                     continue;
                 }
-                result?;
+                window.calls = result?;
             }
             const NEIGHBOURS: usize = 3;
             resp.messages.truncate(index + NEIGHBOURS + 1);
-            resp.messages.drain(..index.saturating_sub(NEIGHBOURS));
+            window.first = index.saturating_sub(NEIGHBOURS);
+            resp.messages.drain(..window.first);
         }
-        let response = typed_response(state.storage.as_ref(), resp, mask_thread_detail);
+        let mut response = typed_response(state.storage.as_ref(), resp, mask_thread_detail);
+        response.extensions_mut().insert(delivered);
+        response.extensions_mut().insert(window);
         if registry.current() == secrets {
             return Ok(response);
         }

@@ -31,6 +31,39 @@ pub use swage_protocol::client::conversation::{
 use swage_protocol::client::conversation::{InheritedModel, TurnState as WireTurnState};
 use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
 
+/// The model must still recognise material that was delivered to a
+/// conversation. The author alone does not say whether it was delivered.
+/// Keep these identities from the same snapshot as the rendered messages.
+#[derive(Clone, Default)]
+pub(crate) struct DeliveredMessages(std::collections::HashSet<Uuid>);
+
+impl DeliveredMessages {
+    fn in_snapshot(messages: &[swage_storage::Message]) -> Self {
+        Self(
+            messages
+                .iter()
+                .filter(|m| m.delivered)
+                .map(|m| m.id)
+                .collect(),
+        )
+    }
+
+    pub fn contains(&self, id: Uuid) -> bool {
+        self.0.contains(&id)
+    }
+}
+
+/// Which result a search hit belongs to. A provider can reuse a call
+/// id in different rounds on one message.
+#[derive(Clone, Default)]
+pub(crate) struct SearchHits(pub Vec<SearchHit>);
+
+#[derive(Clone)]
+pub(crate) struct SearchHit {
+    pub number: Option<usize>,
+    pub delivered: bool,
+}
+
 /// How much of the branch-point message a branch listing shows.
 const BRANCH_PREVIEW_CHARS: usize = 80;
 
@@ -975,6 +1008,13 @@ impl ConversationService {
 
     /// Get a conversation with its full message history.
     pub async fn get_conversation(&self, id: Uuid) -> Result<ConversationDetail, GatewayError> {
+        Ok(self.conversation_with_deliveries(id).await?.0)
+    }
+
+    pub(crate) async fn conversation_with_deliveries(
+        &self,
+        id: Uuid,
+    ) -> Result<(ConversationDetail, DeliveredMessages), GatewayError> {
         let session = self
             .storage
             .get_session(id)
@@ -1004,6 +1044,7 @@ impl ConversationService {
         });
 
         let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &mut all_messages).await?;
+        let delivered = DeliveredMessages::in_snapshot(&all_messages);
         let message_views = all_messages
             .into_iter()
             .map(|message| accounts.view(message))
@@ -1022,7 +1063,7 @@ impl ConversationService {
             .collect::<Result<Vec<_>, _>>()?;
         let permission = self.session_permission_choice(&session).await?;
         let effort = crate::conversation_effort::chosen_effort(&session);
-        Ok(ConversationDetail {
+        let detail = ConversationDetail {
             queued,
             id: session.id,
             topic_id: topic.client_topic_id(),
@@ -1051,7 +1092,8 @@ impl ConversationService {
             // What the gateway's sockets know, which its route adds.
             arriving: Vec::new(),
             view: None,
-        })
+        };
+        Ok((detail, delivered))
     }
 
     /// List sessions belonging to a specific topic.
@@ -1409,6 +1451,13 @@ impl ConversationService {
         &self,
         thread_id: Uuid,
     ) -> Result<ConversationThreadDetail, GatewayError> {
+        Ok(self.thread_with_deliveries(thread_id).await?.0)
+    }
+
+    pub(crate) async fn thread_with_deliveries(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<(ConversationThreadDetail, DeliveredMessages), GatewayError> {
         let thread = self.storage.get(thread_id).await?.ok_or_else(|| {
             GatewayError::Storage(StorageError::NotFound {
                 entity: "thread".into(),
@@ -1425,6 +1474,7 @@ impl ConversationService {
             .thread_snapshot(thread.session_id, thread.id)
             .await?;
         let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &mut messages).await?;
+        let delivered = DeliveredMessages::in_snapshot(&messages);
         let mut views = Vec::with_capacity(messages.len());
         for message in messages {
             tokio::task::consume_budget().await;
@@ -1435,7 +1485,7 @@ impl ConversationService {
             None => None,
         };
 
-        Ok(ConversationThreadDetail {
+        let detail = ConversationThreadDetail {
             queued: waiting
                 .iter()
                 .map(crate::turn_queue::queued_message_view)
@@ -1446,7 +1496,8 @@ impl ConversationService {
             state: thread.state.to_string(),
             messages: views,
             branch,
-        })
+        };
+        Ok((detail, delivered))
     }
 
     // ---------------------------------------------------------------------------

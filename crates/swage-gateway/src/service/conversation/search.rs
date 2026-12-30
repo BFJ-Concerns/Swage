@@ -17,7 +17,7 @@ use swage_protocol::client::conversation::{
 use swage_storage::{Session, SessionOrigin, store::RecordedText};
 use uuid::Uuid;
 
-use super::{ConversationService, MessageView};
+use super::{ConversationService, MessageView, SearchHit, SearchHits};
 use crate::answer_masking::mask_message;
 
 const PAGE_SIZE: usize = 12;
@@ -38,7 +38,7 @@ impl ConversationService {
     pub(crate) async fn search_conversations(
         &self,
         query: ConversationSearchQuery,
-    ) -> Result<ConversationSearchResponse, GatewayError> {
+    ) -> Result<(ConversationSearchResponse, SearchHits), GatewayError> {
         validate_query(&query.text)?;
         let registry = self.storage.registered_secret_values();
         loop {
@@ -92,7 +92,7 @@ impl ConversationService {
         &self,
         query: &ConversationSearchQuery,
         sought: &SoughtText,
-    ) -> Result<ConversationSearchResponse, GatewayError> {
+    ) -> Result<(ConversationSearchResponse, SearchHits), GatewayError> {
         let cursor: Option<Cursor> = query
             .cursor
             .as_deref()
@@ -132,11 +132,12 @@ impl ConversationService {
         }
         threads.sort_unstable_by_key(|(key, _)| Reverse(*key));
         let mut page = ConversationSearchResponse::default();
+        let mut hits = SearchHits::default();
         let mut labels = HashMap::new();
         for ((session_key, thread_key), session) in threads {
             tokio::task::yield_now().await;
             let thread_id = thread_key.1;
-            let detail = match self.get_thread_detail(thread_id).await {
+            let (detail, delivered) = match self.thread_with_deliveries(thread_id).await {
                 Err(GatewayError::Storage(StorageError::NotFound { .. })) => continue,
                 detail => detail?,
             };
@@ -184,7 +185,7 @@ impl ConversationService {
                             serde_json::to_string(&(key, ordinal))
                                 .expect("timestamps, UUIDs and integers serialise"),
                         );
-                        return Ok(page);
+                        return Ok((page, hits));
                     }
                     let label = match labels.entry(session.id) {
                         Entry::Occupied(entry) => entry.into_mut(),
@@ -196,6 +197,11 @@ impl ConversationService {
                         SessionLabel::Opening(text) => (Some(text.clone()), None),
                         SessionLabel::Preview(text) => (None, Some(text.clone())),
                     };
+                    hits.0.push(SearchHit {
+                        number: call.map(|(number, _)| number),
+                        delivered: delivered.contains(message.id),
+                    });
+                    let call = call.map(|(_, call)| call);
                     page.matches.push(ConversationMatch {
                         opening_message,
                         message_preview,
@@ -218,7 +224,7 @@ impl ConversationService {
                 }
             }
         }
-        Ok(page)
+        Ok((page, hits))
     }
 }
 
@@ -297,18 +303,22 @@ static UNUSUAL_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
 fn matches_in<'a>(
     message: &'a MessageView,
     pattern: &'a Regex,
-) -> impl Iterator<Item = (Option<&'a ToolCallView>, String)> + 'a {
+) -> impl Iterator<Item = (Option<(usize, &'a ToolCallView)>, String)> + 'a {
     let text = message
         .submitted_content
         .as_deref()
         .and_then(|text| excerpt(text, pattern))
         .or_else(|| excerpt(&message.content, pattern))
         .map(|text| (None, text));
-    text.into_iter()
-        .chain(message.tool_calls().filter_map(move |call| {
-            let text = result_excerpt(call.result.as_ref()?, pattern)?;
-            Some((Some(call), text))
-        }))
+    text.into_iter().chain(
+        message
+            .tool_calls()
+            .enumerate()
+            .filter_map(move |(index, call)| {
+                let text = result_excerpt(call.result.as_ref()?, pattern)?;
+                Some((Some((index + 1, call)), text))
+            }),
+    )
 }
 
 // A read of history can contain earlier reads, including search answers.
@@ -348,12 +358,16 @@ fn exclude_transcript_copies(message: &mut MessageView) {
             match operation {
                 Some("search_conversations") => {
                     if let Some(fields) = result.as_object_mut() {
+                        fields.remove("output");
+                        fields.remove("follow_up");
                         fields.remove("matches");
                         fields.remove("next_cursor");
                     }
                 }
                 Some("get_thread" | "get_conversation" | "abandon_thread") => {
                     if let Some(fields) = result.as_object_mut() {
+                        fields.remove("output");
+                        fields.remove("follow_up");
                         fields.remove("messages");
                         fields.remove("queued");
                         if let Some(branch) = fields.get_mut("branch") {
@@ -376,6 +390,8 @@ fn exclude_transcript_copies(message: &mut MessageView) {
             && operation == Some("get_turn")
             && let Some(fields) = result.as_object_mut()
         {
+            fields.remove("output");
+            fields.remove("follow_up");
             fields.remove("assistant_response");
             fields.remove("structured_output");
         }
@@ -403,10 +419,11 @@ impl ConversationService {
         call_id: &str,
         text: &str,
         secrets: Arc<Vec<String>>,
-    ) -> Result<(), GatewayError> {
+        read_on: bool,
+    ) -> Result<Vec<usize>, GatewayError> {
         validate_query(text)?;
         let sought = SoughtText::new(text, secrets)?;
-        focus_passage(message, call_id, &sought.text, &sought.secrets)
+        focus_passage(message, call_id, &sought.text, &sought.secrets, read_on)
     }
 }
 
@@ -415,16 +432,19 @@ fn focus_passage(
     call_id: &str,
     pattern: &Regex,
     secrets: &[String],
-) -> Result<(), GatewayError> {
+    read_on: bool,
+) -> Result<Vec<usize>, GatewayError> {
     exclude_transcript_copies(message);
     mask_message(message, secrets);
     // Providers can reuse an id across rounds of a reply. Keep the
     // matching passages in order, even if more than one qualifies.
-    let mut matched = false;
+    let mut matched = Vec::new();
+    let mut ordinal = 0;
     message.parts.retain_mut(|part| {
         let MessagePart::ToolCall { call } = part else {
             return true;
         };
+        ordinal += 1;
         if call.call_id != call_id {
             return false;
         }
@@ -436,19 +456,45 @@ fn focus_passage(
         let Some(found) = reading.found else {
             return false;
         };
-        let passage = quoted(&reading.text, found, 1500);
+        // The page shows a fixed excerpt. An agent can page through the
+        // rest from the match and use its original ordinal to go back.
+        let passage = if read_on {
+            from_match(&reading.text, found.start)
+        } else {
+            quoted(&reading.text, found, 1500)
+        };
         call.truncated |= passage != reading.text;
         *result = Value::String(passage);
-        matched = true;
+        matched.push(ordinal);
         true
     });
-    if !matched {
+    if matched.is_empty() {
         return Err(GatewayError::Storage(StorageError::NotFound {
             entity: "matching tool result".into(),
             id: message.id.to_string(),
         }));
     }
-    Ok(())
+    Ok(matched)
+}
+
+fn from_match(text: &str, at: usize) -> String {
+    let start = text[..at]
+        .char_indices()
+        .rev()
+        .nth(199)
+        .map_or(0, |(i, _)| i);
+    text[start..].to_owned()
+}
+
+impl ConversationService {
+    pub(crate) fn matching_text(text: &str, query: &str) -> Option<String> {
+        validate_query(query).ok()?;
+        let pattern = SoughtText::new(query, Arc::default()).ok()?;
+        pattern
+            .text
+            .find(text)
+            .map(|hit| from_match(text, hit.start()))
+    }
 }
 
 fn result_excerpt(value: &Value, pattern: &Regex) -> Option<String> {

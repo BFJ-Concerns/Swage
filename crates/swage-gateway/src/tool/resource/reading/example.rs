@@ -10,12 +10,12 @@ use crate::tool::resource::{ResourceTool, conversation::CONVERSATION, tests};
 const EXAMPLE: &[Reading] = &[
     Reading {
         operation: "create_conversation",
-        summary: "Example creation",
+        summary: Some("Example creation"),
         present: Presentation::Change(&Identity),
     },
     Reading {
         operation: "get_conversation",
-        summary: "Example identity view",
+        summary: Some("Example identity view"),
         present: Presentation::Read(&Identity),
     },
 ];
