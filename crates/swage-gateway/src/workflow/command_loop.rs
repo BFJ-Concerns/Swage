@@ -30,6 +30,7 @@ use super::replay_order::{Answering, ReplayOrder};
 use crate::state::AppState;
 
 mod agent;
+mod board;
 mod budget;
 mod child;
 mod delivery;
@@ -587,6 +588,9 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
             HostCommand::AwaitEvent { request, reply } => {
                 let outcome = events::await_event(&run, request).await;
                 driver.question(heard, reply, outcome).await;
+            }
+            HostCommand::OpenBoard { setup, reply } => {
+                driver.inline(heard, reply, board::open(&run, setup)).await;
             }
             HostCommand::PostEvent { event, reply } => {
                 driver.inline(heard, reply, events::post(&run, event)).await;

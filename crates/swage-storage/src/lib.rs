@@ -36,7 +36,7 @@ pub use model::{
     LoginDetails, LoginRequest, LoginRequestState, Material, MaterialSourceKind, MaterialStatus,
     MaterialTitle, Message, MessageHistory, MessageOrigin, ModuleSourceReplacement,
     NewAgentDefinition, NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent,
-    NewBackgroundJob, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
+    NewBackgroundJob, NewBoardPost, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
     NewDeliveryRecord, NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule,
     NewLoginRequest, NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision, NewSchedule,
     NewScheduleDeliveries, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation,

@@ -329,6 +329,11 @@ fn typescript_bindings_are_regenerated() {
         .expect("export workflow event post response");
     client::workflow::WorkflowDecisionEventPayload::export_all(&cfg)
         .expect("export workflow decision event payload");
+    client::workflow::board::BoardSetup::export_all(&cfg).expect("export BoardSetup");
+    client::workflow::board::BoardDirectory::export_all(&cfg).expect("export BoardDirectory");
+    client::workflow::board::BoardPostRequest::export_all(&cfg).expect("export BoardPostRequest");
+    client::workflow::board::BoardPost::export_all(&cfg).expect("export BoardPost");
+    client::workflow::board::BoardDelivery::export_all(&cfg).expect("export BoardDelivery");
     client::workflow::WorkflowRunStanding::export_all(&cfg).expect("export workflow standing");
     client::workflow::WorkflowRunDetailResponse::export_all(&cfg).expect("export workflow detail");
     client::workflow::WorkflowRunListQuery::export_all(&cfg).expect("export workflow runs query");

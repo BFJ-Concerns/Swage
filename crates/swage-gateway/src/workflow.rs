@@ -30,6 +30,7 @@
 //! - `captured_sources`: the run's read of the sources its workers
 //!   captured.
 //! - `hold`: decisions a run raises and waits on.
+//! - `board`: membership and discussions within a single run.
 //! - `run_event`: events posted to a run, awaited and delivered.
 //! - `wake_gate`: the model's verdict on whether pending events are worth a
 //!   wake.
@@ -61,6 +62,7 @@
 use crate::error::ApiError;
 
 mod agent_call;
+mod board;
 mod budget;
 mod cancellation;
 mod captured_sources;
@@ -94,6 +96,7 @@ mod staged_pauses;
 #[cfg(test)]
 mod test_support;
 
+pub use board::{BoardAccess, BoardCaller, WorkerAvailability, WorkerDelivery};
 pub use cancellation::cancel_run;
 pub(crate) use cancellation::cancel_workflow_run;
 pub use hold::answer_hold;

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use async_trait::async_trait;
 use swage_core::{Role, StorageError};
 use swage_protocol::client::question::RememberedAnswer;
+use swage_protocol::client::workflow::board::BoardDirectory;
 use swage_protocol::hosting::SecretProblem;
 use swage_storage::model::{
     ActiveSkillRecord, AgentMessage, AppendMessage, ApprovalRequest, ApprovalState, Attachment,
@@ -242,6 +243,14 @@ impl swage_storage::ProviderRoundStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::WorkflowStore for MockStorage {
+    async fn open_workflow_board(&self, _: Uuid, _: BoardDirectory) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    async fn workflow_board(&self, _: Uuid) -> Result<Option<BoardDirectory>, StorageError> {
+        Ok(None)
+    }
+
     async fn list_unacknowledged_workflow_runs(
         &self,
         _: Uuid,

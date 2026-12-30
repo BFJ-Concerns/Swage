@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use swage_core::StorageError;
 use swage_protocol::client::question::{AlsoOpens, QuestionPlace, RememberedAnswer};
+use swage_protocol::client::workflow::board::BoardDirectory;
 use swage_protocol::hosting::SecretProblem;
 
 use crate::model::{
@@ -2584,6 +2585,15 @@ pub trait ChannelQueueStore: Send + Sync {
 /// Durable saved workflow definitions and detached run state.
 #[async_trait]
 pub trait WorkflowStore: Send + Sync {
+    /// Create the directory once. True also on replay of the same opening,
+    /// false if the run cannot open a board or another command already did.
+    async fn open_workflow_board(
+        &self,
+        opening_id: Uuid,
+        board: BoardDirectory,
+    ) -> Result<bool, StorageError>;
+    async fn workflow_board(&self, run_id: Uuid) -> Result<Option<BoardDirectory>, StorageError>;
+
     async fn list_unacknowledged_workflow_runs(
         &self,
         topic_id: Uuid,
@@ -5264,6 +5274,18 @@ mod tests {
 
     #[async_trait]
     impl WorkflowStore for StubStorage {
+        async fn open_workflow_board(
+            &self,
+            _: Uuid,
+            _: BoardDirectory,
+        ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+
+        async fn workflow_board(&self, _: Uuid) -> Result<Option<BoardDirectory>, StorageError> {
+            unimplemented!()
+        }
+
         async fn list_unacknowledged_workflow_runs(
             &self,
             _: Uuid,

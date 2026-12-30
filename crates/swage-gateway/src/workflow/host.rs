@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
+use swage_protocol::client::workflow::board::BoardSetup;
 use swage_workflow::{
     AgentCallRequest, AgentCallResult, AwaitEventRequest, EffectPayload, EffectReceipt,
     EventDelivery, GateRequest, HeldWorkerOpen, HoldRequest, ResolvedWorkerPlacement, RunEventPost,
@@ -78,6 +79,10 @@ pub(super) enum HostCommand {
     ConfirmTimer {
         timer_id: u64,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    OpenBoard {
+        setup: BoardSetup,
+        reply: oneshot::Sender<Result<Value, String>>,
     },
     PostEvent {
         event: RunEventPost,
@@ -173,6 +178,7 @@ impl HostCommand {
             | Self::CapturedSources { reply }
             | Self::Workflow { reply, .. }
             | Self::Timer { reply, .. }
+            | Self::OpenBoard { reply, .. }
             | Self::PostEvent { reply, .. }
             | Self::AwaitEvent { reply, .. }
             | Self::Gate { reply, .. }
@@ -395,6 +401,18 @@ impl WorkflowHost for ChannelWorkflowHost {
         receive
             .await
             .map_err(|_| "workflow host dropped timer confirmation".to_string())?
+    }
+
+    async fn open_board(
+        &self,
+        setup: BoardSetup,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        let _unheard = self.ask(HostCommand::OpenBoard { setup, reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped board reply".to_string())?
     }
 
     async fn post_run_event(

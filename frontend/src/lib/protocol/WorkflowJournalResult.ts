@@ -10,7 +10,7 @@ import type { WorkflowWorktreeCompletion } from "./WorkflowWorktreeCompletion";
  * storage keeps this as JSON, but clients receive only one of these
  * kind-specific shapes.
  */
-export type WorkflowJournalResult = { "kind": "agent_call", output: unknown,
+export type WorkflowJournalResult = { "kind": "board", run_id: string, } | { "kind": "agent_call", output: unknown,
 /**
  * What the call spent, or why that is not known.
  */
