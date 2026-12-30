@@ -418,6 +418,11 @@ async fn two_runs() {
         root.path(),
         Arc::new(SqliteStorage::open(&db).unwrap()),
         vec![
+            call(
+                "open_notice",
+                "workflow_inspect",
+                json!({"view":"discussions","post_id":short.post.id}),
+            ),
             text_round("Winter ready"),
             call(
                 "browse",
@@ -450,12 +455,13 @@ async fn two_runs() {
     )
     .await;
     let winter_board = gateway.stage(winter, "stage.review", "completed").await;
-    let winter_inputs = gateway.take_inputs(1);
+    let winter_inputs = gateway.take_inputs(2);
     assert!(winter_inputs[0].contains("Keep a wide margin"));
     assert!(!winter_inputs[0].contains("Use three columns"));
     assert!(!winter_inputs[0].contains(&layout.to_string()));
     assert_eq!(winter_board.posts.len(), 5);
-    for receipt in [long, short] {
+    assert!(winter_inputs[1].contains(&short.post.id.to_string()));
+    for (receipt, notice) in [(long, true), (short, false)] {
         assert!(winter_inputs[0].contains(&receipt.post.id.to_string()));
         assert!(
             winter_board
@@ -465,9 +471,9 @@ async fn two_runs() {
                     && matches!(
                         delivery.delivery,
                         BoardDeliveryState::Sent {
-                            notice_only: true,
+                            notice_only,
                             ..
-                        }
+                        } if notice_only == notice
                     ))
         );
     }

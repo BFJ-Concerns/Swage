@@ -40,13 +40,12 @@ use swage_protocol::client::workflow::board::{
     BoardDeliveryState, BoardDestination, BoardMember, BoardRole, WorkflowBoard,
 };
 
-pub(super) fn prepend(
+pub(super) fn waiting_posts(
     board: &WorkflowBoard,
     me: &BoardMember,
     reads: bool,
     takes_part: bool,
-    prompt: String,
-) -> String {
+) -> Option<String> {
     let waiting: HashSet<_> = board
         .deliveries
         .iter()
@@ -54,7 +53,7 @@ pub(super) fn prepend(
         .map(|d| d.post_id)
         .collect();
     if waiting.is_empty() {
-        return prompt;
+        return None;
     }
     let members: HashMap<_, _> = board.directory.members.iter().map(|m| (m.id, m)).collect();
     let mut titles = HashMap::new();
@@ -126,5 +125,5 @@ pub(super) fn prepend(
         takes_part,
         discussions,
     };
-    format!("{}\n\n{prompt}", delivery.text())
+    Some(delivery.text())
 }

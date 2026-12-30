@@ -63,6 +63,22 @@ pub(super) struct RebuiltHistory {
 }
 
 impl RebuiltHistory {
+    /// Keep both openings in step, including when a retry has no message
+    /// of its own. The task, attachments and time stay on the same row.
+    pub(super) fn prefix_request(&mut self, prefix: &str) {
+        let Some(index) = self.tell_on else { return };
+        for messages in std::iter::once(&mut self.messages).chain(self.under_opening.as_mut()) {
+            let mut message = messages[index].as_ref().clone();
+            message.content.insert(
+                0,
+                swage_core::ContentPart::Text {
+                    text: prefix.to_owned(),
+                },
+            );
+            messages[index] = message.into();
+        }
+    }
+
     /// Each form with [`keep_reasoning_sent_back`] applied, which leaves
     /// every message in its place.
     pub(super) fn keep_reasoning_sent_back(

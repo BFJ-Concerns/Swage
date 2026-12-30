@@ -18,7 +18,7 @@ use crate::{
     config_change::RouteCaller,
     error::{ApiError, Json, Path},
     state::AppState,
-    tool::workflow_definitions::{BoardUse, WORKFLOW_CONTROL, WORKFLOW_INSPECT},
+    tool::{ToolDispatcher, workflow_definitions::BoardUse},
     websocket::ServerEvent,
 };
 use axum::extract::State;
@@ -368,14 +368,15 @@ pub(crate) async fn follow_discussion(
         .map(Json)
 }
 
-pub(crate) async fn with_board_posts(
+/// Board mail belongs to the attempt that can receive it. A fallback has
+/// its own dispatcher, even when it reuses the original task.
+pub(crate) async fn board_posts(
     state: &AppState,
-    session: &swage_storage::Session,
-    config: &swage_config::ResolvedConfig,
-    prompt: String,
-) -> Result<String, swage_core::GatewayError> {
-    let Some((run_id, worker_id)) = state.storage.board_worker(session.id).await? else {
-        return Ok(prompt);
+    session_id: Uuid,
+    dispatcher: Option<&ToolDispatcher>,
+) -> Result<Option<String>, swage_core::GatewayError> {
+    let Some((run_id, worker_id)) = state.storage.board_worker(session_id).await? else {
+        return Ok(None);
     };
     let mut board = state.storage.board_snapshot(run_id).await?;
     mask_board(&mut board, state);
@@ -385,23 +386,12 @@ pub(crate) async fn with_board_posts(
         .iter()
         .find(|m| matches!(m.role, BoardRole::Worker{worker_id:id} if id==worker_id))
     else {
-        return Ok(prompt);
+        return Ok(None);
     };
-    // The turn records its input before building the dispatcher. Use the
-    // same model decision as runtime launch, including for partial posts.
-    let takes_tools = crate::turn::tools_withheld(config).is_none();
-    let dispatcher = state.active_tool_dispatcher();
-    let offered = |tool, usage: BoardUse| {
-        takes_tools
-            && dispatcher.registry().get(tool).is_some()
-            && dispatcher.registry().is_listed(tool)
-            && crate::turn::permits_tool(&config.runtime.tools.permissions, usage.name())
-    };
-    Ok(delivery::prepend(
+    Ok(delivery::waiting_posts(
         &board,
         me,
-        offered(WORKFLOW_INSPECT, BoardUse::Read),
-        offered(WORKFLOW_CONTROL, BoardUse::TakePart),
-        prompt,
+        dispatcher.is_some_and(|d| d.offers_key(BoardUse::Read.name())),
+        dispatcher.is_some_and(|d| d.offers_key(BoardUse::TakePart.name())),
     ))
 }

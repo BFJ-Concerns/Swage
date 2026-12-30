@@ -118,7 +118,6 @@ pub(crate) use runtime_launch::effort_capability_for_model;
 use runtime_launch::{RuntimeLaunch, launch_turn_runtime};
 pub(crate) use runtime_launch::{
     model_output_limit, requested_effort, resolve_turn_effort, served_effort, settle_output_limit,
-    tools_withheld,
 };
 use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,
@@ -1121,18 +1120,6 @@ async fn coordinate_turn(
     // the root retained when this application state was constructed.
     let swage_root = resolve_swage_root(state);
 
-    // Only an admitted, planned worker call can collect board updates.
-    // A fallback reuses the message the first attempt already recorded.
-    let content =
-        if workflow_run_id.is_some() && agent_call_scope.is_some() && !reuse_persisted_input {
-            Box::pin(crate::workflow::with_board_posts(
-                state, &session, &config, content,
-            ))
-            .await?
-        } else {
-            content
-        };
-
     // Step 4: Ensure the turn exists before any hook execution so the raw
     // input is recorded durably even when inbound processing blocks the turn.
     // The turn holds the session from here: Stop reaches it during
@@ -2093,7 +2080,7 @@ async fn coordinate_turn(
         }
         opening::OpeningPolicy::BuiltEachTurn => None,
     };
-    let history = record_failed_turn_on_error(
+    let mut history = record_failed_turn_on_error(
         state,
         session_id,
         prepared_turn_id,
@@ -2168,6 +2155,30 @@ async fn coordinate_turn(
         SettledDispatcher::Ended => return Ok(()),
     };
     let sandbox_guard = dispatcher_build.sandbox_guard;
+    // An admitted workflow call may retry the same task on a different
+    // model. Attach waiting posts to the request it will send, once its
+    // own tool offer is known. Keep them out of the stored task so a
+    // failed attempt cannot replay a stale delivery or stale tool hints.
+    let mut user_message = before_inbound.canonical_content.clone();
+    if workflow_run_id.is_some() && agent_call_scope.is_some() {
+        let tools = runtime_launch::tools_withheld(&config)
+            .is_none()
+            .then_some(&dispatcher_build.dispatcher);
+        match Box::pin(crate::workflow::board_posts(state, session_id, tools)).await {
+            Ok(Some(posts)) => {
+                let prefix = format!("{posts}\n\n");
+                history.prefix_request(&prefix);
+                user_message.insert_str(0, &prefix);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                shutdown_sandbox_guard(&sandbox_guard, "board delivery failed").await;
+                record_failed_state(state, session_id, prepared_turn_id, &error.to_string())
+                    .await?;
+                return Err(error);
+            }
+        }
+    }
     let reach = dispatcher_build.reach;
     let access = dispatcher_build.access;
     let mut environment =
@@ -2446,7 +2457,7 @@ async fn coordinate_turn(
                 access,
                 report_json: &mut report_json,
                 ws_tx: &ws_tx,
-                user_message: before_inbound.canonical_content.clone(),
+                user_message,
                 assembled_messages,
                 compaction_summariser,
                 standing_changes: opened.standing_changes,
