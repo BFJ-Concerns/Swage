@@ -9,3 +9,7 @@
   can have up to 15 minutes to finish before forced shutdown begins.
   Check the call and the computer before trying again. Tested on Linux
   only. macOS is untried.
+  Swage keeps a checked copy of the script you approved through launch.
+  Stopping during preparation leaves the command unrun. The call shows
+  whether it finished, was still ending or lost contact and identifies
+  incomplete output. Separately started services can keep running.

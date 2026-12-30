@@ -18,16 +18,26 @@ untested.
    SSH destination you use, such as `sam@workshop`. The gateway account must
    already know the host key and be able to sign in without a prompt. It’s
    the account on the other computer that needs `sudo` there.
-2. Check what that account may run. Swage checks the requested command with
-   `sudo -l`, then uses `sudo` to start a supervisor under `/bin/bash` so it
-   can stop the work. **Both must be allowed without a terminal.** A rule
-   allowing just the package manager won’t work. Permission to run arbitrary
-   Bash commands as root gives full control of the computer. Keep a restricted
-   account restricted if that is more access than you want to give.
-   For a script supplied by path, Swage checks a temporary copy with
-   `sudo`, using `/bin/sh` if the script names no interpreter. The temporary
-   directory must allow execution for a script that names an interpreter
-   and for the helper that supplies a password.
+2. Check that the computer has a trusted Python 3.9 or later at
+   `/usr/bin/python3`. On Linux, its kernel must also support child
+   subreaping and make `/proc/thread-self/children` readable to root.
+   Swage checks the requested command with `sudo -l`, then uses `sudo` to
+   start a Python supervisor so it can stop the work. **Both must be
+   allowed without a terminal.** A rule allowing just the package manager
+   won’t work. Permission to run arbitrary Python as root gives full
+   control of the computer. Keep a restricted account restricted if that
+   is more access than you want to give.
+
+   Swage runs a private copy of a recognised script. If you give a command,
+   the original command and the invocation using the copy must both pass
+   the computer’s checks. A script supplied on its own uses its interpreter
+   or `/bin/sh` and the check is on the copy. The temporary directory must
+   allow execution for executable copies and the password helper.
+   Ordinary shell commands keep the script’s original name. When the
+   shell must read the file directly, as for syntax checks, one-command
+   mode or restricted Bash, it sees the temporary path. Other interpreters
+   and scripts supplied on their own can also see that path. This matters
+   for scripts that look for files beside them.
 3. Swage ignores cached `sudo` authentication. If the account can run both
    commands without a password, you can skip this step. Otherwise, check
    the `sudo` password first. It must be 1–511 bytes in UTF-8 and contain
@@ -103,12 +113,18 @@ running the command again.
 There’s no time limit unless the agent sets one. The ordinary shell time
 limit doesn’t apply. **Stop**, a time limit or loss of contact with Swage
 asks the command to finish. The computer gives it up to 15 minutes to
-clean up, then asks any remaining processes in its group to exit and
-forces them to stop after up to another minute. Over SSH this starts when
-the computer detects the interruption.
+clean up. Swage then asks remaining work to exit and forces it to
+stop after up to another minute. Over SSH this starts when the computer
+detects the interruption. On Linux that includes background jobs that
+move into another process group in the same session. On macOS Swage can
+only signal the original process group. On either system a service that
+starts its own session or runs under a service manager can carry on.
+Swage discards further output from such a service after collecting the
+command’s result.
 
 Swage can reply long before that. Open the call to see whether the command
-ended, was still ending or may still be running. If there’s no reply, treat
+started, ended, was still ending or may still be running. If you stop
+before launch, the call says it didn’t run. If there’s no reply, treat
 the outcome as unknown. Check the computer before trying again. A service
 the command started separately can still be running, and stopping an update
 can leave packages partly installed or the package manager locked.

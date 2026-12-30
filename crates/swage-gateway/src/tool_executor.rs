@@ -1164,6 +1164,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             };
             // The tool found the place shut before it did anything, so the
             // call has not run, whatever is decided about it.
+            if let Some(stop) = ctx.call_stop() {
+                stop.report_execution(swage_tool::call_stop::CutOff::NotStarted.execution());
+            }
             if let Some(admission) = ctx.call_admission() {
                 admission.withdraw().await;
             }
@@ -1494,35 +1497,19 @@ impl GatewayExecutionStrategy {
             .map_err(ToolError::before_execution)?;
         }
 
-        if tool.requires_device_execution() {
+        // Secret-aware tools stay on the host so raw values never enter
+        // sandbox IPC. Only a handover to another worker starts at dispatch.
+        if !tool.requires_device_execution()
+            && tool.device_secret_keys().is_empty()
+            && !unconfined
+            && let Some(strategy) = &self.inner
+        {
             ctx.mark_execution_started();
-            tool.execute(resolved_params, gateway_ctx)
-                .await
-                .map_err(ToolError::execution_uncertain)
-        } else {
-            // Secret-aware tools run on the host so raw values never enter sandbox IPC.
-            if !tool.device_secret_keys().is_empty() {
-                ctx.mark_execution_started();
-                return tool
-                    .execute(resolved_params, gateway_ctx)
-                    .await
-                    .map_err(ToolError::execution_uncertain);
-            }
-            match self.inner.as_ref().filter(|_| !unconfined) {
-                Some(strategy) => {
-                    ctx.mark_execution_started();
-                    strategy
-                        .execute(tool, tool_name, &resolved_params, gateway_ctx)
-                        .await
-                }
-                None => {
-                    ctx.mark_execution_started();
-                    tool.execute(resolved_params, gateway_ctx)
-                        .await
-                        .map_err(ToolError::execution_uncertain)
-                }
-            }
+            return strategy
+                .execute(tool, tool_name, &resolved_params, gateway_ctx)
+                .await;
         }
+        swage_tool::dispatch::execute_direct(tool, resolved_params, gateway_ctx).await
     }
 }
 
