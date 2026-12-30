@@ -7,6 +7,12 @@ use swage_tool::tool::AboutOtherTools;
 
 use super::ResourceRoutes;
 
+pub(super) const AGENT_ROUTES: &[&str] = &[
+    "list_general_agent_definitions",
+    "list_topic_agent_definitions",
+    "set_default_agent",
+];
+
 pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
     resource: configuration::TOPIC,
     about: "Read, create, change or delete this installation's topics. A topic is shared \

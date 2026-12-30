@@ -278,6 +278,20 @@ impl Tool for ResourceTool {
         _: &[&swage_tool::operation::Operation],
         held: &dyn Fn(&str) -> bool,
     ) -> Option<(String, Value)> {
+        // Keep the old topic routes callable, with their original schemas for
+        // approval and replay. Only agent_definition advertises the choice.
+        if self.kind == topic::TOPIC.resource.kind() {
+            let offered: Vec<_> = self
+                .operations
+                .iter()
+                .filter(|route| !topic::AGENT_ROUTES.contains(&route.operation_id))
+                .cloned()
+                .collect();
+            return Some((
+                definition::description(topic::TOPIC.about, &offered),
+                definition::parameters(&offered),
+            ));
+        }
         // An agent allowed to read only the terminal account has
         // workflow_inspect, but cannot see questions through it.
         if self.kind == "pending_question"

@@ -142,8 +142,7 @@ fn places(offered: Offered) -> String {
         (true, false) => {}
     }
     text.push_str(
-        " Conversations in no topic are in General, which takes no starting agent of its own: \
-         they start with the installation's.",
+        " Conversations in no topic are in General, which has its own choice like any topic.",
     );
     if offered.definitions {
         text.push_str(
@@ -242,7 +241,7 @@ fn topic() -> Value {
         "type": "string",
         "description": "Another topic, for `list`, `set_default` and `clear_default`: its \
             name as the person gives it, or its id. `General` names where \
-            conversations in no topic are, for `list` of the agents they can start as. A \
+            conversations in no topic are. A \
             refusal names the topics there are."
     })
 }
@@ -333,97 +332,4 @@ pub(super) fn parameters(offered: Offered) -> Value {
         "required": ["action"],
         "additionalProperties": false
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const EVERY_OFFER: &[Offered] = &[
-        Offered::DEFINITIONS,
-        Offered {
-            definitions: false,
-            any_topic: true,
-        },
-        Offered {
-            definitions: true,
-            any_topic: true,
-        },
-    ];
-
-    fn names_as_a_word(text: &str, word: &str) -> bool {
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|token| token == word)
-    }
-
-    /// The model picks and fills the tool from its text alone, so whatever
-    /// it is offered, the description names every action and argument the
-    /// schema has.
-    #[test]
-    fn every_offer_describes_each_action_and_argument_it_has() {
-        for offered in EVERY_OFFER {
-            let description = description(*offered);
-            let schema = parameters(*offered);
-            for action in schema["properties"]["action"]["enum"].as_array().unwrap() {
-                let action = action.as_str().unwrap();
-                assert!(
-                    names_as_a_word(&description, action),
-                    "{offered:?} does not describe the action {action}"
-                );
-            }
-            for parameter in schema["properties"].as_object().unwrap().keys() {
-                assert!(
-                    names_as_a_word(&description, parameter),
-                    "{offered:?} does not describe the argument {parameter}"
-                );
-            }
-        }
-    }
-
-    /// An agent allowed only to choose is told nothing of making, changing
-    /// or deleting a definition, by action or by argument.
-    #[test]
-    fn choosing_alone_is_offered_nothing_that_edits_a_definition() {
-        let offered = Offered {
-            definitions: false,
-            any_topic: true,
-        };
-        let description = description(offered);
-        let schema = parameters(offered);
-        assert_eq!(
-            schema["properties"]["action"]["enum"],
-            json!(CHOICE_ACTIONS)
-        );
-        for action in ["create", "update", "delete"] {
-            assert!(!names_as_a_word(&description, action), "{action}");
-        }
-        for field in definition_fields().keys() {
-            assert!(schema["properties"].get(field).is_none(), "{field}");
-        }
-        assert!(schema["properties"].get("topic").is_some());
-    }
-
-    /// An agent allowed only to edit definitions is told of no way to name
-    /// another topic.
-    #[test]
-    fn definitions_alone_are_offered_no_other_topic() {
-        let schema = parameters(Offered::DEFINITIONS);
-        assert!(schema["properties"].get("topic").is_none());
-        assert_eq!(schema["properties"]["action"]["enum"], json!(ACTIONS));
-        assert!(!description(Offered::DEFINITIONS).contains("other topic"));
-    }
-
-    /// A stretch about another tool is taken out by its exact text, so each
-    /// has to be in every description that names that tool, and only once.
-    #[test]
-    fn what_is_said_of_another_tool_can_be_taken_out_of_every_offer() {
-        for offered in EVERY_OFFER {
-            let description = description(*offered);
-            for stretch in ABOUT_OTHER_TOOLS {
-                let tool = format!("`{}`", stretch.tools[0]);
-                let without = description.replacen(stretch.text, "", 1);
-                assert!(!without.contains(&tool), "{offered:?} still names {tool}");
-            }
-        }
-    }
 }

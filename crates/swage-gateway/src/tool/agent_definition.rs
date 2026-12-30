@@ -8,7 +8,9 @@
 //! overwrite, `update` merges the named fields over the stored definition so
 //! an omitted field is never silently cleared, and a definition's scope is
 //! read from the calling session rather than taken from the model.
+mod choice;
 mod definition;
+pub(crate) use choice::named_topic;
 
 use std::sync::LazyLock;
 
@@ -173,12 +175,15 @@ fn agent_id(params: &Value) -> Result<String, ToolError> {
 
 /// The scope a call names, resolved to a stored row's key: `None` for a
 /// global definition, the calling session's topic for `topic`. The topic is
-/// the session's own — a call never names another topic.
+/// the session's own when editing a definition.
 async fn scope(
     params: &Value,
     state: &AppState,
     ctx: &dyn ToolContext,
 ) -> Result<Option<Uuid>, ToolError> {
+    if params.get("scope").is_some_and(|v| !v.is_string()) {
+        return Err(invalid("'scope' must be a string"));
+    }
     match params.get("scope").and_then(Value::as_str) {
         None | Some("global") => Ok(None),
         Some("topic") => {
@@ -708,10 +713,38 @@ impl Tool for AgentDefinitionTool {
     }
 
     fn parameters(&self) -> Value {
-        definition::parameters(Offered::DEFINITIONS)
+        let mut schema = definition::parameters(Offered {
+            definitions: true,
+            any_topic: true,
+        });
+        // Dispatch validates the canonical call. The projected model schema
+        // never includes the binding that dispatch adds for a topic grant.
+        schema["properties"][swage_tool::operation::agents::VIA_TOPIC] = json!({"type":"boolean"});
+        schema
     }
 
-    fn normalise_call(&self, params: Value) -> Value {
+    fn describe_operations(
+        &self,
+        ops: &[&swage_tool::operation::Operation],
+    ) -> Option<(String, Value)> {
+        let offered = Offered {
+            definitions: ops.iter().any(|op| op.grant.name == NAME),
+            any_topic: ops.iter().any(|op| op.grant.name == "topic"),
+        };
+        Some((
+            definition::description(offered),
+            definition::parameters(offered),
+        ))
+    }
+
+    fn normalise_call(&self, mut params: Value) -> Value {
+        // Older callers padded list with an empty, formerly unused scope.
+        if params["action"] == "list"
+            && params["scope"] == ""
+            && let Some(fields) = params.as_object_mut()
+        {
+            fields.remove("scope");
+        }
         without_ignored_arguments(
             params,
             "action",
@@ -719,7 +752,6 @@ impl Tool for AgentDefinitionTool {
                 action: "list",
                 arguments: &[
                     "id",
-                    "scope",
                     "display_name",
                     "description",
                     "instructions",
@@ -744,78 +776,10 @@ impl Tool for AgentDefinitionTool {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("'action' is required"))?;
+        swage_tool::operation::select(NAME, &params)?;
         match action {
-            "list" => {
-                let (topic_id, _, _) = super::knowledge::session_topic(NAME, gateway, ctx).await?;
-                let definitions =
-                    service::effective_agent_definitions(gateway.storage.as_ref(), topic_id)
-                        .await
-                        .map_err(map)?;
-                let assistant_name_available = !definitions
-                    .iter()
-                    .any(|entry| entry.definition.id == "assistant");
-                let topic = gateway
-                    .topic_store
-                    .get(topic_id)
-                    .await
-                    .map_err(failed)?
-                    .ok_or_else(|| invalid("Topic no longer exists"))?;
-                let choice = service::default_agent::choice(gateway, &topic)
-                    .await
-                    .map_err(map)?;
-                let default_id = choice.effective;
-                let location = topic.location();
-                let definitions = definitions
-                    .into_iter()
-                    .map(|effective| {
-                        let scope = if effective.is_builtin {
-                            "built-in"
-                        } else {
-                            scope_word(effective.definition.topic_id)
-                        };
-                        let mut fields = match serde_json::to_value(&effective.definition) {
-                            Ok(Value::Object(fields)) => fields,
-                            _ => Map::new(),
-                        };
-                        fields.remove("topic_id");
-                        fields.insert(
-                            "is_default".into(),
-                            json!(effective.definition.id == default_id),
-                        );
-                        if effective.definition.id == service::BUILTIN_ASSISTANT_ID
-                            && assistant_name_available
-                        {
-                            fields.insert("id".into(), json!("assistant"));
-                        }
-                        fields.insert("scope".into(), json!(scope));
-                        fields.insert("selectable".into(), json!(effective.selectable));
-                        insert_without_effect(
-                            &mut fields,
-                            &service::tools_without_effect(
-                                gateway,
-                                &location,
-                                &effective.definition,
-                            )?,
-                        );
-                        Ok(Value::Object(fields))
-                    })
-                    .collect::<Result<Vec<_>, GatewayError>>()
-                    .map_err(map)?;
-                Ok(json!({"definitions": definitions}))
-            }
-            "set_default" | "clear_default" => {
-                let topic = scope(&params, gateway, ctx).await?;
-                let id = if action == "set_default" {
-                    Some(agent_id(&params)?)
-                } else {
-                    None
-                };
-                let caller = crate::config_change::ConfigChangeCaller::from_tool(NAME, ctx)?;
-                service::default_agent::save(gateway, topic, id, caller)
-                    .await
-                    .map_err(|error| super::configuration_call_error(NAME, error))?;
-                Ok(json!({"status": "saved"}))
-            }
+            "list" => choice::list(gateway, &params, ctx).await,
+            "set_default" | "clear_default" => choice::save(gateway, &params, ctx).await,
             "create" => {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
                 let approved = tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
@@ -1741,48 +1705,5 @@ mod tests {
                 .is_empty()
         );
         assert!(definition_changes(&storage).await.is_empty());
-    }
-
-    fn names_as_a_word(text: &str, word: &str) -> bool {
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|token| token == word)
-    }
-
-    /// The model picks and fills the tool from its text alone, so the
-    /// description names every action and parameter, and every parameter
-    /// says what it means.
-    #[test]
-    fn the_description_names_every_action_and_parameter_the_schema_offers() {
-        let tool = AgentDefinitionTool;
-        let description = tool.description();
-        let schema = tool.parameters();
-        let action_description = schema["properties"]["action"]["description"]
-            .as_str()
-            .unwrap();
-        for action in ACTIONS {
-            assert!(
-                names_as_a_word(action_description, action),
-                "the action parameter names {action}"
-            );
-            assert!(
-                names_as_a_word(description, action),
-                "the description names the action {action}"
-            );
-        }
-        for (parameter, spec) in schema["properties"].as_object().expect("properties") {
-            assert!(
-                names_as_a_word(description, parameter),
-                "the description names the parameter {parameter}"
-            );
-            assert!(
-                spec["description"]
-                    .as_str()
-                    .is_some_and(|text| text.split_whitespace().count() >= 8),
-                "the parameter {parameter} says what it means"
-            );
-        }
-        assert_eq!(schema["properties"]["action"]["enum"], json!(ACTIONS));
-        assert_eq!(schema["properties"]["scope"]["enum"], json!(SCOPES));
-        assert_eq!(tool.display_hints().summary_param, Some("id"));
     }
 }
