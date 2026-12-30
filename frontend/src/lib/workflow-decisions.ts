@@ -26,6 +26,7 @@ export interface RefusedAnswer {
 export interface RunDecision {
   /** Stable for the life of the question, whichever way it was asked. */
   key: string;
+  journalId: string;
   /** The hold to answer, where the question is a hold. */
   holdId: string | null;
   /** The nonce to echo, where the question was posted as an event. */
@@ -133,6 +134,7 @@ function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
     const answer = answerTo(detail.journal, index, nonce, verdicts);
     decisions.push({
       key: `event:${nonce}`,
+      journalId: entry.id,
       holdId: null,
       nonce,
       stage: typeof payload.stage === "string" && payload.stage !== "" ? payload.stage : null,
@@ -151,11 +153,12 @@ function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
   return decisions;
 }
 
-/** Every decision the run has asked for: its holds, then what it posted as events. */
+/** Every decision in the order the script asked, as in Activity. */
 export function runDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
   const live = runTakesAnswers(detail.run);
   const holds: RunDecision[] = detail.holds.map((hold) => ({
     key: `hold:${hold.id}`,
+    journalId: hold.journal_entry_id,
     holdId: hold.id,
     nonce: null,
     stage: null,
@@ -176,7 +179,9 @@ export function runDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
       at: rejection.rejected_at,
     })),
   }));
-  return [...holds, ...eventDecisions(detail)];
+  const positions = new Map(detail.journal.map((entry, index) => [entry.id, index]));
+  const position = (decision: RunDecision) => positions.get(decision.journalId) ?? detail.journal.length;
+  return [...holds, ...eventDecisions(detail)].sort((left, right) => position(left) - position(right));
 }
 
 /** Who gave an answer, as a reader would say it. */

@@ -7,3 +7,6 @@
 - If a waiting run has lost its script, its questions close and its parent
   can finish. The run page distinguishes interrupted workers from calls that
   never started, and offers Resume again after a later wake fails.
+- Workflow questions appear in the order the script asked them. If the
+  first answer counted despite a lost reply, the page also shows which
+  later answer did not count.

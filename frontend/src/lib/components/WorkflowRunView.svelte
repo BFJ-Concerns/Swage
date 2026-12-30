@@ -198,12 +198,12 @@
     const mine = counted(decision);
     if (mine) {
       const later = {
-        pressed: null,
+        pressed: pressed[key] === mine.verdict ? null : pressed[key] ?? null,
         afterAnswering: true,
         note: note === mine.note ? "" : note,
         findings: findings.filter((written) => !mine.findings.some((went) => sameFinding(written, went))),
       };
-      return later.note !== "" || later.findings.length > 0 ? later : null;
+      return later.pressed !== null || later.note !== "" || later.findings.length > 0 ? later : null;
     }
     const verdict = pressed[key] ?? null;
     return verdict !== null || note !== "" || findings.length > 0
@@ -750,7 +750,9 @@
     {@const why = decision.state === "answered" ? "the question was answered first" : "the run ended first"}
     <div class="notice left-behind" role="status">
       <p>
-        {#if left.afterAnswering}
+        {#if left.afterAnswering && left.pressed !== null}
+          Your later answer, <strong>{left.pressed}</strong>, did not count. The run had already taken your first answer.
+        {:else if left.afterAnswering}
           What you wrote after answering was not sent: the run had already taken your answer.
         {:else if left.pressed !== null}
           Your answer, <strong>{left.pressed}</strong>, did not count: {why}.

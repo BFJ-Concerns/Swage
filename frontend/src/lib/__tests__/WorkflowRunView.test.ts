@@ -465,7 +465,7 @@ describe("run page completeness", () => {
         started_at: started, request: { ms: 30000 },
       });
     }
-    if (kind === "hold") parked.holds = [{ id: "decision", run_id: "run-1", seq: 1, content: "Ship the findings?", verdicts: ["approve", "postpone"], state: "open", raised_at: started, rejections: [] }];
+    if (kind === "hold") parked.holds = [{ id: "decision", run_id: "run-1", journal_entry_id: "wait", seq: 1, content: "Ship the findings?", verdicts: ["approve", "postpone"], state: "open", raised_at: started, rejections: [] }];
     page = mount(WorkflowRunView, { target: document.body, props: { detail: parked, loadState: "loaded", errorMessage: "" } });
     if (kind === "hold") {
       // A decision is answered in its own section, so nothing is left to
@@ -541,7 +541,7 @@ describe("a run's decisions", () => {
   function parkedOnHold(): WorkflowRunDetailResponse {
     const parked = detail({ ...run(null), state: "parked" });
     parked.holds = [{
-      id: "hold-1", run_id: "run-1", seq: 1, content: "Ship the **findings**?",
+      id: "hold-1", run_id: "run-1", journal_entry_id: "raise-1", seq: 1, content: "Ship the **findings**?",
       verdicts: ["approve", "postpone"], state: "open", raised_at: raised, rejections: [],
     }];
     return parked;
@@ -930,6 +930,20 @@ describe("a run's decisions", () => {
     expect(told()).toBe("");
   });
 
+  it("keeps a different second verdict visible when the first counted despite a lost reply", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const updates = show(parkedOnHold());
+    flushSync(() => verdictButton("approve").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+    flushSync(() => verdictButton("postpone").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+
+    flushSync(() => updates.set(answeredByAPerson()));
+    expect(document.querySelector(".decision .answered")?.textContent).toContain("Answered approve");
+    expect(told()).toContain("postpone");
+    expect(told()).toContain("did not count");
+  });
+
   it("keeps what was written after an answer whose reply was lost, when that answer is the one taken", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
     const updates = show(parkedOnHold());
@@ -1078,7 +1092,7 @@ describe("a run that is still going", () => {
     ];
     // The question names the work and leaves out what the worker wrote.
     parked.holds = [{
-      id: "hold-1", run_id: "run-1", seq: 1, content: "Ship what the reviewer found?",
+      id: "hold-1", run_id: "run-1", journal_entry_id: "raise-1", seq: 1, content: "Ship what the reviewer found?",
       verdicts: ["approve", "postpone"], state: "open", raised_at: "2026-09-02T10:01:00Z", rejections: [],
     }];
     return parked;

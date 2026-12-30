@@ -193,6 +193,7 @@ pub struct PostWorkflowRunEventResponse {
 pub struct WorkflowRunHold {
     pub id: Uuid,
     pub run_id: Uuid,
+    pub journal_entry_id: Uuid,
     #[ts(type = "number")]
     pub seq: u64,
     /// What is being decided, in the raising script's words. Data for the

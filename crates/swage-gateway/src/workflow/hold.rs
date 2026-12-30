@@ -92,6 +92,7 @@ fn project_hold(
     WorkflowRunHold {
         id: hold.id,
         run_id: hold.run_id,
+        journal_entry_id: hold.journal_entry_id,
         seq: hold.seq,
         content: hold.content,
         verdicts: hold.verdicts,
