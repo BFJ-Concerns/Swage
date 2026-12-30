@@ -79,7 +79,7 @@ async fn read(
         .await
         .map_err(|e| failed(NAME, e))?;
     value["view_url"] = json!(format!("/workflow-runs/{}", run.id));
-    value["questions"] = questions::for_run(state, ctx, run, here, only, false).await?;
+    let questions = questions::for_run(state, ctx, run, here, only, false).await?;
     let fields = value.as_object_mut().expect("run");
     for key in ["holds", "open_hold_count", "latest_decision_seq"] {
         fields.remove(key);
@@ -95,22 +95,28 @@ async fn read(
                     | "created_at"
                     | "state"
                     | "active_worker_count"
-                    | "questions"
             )
         });
-    } else if let Some(events) = fields
-        .get_mut("pending_events")
-        .and_then(Value::as_array_mut)
+    } else if request.event_seq.is_none()
+        && let Some(events) = fields
+            .get_mut("pending_events")
+            .and_then(Value::as_array_mut)
     {
         for event in events {
-            if event["kind"] == "decision.needed" && event["source"]["surface"] == "script" {
-                event["question_id"] = json!(format!("event:{}:{}", run.id, event["seq"]));
+            // Only summarise an event by reference when the question is
+            // still available. A script can leave the event pending after
+            // taking its answer, or post a decision in its own format.
+            let seq = event["seq"].as_u64().expect("pending event sequence");
+            let reference = questions::event_reference(run.id, seq);
+            if questions.iter().any(|q| q["question_id"] == reference) {
+                event["question_id"] = Value::String(reference);
                 let event = event.as_object_mut().expect("pending event");
                 event.remove("payload");
                 event.remove("payload_omitted");
             }
         }
     }
+    value["questions"] = Value::Array(questions);
     Ok(value)
 }
 

@@ -9,10 +9,14 @@ use super::{
 use crate::config_change::AgentCaller;
 use swage_storage::{OpenWorkflowQuestion, WorkflowRunRecord};
 
+pub(super) fn event_reference(run: Uuid, seq: u64) -> String {
+    format!("event:{run}:{seq}")
+}
+
 pub(super) fn reference(run: Uuid, q: &OpenWorkflowQuestion) -> String {
     match q.hold_id {
         Some(hold) => format!("hold:{run}:{hold}"),
-        None => format!("event:{run}:{}", q.event_seq.expect("event question")),
+        None => event_reference(run, q.event_seq.expect("event question")),
     }
 }
 
@@ -84,7 +88,7 @@ pub(super) async fn for_run(
     here: bool,
     only: Option<&Value>,
     holds_only: bool,
-) -> Result<Value, ToolError> {
+) -> Result<Vec<Value>, ToolError> {
     let questions = state
         .storage
         .open_workflow_questions(run.id)
@@ -124,7 +128,7 @@ pub(super) async fn for_run(
             "No such open question on this run.",
         ));
     }
-    Ok(Value::Array(out))
+    Ok(out)
 }
 
 pub(super) async fn holds(state: &AppState, topic: Uuid) -> Result<Value, ToolError> {
@@ -162,6 +166,6 @@ pub(in crate::tool) async fn parked(
         .await
         .map_err(|e| failed(WORKFLOW_RUN, e))?
         .ok_or_else(|| failed(WORKFLOW_RUN, "The workflow run was not found."))?;
-    result["questions"] = for_run(state, ctx, &run, true, None, !reads).await?;
+    result["questions"] = Value::Array(for_run(state, ctx, &run, true, None, !reads).await?);
     Ok(())
 }

@@ -126,7 +126,7 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
     };
     let source = r#"
         const first = await hold({content:"Publish?",verdicts:["yes","no"]});
-        await postEvent("decision.needed",{nonce:"proof",content:"Archive?",options:["keep","discard"]});
+        await postEvent("decision.needed",{stage:"review",nonce:"proof",content:"Archive?",options:["keep","discard"]});
         const second = await awaitEvent({kinds:["decision.answer"]});
         return {first:first.verdict,second:second.payload};
     "#;
@@ -210,6 +210,29 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
         second["question_id"]
     );
     assert!(waiting["pending_events"][0].get("payload").is_none());
+    let reader = dispatcher(&["workflow_run_status"]);
+    let reader_ctx = context(&state, session, &reader);
+    let inspect_decision = async || {
+        let result = reader
+            .dispatch(
+                WORKFLOW_INSPECT,
+                json!({"run_id":id,"event_seq":waiting["pending_events"][0]["seq"]}),
+                &reader_ctx,
+                "gateway",
+            )
+            .await
+            .unwrap()
+            .result;
+        let event = &result["runs"][0]["pending_events"][0];
+        assert_eq!(
+            event["payload"],
+            json!({
+                "stage":"review","nonce":"proof","content":"Archive?","options":["keep","discard"]
+            })
+        );
+        event["answered"].clone()
+    };
+    assert_eq!(inspect_decision().await, false);
     assert!(
         d.dispatch(WORKFLOW_CONTROL, reply(second, "wrong"), &ctx, "gateway")
             .await
@@ -223,7 +246,10 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
         d.dispatch(WORKFLOW_CONTROL, answer, &ctx, "gateway")
     );
     assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
-    watch(true).await;
+    let ended = watch(true).await;
+    assert!(ended["questions"].as_array().unwrap().is_empty());
+    assert!(ended["pending_events"][0].get("question_id").is_none());
+    assert_eq!(inspect_decision().await, true);
     let account = call(WORKFLOW_INSPECT, json!({"view":"ending","run_id":id})).await;
     assert_eq!(account["ending"]["ending"], "returned");
     assert!(account.get("final_output").is_none());
@@ -380,4 +406,52 @@ async fn denying_save_withholds_both_forms_of_the_call() {
         .unwrap()
         .result;
     assert_eq!(new, listed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_outside_the_question_format_remains_an_event() {
+    let (state, session) = sqlite_state_with_session().await;
+    let d = dispatcher(&["workflow_run", "workflow"]);
+    let ctx = context(&state, session, &d);
+    let call = async |name: &str, args: Value| {
+        d.dispatch(name, args, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    let source = r#"
+        await postEvent("decision.needed", {stage:"check",content:"x".repeat(2048)});
+        for (let i = 0; i < 5; i++) await postEvent("worker.report", {index:i});
+        await postEvent("decision.needed", {stage:"publish"});
+        await awaitEvent({kinds:["finish"]});
+    "#;
+    let started = call(WORKFLOW_RUN, json!({"source":source,"wait":true})).await;
+    let id = &started["id"];
+    let inspect = async |mut args: Value| {
+        args["any_topic"] = json!(true);
+        args["run_id"] = id.clone();
+        call(WORKFLOW_INSPECT, args).await["runs"][0].clone()
+    };
+    let run = inspect(json!({})).await;
+    assert_eq!(run["questions"], json!([]));
+    let small = &run["pending_events"][0];
+    assert!(small.get("question_id").is_none());
+    assert_eq!(small["payload"], json!({"stage":"publish"}));
+    let older = inspect(json!({"before_event_seq":run["next_before_event_seq"]})).await;
+    let events = &older["pending_events"];
+    for (event, expected) in [
+        (&events[0], json!({"index":0})),
+        (
+            &events[1],
+            json!({"stage":"check","content":"x".repeat(2048)}),
+        ),
+    ] {
+        assert_eq!(event["payload_omitted"], true);
+        assert!(event.get("question_id").is_none());
+        let detail = inspect(json!({"event_seq":event["seq"]})).await;
+        assert_eq!(detail["pending_events"][0]["payload"], expected);
+    }
+    call(WORKFLOW_CONTROL, json!({"action":"stop","run_id":id})).await;
+    let detail = inspect(json!({"event_seq":small["seq"]})).await;
+    assert_eq!(detail["pending_events"][0]["payload"], small["payload"]);
 }
