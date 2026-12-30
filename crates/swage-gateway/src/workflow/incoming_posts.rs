@@ -241,23 +241,31 @@ mod tests {
         assert!(text.contains("The last field may be missing."));
     }
 
-    /// A post that is not whole says so, with the size of the whole, and a
-    /// withheld one shows none of its words.
+    /// A worker can tell a post that is not whole from one that is, and is
+    /// told how long the whole is, so that it never takes a part for the
+    /// post. A post kept back altogether still gives the id to read it by.
     #[test]
-    fn a_post_that_is_not_whole_says_how_much_is_missing() {
+    fn a_post_that_is_not_whole_is_told_from_a_whole_one() {
+        // A length that nothing else in the delivery can supply.
+        let length: usize = 417;
+        let whole = delivery(true, true, PostBody::Whole("The last")).text();
+        assert!(!whole.contains(&length.to_string()), "{whole}");
+
         let part = delivery(
             true,
             true,
             PostBody::Beginning {
                 shown: "The last",
-                of_chars: 30,
+                of_chars: length,
             },
         )
         .text();
-        assert!(part.contains("8 of its 30 characters"), "{part}");
-        let none = delivery(true, true, PostBody::Withheld { chars: 30 }).text();
-        assert!(none.contains("30 characters"), "{none}");
-        assert!(!none.contains("<post "), "{none}");
+        assert!(part.contains("The last"), "{part}");
+        assert!(part.contains(&length.to_string()), "{part}");
+
+        let none = delivery(true, true, PostBody::Withheld { chars: length }).text();
+        assert!(none.contains(&length.to_string()), "{none}");
+        assert!(none.contains(&Uuid::from_u128(3).to_string()), "{none}");
     }
 
     /// A worker is pointed only at the tools it has.
