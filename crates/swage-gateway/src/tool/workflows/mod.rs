@@ -102,11 +102,22 @@ fn offers(ctx: &dyn ToolContext, key: &str) -> bool {
         .is_some_and(|dispatcher| dispatcher.offers_key(key))
 }
 
-pub(super) fn may_read(ctx: &dyn ToolContext, grant: Grant) -> bool {
-    ctx.as_any()
-        .downcast_ref::<GatewayToolContext>()
-        .and_then(GatewayToolContext::tool_grants)
+pub(super) async fn may_read(ctx: &dyn ToolContext, grant: Grant) -> bool {
+    let Some(host) = ctx.as_any().downcast_ref::<GatewayToolContext>() else {
+        return false;
+    };
+    if !host
+        .tool_grants()
         .is_some_and(|d| d.may_include_reading(grant.name()))
+    {
+        return false;
+    }
+    // The dispatcher holds the rules at opening. The person can add a
+    // question or withdraw an answer before this result is assembled.
+    match host.turn_access() {
+        Some(access) => !access.granted_tool_waits(grant.name()).await,
+        None => true,
+    }
 }
 
 fn previous(name: &str) -> Option<Arc<dyn Tool>> {

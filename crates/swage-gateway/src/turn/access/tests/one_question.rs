@@ -1372,3 +1372,29 @@ async fn a_program_sees_the_workflow_answers_its_session_can_give() {
     }
     working.end().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_a_workflow_read_during_the_turn_withholds_it_from_the_start() {
+    let Some(turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
+        config.runtime.tools.permissions.allow = ["workflow_run", "workflow_run_status"]
+            .map(String::from)
+            .into();
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work([]).await;
+    listed::save(
+        &working.turn.state,
+        json!({"require_approval":["workflow_run_status"]}),
+    )
+    .await;
+    let source = r#"await hold({content:"Sensitive question",verdicts:["yes","no"]});"#;
+    let run = working
+        .value("workflow_run", json!({"source":source,"wait":true}))
+        .await;
+    assert_eq!(run["state"], "parked", "{run}");
+    assert!(run.get("questions").is_none(), "{run}");
+    working.end().await;
+}
