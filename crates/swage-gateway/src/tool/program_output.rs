@@ -314,10 +314,12 @@ impl Capture {
         let rest = shown_to_the_end(&end[rest_from..], broken_off);
         let before_rest = &end[rest_from.saturating_sub(AROUND)..rest_from];
         let bytes = self.total_bytes - head.len() - rest.len();
+        let replacement_widths = super::cut_edges::replacement_widths(&[head, rest]);
         let head = String::from_utf8_lossy(head);
         let rest = String::from_utf8_lossy(rest);
         let note = left_out_note(stream, bytes, self.total_bytes);
         let left_out = LeftOutMiddle {
+            replacement_widths,
             stream: stream.to_owned(),
             note: head.len()..head.len() + note.len(),
             before_rest: String::from_utf8_lossy(before_rest).into_owned(),
@@ -348,19 +350,29 @@ impl Capture {
         self.settle();
         let broken_off = result["partial"] == true;
         if self.total_bytes <= limit {
-            if broken_off {
-                note_cut(result, TextCut::Leading {});
-            }
             let said = shown_to_the_end(&self.head, broken_off);
+            if broken_off {
+                note_cut(
+                    result,
+                    TextCut::Leading {
+                        replacement_widths: Vec::new(),
+                    },
+                );
+            }
             result["output"] = json!(String::from_utf8_lossy(said));
             self.report_exact_bytes(ctx, "stdout", result).await;
             return;
         }
         let end = leading_cut(&self.head, limit);
-        if end < self.total_bytes || broken_off {
-            note_cut(result, TextCut::Leading {});
-        }
         let said = shown_to_the_end(&self.head[..end], broken_off);
+        if end < self.total_bytes || broken_off {
+            note_cut(
+                result,
+                TextCut::Leading {
+                    replacement_widths: super::cut_edges::replacement_widths(&[said]),
+                },
+            );
+        }
         result["output"] = json!(String::from_utf8_lossy(said));
         result["truncated"] = json!(end < self.total_bytes);
         result["total_bytes"] = json!(self.total_bytes);
@@ -371,13 +383,14 @@ impl Capture {
         if self.not_utf8 {
             result["stdout_not_utf8"] = json!(true);
         }
+        let from = said.len();
         match self.flush_artifact(ctx).await {
             Some(path) => {
                 result["stdout_artifact_path"] = json!(path);
                 if self.sample.is_text() {
                     result["follow_up"] = json!({
                         "tool": "file_read",
-                        "arguments": { "path": path, "offset_bytes": end }
+                        "arguments": { "path": path, "offset_bytes": from }
                     });
                 }
             }

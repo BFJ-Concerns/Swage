@@ -130,6 +130,7 @@ impl OutputWindow {
                     before: self.before,
                     after: self.after,
                     goes_on,
+                    replacement_widths: Vec::new(),
                 },
             );
         }

@@ -358,6 +358,10 @@ pub(super) fn page(
         note_cut(
             &mut result,
             TextCut::Page {
+                replacement_widths: super::cut_edges::replacement_widths(&[
+                    &bytes[..consumed],
+                    after,
+                ]),
                 before: String::from_utf8_lossy(before).into_owned(),
                 after: String::from_utf8_lossy(after).into_owned(),
                 goes_on: around.len() == wanted || after.len() < left.len(),
