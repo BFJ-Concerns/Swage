@@ -3,6 +3,7 @@
 //! at the person's word; only the person allows one.
 
 use swage_tool::configuration;
+use swage_tool::tool::AboutOtherTools;
 
 use super::ResourceRoutes;
 
@@ -48,10 +49,14 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         do not tell the person they can allow those after all. Any other refused or expired \
         question can be allowed later from the conversation that asked, or on the Schedules \
         page for a schedule's question (`schedule_id` is set).\n\n\
-        What is asked about at all is changed with `security_settings`. A question a workflow \
-        run waits on is `workflow_question`'s, which you can have by naming \
-        `tool:workflow_question` in a call's `needs`.",
-    about_other_tools: &[],
+        What is asked about at all is changed with `security_settings`. A question that a \
+        workflow run waits on is not among these. `workflow_inspect` shows those, and \
+        `workflow_control` answers them.",
+    about_other_tools: &[AboutOtherTools {
+        tools: &["workflow_inspect", "workflow_control"],
+        text: " `workflow_inspect` shows those, and \
+        `workflow_control` answers them.",
+    }],
     operations: &["list_pending_questions", "answer_pending_question"],
     admits: &[],
     limits: |_, _| false,

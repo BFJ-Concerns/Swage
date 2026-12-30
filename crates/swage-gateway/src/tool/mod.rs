@@ -45,6 +45,7 @@ pub mod tool_result_read;
 pub(crate) mod tools_question;
 pub mod url_fetch;
 pub mod web_search;
+pub mod workflow_definitions;
 pub mod workflow_list;
 pub mod workflow_run;
 pub mod workflow_run_account;
