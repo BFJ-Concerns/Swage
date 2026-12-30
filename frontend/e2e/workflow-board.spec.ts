@@ -47,7 +47,10 @@ async function followDiscussions(page: Page, request: APIRequestContext, width: 
     expect(result.ok()).toBe(true);
   }
 
-  const first = await start("Friday at noon", "Use the harbour photograph.");
+  // Leave enough copy between the header and the reply to scroll it out of sight.
+  const deadline = ["Friday at noon", ...Array.from({ length: 40 }, (_, i) =>
+    `Page ${i + 1} needs a final proof before printing.`)].join("\n");
+  const first = await start(deadline, "Use the harbour photograph.");
   const second = await start("Monday at noon", "Use the bridge photograph.");
   const board = page.getByRole("region", { name: "Team discussions" });
   const link = (name: string | RegExp) => board.getByRole("link", { name, exact: true });
@@ -76,7 +79,7 @@ async function followDiscussions(page: Page, request: APIRequestContext, width: 
   await expect(board.getByText("You’re not following any discussions.")).toBeVisible();
   await link("All").click();
   await link(/Print deadline/).click();
-  await expect(posts.getByText("Friday at noon", { exact: true })).toBeVisible();
+  await expect(posts.getByText(deadline, { exact: true })).toBeVisible();
   await expect(board.getByText(/Followers .*editor/)).toBeVisible();
   await expect(button("Follow")).toBeVisible();
 
@@ -161,8 +164,15 @@ async function followDiscussions(page: Page, request: APIRequestContext, width: 
   await expect(button("Follow")).toBeVisible();
   const original = await posts.filter({ hasText: correction }).getByRole("link").getAttribute("href");
   expect(original).toContain(first);
-  await link(/Latest post/).click();
-  await expect(posts.getByText(correction, { exact: true })).toBeInViewport();
+  const latest = link(/Latest post/);
+  const sentPost = posts.getByText(correction, { exact: true });
+  await latest.click();
+  await expect(sentPost).toBeInViewport();
+  // The URL already points to the latest post on the second activation.
+  await latest.scrollIntoViewIfNeeded();
+  await expect(sentPost).not.toBeInViewport();
+  await latest.press("Enter");
+  await expect(sentPost).toBeInViewport();
   await button("Follow").click();
   await expect(button("Leave")).toBeVisible();
 

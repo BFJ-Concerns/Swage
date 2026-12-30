@@ -42,10 +42,14 @@
   let replyField = $state<HTMLTextAreaElement>();
   const selected = $derived(discussion && (!target || discussion.posts.some(post => post.id === target)));
 
+  // Match the fragment so the browser can revisit a post even when the
+  // same link is activated twice and there is no second hashchange.
+  const postAnchor = (id: string, post: string) => `board/${id}/${post}`;
+
   // The browser may have followed the fragment before the posts arrived.
   // Scroll once per destination, never on a background refresh.
   const anchor = $derived(!view || !hash.startsWith("#board") ? null :
-    selected && target ? "post-" + target : "board");
+    selected && target ? postAnchor(page, target) : "board");
   $effect(() => {
     void hash;
     if (!anchor) return;
@@ -267,7 +271,7 @@
                 {/if}
               </div>
               {#each discussion.posts as post (post.id)}
-                <article tabindex="-1" id="post-{post.id}" class:linked={target === post.id}>
+                <article tabindex="-1" id={postAnchor(discussion.id, post.id)} class:linked={target === post.id}>
                   {#if target === post.id}
                     <a class="context" href="{path}/{discussion.id}">{discussion.title} · Run {runId.slice(0, 8)}</a>
                   {/if}
