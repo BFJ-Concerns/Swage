@@ -877,13 +877,15 @@ have been refused.
 
 To answer over HTTP, copy the ID of a run waiting on a decision from its
 page address. In a terminal with `curl` and `jq`, enter that ID when asked
-to list the open holds.
+to list the open holds. The command skips runs with a terminal account.
+A run that can’t resume can still have a hold recorded as open.
 
 ```sh
 printf 'Run ID: '
 read -r run_id
 curl -fsS "http://127.0.0.1:3000/api/workflow-runs/${run_id}" |
-  jq '.holds[] | select(.state == "open") | {id, content, verdicts}'
+  jq 'select(.run.terminal_account == null) | .holds[]
+      | select(.state == "open") | {id, content, verdicts}'
 ```
 
 Check the question. In the same terminal enter its hold ID and one of

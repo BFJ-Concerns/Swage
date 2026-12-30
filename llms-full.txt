@@ -9145,10 +9145,20 @@ failures on the next pass.
 
 If the source or script version is missing, the gateway records
 `interrupted_without_resume` without changing the run’s state. Read
-`run.terminal_account.ending.reason`. An `interrupted` run with this
-account has no open questions or holds and appears among the endings
-for agents and scheduled checks. Returning to `running` clears the
+`run.terminal_account.ending.reason`. Returning to `running` clears the
 account and its acknowledgements.
+
+For an `interrupted` run with this ending, `workflow_run_status` reports
+`ended: true` when queried by ID. Agents and scheduled checks can see
+the run among unacknowledged endings. The `workflow_hold` listing omits
+its holds and `GET /api/workflow-runs/{id}/standing` returns
+`open_decisions: 0`.
+
+Recording the ending leaves stored holds unchanged. The full
+`GET /api/workflow-runs/{id}` response can still show `state: "open"` in
+`holds` and count those entries in `hold_metrics.holds_open`. Check
+`run.terminal_account` before acting on a hold. An open entry alone
+doesn’t mean the run can resume.
 
 ### Timer replay on wake
 
