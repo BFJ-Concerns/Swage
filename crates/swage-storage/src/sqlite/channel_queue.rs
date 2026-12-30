@@ -7,7 +7,8 @@ use swage_core::StorageError;
 
 use crate::model::{
     ChannelInboundMessage, ChannelInboundMessageState, NewChannelInboundMessage,
-    PendingChannelOrigin,
+    NewPendingChannelLinkCommand, PendingChannelLinkCommand, PendingChannelOrigin,
+    PendingLinkCommandOutcome,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::ChannelQueueStore;
@@ -81,6 +82,37 @@ fn row_to_channel_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelIn
     })
 }
 
+fn parse_link_outcome(value: String) -> rusqlite::Result<PendingLinkCommandOutcome> {
+    value
+        .parse::<PendingLinkCommandOutcome>()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(ParseError(error)),
+            )
+        })
+}
+
+fn row_to_pending_link_command(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<PendingChannelLinkCommand> {
+    let id: String = row.get(0)?;
+    let outcome: Option<String> = row.get(6)?;
+    let received_at: String = row.get(8)?;
+    Ok(PendingChannelLinkCommand {
+        id: parse_uuid(&id)?,
+        integration: row.get(1)?,
+        account: row.get(2)?,
+        conversation: row.get(3)?,
+        external_id: row.get(4)?,
+        code_digest: row.get(5)?,
+        outcome: outcome.map(parse_link_outcome).transpose()?,
+        sending: row.get(7)?,
+        received_at: parse_dt(&received_at)?,
+    })
+}
+
 const CHANNEL_MESSAGE_COLUMNS: &str = "id, integration, account, conversation, external_id, sender, content, \
      state, discard_reason, turn_id, received_at, presented_at, sent_at, external_message_id, reply_to_message_id";
 
@@ -93,12 +125,33 @@ impl ChannelQueueStore for SqliteStorage {
         cursor_account: &str,
         cursor: &str,
     ) -> Result<usize, StorageError> {
+        let (inserted, _) = self
+            .ingest_channel_inbound_with_link_commands(
+                messages,
+                Vec::new(),
+                cursor_integration,
+                cursor_account,
+                cursor,
+            )
+            .await?;
+        Ok(inserted)
+    }
+
+    async fn ingest_channel_inbound_with_link_commands(
+        &self,
+        messages: Vec<NewChannelInboundMessage>,
+        link_commands: Vec<NewPendingChannelLinkCommand>,
+        cursor_integration: &str,
+        cursor_account: &str,
+        cursor: &str,
+    ) -> Result<(usize, usize), StorageError> {
         let cursor_integration = cursor_integration.to_string();
         let cursor_account = cursor_account.to_string();
         let cursor = cursor.to_string();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let mut inserted = 0usize;
+            let mut commands_inserted = 0usize;
             let now = Utc::now().to_rfc3339();
 
             for message in messages {
@@ -123,6 +176,24 @@ impl ChannelQueueStore for SqliteStorage {
                 inserted += affected;
             }
 
+            for command in link_commands {
+                let affected = tx.execute(
+                    "INSERT OR IGNORE INTO pending_channel_link_commands
+                     (id, integration, account, conversation, external_id, code_digest, received_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        command.integration,
+                        command.account,
+                        command.conversation,
+                        command.external_id,
+                        command.code_digest,
+                        &now,
+                    ],
+                )?;
+                commands_inserted += affected;
+            }
+
             tx.execute(
                 "INSERT INTO channel_cursors (integration, account, cursor, updated_at)
                  VALUES (?1, ?2, ?3, ?4)
@@ -133,7 +204,74 @@ impl ChannelQueueStore for SqliteStorage {
                 params![cursor_integration, cursor_account, cursor, &now],
             )?;
             tx.commit()?;
-            Ok(inserted)
+            Ok((inserted, commands_inserted))
+        })
+        .await
+    }
+
+    async fn list_pending_link_commands(
+        &self,
+        integration: &str,
+    ) -> Result<Vec<PendingChannelLinkCommand>, StorageError> {
+        let integration = integration.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, integration, account, conversation, external_id, code_digest,
+                        outcome, sending, received_at
+                 FROM pending_channel_link_commands
+                 WHERE integration = ?1
+                 ORDER BY received_at ASC, rowid ASC",
+            )?;
+            stmt.query_map(params![integration], row_to_pending_link_command)?
+                .collect()
+        })
+        .await
+    }
+
+    async fn mark_pending_link_command_invalid(&self, id: Uuid) -> Result<bool, StorageError> {
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                "UPDATE pending_channel_link_commands
+                 SET outcome = 'invalid', code_digest = NULL
+                 WHERE id = ?1 AND outcome IS NULL",
+                params![id.to_string()],
+            )? > 0)
+        })
+        .await
+    }
+
+    async fn begin_pending_link_reply(&self, id: Uuid) -> Result<bool, StorageError> {
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                "UPDATE pending_channel_link_commands
+                 SET sending = 1
+                 WHERE id = ?1 AND outcome IS NOT NULL AND sending = 0",
+                params![id.to_string()],
+            )? > 0)
+        })
+        .await
+    }
+
+    async fn reset_pending_link_reply(&self, id: Uuid) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE pending_channel_link_commands
+                 SET sending = 0
+                 WHERE id = ?1 AND sending = 1",
+                params![id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn finish_pending_link_command(&self, id: Uuid) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM pending_channel_link_commands WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+            Ok(())
         })
         .await
     }

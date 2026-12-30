@@ -481,6 +481,11 @@ pub async fn drain_channel_queue_checked(state: &AppState) -> Result<(), Gateway
     // One at a time: a message that two drains read could answer two
     // questions, or answer one and go to the agent as well.
     let _drain = state.channel_drains.lock().await;
+    // Finish acknowledged link commands before draining inbound messages so a
+    // message arriving right behind `/link` in the same batch sees the link.
+    (Box::pin(crate::telegram::drain_pending_link_commands(state))
+        as futures::future::BoxFuture<'_, ()>)
+        .await;
     if let Err(error) = pending::tell_discarded(state).await {
         tracing::warn!(%error, "could not notify a chat about a deleted message");
     }

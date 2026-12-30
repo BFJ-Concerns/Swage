@@ -591,6 +591,60 @@ pub enum ChannelInboundMessageState {
     Discarded,
 }
 
+/// Decision recorded for a durable inbound link command once processed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingLinkCommandOutcome {
+    Linked,
+    Invalid,
+}
+
+impl std::fmt::Display for PendingLinkCommandOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Linked => "linked",
+            Self::Invalid => "invalid",
+        })
+    }
+}
+
+impl std::str::FromStr for PendingLinkCommandOutcome {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "linked" => Ok(Self::Linked),
+            "invalid" => Ok(Self::Invalid),
+            other => Err(format!("unknown pending link command outcome: {other}")),
+        }
+    }
+}
+
+/// Inbound channel link command captured atomically with the poll cursor.
+/// Holds only the SHA-384 hex digest of the code, never the code itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPendingChannelLinkCommand {
+    pub integration: String,
+    pub account: String,
+    pub conversation: String,
+    pub external_id: String,
+    pub code_digest: String,
+}
+
+/// Durable inbound channel link command awaiting redemption or its reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingChannelLinkCommand {
+    pub id: Uuid,
+    pub integration: String,
+    pub account: String,
+    pub conversation: String,
+    pub external_id: String,
+    pub code_digest: Option<String>,
+    pub outcome: Option<PendingLinkCommandOutcome>,
+    pub sending: bool,
+    pub received_at: DateTime<Utc>,
+}
+
 impl std::fmt::Display for ChannelInboundMessageState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

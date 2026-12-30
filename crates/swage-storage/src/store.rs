@@ -23,12 +23,13 @@ use crate::model::{
     NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
     NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation,
     NewLibraryEntry, NewLibraryEntryModule, NewLoginRequest, NewMaterial, NewMessage,
-    NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleDeliveries, NewScheduleRun,
-    NewSecretRecord, NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation,
-    NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn,
-    NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
-    NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
-    OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
+    NewOrientationCard, NewPendingChannelLinkCommand, NewPluginRevision, NewSchedule,
+    NewScheduleDeliveries, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation,
+    NewSurface, NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall,
+    NewTopic, NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun,
+    NewWorkflowRunEvent, NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript,
+    NewWorkspaceAttachment, OrientationCard, OrientationCardLifecycle, PendingChannelLinkCommand,
+    PendingChannelOrigin, PluginEnablementRecord,
     PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
     PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText,
     QueuedInputAdmission, QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleDelivery,
@@ -404,6 +405,15 @@ pub trait ChannelLinkStore: Send + Sync {
     /// Atomically redeem a still-valid code and save its validated link.
     async fn redeem_channel_link_code(
         &self,
+        code: &str,
+        link: NewChannelLink,
+    ) -> Result<Option<ChannelLink>, StorageError>;
+
+    /// Atomically redeem a still-valid code, save its validated link, and mark
+    /// the pending link command `command_id` as linked while clearing its digest.
+    async fn redeem_channel_link_code_for_command(
+        &self,
+        command_id: Uuid,
         code: &str,
         link: NewChannelLink,
     ) -> Result<Option<ChannelLink>, StorageError>;
@@ -2806,6 +2816,30 @@ pub trait ChannelQueueStore: Send + Sync {
         cursor: &str,
     ) -> Result<usize, StorageError>;
 
+    /// Commit inbound messages, link commands, and the poll cursor in one
+    /// transaction. Returns `(messages_inserted, link_commands_inserted)`.
+    async fn ingest_channel_inbound_with_link_commands(
+        &self,
+        messages: Vec<NewChannelInboundMessage>,
+        link_commands: Vec<NewPendingChannelLinkCommand>,
+        cursor_integration: &str,
+        cursor_account: &str,
+        cursor: &str,
+    ) -> Result<(usize, usize), StorageError>;
+
+    async fn list_pending_link_commands(
+        &self,
+        integration: &str,
+    ) -> Result<Vec<PendingChannelLinkCommand>, StorageError>;
+
+    async fn mark_pending_link_command_invalid(&self, id: Uuid) -> Result<bool, StorageError>;
+
+    async fn begin_pending_link_reply(&self, id: Uuid) -> Result<bool, StorageError>;
+
+    async fn reset_pending_link_reply(&self, id: Uuid) -> Result<(), StorageError>;
+
+    async fn finish_pending_link_command(&self, id: Uuid) -> Result<(), StorageError>;
+
     async fn get_channel_cursor(
         &self,
         integration: &str,
@@ -3829,6 +3863,14 @@ mod tests {
         ) -> Result<Option<ChannelLink>, StorageError> {
             unimplemented!()
         }
+        async fn redeem_channel_link_code_for_command(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: NewChannelLink,
+        ) -> Result<Option<ChannelLink>, StorageError> {
+            unimplemented!()
+        }
 
         async fn upsert_channel_link(
             &self,
@@ -3955,6 +3997,40 @@ mod tests {
             _: &str,
             _: &str,
         ) -> Result<usize, StorageError> {
+            unimplemented!()
+        }
+
+        async fn ingest_channel_inbound_with_link_commands(
+            &self,
+            _: Vec<NewChannelInboundMessage>,
+            _: Vec<NewPendingChannelLinkCommand>,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(usize, usize), StorageError> {
+            unimplemented!()
+        }
+
+        async fn list_pending_link_commands(
+            &self,
+            _: &str,
+        ) -> Result<Vec<PendingChannelLinkCommand>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn mark_pending_link_command_invalid(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+
+        async fn begin_pending_link_reply(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+
+        async fn reset_pending_link_reply(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+
+        async fn finish_pending_link_command(&self, _: Uuid) -> Result<(), StorageError> {
             unimplemented!()
         }
 

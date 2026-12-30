@@ -158,6 +158,38 @@ impl ChannelLinkStore for SqliteStorage {
         }).await
     }
 
+    async fn redeem_channel_link_code_for_command(
+        &self,
+        command_id: Uuid,
+        code: &str,
+        link: NewChannelLink,
+    ) -> Result<Option<ChannelLink>, StorageError> {
+        let code = code.to_owned();
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let decided = tx.execute(
+                "UPDATE pending_channel_link_commands
+                 SET outcome = 'linked', code_digest = NULL
+                 WHERE id = ?1 AND outcome IS NULL",
+                params![command_id.to_string()],
+            )?;
+            if decided == 0 {
+                return Ok(None);
+            }
+            let claimed = tx.execute(
+                "DELETE FROM channel_link_codes WHERE code = ?1 AND expires_at > ?2 AND integration = ?3",
+                params![code, Utc::now().to_rfc3339(), link.integration],
+            )?;
+            if claimed == 0 {
+                return Ok(None);
+            }
+            let saved = write_channel_link(&tx, link)?;
+            tx.commit()?;
+            Ok(Some(saved))
+        })
+        .await
+    }
+
     async fn upsert_channel_link(&self, link: NewChannelLink) -> Result<ChannelLink, StorageError> {
         self.with_conn(move |conn| write_channel_link(conn, link))
             .await

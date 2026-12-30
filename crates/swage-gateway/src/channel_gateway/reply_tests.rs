@@ -834,3 +834,50 @@ async fn an_unreadable_saved_address_does_not_block_recovery_of_other_copies() {
         == swage_storage::MessageOrigin::Platform
         && message.content.contains("destination")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_chat_reply_survives_reopening_a_file_backed_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("swage.db");
+    let chat = Chat::open().await;
+    let storage = Arc::new(swage_storage::SqliteStorage::open(&db_path).unwrap());
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MultiRoundMockProvider::new(vec![says("Saved across restart")])),
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let session = chats_session(&state).await;
+    let ended = run_channel_turn(
+        &state,
+        session,
+        "Hello".into(),
+        &[ReplyDestination::Named(chat.target())],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ended.state, TurnState::Completed);
+    assert!(chat.received().is_empty());
+
+    // Close and reopen the SQLite file to verify recovery across a real restart.
+    drop(state);
+    drop(storage);
+    let reopened = Arc::new(swage_storage::SqliteStorage::open(&db_path).unwrap());
+    let restarted = AppState::for_test(
+        reopened.clone(),
+        reopened,
+        Arc::new(MultiRoundMockProvider::new(vec![])),
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    OutstandingReplies::read(&restarted)
+        .await
+        .unwrap()
+        .deliver(&restarted)
+        .await;
+    assert_eq!(chat.received(), ["Saved across restart"]);
+}

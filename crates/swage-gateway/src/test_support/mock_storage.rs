@@ -2182,6 +2182,15 @@ impl ChannelLinkStore for MockStorage {
         unimplemented!()
     }
 
+    async fn redeem_channel_link_code_for_command(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: NewChannelLink,
+    ) -> Result<Option<ChannelLink>, StorageError> {
+        unimplemented!()
+    }
+
     async fn upsert_channel_link(&self, link: NewChannelLink) -> Result<ChannelLink, StorageError> {
         let now = chrono::Utc::now();
         let key = (
@@ -5536,6 +5545,43 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
                 });
         }
         Ok(count)
+    }
+
+    async fn ingest_channel_inbound_with_link_commands(
+        &self,
+        messages: Vec<swage_storage::NewChannelInboundMessage>,
+        _link_commands: Vec<swage_storage::NewPendingChannelLinkCommand>,
+        cursor_integration: &str,
+        cursor_account: &str,
+        cursor: &str,
+    ) -> Result<(usize, usize), StorageError> {
+        let count = self
+            .ingest_channel_inbound(messages, cursor_integration, cursor_account, cursor)
+            .await?;
+        Ok((count, 0))
+    }
+
+    async fn list_pending_link_commands(
+        &self,
+        _integration: &str,
+    ) -> Result<Vec<swage_storage::PendingChannelLinkCommand>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn mark_pending_link_command_invalid(&self, _: Uuid) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    async fn begin_pending_link_reply(&self, _: Uuid) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    async fn reset_pending_link_reply(&self, _: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn finish_pending_link_command(&self, _: Uuid) -> Result<(), StorageError> {
+        Ok(())
     }
 
     async fn get_channel_cursor(

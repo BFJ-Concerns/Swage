@@ -150,6 +150,22 @@ CREATE INDEX idx_channel_links_topic_id
 CREATE INDEX idx_channel_links_session_id
         ON channel_links(session_id);
 
+-- Inbound link commands committed alongside the poll cursor so a shutdown
+-- cannot lose an acknowledged command. Stores only the SHA-384 hex digest of
+-- the link code until the command is decided, never the code itself.
+CREATE TABLE pending_channel_link_commands (
+    id           TEXT NOT NULL PRIMARY KEY,
+    integration  TEXT NOT NULL,
+    account      TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    external_id  TEXT NOT NULL,
+    code_digest  TEXT,
+    outcome      TEXT CHECK (outcome IN ('linked', 'invalid')),
+    sending      INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1)),
+    received_at  TEXT NOT NULL,
+    UNIQUE (integration, account, external_id)
+);
+
 CREATE TABLE schedules (
     id             TEXT NOT NULL PRIMARY KEY,
     message        TEXT NOT NULL,

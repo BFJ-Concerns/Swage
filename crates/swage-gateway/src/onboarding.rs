@@ -216,6 +216,24 @@ pub(crate) async fn create_channel_link_with_code(
     request: CreateChannelLinkRequest,
     code: Option<&str>,
 ) -> Result<ChannelLinkResponse, GatewayError> {
+    create_channel_link_inner(state, request, code, None).await
+}
+
+pub(crate) async fn create_channel_link_for_pending_command(
+    state: &AppState,
+    request: CreateChannelLinkRequest,
+    code: &str,
+    command_id: Uuid,
+) -> Result<ChannelLinkResponse, GatewayError> {
+    create_channel_link_inner(state, request, Some(code), Some(command_id)).await
+}
+
+async fn create_channel_link_inner(
+    state: &AppState,
+    request: CreateChannelLinkRequest,
+    code: Option<&str>,
+    command_id: Option<Uuid>,
+) -> Result<ChannelLinkResponse, GatewayError> {
     let integration: ExternalChannelIntegration = request
         .integration
         .trim()
@@ -277,10 +295,15 @@ pub(crate) async fn create_channel_link_with_code(
                 ))
             })?,
     };
-    let saved = if let Some(code) = code {
-        state.storage.redeem_channel_link_code(code, input).await
-    } else {
-        state.storage.upsert_channel_link(input).await.map(Some)
+    let saved = match (code, command_id) {
+        (Some(code), Some(command_id)) => {
+            state
+                .storage
+                .redeem_channel_link_code_for_command(command_id, code, input)
+                .await
+        }
+        (Some(code), None) => state.storage.redeem_channel_link_code(code, input).await,
+        (None, _) => state.storage.upsert_channel_link(input).await.map(Some),
     };
     match saved {
         Ok(Some(link)) => Ok(map_channel_link_response(link)),
