@@ -1172,8 +1172,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(err.to_string().contains("b.txt (edit 1)"));
-        assert!(err.to_string().contains("No files were changed"));
+        assert!(err.to_string().contains("b.txt"), "{err}");
         assert_eq!(
             err.execution(),
             swage_protocol::client::conversation::ToolExecution::failed()

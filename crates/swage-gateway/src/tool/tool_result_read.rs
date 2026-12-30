@@ -611,12 +611,23 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(
-            error
-                .to_string()
-                .contains(super::wording::RESULT_NOT_IN_THIS_CONVERSATION)
+        assert_eq!(
+            error.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused()
         );
-        assert_ne!(current_turn_id, other_turn.id);
+        assert!(!error.to_string().contains("full stored result"));
+        let missing = tool_result_reference(&other_turn.id.to_string(), "call_1", None);
+        let absent = ReferenceReadTool {
+            max_output_bytes: 1_000,
+        }
+        .execute(json!({ "reference": missing }), &ctx)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            absent.to_string(),
+            "a refusal must not reveal that another conversation has the result"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

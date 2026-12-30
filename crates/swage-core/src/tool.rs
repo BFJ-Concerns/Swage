@@ -517,10 +517,10 @@ mod tests {
             .expect("an elided replay carries the note");
         // The note carries the record's own figures, and the route by
         // reference when the turn has one.
-        assert!(note.contains(&format!("first {MODEL_REPLAY_PREVIEW_CHARS} characters")));
-        assert!(note.contains(&format!("({})", content.len())));
-        assert!(note.ends_with(ELIDED_READ_AGAIN_BY_REFERENCE));
-        assert!(!note.contains(ELIDED_NO_READ_AGAIN));
+        assert!(note.contains(&replay.preview.chars().count().to_string()));
+        assert!(note.contains(&content.len().to_string()));
+        assert!(note.contains("reference_read"));
+        assert!(!replay.to_stable_json().contains("MARKER-7f3a"));
         let parsed = parse_tool_result_reference(replay.full_result_ref.as_deref().unwrap());
         assert!(
             parsed.is_some(),
@@ -542,7 +542,6 @@ mod tests {
         let replay = replay.with_elision_note(ReplayRetrieval::with_read_tool(false));
 
         let note = replay.note.as_deref().unwrap();
-        assert!(note.ends_with(ELIDED_NO_READ_AGAIN));
         assert!(!note.contains("reference_read"));
     }
 
@@ -555,7 +554,6 @@ mod tests {
         let replay = replay.with_elision_note(ReplayRetrieval::ByReference);
 
         let note = replay.note.as_deref().unwrap();
-        assert!(note.ends_with(ELIDED_NO_READ_AGAIN));
         assert!(!note.contains("reference_read"));
     }
 

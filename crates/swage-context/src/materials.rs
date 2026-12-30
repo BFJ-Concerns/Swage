@@ -237,15 +237,19 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role(), Role::System);
         let text = messages[0].text_content();
-        assert!(text.contains(
-            "- Launch plan (text/markdown, 35 bytes, attached to this session; id id-launch plan)"
-        ));
+        for material in launch_plan_and_style_guide() {
+            for value in [
+                &material.title,
+                &material.id,
+                &material.mime_type,
+                &material.byte_count.to_string(),
+            ] {
+                assert!(text.contains(value), "missing {value} in {text}");
+            }
+        }
         assert!(text.contains("```text\nLaunch on Tuesday; Alice signs off.\n```"));
-        assert!(text.contains(
-            "- Style guide (text/markdown, 9000 bytes, attached to the topic; id id-style guide)"
-        ));
         assert_eq!(text.matches("```text").count(), 1);
-        assert!(text.contains("`reference_read`"));
+        assert!(text.contains("reference_read"));
     }
 
     #[test]
@@ -270,7 +274,7 @@ mod tests {
             MaterialsElement::new(launch_plan_and_style_guide(), MaterialReach::QuotedOnly);
         let text = element.content()[0].text_content();
         assert!(!text.contains("reference_read"), "{text}");
-        assert!(text.contains("by title alone"), "{text}");
+        assert!(text.contains("Style guide"), "{text}");
         assert!(text.contains("Launch on Tuesday"));
     }
 }

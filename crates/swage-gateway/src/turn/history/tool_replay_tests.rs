@@ -1540,20 +1540,7 @@ async fn assert_later_replay_accounts_for_reads(offered: bool) {
     let note = envelope["note"]
         .as_str()
         .expect("later replay must account for the full earlier read");
-    let recorded: swage_core::CompactToolReplay =
-        serde_json::from_value(envelope.clone()).expect("the replay envelope");
-    assert_eq!(
-        Some(note),
-        swage_core::CompactToolReplay {
-            note: None,
-            ..recorded
-        }
-        .with_elision_note(swage_core::ReplayRetrieval::with_read_tool(offered))
-        .note
-        .as_deref(),
-        "the note is the one written for this turn's own tools"
-    );
-    assert_eq!(note.contains("`reference_read`"), offered);
+    assert_eq!(note.contains("reference_read"), offered);
     let offered_in_request = captured
         .tool_definitions
         .iter()

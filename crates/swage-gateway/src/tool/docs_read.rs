@@ -143,11 +143,12 @@ mod tests {
         .execute(json!({ "reference": "nope" }), &context())
         .await
         .expect_err("unknown document");
-        let message = error.to_string();
-        assert!(
-            message.contains("No document is named \"nope\""),
-            "{message}"
-        );
-        assert!(message.contains("agents-and-permissions"), "{message}");
+        let ToolError::InvalidParameters { message, .. } = error else {
+            panic!("expected a refusal of the document name, got {error}");
+        };
+        assert!(message.contains("nope"), "{message}");
+        for name in shipped_docs::document_names() {
+            assert!(message.contains(name), "missing {name} in {message}");
+        }
     }
 }
