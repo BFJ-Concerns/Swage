@@ -764,149 +764,192 @@ mod tests {
             Turn,
         }
 
-        for (index, kind) in [
+        #[derive(Clone, Copy)]
+        enum Timing {
+            /// Delete while the first delivery is still in flight and the second is waiting.
+            WhileFirstInFlight,
+            /// Settle the first delivery (logging its receipt and audit event), then delete
+            /// before the second delivery begins.
+            BetweenFirstAndSecond,
+        }
+
+        let mut case = 0usize;
+        for kind in [
             Deletion::Conversation,
             Deletion::Topic,
             Deletion::Thread,
             Deletion::Turn,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let storage = SqliteStorage::in_memory().unwrap();
-            let topic = TopicStore::create(
-                &storage,
-                NewTopic {
-                    name: format!("topic-{index}"),
-                    slug: format!("topic-{index}").into(),
-                },
-            )
-            .await
-            .unwrap();
-            let session = storage
-                .create_session(NewSession {
-                    ..crate::fixtures::new_session(topic.id)
-                })
+        ] {
+            for timing in [Timing::WhileFirstInFlight, Timing::BetweenFirstAndSecond] {
+                case += 1;
+                let storage = SqliteStorage::in_memory().unwrap();
+                let topic = TopicStore::create(
+                    &storage,
+                    NewTopic {
+                        name: format!("topic-{case}"),
+                        slug: format!("topic-{case}").into(),
+                    },
+                )
                 .await
                 .unwrap();
-            let thread = ThreadStore::create(
-                &storage,
-                NewThread {
-                    session_id: session.id,
-                    agent_id: "gateway".into(),
-                },
-            )
-            .await
-            .unwrap();
-            let turn = storage
-                .create_turn(NewTurn {
-                    thread_id: thread.id,
-                    agent_id: "gateway".into(),
-                    state: TurnState::Completed,
-                    user_input: Some("hello".into()),
-                    parent_turn_id: None,
-                })
-                .await
-                .unwrap();
-            let turn_id_str = turn.id.to_string();
-            storage
-                .with_conn(move |conn| {
-                    conn.execute(
-                        "UPDATE turns SET reply_pending = 'all' WHERE id = ?1",
-                        [turn_id_str],
-                    )
-                })
-                .await
-                .unwrap();
-
-            let secret_text = format!("private reply {index}");
-            let first = ChatDelivery {
-                id: Uuid::new_v4(),
-                session_id: Some(session.id),
-                turn_id: Some(turn.id),
-                schedule_id: None,
-                target: Some(DeliveryTarget::Webhook {
-                    url: "https://chat-1.invalid/hook".into(),
-                }),
-                content: secret_text.clone(),
-                sending: false,
-            };
-            let second = ChatDelivery {
-                id: Uuid::new_v4(),
-                session_id: Some(session.id),
-                turn_id: Some(turn.id),
-                schedule_id: None,
-                target: Some(DeliveryTarget::Webhook {
-                    url: "https://chat-2.invalid/hook".into(),
-                }),
-                content: secret_text.clone(),
-                sending: false,
-            };
-            assert!(
-                storage
-                    .prepare_chat_deliveries(
-                        ReplySource::Turn(turn.id),
-                        &[first.clone(), second.clone()],
-                    )
+                let session = storage
+                    .create_session(NewSession {
+                        ..crate::fixtures::new_session(topic.id)
+                    })
                     .await
-                    .unwrap()
-            );
-            assert!(storage.begin_chat_delivery(first.id).await.unwrap());
+                    .unwrap();
+                let thread = ThreadStore::create(
+                    &storage,
+                    NewThread {
+                        session_id: session.id,
+                        agent_id: "gateway".into(),
+                    },
+                )
+                .await
+                .unwrap();
+                let turn = storage
+                    .create_turn(NewTurn {
+                        thread_id: thread.id,
+                        agent_id: "gateway".into(),
+                        state: TurnState::Completed,
+                        user_input: Some("hello".into()),
+                        parent_turn_id: None,
+                    })
+                    .await
+                    .unwrap();
+                let turn_id_str = turn.id.to_string();
+                storage
+                    .with_conn(move |conn| {
+                        conn.execute(
+                            "UPDATE turns SET reply_pending = 'all' WHERE id = ?1",
+                            [turn_id_str],
+                        )
+                    })
+                    .await
+                    .unwrap();
 
-            match kind {
-                Deletion::Conversation => {
-                    assert!(storage.delete_session(session.id).await.unwrap());
-                }
-                Deletion::Topic => {
-                    TopicStore::delete(&storage, topic.id).await.unwrap();
-                }
-                Deletion::Thread => {
-                    assert!(ThreadStore::delete(&storage, thread.id).await.unwrap());
-                }
-                Deletion::Turn => {
-                    let turn_id = turn.id.to_string();
+                let secret_text = format!("private reply {case}");
+                let first = ChatDelivery {
+                    id: Uuid::new_v4(),
+                    session_id: Some(session.id),
+                    turn_id: Some(turn.id),
+                    schedule_id: None,
+                    target: Some(DeliveryTarget::Webhook {
+                        url: "https://chat-1.invalid/hook".into(),
+                    }),
+                    content: secret_text.clone(),
+                    sending: false,
+                };
+                let second = ChatDelivery {
+                    id: Uuid::new_v4(),
+                    session_id: Some(session.id),
+                    turn_id: Some(turn.id),
+                    schedule_id: None,
+                    target: Some(DeliveryTarget::Webhook {
+                        url: "https://chat-2.invalid/hook".into(),
+                    }),
+                    content: secret_text.clone(),
+                    sending: false,
+                };
+                assert!(
                     storage
-                        .with_conn(move |conn| {
-                            conn.execute("DELETE FROM turns WHERE id = ?1", [turn_id])
-                        })
+                        .prepare_chat_deliveries(
+                            ReplySource::Turn(turn.id),
+                            &[first.clone(), second.clone()],
+                        )
+                        .await
+                        .unwrap()
+                );
+                assert!(storage.begin_chat_delivery(first.id).await.unwrap());
+                if matches!(timing, Timing::BetweenFirstAndSecond) {
+                    storage
+                        .settle_chat_delivery(first.id, "sent", None)
                         .await
                         .unwrap();
                 }
-            }
 
-            let pending = storage.pending_chat_deliveries().await.unwrap();
-            assert_eq!(pending.len(), 2, "prepared rows must survive deletion");
-            assert!(pending[0].sending);
-            assert!(!pending[1].sending);
-            assert_eq!(pending[0].content, secret_text);
-            assert_eq!(pending[1].content, secret_text);
-            assert_eq!(pending[0].turn_id, None);
-            assert_eq!(pending[1].turn_id, None);
-            if matches!(kind, Deletion::Conversation | Deletion::Topic) {
-                assert_eq!(pending[0].session_id, None);
-                assert_eq!(pending[1].session_id, None);
-            }
+                match kind {
+                    Deletion::Conversation => {
+                        assert!(storage.delete_session(session.id).await.unwrap());
+                    }
+                    Deletion::Topic => {
+                        TopicStore::delete(&storage, topic.id).await.unwrap();
+                    }
+                    Deletion::Thread => {
+                        assert!(ThreadStore::delete(&storage, thread.id).await.unwrap());
+                    }
+                    Deletion::Turn => {
+                        let turn_id = turn.id.to_string();
+                        storage
+                            .with_conn(move |conn| {
+                                conn.execute("DELETE FROM turns WHERE id = ?1", [turn_id])
+                            })
+                            .await
+                            .unwrap();
+                    }
+                }
 
-            storage
-                .settle_chat_delivery(first.id, "sent", None)
-                .await
-                .unwrap();
-            assert!(storage.begin_chat_delivery(second.id).await.unwrap());
-            storage
-                .settle_chat_delivery(second.id, "sent", None)
-                .await
-                .unwrap();
+                let pending = storage.pending_chat_deliveries().await.unwrap();
+                match timing {
+                    Timing::WhileFirstInFlight => {
+                        assert_eq!(pending.len(), 2, "prepared rows must survive deletion");
+                        assert!(pending[0].sending);
+                        assert!(!pending[1].sending);
+                        assert_eq!(pending[0].content, secret_text);
+                        assert_eq!(pending[1].content, secret_text);
+                        assert_eq!(pending[0].turn_id, None);
+                        assert_eq!(pending[1].turn_id, None);
+                        if matches!(kind, Deletion::Conversation | Deletion::Topic) {
+                            assert_eq!(pending[0].session_id, None);
+                            assert_eq!(pending[1].session_id, None);
+                        }
+                        storage
+                            .settle_chat_delivery(first.id, "sent", None)
+                            .await
+                            .unwrap();
+                    }
+                    Timing::BetweenFirstAndSecond => {
+                        assert_eq!(pending.len(), 1, "waiting second row must survive deletion");
+                        assert!(!pending[0].sending);
+                        assert_eq!(pending[0].content, secret_text);
+                        assert_eq!(pending[0].turn_id, None);
+                        if matches!(kind, Deletion::Conversation | Deletion::Topic) {
+                            assert_eq!(pending[0].session_id, None);
+                        }
+                    }
+                }
+                assert!(storage.begin_chat_delivery(second.id).await.unwrap());
+                storage
+                    .settle_chat_delivery(second.id, "sent", None)
+                    .await
+                    .unwrap();
 
-            assert!(storage.pending_chat_deliveries().await.unwrap().is_empty());
-            let records = storage.list_delivery_records().await.unwrap();
-            assert_eq!(records.len(), 2);
-            for record in &records {
-                assert_eq!(record.status, "sent");
-                assert!(
-                    record.content.is_empty(),
-                    "settled receipt for a deleted conversation/turn must retain no reply text: {:?}",
-                    record.content
-                );
+                assert!(storage.pending_chat_deliveries().await.unwrap().is_empty());
+                let records = storage.list_delivery_records().await.unwrap();
+                assert!(!records.is_empty());
+                for record in &records {
+                    assert_eq!(record.status, "sent");
+                    assert!(
+                        record.content.is_empty(),
+                        "settled receipt for a deleted conversation/turn must retain no reply text: {:?}",
+                        record.content
+                    );
+                }
+                let audit_metadata: Vec<String> = storage
+                    .with_conn(|conn| {
+                        let mut stmt = conn.prepare(
+                            "SELECT metadata_json FROM audit_events WHERE event_kind = 'delivery_recorded'",
+                        )?;
+                        stmt.query_map([], |row| row.get(0))?.collect()
+                    })
+                    .await
+                    .unwrap();
+                for metadata in &audit_metadata {
+                    assert!(
+                        !metadata.contains(&secret_text),
+                        "delivery_recorded audit event must retain no deleted reply text: {metadata}"
+                    );
+                }
             }
         }
     }

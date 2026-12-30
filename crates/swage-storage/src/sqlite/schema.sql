@@ -1173,6 +1173,43 @@ CREATE TRIGGER trg_delivery_record_audit
         );
     END;
 
+-- When a turn or thread is deleted on its own, scrub any chat reply text that
+-- was already logged in delivery_records and its delivery_recorded audit event
+-- before ON DELETE SET NULL clears delivery_records.turn_id.
+CREATE TRIGGER trg_turn_delete_clear_chat_delivery_text
+    BEFORE DELETE ON turns
+    BEGIN
+        UPDATE audit_events
+        SET metadata_json = json_set(metadata_json, '$.content', '')
+        WHERE entity_kind = 'delivery_record'
+          AND event_kind = 'delivery_recorded'
+          AND entity_id IN (
+              SELECT id FROM delivery_records
+              WHERE turn_id = OLD.id AND run_id IS NULL
+          );
+        UPDATE delivery_records
+        SET content = ''
+        WHERE turn_id = OLD.id AND run_id IS NULL;
+    END;
+
+CREATE TRIGGER trg_thread_delete_clear_chat_delivery_text
+    BEFORE DELETE ON threads
+    BEGIN
+        UPDATE audit_events
+        SET metadata_json = json_set(metadata_json, '$.content', '')
+        WHERE entity_kind = 'delivery_record'
+          AND event_kind = 'delivery_recorded'
+          AND entity_id IN (
+              SELECT dr.id FROM delivery_records dr
+              JOIN turns t ON t.id = dr.turn_id
+              WHERE t.thread_id = OLD.id AND dr.run_id IS NULL
+          );
+        UPDATE delivery_records
+        SET content = ''
+        WHERE run_id IS NULL
+          AND turn_id IN (SELECT id FROM turns WHERE thread_id = OLD.id);
+    END;
+
 CREATE TRIGGER trg_channel_inbound_state_audit
     AFTER UPDATE OF state ON channel_inbound_messages
     WHEN OLD.state <> NEW.state
