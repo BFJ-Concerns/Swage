@@ -51,6 +51,122 @@ async fn a_tool_whose_yes_is_forgotten_is_asked_about_again() {
     }
 }
 
+/// A remembered yes to `file_read` leaves `shell_read_only` asking with the
+/// person's chosen wait and expiry; forgetting a yes to `shell_read_only`
+/// mid-turn asks again with that same wait and expiry.
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_a_looking_shell_yes_asks_again_with_the_chosen_wait_and_expiry() {
+    use swage_config::model::{RequireApprovalEntry, RequireApprovalOptions};
+    use swage_core::ApprovalTimeoutPolicy;
+
+    let review = |config: &mut swage_config::ResolvedConfig| {
+        config.runtime.tools.permissions.allow = vec!["file_read".into()];
+        config.runtime.tools.permissions.require_approval =
+            vec![RequireApprovalEntry::WithOptions(RequireApprovalOptions {
+                tool: "file_read".into(),
+                timeout: Some(27),
+                timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
+            })];
+    };
+    let Some(turn) = turn_with(
+        PermissionPreset::Workspace,
+        Some(FOR_THE_CONVERSATION),
+        None,
+        review,
+    )
+    .await
+    else {
+        return;
+    };
+
+    // Remembering file_read alone still makes shell_read_only ask with (27, Interrupt).
+    let file_read: Resource = "tool:file_read".parse().unwrap();
+    let turn = turn.next_remembering(&file_read).await;
+    let first_err = turn
+        .call("shell_read_only", json!({ "command": "ls" }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &first_err,
+            ToolError::RequiresApproval { call }
+                if call.timeout_secs == Some(27)
+                    && call.timeout_policy == Some(ApprovalTimeoutPolicy::Interrupt)
+        ),
+        "expected RequiresApproval with chosen wait and expiry, got: {first_err:?}"
+    );
+
+    // Remembering shell_read_only lets it run without asking, and forgetting it
+    // mid-turn asks again with the person's chosen wait and expiry.
+    let read_shell: Resource = "tool:shell_read_only".parse().unwrap();
+    let turn = turn.next_remembering(&read_shell).await;
+    turn.call("shell_read_only", json!({ "command": "ls" }))
+        .await
+        .unwrap();
+    assert_eq!(questions(&turn), 0);
+
+    forget_what_is_remembered(&turn.state).await;
+    turn.call("shell_read_only", json!({ "command": "ls" }))
+        .await
+        .unwrap();
+    assert_eq!(questions(&turn), 1);
+    {
+        let timers = turn.ctx.person.as_ref().unwrap().timers.lock().unwrap();
+        assert_eq!(
+            timers.as_slice(),
+            &[(Some(27), Some(ApprovalTimeoutPolicy::Interrupt))]
+        );
+    }
+    turn.end().await;
+}
+
+/// Handed-on work follows the same looking-shell rules: denying `file_read`
+/// under `*` refuses `shell_read_only` while keeping `shell_list_only`, and
+/// reviewing `file_read` marks `shell_read_only` as waiting for a yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn handed_on_account_follows_looking_shell_denials_and_reviews() {
+    let Some(turn) = turn_with(PermissionPreset::Workspace, None, None, |config| {
+        config.runtime.tools.permissions.allow = vec!["*".into()];
+        config.runtime.tools.permissions.deny = vec!["file_read".into()];
+    })
+    .await
+    else {
+        return;
+    };
+    let account = turn.reach.as_ref().unwrap().access().now().await;
+    assert_eq!(
+        account.standing(&tool_named("shell_read_only")),
+        Standing::CannotHave
+    );
+    assert_eq!(
+        account.standing(&tool_named("shell_list_only")),
+        Standing::Has
+    );
+    turn.end().await;
+
+    let Some(turn) = turn_with(PermissionPreset::Workspace, None, None, |config| {
+        config.runtime.tools.permissions.allow = vec!["file_read".into()];
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple(
+                "file_read".into(),
+            )];
+    })
+    .await
+    else {
+        return;
+    };
+    let account = turn.reach.as_ref().unwrap().access().now().await;
+    assert_eq!(
+        account.standing(&tool_named("shell_read_only")),
+        Standing::MustAsk
+    );
+    assert_eq!(
+        account.standing(&tool_named("shell_list_only")),
+        Standing::Has
+    );
+    turn.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_whose_yes_is_forgotten_is_shut_to_the_file_tools_too() {
     let Some(turn) = turn(PermissionPreset::Workspace, None).await else {

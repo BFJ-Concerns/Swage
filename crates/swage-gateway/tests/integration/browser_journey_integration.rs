@@ -8481,6 +8481,7 @@ fn browser_permission_bundles_split_read_from_actions() {
         deny: Vec::new(),
         bundles: defaults.bundles.into_iter().collect(),
         require_approval: Vec::new(),
+        ..Default::default()
     };
     assert!(check_permission(&read_only, "browser_snapshot").is_ok());
     assert!(check_permission(&read_only, "browser_navigate").is_ok());

@@ -342,12 +342,27 @@ async fn opening(
     (request.tool_definitions, said)
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_can_still_ask_for_the_full_list() {
+    let mut config = allowing(&["*"]);
+    config.experimentation.locations.insert(
+        crate::experimentation::LOCATION_TOOL_OFFER.into(),
+        swage_config::model::ExperimentLocationConfig {
+            enabled: true,
+            forced_variant: Some("in-full".into()),
+        },
+    );
+    let (tools, _) = opening(config, &[("workflow-authoring", false)]).await;
+    let present = |name: &str| tools.iter().any(|tool| tool["name"] == name);
+    assert!(present("schedule") && present("workflow_list"));
+    assert!(!present("tool_call") && !present("tool_help") && !present("tool_search"));
+}
+
 /// Nothing a new session is sent sends the model to a tool that is left out:
-/// one that cannot work here, or one that comes with a skill that is off,
-/// unless it says how to have it.
+/// whether the model sees a full definition or a short listing.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_in_an_opening_names_a_tool_left_out_of_it() {
-    let groups: [&[&str]; 4] = [
+    let groups: [&[&str]; 3] = [
         &["web_search"],
         &["python_execute"],
         &[
@@ -355,15 +370,6 @@ async fn nothing_in_an_opening_names_a_tool_left_out_of_it() {
             "browser_snapshot",
             "browser_act",
             "browser_hand_over",
-        ],
-        &[
-            "workflow",
-            "workflow_list",
-            "workflow_save",
-            "workflow_hold",
-            "workflow_question",
-            "workflow_run_account",
-            "run_event_post",
         ],
     ];
     let opening_without = async |left_out: &[usize]| {
@@ -387,39 +393,28 @@ async fn nothing_in_an_opening_names_a_tool_left_out_of_it() {
         } else {
             std::env::current_exe().unwrap().display().to_string()
         });
-        let skills: &[_] = if left_out.contains(&3) {
-            &[("email", true), ("workflow-authoring", false)]
-        } else {
-            &[("email", true)]
-        };
-        Box::pin(opening(config, skills)).await
+        Box::pin(opening(config, &[("email", true)])).await
     };
     let mut wrong = Vec::new();
-    for left_out in [&[][..], &[0], &[1], &[2], &[3], &[0, 1, 2, 3]] {
+    for left_out in [&[][..], &[0], &[1], &[2], &[0, 1, 2]] {
         let (tools, said) = opening_without(left_out).await;
         for (index, group) in groups.iter().enumerate() {
             let is_left_out = left_out.contains(&index);
             for tool in *group {
-                let is_listed = tools.iter().any(|listed| listed["name"] == *tool);
+                let is_listed = tools.iter().any(|listed| listed["name"] == *tool)
+                    || said.iter().any(|text| {
+                        text.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                            .any(|word| word == *tool)
+                    });
                 assert_eq!(is_listed, !is_left_out, "{tool}, {left_out:?}");
             }
             if !is_left_out {
                 continue;
             }
-            // `workflow` is an ordinary word too, and a family is named by
-            // what its names begin with.
-            let names = group.iter().map(|tool| match *tool {
-                "workflow" => "`workflow`".to_owned(),
-                tool => format!(r"\b{tool}\b"),
-            });
+            let names = group.iter().map(|tool| format!(r"\b{tool}\b"));
             let names = names.chain((index == 2).then(|| r"\bbrowser_\*".to_owned()));
             let names = regex::Regex::new(&names.collect::<Vec<_>>().join("|")).unwrap();
             for text in &said {
-                // Naming it so has it listed, which would not make one work
-                // that cannot work here.
-                if index == 3 && text.contains("`tool:workflow_") {
-                    continue;
-                }
                 let paragraphs = text.split("\n\n").filter(|text| names.is_match(text));
                 wrong.extend(paragraphs.map(|text| format!("without {left_out:?}: {text}")));
             }
@@ -486,11 +481,8 @@ async fn a_tool_whose_program_may_not_be_run_is_not_offered() {
     }
 }
 
-/// The tools for writing and tending a workflow are sent with the skill that
-/// explains them, so switching it off leaves them out, except for an agent set
-/// up with them.
 #[tokio::test(flavor = "multi_thread")]
-async fn tools_for_writing_workflows_come_with_the_skill_or_by_name() {
+async fn workflow_tools_remain_available_without_the_authoring_skill() {
     let writing = [
         "workflow",
         "workflow_list",
@@ -507,7 +499,7 @@ async fn tools_for_writing_workflows_come_with_the_skill_or_by_name() {
     let has = |told: &[String], tool: &str| told.iter().any(|name| name == tool);
     for tool in writing {
         assert!(has(&told, tool), "{tool}");
-        assert!(!has(&without, tool), "{tool}");
+        assert!(has(&without, tool), "{tool}");
         assert!(has(&named, tool), "{tool}");
     }
     for tool in ["workflow_run", "workflow_run_status"] {
@@ -1005,5 +997,164 @@ async fn tool_context_working_directory_is_passed_during_tool_execution() {
     assert!(
         std::path::Path::new(path_str).is_absolute(),
         "working_directory should be an absolute path, got: {path_str}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
+    use crate::test_support::CapturingMultiRoundProvider;
+    use serde_json::{Value, json};
+    use swage_context::tokeniser::Tokeniser;
+    use swage_core::ToolReplayPart;
+
+    let mut config = allowing(&["*"]);
+    config.runtime.tools.permissions.deny = vec!["file_edit".to_owned()];
+    let calls = [
+        (
+            "tool_search",
+            json!({"query":"standing schedules","kind":"tool"}),
+        ),
+        ("tool_help", json!({"tool":"schedule"})),
+        ("tool_help", json!({"tool":"schedule","operation":"list"})),
+        ("tool_call", json!({"arguments":{}})),
+        ("tool_call", json!({"tool":"schedule","arguments":"broken"})),
+        (
+            "tool_call",
+            json!({"tool":"mcp__session__schedule","arguments":"{\"action\":\"list\"}"}),
+        ),
+        ("tool_search", json!({"query":"workflow_list"})),
+        ("tool_search", json!({"query":"research","kind":"skill"})),
+        ("tool_search", json!({"query":"file_edit","kind":"tool"})),
+        ("tool_help", json!({"tool":"file_edit"})),
+        (
+            "tool_help",
+            json!({"tool":"topic","operation":"create_topic"}),
+        ),
+        ("tool_help", json!({"tool":"schedule","whole":true})),
+    ];
+    let call_count = calls.len();
+    let mut rounds = calls
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, arguments))| {
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: format!("c{i}"),
+                    name: name.into(),
+                    arguments,
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]
+        })
+        .collect::<Vec<_>>();
+    for _ in 0..2 {
+        rounds.push(vec![
+            StreamChunk::Delta {
+                content: "done".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]);
+    }
+    let (provider, requests) = CapturingMultiRoundProvider::new(rounds);
+    let (state, topic, _root) = install(&config, &[("workflow-authoring", false)], provider).await;
+    let session = state
+        .storage
+        .create_session(new_session(topic.id))
+        .await
+        .unwrap();
+    ThreadStore::create(
+        state.storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    for prompt in ["List my schedules.", "Thanks."] {
+        process_turn(
+            &state,
+            session.id,
+            None,
+            TurnInput::from(prompt),
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let requests = requests.lock().unwrap();
+    let first = &requests[0];
+    let tokeniser = crate::turn::assembly_tokeniser(&config);
+    let tokens = tokeniser.count_messages(&first.messages)
+        + tokeniser.count_text(&serde_json::to_string(&first.tool_definitions).unwrap());
+    assert!(tokens < 10500, "New conversation takes {tokens} tokens");
+    assert!(
+        first
+            .tool_definitions
+            .iter()
+            .all(|tool| tool["name"] != "schedule")
+    );
+    assert!(
+        first
+            .tool_definitions
+            .iter()
+            .any(|tool| tool["name"] == "skill_activate")
+    );
+    for request in requests.iter().skip(1) {
+        assert_eq!(request.tool_definitions, first.tool_definitions);
+    }
+    let results = requests[call_count]
+        .messages
+        .iter()
+        .filter_map(|message| message.tool_replay())
+        .flatten()
+        .filter_map(|part| match part {
+            ToolReplayPart::ToolResult {
+                content, is_error, ..
+            } => Some((
+                *is_error,
+                serde_json::from_str::<Value>(content).unwrap_or_else(|_| json!(content)),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), call_count, "{results:?}");
+    assert_eq!(
+        results[0].1["matches"][0]["name"], "schedule",
+        "{:?}",
+        results[0]
+    );
+    assert!(
+        results[1].1["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|operation| operation["name"] == "list")
+    );
+    let fields = &results[2].1["arguments_schema"]["properties"];
+    assert_eq!(fields["action"]["enum"], json!(["list"]));
+    assert!(fields.get("cron").is_none());
+    assert!(results[3].0 && results[4].0);
+    assert!(!results[5].0, "{:?}", results[5]);
+    assert_eq!(results[6].1["matches"][0]["name"], "workflow_list");
+    assert_eq!(results[7].1["matches"][0]["kind"], "skill");
+    assert_eq!(results[7].1["matches"][0]["name"], "research");
+    let matches = results[8].1["matches"].as_array().unwrap();
+    assert!(matches.iter().all(|tool| tool["name"] != "file_edit"));
+    assert!(results[9].0);
+    let create = jsonschema::validator_for(&results[10].1["arguments_schema"]).unwrap();
+    assert!(create.is_valid(&json!({"operation":"create_topic","body":{"name":"Work"}})));
+    assert!(!create.is_valid(&json!({"operation":"create_topic"})));
+    assert!(!create.is_valid(&json!({"operation":"delete_topic","body":{"name":"Work"}})));
+    assert!(
+        results[11].1["arguments_schema"]["properties"]
+            .get("cron")
+            .is_some()
     );
 }

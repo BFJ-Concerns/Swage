@@ -15,7 +15,7 @@ use swage_protocol::client::context::ToolWithoutEffect;
 use swage_protocol::client::settings_labels::SETTINGS_DOCUMENT;
 use swage_storage::{AgentDefinition, NewAgentDefinition};
 use swage_tool::context::ToolContext;
-use swage_tool::normalisation::{IgnoredArguments, without_ignored_arguments};
+use swage_tool::normalisation::IgnoredArguments;
 use swage_tool::tool::ToolDisplayHints;
 use uuid::Uuid;
 
@@ -584,27 +584,23 @@ impl Tool for AgentDefinitionTool {
         })
     }
 
-    fn normalise_call(&self, params: Value) -> Value {
-        without_ignored_arguments(
-            params,
-            "action",
-            &[IgnoredArguments {
-                action: "list",
-                arguments: &[
-                    "id",
-                    "scope",
-                    "display_name",
-                    "description",
-                    "instructions",
-                    "model_id",
-                    "light_work",
-                    "tool_permissions",
-                    "skills",
-                    "output_schema",
-                    "output_max_retries",
-                ],
-            }],
-        )
+    fn ignored_arguments(&self) -> &[IgnoredArguments] {
+        &[IgnoredArguments {
+            action: "list",
+            arguments: &[
+                "id",
+                "scope",
+                "display_name",
+                "description",
+                "instructions",
+                "model_id",
+                "light_work",
+                "tool_permissions",
+                "skills",
+                "output_schema",
+                "output_max_retries",
+            ],
+        }]
     }
 
     fn requires_device_execution(&self) -> bool {

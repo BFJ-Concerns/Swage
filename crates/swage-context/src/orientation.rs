@@ -4,8 +4,10 @@
 //! (an agent running on Swage), the tools the session's agent definition
 //! names that it was not given, place (topic, working directory, session
 //! time, channel), what SSH can do from a sandboxed command, and capability
-//! (the skills available to activate). Operator instructions layer after it
-//! by priority and extend the baseline rather than replacing it.
+//! (the skills available to activate, or for a session that finds its tools
+//! when it needs them, the list of the tools and skills it was not sent
+//! whole). Operator instructions layer after it by priority and extend the
+//! baseline rather than replacing it.
 //!
 //! The identity text, the tool preferences, the section on tools not given,
 //! the paragraphs on missing workspaces and the SSH guidance are
@@ -125,10 +127,13 @@ pub struct AvailableSkill {
 
 // ── Element ───────────────────────────────────────────────────────────────────
 
-/// Identity, record coverage and how tool calls are decided. Every kind of
-/// session reads it, attended or not, so nothing here assumes a person is in
-/// the conversation: an unattended call that needs the person's yes leaves its
-/// question with them and does not run.
+/// Identity, record coverage and platform notes. Every kind of session reads
+/// it, attended or not, so nothing here assumes a person is in the
+/// conversation. One more paragraph follows it in the same part: which tools
+/// are the session's ([`TOOLS_SENT_WHOLE`] or [`TOOLS_FOUND_WHEN_NEEDED`])
+/// and how a call is decided ([`CALLS_DECIDED`]), where an unattended call
+/// that needs the person's yes leaves its question with them and does not
+/// run.
 const IDENTITY: &str = "\
 You are an agent running on Swage, a platform that runs agents on its \
 operator's own machine. The operator is the person this installation belongs \
@@ -148,18 +153,63 @@ wrote, so leave secret values out of them.
 
 Swage may add a platform note to the end of a message, after its sender's \
 own words. Where a note says that something you were told here has changed, \
-what the note says holds from there on.
+what the note says holds from there on.";
 
+/// Which tools are the session's, for a session sent every one of them whole.
+/// It opens the identity's last paragraph, and [`CALLS_DECIDED`] closes it.
+const TOOLS_SENT_WHOLE: &str = "\
 Your tools are the ones listed with this request, less any that a platform \
 note has since withdrawn. Each description says what its tool is for. A \
 description may name another tool as the one a neighbouring job belongs to; \
-you have that tool only if it is itself one of yours. A call may be held \
-until the operator approves or rejects it, or refused outright because it \
-reaches past what this session is allowed. A rejection or a refusal is a \
-decision about that action, not a fault to retry: carry on with the task in a \
-way that does not need the action, or say what could not be done. Relative \
-paths in tool calls resolve against the directory \"Where you are\" names, \
-unless a tool's description says otherwise.";
+you have that tool only if it is itself one of yours.";
+
+/// The same, for a session sent its common tools whole and the rest as the
+/// list [`crate::tool_discovery::listing`] writes. It stands where
+/// [`TOOLS_SENT_WHOLE`] would, so a session reads one of the two and never
+/// both. It says which tool is called how, since a model can call by name
+/// only a tool whose definition its request carries, and it gives the reason
+/// for the short list, so that a model reads up on a tool when the work
+/// reaches it and not on all of them at the start. A tool the list leaves
+/// out is read up and called by its name like one the list holds, so the
+/// search is for a job whose tool the model cannot name, and is no step
+/// every call has to take. The three tools it names are
+/// [`crate::tool_discovery`]'s, which holds their names to this text.
+const TOOLS_FOUND_WHEN_NEEDED: &str = "\
+Your tools come in two groups, less any that a platform note has since \
+withdrawn. The tools listed with this request carry their full descriptions: \
+call them by name. Your other tools are kept out of the request so that a \
+conversation starts small, and \"More tools and skills\" below names as many \
+of them as it has room for. For any of those other tools, on that list or \
+not, `tool_help` with its name returns its description and its arguments and \
+runs nothing, and `tool_call` calls it; where you already know its \
+arguments, go straight to `tool_call`. Where you do not know which tool does \
+a job, `tool_search` looks through every tool and skill you may use now, \
+including any that the list leaves out or that came after it. A description \
+may name another tool as the one a neighbouring job belongs to; you have \
+that tool only if it is listed with this request, is on the list below, or \
+`tool_help` returns it for that name.";
+
+/// How a call is decided and where its paths resolve, which holds however the
+/// session's tools reached it.
+const CALLS_DECIDED: &str = "\
+A call may be held until the operator approves or rejects it, or refused \
+outright because it reaches past what this session is allowed. A rejection \
+or a refusal is a decision about that action, not a fault to retry: carry on \
+with the task in a way that does not need the action, or say what could not \
+be done. Relative paths in tool calls resolve against the directory \"Where \
+you are\" names, unless a tool's description says otherwise.";
+
+/// What a session is told above the skills it can load, where it can load
+/// them itself. The full list and the short one both say it, so that a skill
+/// is loaded the same way whichever a session was sent.
+pub(crate) const SKILL_LOADING: &str = "\
+Each line below gives a skill's name and what it is for, not its \
+instructions. When a skill fits the task and you cannot see its \
+instructions, call `skill_activate` with its name. You already have them \
+where text beginning \"Active skill:\" gives that name, or where the result \
+of an earlier call holds them; they stay in force for the whole \
+conversation, so go on from them. Resolve relative paths in a skill's \
+instructions from the directory given with them.";
 
 /// The registered-secrets section: how a secret is used (by reference) and
 /// which offered tools resolve one. Stated to every session, so a secret
@@ -501,6 +551,10 @@ pub struct OrientationElement {
     /// not given, each with why; empty for a session under no definition,
     /// and for one whose definition names nothing to no effect.
     tools_without_effect: Vec<ToolWithoutEffect>,
+    /// The list of the tools and skills the session was not sent whole, for
+    /// a session that finds them when it needs them; `None` for one sent
+    /// every tool whole.
+    tool_listing: Option<String>,
 }
 
 impl OrientationElement {
@@ -516,7 +570,17 @@ impl OrientationElement {
             offered_tools,
             secret_reference_parameters,
             tools_without_effect: Vec::new(),
+            tool_listing: None,
         }
+    }
+
+    /// Tell the session that it was sent its common tools whole and finds
+    /// the rest when it needs them. `listing` is what
+    /// [`crate::tool_discovery::listing`] wrote of the rest, and it stands
+    /// in place of the list of available skills, whose skills it holds.
+    pub fn with_tool_listing(mut self, listing: String) -> Self {
+        self.tool_listing = Some(listing);
+        self
     }
 
     /// Tell the session which tools its agent's definition names that it was
@@ -530,10 +594,15 @@ impl OrientationElement {
     /// The blocks in reading order, each a part a conversation can be told
     /// of alone when it changes.
     fn blocks(&self) -> Vec<OpeningPart> {
+        let tools = if self.tool_listing.is_some() {
+            TOOLS_FOUND_WHEN_NEEDED
+        } else {
+            TOOLS_SENT_WHOLE
+        };
         let mut blocks = vec![OpeningPart::new(
             "identity",
             "What Swage is and how your tools work",
-            IDENTITY,
+            format!("{IDENTITY}\n\n{tools} {CALLS_DECIDED}"),
         )];
 
         let mut preferences = vec![PREFERENCES_OPENING];
@@ -655,18 +724,20 @@ impl OrientationElement {
             ));
         }
 
-        if !self.available_skills.is_empty() {
+        if let Some(listing) = &self.tool_listing {
+            blocks.push(OpeningPart::new(
+                "tool_listing",
+                crate::tool_discovery::LISTING_LABEL,
+                listing.as_str(),
+            ));
+        } else if !self.available_skills.is_empty() {
             let mut skills = String::from("## Skills available in this session\n");
             skills.push_str(if self.offered_tools.contains("skill_activate") {
-                "Each line below gives a skill's name and what it is for, not its instructions. \
-                 When a skill fits the task and you cannot see its instructions, call \
-                 `skill_activate` with its name. You already have them where text beginning \
-                 \"Active skill:\" gives that name, or where the result of an earlier call holds \
-                 them; they stay in force for the whole conversation, so go on from them. Resolve \
-                 relative paths in a skill's instructions from the directory given with them.\n"
+                SKILL_LOADING
             } else {
-                "The operator can load a skill by typing a slash and its name.\n"
+                "The operator can load a skill by typing a slash and its name."
             });
+            skills.push('\n');
             for skill in &self.available_skills {
                 skills.push_str(&format!("- {} — {}\n", skill.name, skill.trigger));
             }
@@ -722,7 +793,9 @@ impl ContextElement for OrientationElement {
         if self.environment.sandboxed_ssh.is_some() {
             parts.push("SSH access".to_string());
         }
-        if !self.available_skills.is_empty() {
+        if self.tool_listing.is_some() {
+            parts.push("more tools and skills".to_string());
+        } else if !self.available_skills.is_empty() {
             parts.push(format!("{} available skills", self.available_skills.len()));
         }
         parts.join(", ")
@@ -993,6 +1066,51 @@ mod tests {
         let text = offered.content()[0].text_content();
         assert!(text.contains("call `skill_activate`"));
         assert!(!text.contains("operator can load"));
+    }
+
+    /// A session reads one account of which tools are its own. Sent every
+    /// tool whole, it is told they are the ones listed with the request, and
+    /// its skills are listed as they were. Sent a short list, it is told of
+    /// the two groups and of each tool that reaches the second one, and the
+    /// list stands where the skills were.
+    #[test]
+    fn a_session_is_told_of_its_tools_the_way_they_were_sent() {
+        use crate::tool_discovery::{CALL_TOOL, HELP_TOOL, LISTING_LABEL, SEARCH_TOOL};
+        let skills = || {
+            vec![AvailableSkill {
+                name: "release-notes".into(),
+                trigger: "drafting release notes for a tagged build".into(),
+            }]
+        };
+        let offered = || BTreeSet::from(["skill_activate".to_string()]);
+
+        let whole =
+            OrientationElement::new(bare_environment(), skills(), offered(), BTreeMap::new());
+        let text = whole.content()[0].text_content();
+        assert!(text.contains(TOOLS_SENT_WHOLE), "{text}");
+        assert!(text.contains("## Skills available in this session"));
+        for name in [SEARCH_TOOL, HELP_TOOL, CALL_TOOL] {
+            assert!(!text.contains(name), "{name}: {text}");
+        }
+
+        let listing = format!("## {LISTING_LABEL}\n- schedule — Runs work on a clock.");
+        let found =
+            OrientationElement::new(bare_environment(), skills(), offered(), BTreeMap::new())
+                .with_tool_listing(listing.clone());
+        let text = found.content()[0].text_content();
+        assert!(!text.contains(TOOLS_SENT_WHOLE), "{text}");
+        assert!(!text.contains("## Skills available in this session"));
+        assert!(text.contains(&listing), "{text}");
+        assert!(text.contains(CALLS_DECIDED), "{text}");
+        // A renamed tool, or a renamed list, fails here and does not leave
+        // the paragraph sending a model to something that is not there.
+        for name in [SEARCH_TOOL, HELP_TOOL, CALL_TOOL] {
+            assert!(
+                TOOLS_FOUND_WHEN_NEEDED.contains(&format!("`{name}`")),
+                "{name}"
+            );
+        }
+        assert!(TOOLS_FOUND_WHEN_NEEDED.contains(&format!("\"{LISTING_LABEL}\"")));
     }
 
     #[test]

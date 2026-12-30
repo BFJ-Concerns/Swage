@@ -2151,7 +2151,7 @@ async fn coordinate_turn(
     if !matches!(settled, Ok(SettledDispatcher::Ready(_))) {
         state.plugins.stop_kept(session_id);
     }
-    let dispatcher_build = match settled? {
+    let mut dispatcher_build = match settled? {
         SettledDispatcher::Ready(build) => *build,
         SettledDispatcher::Ended => return Ok(()),
     };
@@ -2172,6 +2172,17 @@ async fn coordinate_turn(
     let operator_guidance = operator_guidance_rules(Some(swage_root), &workspace_policy);
     let hierarchy = configuration_hierarchy(swage_root, &scope, Some(&session.agent_id));
 
+    let tokeniser = assembly_tokeniser(&config);
+    let listing;
+    (dispatcher_build.dispatcher, listing) = discovery::prepare(
+        dispatcher_build.dispatcher,
+        context_choices.offer,
+        &config,
+        standing_opening.as_ref(),
+        &available_skills,
+        &tokeniser,
+    )
+    .await;
     let lent = opening::lent(&workspace_policy, reference_materials.as_ref());
     let elements = build_assembly_elements(
         &config.instructions,
@@ -2182,6 +2193,7 @@ async fn coordinate_turn(
         reference_materials,
         environment,
         available_skills,
+        listing,
         offered_tools,
         config.tools_without_effect.clone(),
         config.default_model_id(),
@@ -2213,7 +2225,6 @@ async fn coordinate_turn(
             return Err(error.into());
         }
     };
-    let tokeniser = assembly_tokeniser(&config);
 
     let mut context_program = heap_future::build(|| {
         ContextProgram::select(

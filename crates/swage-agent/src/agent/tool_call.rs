@@ -119,18 +119,21 @@ impl Agent {
 
     /// Read a call before the steps after the model call see it. The provider
     /// owns the id, even when the arguments supply the tool to call.
-    pub(super) fn resolve_call(&self, call: &ToolCall) -> Result<Option<ToolCall>, AgentError> {
-        let Some(dispatcher) = &self.tool_dispatcher else {
-            return Ok(None);
-        };
-        Ok(dispatcher
+    pub(super) fn resolve_call(&self, call: &ToolCall) -> Option<ToolCall> {
+        // A malformed route has no target to show. Leave that call intact
+        // so run_tool_call can record it and return the decoder's error to
+        // the model, just like any other argument error.
+        let target = self
+            .tool_dispatcher
+            .as_ref()?
             .registry()
-            .resolve_call(&call.name, &call.arguments)?
-            .map(|target| ToolCall {
-                call_id: call.call_id.clone(),
-                name: target.tool,
-                arguments: target.arguments,
-            }))
+            .resolve_call(&call.name, &call.arguments)
+            .ok()??;
+        Some(ToolCall {
+            call_id: call.call_id.clone(),
+            name: target.tool,
+            arguments: target.arguments,
+        })
     }
 
     /// Run `call`, the turn's `position`th, raised in `round`, over
@@ -231,6 +234,13 @@ impl Agent {
 
         // PreToolUse hook — may block, request approval, or proceed.
         let dispatch_result = async {
+            if let Some(dispatcher) = &self.tool_dispatcher
+                && let Err(error) = dispatcher
+                    .registry()
+                    .resolve_call(&call.name, &call.arguments)
+            {
+                return tool_dispatch_result(Err(error));
+            }
             Ok(
                 match self
                     .dispatch_pre_tool_use(&call.name, &call.arguments)

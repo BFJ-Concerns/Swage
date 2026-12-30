@@ -2286,6 +2286,7 @@ The shipped locations:
 |---|---|---|
 | `context.assembly` | How a turn's context is put together | The assembly `[context] assembly` names, then those in `[context] alternatives`: see [Alternatives](#alternatives) |
 | `context.working_norms` | The working-norms text a model is given | `authored-v1`, `family-fallback` |
+| `context.tool_offer` | How much of the tool list a [new conversation receives](#what-a-conversation-opens-with) | `discover`, and `in-full` once the location has an entry of its own |
 | `context.opening` | Whether a conversation goes on [opening as it was first sent](#what-a-conversation-opens-with) | `kept-as-first-sent`, and `built-each-turn` once the location has an entry of its own |
 | `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
@@ -2422,6 +2423,24 @@ file can force a variant the global file leaves to chance, and an agent file
 can disable a location the topic file enables.
 
 ## What a conversation opens with
+
+By default a conversation starts with common tools and a short list of
+other tools and skills. The agent can search by name or purpose
+(`tool_search`), read the arguments for a tool or just one of its operations
+(`tool_help`) and call a tool by name (`tool_call`). Search covers even the
+names that did not fit. Loading a skill still takes `skill_activate`.
+Permissions, approval and the record of a call follow the tool that runs.
+A session with only a few tools or without access to search and help keeps
+the full list.
+
+To compare with sending every definition, start a new conversation after
+setting this in `config.toml`.
+
+```toml
+[experimentation.locations."context.tool_offer"]
+enabled = true
+forced_variant = "in-full"
+```
 
 A request opens with the tool definitions, then the system messages the
 elements render. A turn sends the opening its thread already stands on, so a
@@ -6741,25 +6760,31 @@ device running this release has it too.
 `shell_read_only` and `shell_list_only` confine themselves, in or out of the sandbox
 (`SandboxPolicy::looks_only`, `swage_sandbox::looking_shell`): Landlock leaves
 readable `LookOnly::places` and the machine's program directories, listable
-`LookOnly::listed`, writable nothing, and a seccomp filter refuses sockets and
+`LookOnly::listed` (and `LookOnly::closed`, whose files cannot be read),
+writable nothing, and a seccomp filter refuses sockets and
 changes to a file's metadata. Where the kernel lacks what that takes
 (`KernelRefusals::holds_to_looking`) a call takes one `rg` or `ls` command and
-no shell syntax (`tool/lone_command.rs`). The gateway's own executable runs it
-as the bundled ripgrep or its own listing, and checks each path it opens itself
-(`swage_sandbox::held_program`, `ripgrep::main_held`). `ls` and `rg --files`
-need a folder to be listable and a search needs it readable. The one pipe
-taken is `tail -c +N -- <path> | head -c M`, the command a result's follow-up
-gives, so that a follow-up works on either kind of system. For a session on a
-paired device, that device's kernel decides, and the device checks the command.
-Name a further folder in `needs` as `folder.read:<path>`. Each is unlisted, and
-still callable, beside a shell that does more and runs without asking.
+no shell syntax (`tool/lone_command.rs`), without reading system files. The
+gateway's own executable runs it as the bundled ripgrep or its own listing,
+and checks each path it opens itself (`swage_sandbox::held_program`,
+`ripgrep::main_held`): `ls` and `rg --files` need a folder to be listable
+(reading only ignore files that are themselves readable), a content search
+with `rg` needs it readable, and the one pipe taken is
+`tail -c +N -- <path> | head -c M`, the command a result's follow-up gives to
+continue a saved result, which needs the saved file readable. For a session
+on a paired device, that device's kernel decides, and the device checks the
+command. Name a further folder in `needs` as `folder.read:<path>`. Each is
+unlisted, and still callable, beside a shell that does more and runs without
+asking.
 
 `permission.rs` reads `file_list` and `file_search`, tools of 0.4.0 and
 earlier, as `shell_list_only` and `shell_read_only` in every rule: allow,
-deny, approval and bundle. A denial of `file_read` or `file_list` also
-withholds `shell_read_only`, except where `*` or the name `file_search` grants
-it (`permission::withholds`). A review asked for on either holds for
-`shell_read_only` too.
+deny, approval and bundle (including a bundle that shares either old name).
+A denial of `file_read` or `file_list` also withholds `shell_read_only`,
+including under `*`, except where `file_search` or `shell_read_only` itself
+grants it (`permission::withholds`). A review asked for on `file_read`,
+`file_list` or `shell_list_only` holds for `shell_read_only` too, with each
+tool checked against its own remembered answers.
 
 A result's `follow_up` fields name a tool the agent holds: where it lacks
 `file_read`, the dispatcher gives the same read as a command of a shell it
@@ -6990,13 +7015,8 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 ### Workflow
 
-A tool that serves the users of a skill says so (`Tool::comes_with_a_skill`)
-and is unlisted unless a skill that is on names it in its frontmatter's
-`tools` or the agent's allow list names it; its grant stands, a call reaches
-it, and a run that names it in `needs` is told of it. `workflow_list`,
-`workflow_save`, `workflow_hold`, `workflow_run_account`, `run_event_post`,
-`workflow` and `workflow_question` are such tools, named by
-`workflow-authoring`, which ships on.
+The workflow tools are available under the session's usual permissions
+even when the Workflow Authoring skill is off. The skill supplies guidance.
 
 | Tool | Use |
 |---|---|

@@ -4,9 +4,9 @@
 //! for. A provider adapter may send the model a reduced form of the schema,
 //! and a model may fill every declared argument whichever action it means,
 //! so a call that could only mean one thing arrives carrying arguments that
-//! action never reads. A tool that can say which those are overrides
-//! [`Tool::normalise_call`](crate::tool::Tool::normalise_call) to discard
-//! them. Most tools have no such arguments and keep the default, which
+//! action never reads. A tool that can say which those are declares them in
+//! [`Tool::ignored_arguments`](crate::tool::Tool::ignored_arguments) for both
+//! normalisation and help. Most tools have no such arguments and keep the default, which
 //! returns the arguments unchanged.
 //!
 //! Where it runs, and what sees its result:
@@ -62,8 +62,8 @@
 //! }];
 //!
 //! // the tool's `Tool` implementation
-//! fn normalise_call(&self, params: Value) -> Value {
-//!     without_ignored_arguments(params, "action", definition::IGNORED)
+//! fn ignored_arguments(&self) -> &[IgnoredArguments] {
+//!     definition::IGNORED
 //! }
 //! ```
 //!

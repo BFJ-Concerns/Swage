@@ -261,6 +261,11 @@ impl Listing {
         if self.paths.is_empty() {
             self.paths.push(PathBuf::from("."));
         }
+        for path in &mut self.paths {
+            if path.is_relative() && path.starts_with("~") {
+                *path = Path::new(".").join(&*path);
+            }
+        }
         let mut code = 0;
         let (mut alone, mut folders) = (Vec::new(), Vec::new());
         for path in &self.paths {

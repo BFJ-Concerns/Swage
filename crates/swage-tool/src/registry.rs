@@ -41,6 +41,9 @@ impl OfferedTools {
 /// ([`crate::configuration::RESOURCES`]) and is not repeated here.
 const PROTECTED_NAMES: &[&str] = &[
     "skill_activate",
+    "tool_search",
+    "tool_help",
+    "tool_call",
     "memory_read",
     "memory_write",
     "memory_save",
@@ -73,11 +76,15 @@ const PROTECTED_NAMES: &[&str] = &[
 /// Every reserved name: the built-in tools above and each configuration
 /// resource's tool.
 fn protected_names() -> impl Iterator<Item = &'static str> {
-    PROTECTED_NAMES.iter().copied().chain(
-        crate::configuration::RESOURCES
-            .iter()
-            .map(|resource| resource.kind()),
-    )
+    PROTECTED_NAMES
+        .iter()
+        .copied()
+        .chain(
+            crate::configuration::RESOURCES
+                .iter()
+                .map(|resource| resource.kind()),
+        )
+        .chain(crate::operation::reserved())
 }
 
 /// Whether `name` is a built-in tool's: reserved on every host, whether or
@@ -131,7 +138,7 @@ impl ToolRegistry {
         let name = &route.definition.name;
         if name.is_empty()
             || self.route.is_some()
-            || self.is_protected(name)
+            || (self.is_protected(name) && name != "tool_call")
             || self.tools.contains_key(name)
         {
             return Err(ToolError::InvalidParameters {

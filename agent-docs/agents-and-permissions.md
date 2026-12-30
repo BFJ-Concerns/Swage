@@ -2285,6 +2285,7 @@ The shipped locations:
 |---|---|---|
 | `context.assembly` | How a turn's context is put together | The assembly `[context] assembly` names, then those in `[context] alternatives`: see [Alternatives](#alternatives) |
 | `context.working_norms` | The working-norms text a model is given | `authored-v1`, `family-fallback` |
+| `context.tool_offer` | How much of the tool list a [new conversation receives](#what-a-conversation-opens-with) | `discover`, and `in-full` once the location has an entry of its own |
 | `context.opening` | Whether a conversation goes on [opening as it was first sent](#what-a-conversation-opens-with) | `kept-as-first-sent`, and `built-each-turn` once the location has an entry of its own |
 | `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
@@ -2421,6 +2422,24 @@ file can force a variant the global file leaves to chance, and an agent file
 can disable a location the topic file enables.
 
 ## What a conversation opens with
+
+By default a conversation starts with common tools and a short list of
+other tools and skills. The agent can search by name or purpose
+(`tool_search`), read the arguments for a tool or just one of its operations
+(`tool_help`) and call a tool by name (`tool_call`). Search covers even the
+names that did not fit. Loading a skill still takes `skill_activate`.
+Permissions, approval and the record of a call follow the tool that runs.
+A session with only a few tools or without access to search and help keeps
+the full list.
+
+To compare with sending every definition, start a new conversation after
+setting this in `config.toml`.
+
+```toml
+[experimentation.locations."context.tool_offer"]
+enabled = true
+forced_variant = "in-full"
+```
 
 A request opens with the tool definitions, then the system messages the
 elements render. A turn sends the opening its thread already stands on, so a

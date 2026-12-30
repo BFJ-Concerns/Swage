@@ -246,7 +246,7 @@ impl HostedTurn {
         round: usize,
         withdrawn: impl Future<Output = ()>,
     ) -> Result<HostedToolResult, AgentError> {
-        let target = self.agent.resolve_call(call)?;
+        let target = self.agent.resolve_call(call);
         let call = target.as_ref().unwrap_or(call);
         tokio::pin!(withdrawn);
         let _slot = tokio::select! {
