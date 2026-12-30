@@ -1751,4 +1751,151 @@ mod tests {
             .unwrap();
         assert!(recorded.is_empty());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn withdrawing_a_hosted_call_while_asking_leaves_later_approvals_open() {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(NewSession {
+                agent_id: "agent".into(),
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
+        let thread = ThreadStore::create(
+            storage.as_ref(),
+            NewThread {
+                session_id: session.id,
+                agent_id: "agent".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "agent".into(),
+                state: TurnState::Processing,
+                user_input: Some("go".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let mut registry = swage_tool::registry::ToolRegistry::new();
+        registry.register(Arc::new(Leaky)).unwrap();
+        let dispatcher = ToolDispatcher::new(
+            Arc::new(registry),
+            PermissionConfig {
+                allow: vec!["leaky".into()],
+                require_approval: vec![RequireApprovalEntry {
+                    tool_name: "leaky".into(),
+                    timeout_secs: None,
+                    timeout_policy: None,
+                }],
+                ..PermissionConfig::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        );
+        let (asked_tx, mut asked_rx) = mpsc::unbounded_channel();
+        let registrar: ApprovalChannelRegistrar = Arc::new(move |id, sender| {
+            let _ = asked_tx.send((id, sender));
+            crate::approval::ApprovalChannelRegistration::default()
+        });
+        let agent = Agent {
+            config: Arc::new(
+                AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]),
+            ),
+            provider: Arc::new(swage_provider::UnsupportedLlmProvider::new("not called")),
+            storage: Arc::clone(&storage) as Arc<dyn Storage>,
+            tool_dispatcher: Some(dispatcher),
+            hook_registry: None,
+            leak_detector: None,
+            approval_registrar: Some(registrar),
+            request_judge: None,
+            model_call_steps: None,
+            required_step_failure: None,
+            interruption: None,
+            restart_completing_turn: None,
+            delegation_handler: None,
+            context_transfer_config: swage_config::ContextTransferConfig::default(),
+            compaction_summariser: None,
+            standing_changes: None,
+            failure_explanation: None,
+        };
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let caller = CancellationToken::new();
+        let hosted_turn = Arc::new(HostedTurn::new(
+            agent,
+            TurnExecutionContext {
+                topic_id: Some(topic.id),
+                session_id: session.id,
+                thread_id: thread.id,
+                turn_id: turn.id,
+            },
+            Vec::new(),
+            events_tx,
+            caller,
+        ));
+
+        // First call pauses for approval and is withdrawn by the program.
+        let withdraw_first = CancellationToken::new();
+        let first_turn = Arc::clone(&hosted_turn);
+        let first_withdraw = withdraw_first.clone();
+        let first = tokio::spawn(async move {
+            first_turn
+                .call_tool(
+                    &ToolCall {
+                        call_id: "call-1".into(),
+                        name: "leaky".into(),
+                        arguments: json!({}),
+                    },
+                    1,
+                    first_withdraw.cancelled(),
+                )
+                .await
+        });
+        let (_first_id, _first_sender) = asked_rx.recv().await.expect("first approval opened");
+        withdraw_first.cancel();
+        let first_result = first.await.unwrap().unwrap();
+        assert!(first_result.is_error);
+        assert_eq!(first_result.content, NO_LONGER_WANTED);
+
+        // A later call requiring approval must still open its question and run when approved.
+        let second_turn = Arc::clone(&hosted_turn);
+        let second = tokio::spawn(async move {
+            second_turn
+                .call_tool(
+                    &ToolCall {
+                        call_id: "call-2".into(),
+                        name: "leaky".into(),
+                        arguments: json!({}),
+                    },
+                    1,
+                    std::future::pending(),
+                )
+                .await
+        });
+        let (second_id, second_sender) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), asked_rx.recv())
+                .await
+                .expect("second approval must open after first call withdrawal")
+                .expect("second approval sender");
+        storage
+            .update_approval_state(second_id, ApprovalState::Approved, None)
+            .await
+            .unwrap();
+        let _ = second_sender.send(crate::approval::ApprovalDecision {
+            alternative: None,
+            decision: ApprovalDecisionValue::Approved,
+            scope: crate::approval::AnswerScope::Once,
+            reason: None,
+        });
+        let second_result = second.await.unwrap().unwrap();
+        assert!(!second_result.is_error, "{second_result:?}");
+        assert!(second_result.executed);
+    }
 }

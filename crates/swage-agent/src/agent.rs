@@ -6312,11 +6312,11 @@ impl Agent {
 
         match gate_result {
             GateResult::Cancelled => {
-                // Cooperative cancellation — interrupt immediately regardless
-                // of timeout policy. The approval becomes stale. Whoever
-                // stopped the turn may already have recorded why (a person's
-                // Stop does); this reason is kept only where nobody did.
-                approval_scope.close();
+                // Cooperative cancellation — interrupt this gate regardless of
+                // timeout policy without closing the shared scope, since a
+                // hosted turn can withdraw one call while continuing others.
+                // Turn-level stops already close the round's cancellation and
+                // withdrawal tokens.
                 approval_scope.interrupted = Some((approval.id, asking));
                 self.interrupt_approval_gate(
                     approval.id,
