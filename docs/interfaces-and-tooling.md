@@ -804,15 +804,16 @@ agent has it:
 - **not sent** beside a message means it was written to a connection that
   was lost (including during a gateway shutdown), or that its turn was
   stopped or failed before Swage had stored it, and Swage has no record of
-  it. The text and pictures are all there: **Send again** sends them, and
-  **Clear** removes them.
+  it. **Send again** sends the text and pictures. It won’t stop a turn,
+  even if you originally chose **Interrupt and send**. **Clear** removes them.
 - **delivery uncertain** means another tab did not answer. The browser may
   have paused that tab. Check the conversation before sending the message
   again, as it may already have arrived.
 - **held for the next turn** beside a message sent while a reply was running
-  means Swage has it and will hand it over when that turn ends. After
-  **Stop**, or a turn that was interrupted, it stays there until you send
-  another message, which sends it too. A plugin may refuse it at that point.
+  means Swage has it. **Stop** leaves it waiting until you send another
+  message, which sends it too. **Interrupt and send** runs your new message
+  first, then Swage takes the waiting messages in order. A plugin may
+  refuse a message at that point.
   The message then comes back to the message box with its pictures, and the
   conversation says why it was refused. If you missed the refusal while away,
   look for **Send again** when the turn finishes, even if another message in
@@ -851,8 +852,8 @@ from any tab. It disappears from the others once you do.
 
 Where the browser has no room left to keep anything more, what it kept
 before is still shown, and what you write stays on the page until you close
-or reload it. If there is too little room to save a message when you
-press **Send**, **Steer** or **Queue**, the message stays in the box. Free some
+or reload it. If there is too little room to save a message when you try
+to send it, the message stays in the box and no turn is stopped. Free some
 space and try again. Swage does not send it automatically. If **Clear** or
 a move to a new draft fails, the original stays where it was. Free some
 space, then use **Clear** or **Retry move**.
