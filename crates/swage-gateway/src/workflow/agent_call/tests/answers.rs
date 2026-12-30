@@ -273,7 +273,7 @@ async fn two_questions_survive_restart_and_leave_room_for_other_work() {
             Json(StartInlineWorkflowRunRequest {
                 source: r#"const replies = await Promise.all(["First", "Second", "Other"].map(
                 prompt => agent(prompt, {agent:"gateway"})));
-                return replies.map(r => r.output).sort();"#
+                return replies.sort();"#
                     .into(),
                 args: serde_json::Value::Null,
                 budget: Some(WorkflowBudget {
