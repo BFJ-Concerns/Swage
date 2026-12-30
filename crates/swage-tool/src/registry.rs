@@ -104,6 +104,7 @@ pub fn is_built_in_name(name: &str) -> bool {
 ///
 /// The registry is not thread-safe by design — build it at startup, then share
 /// it behind an `Arc<RwLock<ToolRegistry>>` if concurrent access is needed.
+#[derive(Clone)]
 pub struct ToolRegistry {
     /// User-registered tools, keyed by tool name.
     tools: HashMap<String, Arc<dyn Tool>>,

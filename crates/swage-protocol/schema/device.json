@@ -369,6 +369,13 @@
             "null"
           ]
         },
+        "file_reader": {
+          "description": "Tool to suggest after an edit cannot be placed. Confers no access.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "session_id": {
           "type": "string"
         },

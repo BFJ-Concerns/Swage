@@ -2,7 +2,11 @@
 import type { ToolOutputLocation } from "./ToolOutputLocation";
 import type { UserInfo } from "./UserInfo";
 
-export type SerializableToolContext = { agent_id: string, session_id: string, working_directory: string, allowed_paths: Array<string>,
+export type SerializableToolContext = {
+/**
+ * Tool to suggest after an edit cannot be placed. Confers no access.
+ */
+file_reader?: string | null, agent_id: string, session_id: string, working_directory: string, allowed_paths: Array<string>,
 /**
  * Writable runtime storage for tool-output artefacts, separate from workspaces.
  */

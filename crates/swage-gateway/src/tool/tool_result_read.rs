@@ -4,7 +4,8 @@
 //! model follow an explicit stored-result reference when it needs the omitted
 //! bytes, while checking that the referenced turn belongs to the active thread.
 
-use async_trait::async_trait;
+use super::reading_definitions as wording;
+use super::reference_read::ReferenceReadTool;
 use serde_json::{Value, json};
 use swage_core::{ToolError, parse_tool_result_reference};
 use swage_tool::context::ToolContext;
@@ -14,58 +15,12 @@ use crate::tool::output_window::text_page;
 
 pub(crate) const TOOL_RESULT_READ_TOOL: &str = "tool_result_read";
 
-pub struct ToolResultReadTool {
-    pub max_output_bytes: usize,
-}
-
-#[async_trait]
-impl Tool for ToolResultReadTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
-        swage_tool::session_policy::CallEffect::Observe
-    }
-
-    fn name(&self) -> &str {
-        TOOL_RESULT_READ_TOOL
-    }
-
-    fn description(&self) -> &str {
-        "Read a tool result from earlier in this conversation that its history shows \
-         shortened. A result longer than its preview appears in history as its opening \
-         characters with a `full_result_ref`; pass that as `reference` to get the result as \
-         the tool returned it, with the tool's name, the call's status and the result's size \
-         in bytes. Use `max_output_bytes` to request a smaller part. A long result comes \
-         back in parts. Each part gives the \
-         `offset_bytes` it starts at, and its `follow_up` is the call that reads the next part, \
-         until the last part has none. Only this conversation's results can be read: a \
-         reference that is malformed is refused, one from another conversation or naming no \
-         call is reported as unavailable, and a call that has not finished has no result to \
-         read. Reading changes nothing."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "max_output_bytes": super::call_limits::page_schema(),
-                "reference": {
-                    "type": "string",
-                    "description": "The `full_result_ref` shown with the shortened result, copied exactly. It has the form tool_call:<turn>:<call>:result, and every segment is needed."
-                },
-                "offset_bytes": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Where to carry on reading a result that came back in parts: the `offset_bytes` its `follow_up` gives. Omit to read from the start."
-                }
-            },
-            "required": ["reference"]
-        })
-    }
-
-    fn requires_device_execution(&self) -> bool {
-        true
-    }
-
-    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+impl ReferenceReadTool {
+    pub(super) async fn stored_result(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Value, ToolError> {
         let reference = params
             .get("reference")
             .and_then(Value::as_str)
@@ -82,9 +37,10 @@ impl Tool for ToolResultReadTool {
         let mut result = call
             .result
             .clone()
+            .filter(|_| call.status.is_some())
             .ok_or_else(|| ToolError::ExecutionFailed {
                 name: self.name().to_owned(),
-                message: "Referenced tool call has not completed".to_owned(),
+                message: wording::RESULT_NOT_FINISHED.to_owned(),
             })?;
         // The stored result is the tool's output as recorded. Mask the values
         // registered since it was written before it is cut to size, as a
@@ -113,7 +69,7 @@ impl Tool for ToolResultReadTool {
             result,
             self.max_output_bytes,
             self.name(),
-            &params,
+            params,
             json!({"reference":reference}),
         )?;
         let object = value
@@ -166,9 +122,18 @@ fn replays_as_delivered_material(call: &swage_storage::ToolCallRecord) -> bool {
 /// hash ties the expansion to the exact bytes recorded for the model; raw rows
 /// that differ from that safe representation must never replace it.
 pub(crate) fn recovered_model_result(record: &swage_storage::ToolCallRecord) -> Option<String> {
-    (record.tool == TOOL_RESULT_READ_TOOL)
-        .then(|| whole_model_result(record))
-        .flatten()
+    let expanded = match &record.admitted_as {
+        Some(actual) => is_result_read(&actual.tool, &actual.arguments),
+        None if record.tool == wording::REFERENCE_READ => {
+            is_result_read(&record.tool, &serde_json::from_str(&record.arguments).ok()?)
+        }
+        None => record.tool == TOOL_RESULT_READ_TOOL,
+    };
+    expanded.then(|| whole_model_result(record)).flatten()
+}
+
+pub(crate) fn is_result_read(tool: &str, params: &Value) -> bool {
+    swage_tool::operation::permission_name(tool, params).ok() == Some(TOOL_RESULT_READ_TOOL)
 }
 
 /// The whole of a successful result as the call handed it to the model,
@@ -205,7 +170,12 @@ pub(crate) async fn stored_tool_call_in_current_thread(
     let parsed = parse_tool_result_reference(reference).ok_or_else(|| {
         ToolError::InvalidParameters {
             name: tool_name.to_owned(),
-            message: "reference must be a compact tool-result reference".to_owned(),
+            message: if tool_name == wording::REFERENCE_READ {
+                wording::RESULT_REFERENCE_NOT_WHOLE
+            } else {
+                "reference must be a compact tool-result reference"
+            }
+            .to_owned(),
         }
         .before_execution()
     })?;
@@ -270,7 +240,12 @@ pub(crate) async fn stored_tool_call_in_current_thread(
 fn unavailable_reference(name: &str) -> ToolError {
     ToolError::ExecutionFailed {
         name: name.to_owned(),
-        message: "Reference is not available in this conversation".to_owned(),
+        message: if name == wording::REFERENCE_READ {
+            wording::RESULT_NOT_IN_THIS_CONVERSATION
+        } else {
+            "Reference is not available in this conversation"
+        }
+        .to_owned(),
     }
     .before_execution()
 }
@@ -298,7 +273,7 @@ mod tests {
     use swage_tool::context::MockToolContext;
     use tokio::sync::mpsc;
 
-    use super::ToolResultReadTool;
+    use super::ReferenceReadTool;
     use crate::tool::Tool;
     use crate::tool_executor::GatewayToolContext;
 
@@ -377,40 +352,6 @@ mod tests {
         }
     }
 
-    fn names_as_a_word(text: &str, word: &str) -> bool {
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|token| token == word)
-    }
-
-    /// The model reaches an elided result from the replay's note and this
-    /// text alone, so the description names the parameter and the field of
-    /// the replay it is filled from, and the parameter says what it means.
-    #[test]
-    fn the_description_names_the_parameter_and_the_replay_field_it_takes() {
-        let tool = ToolResultReadTool {
-            max_output_bytes: 1_000,
-        };
-        let description = tool.description();
-        let schema = tool.parameters();
-        for (parameter, spec) in schema["properties"].as_object().expect("properties") {
-            assert!(
-                names_as_a_word(description, parameter),
-                "the description names the parameter {parameter}"
-            );
-            assert!(
-                spec["description"]
-                    .as_str()
-                    .is_some_and(|text| text.split_whitespace().count() >= 8),
-                "the parameter {parameter} says what it means"
-            );
-        }
-        assert!(names_as_a_word(description, "full_result_ref"));
-        assert!(
-            !description.contains("truncated"),
-            "the text says the earlier turn had the result whole, not that it was cut short"
-        );
-    }
-
     /// Two calls of a turn that share a call id each read back their own
     /// result and outcome by the reference their replay gives; a reference
     /// that names no record reads the first of them.
@@ -433,7 +374,7 @@ mod tests {
             let reference = tool_result_reference(&referenced_turn_id.to_string(), "same", record);
             let ctx = &ctx;
             async move {
-                ToolResultReadTool {
+                ReferenceReadTool {
                     max_output_bytes: 1_000,
                 }
                 .execute(json!({ "reference": reference }), ctx)
@@ -466,7 +407,7 @@ mod tests {
         let ctx = gateway_context(Arc::clone(&storage), session_id, current_turn_id).await;
         let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1", None);
 
-        let output = ToolResultReadTool {
+        let output = ReferenceReadTool {
             max_output_bytes: 1_000,
         }
         .execute(json!({ "reference": reference }), &ctx)
@@ -494,7 +435,7 @@ mod tests {
             .unwrap();
         let ctx = gateway_context(storage, session_id, current_turn_id).await;
         let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1", None);
-        let error = ToolResultReadTool {
+        let error = ReferenceReadTool {
             max_output_bytes: 1_000,
         }
         .execute(json!({"reference": reference, "offset_bytes": 100}), &ctx)
@@ -523,7 +464,7 @@ mod tests {
             .await
             .unwrap();
         let ctx = gateway_context(Arc::clone(&storage), session_id, current_turn_id).await;
-        let tool = ToolResultReadTool {
+        let tool = ReferenceReadTool {
             max_output_bytes: 1_000,
         };
 
@@ -539,7 +480,7 @@ mod tests {
             assert_eq!(output["bytes"], stored.len());
             match output.get("follow_up") {
                 Some(follow_up) => {
-                    assert_eq!(follow_up["tool"], "tool_result_read");
+                    assert_eq!(follow_up["tool"], "reference_read");
                     arguments = follow_up["arguments"].clone();
                 }
                 None => break,
@@ -565,7 +506,7 @@ mod tests {
         let ctx = gateway_context(Arc::clone(&storage), session_id, current_turn_id).await;
         let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1", None);
 
-        let output = ToolResultReadTool {
+        let output = ReferenceReadTool {
             max_output_bytes: 1_000,
         }
         .execute(json!({ "reference": reference }), &ctx)
@@ -612,7 +553,7 @@ mod tests {
         let ctx = gateway_context(Arc::clone(&storage), session_id, current_turn_id).await;
         let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1", None);
 
-        let output = ToolResultReadTool {
+        let output = ReferenceReadTool {
             max_output_bytes: 1_000,
         }
         .execute(json!({ "reference": reference }), &ctx)
@@ -663,7 +604,7 @@ mod tests {
         let ctx = gateway_context(Arc::clone(&storage), session_id, other_turn.id).await;
         let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1", None);
 
-        let error = ToolResultReadTool {
+        let error = ReferenceReadTool {
             max_output_bytes: 1_000,
         }
         .execute(json!({ "reference": reference }), &ctx)
@@ -673,7 +614,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("Reference is not available in this conversation")
+                .contains(super::wording::RESULT_NOT_IN_THIS_CONVERSATION)
         );
         assert_ne!(current_turn_id, other_turn.id);
     }
@@ -683,10 +624,10 @@ mod tests {
         let (storage, session_id, current_turn_id, _) = test_turns().await;
         let ctx = gateway_context(Arc::clone(&storage), session_id, current_turn_id).await;
 
-        let error = ToolResultReadTool {
+        let error = ReferenceReadTool {
             max_output_bytes: 1_000,
         }
-        .execute(json!({ "reference": "not-a-reference" }), &ctx)
+        .execute(json!({ "reference": "tool_call:bad" }), &ctx)
         .await
         .unwrap_err();
 
@@ -775,7 +716,7 @@ mod tests {
         let ctx = gateway_context(Arc::clone(&storage), session.id, current_turn.id).await;
         let reference = tool_result_reference(&child_turn.id.to_string(), "call_1", None);
 
-        let output = ToolResultReadTool {
+        let output = ReferenceReadTool {
             max_output_bytes: 1_000,
         }
         .execute(json!({ "reference": reference }), &ctx)

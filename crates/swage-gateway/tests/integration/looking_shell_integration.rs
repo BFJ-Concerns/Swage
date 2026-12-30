@@ -774,9 +774,16 @@ async fn the_rest_of_a_long_result_is_read_with_a_tool_the_agent_has() {
         ] {
             for (gateway, paired) in machines {
                 // On a paired machine an ordinary command waits for a yes.
-                if shell == "shell" && paired.is_some() {
-                    continue;
-                }
+                let shell = if shell == "shell" && paired.is_some() {
+                    if allow == ["shell"] {
+                        continue;
+                    }
+                    // The wildcard still permits listing. The paired machine
+                    // cannot run the general shell without asking.
+                    "shell_list_only"
+                } else {
+                    shell
+                };
                 let what = format!("{allow:?}, gateway {gateway}, paired {paired:?}");
                 let mut config = granted(&allow, &deny);
                 config.runtime.tools.max_output_bytes = 3000;

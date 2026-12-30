@@ -77,6 +77,12 @@ pub(crate) fn settle(result: &mut Value, values: &[String]) {
                 middle,
             } => {
                 let is_stdout = shown.start == 0;
+                if let Some(cut) = &middle
+                    && let Some(head) = output.get(shown.start..cut.note.start)
+                    && let Some(next) = result.get_mut(format!("{}_follow_up", cut.stream))
+                {
+                    next["arguments"]["offset_bytes"] = json!(clear_end(head, values));
+                }
                 settle_stream(&mut output, shown, broken_off, middle, values).map(|ends| {
                     if is_stdout {
                         label_streams(result, &mut output, ends);

@@ -13,6 +13,7 @@ use swage_core::ToolError;
 use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
+use super::reading_definitions as wording;
 use crate::tool::Tool;
 use crate::tool::exact_text_replacement::{ReplacementError, replace_exact_text};
 use crate::tool::workspace::{
@@ -26,6 +27,25 @@ use crate::tool::workspace::{
 // ---------------------------------------------------------------------------
 
 pub struct FileEditTool;
+
+/// The gateway knows the turn's permissions even when a paired machine
+/// does the edit. It sends only the name to use in a recovery hint.
+pub(crate) fn reader<'a>(ctx: &'a dyn ToolContext, params: &Value) -> Option<&'a str> {
+    if let Some(remote) = ctx
+        .as_any()
+        .downcast_ref::<swage_tool::context::SerializableToolContext>()
+    {
+        return remote.file_reader.as_deref();
+    }
+    let dispatcher = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()?
+        .session_dispatcher()?;
+    dispatcher
+        .continuation("file_read", &json!({"path": params["changes"][0]["path"]}))
+        .map(|(name, _)| name)
+        .filter(|name| *name != swage_tool::permission::LISTING_SHELL)
+}
 
 #[async_trait]
 impl Tool for FileEditTool {
@@ -127,6 +147,7 @@ impl Tool for FileEditTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         validate_object_keys(&params, &["changes", "justification"], self.name())?;
         let changes = parse_changes(&params, ctx, self.name())?;
+        let read_with = reader(ctx, &params);
         let mut prepared = Vec::with_capacity(changes.len());
 
         for change in &changes {
@@ -162,7 +183,7 @@ impl Tool for FileEditTool {
             let mut replacements = 0usize;
             for (index, edit) in change.edits.iter().enumerate() {
                 let applied =
-                    apply_edit(&content, edit, self.name()).map_err(|error| match error {
+                    apply_edit(&content, edit, read_with).map_err(|error| match error {
                         ToolError::ExecutionFailed { name, message } => {
                             ToolError::ExecutionFailed {
                                 name,
@@ -481,24 +502,24 @@ fn reject_replace_all_for_section(edit: &Value, tool_name: &str) -> Result<(), T
 fn apply_edit(
     content: &str,
     edit: &FileEditOperation,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<AppliedEdit, ToolError> {
     match edit {
         FileEditOperation::Replace {
             old_text,
             new_text,
             replace_all,
-        } => replace_text(content, old_text, new_text, *replace_all, tool_name),
+        } => replace_text(content, old_text, new_text, *replace_all, read_with),
         FileEditOperation::ReplaceSection {
             heading,
             old_text,
             new_text,
-        } => replace_section(content, heading, old_text, new_text, tool_name),
+        } => replace_section(content, heading, old_text, new_text, read_with),
         FileEditOperation::AppendToSection {
             heading,
             old_text,
             new_text,
-        } => append_to_section(content, heading, old_text, new_text, tool_name),
+        } => append_to_section(content, heading, old_text, new_text, read_with),
     }
 }
 
@@ -507,7 +528,7 @@ fn replace_text(
     old_text: &str,
     new_text: &str,
     replace_all: bool,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<AppliedEdit, ToolError> {
     let (content, replacements) = if replace_all {
         let count = content.match_indices(old_text).count();
@@ -520,9 +541,9 @@ fn replace_text(
         replace_exact_text(content, old_text, new_text).map(|content| (content, 1))
     }
     .map_err(|error| ToolError::ExecutionFailed {
-        name: tool_name.to_string(),
+        name: FileEditTool.name().to_owned(),
         message: match error {
-            ReplacementError::Missing => "edit.old_text did not match the current file. Use file_read, then retry with current text.".to_string(),
+            ReplacementError::Missing => wording::edit_text_not_found(read_with),
             ReplacementError::Ambiguous(count) => format!(
                 "edit.old_text matched {count} places. Use a larger unique old_text or set replace_all=true."
             ),
@@ -539,11 +560,11 @@ fn replace_section(
     heading: &str,
     old_text: &str,
     new_text: &str,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<AppliedEdit, ToolError> {
-    let (start, end) = find_unique_section_range(content, heading, tool_name)?;
+    let (start, end) = find_unique_section_range(content, heading, read_with)?;
     let current_section = &content[start..end];
-    ensure_current_section_matches_old_text(current_section, heading, old_text, tool_name)?;
+    ensure_current_section_matches_old_text(current_section, heading, old_text, read_with)?;
     let replacement = normalise_section_replacement_for_heading(current_section, heading, new_text);
     Ok(AppliedEdit {
         content: join_section_edit(&content[..start], &replacement, &content[end..]),
@@ -556,10 +577,10 @@ fn append_to_section(
     heading: &str,
     old_text: &str,
     new_text: &str,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<AppliedEdit, ToolError> {
-    let (start, end) = find_unique_section_range(content, heading, tool_name)?;
-    ensure_current_section_matches_old_text(&content[start..end], heading, old_text, tool_name)?;
+    let (start, end) = find_unique_section_range(content, heading, read_with)?;
+    ensure_current_section_matches_old_text(&content[start..end], heading, old_text, read_with)?;
     let insertion = format!("\n\n{}", normalise_section_text(new_text));
     let edited_section = format!("{}{}", content[..end].trim_end(), insertion);
     Ok(AppliedEdit {
@@ -572,7 +593,7 @@ fn ensure_current_section_matches_old_text(
     current_section: &str,
     heading: &str,
     old_text: &str,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<(), ToolError> {
     let supplied = old_text.trim();
     let full_section = current_section.trim();
@@ -586,17 +607,15 @@ fn ensure_current_section_matches_old_text(
     }
 
     Err(ToolError::ExecutionFailed {
-        name: tool_name.to_string(),
-        message: format!(
-            "edit.old_text did not match the current section '{heading}'. Use file_read, then retry with the complete current section text."
-        ),
+        name: FileEditTool.name().to_owned(),
+        message: wording::edit_section_changed(heading, read_with),
     })
 }
 
 fn find_unique_section_range(
     content: &str,
     heading: &str,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<(usize, usize), ToolError> {
     let headings = markdown_heading_ranges(content);
     let matches = headings
@@ -606,15 +625,13 @@ fn find_unique_section_range(
         .collect::<Vec<_>>();
     if matches.is_empty() {
         return Err(ToolError::ExecutionFailed {
-            name: tool_name.to_string(),
-            message: format!(
-                "heading '{heading}' was not found. Use file_read to inspect current headings."
-            ),
+            name: FileEditTool.name().to_owned(),
+            message: wording::edit_heading_not_found(heading, read_with),
         });
     }
     if matches.len() > 1 {
         return Err(ToolError::ExecutionFailed {
-            name: tool_name.to_string(),
+            name: FileEditTool.name().to_owned(),
             message: format!(
                 "heading '{heading}' matched multiple sections. Use a unique heading before editing."
             ),
@@ -787,6 +804,51 @@ mod tests {
         })
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_edit_points_to_a_reader_that_can_open_the_file() {
+        use crate::tool::{
+            ToolDispatcher,
+            looking_shell::{LookingShellTool, Sees},
+        };
+        use std::sync::Arc;
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("plan"), "updated").unwrap();
+        for sees in [Sees::Contents, Sees::Names] {
+            let d = ToolDispatcher::allow_all([Arc::new(LookingShellTool::new(
+                sees,
+                &Default::default(),
+            )) as Arc<dyn Tool>]);
+            let ctx = ctx(&dir).with_session_dispatcher(Some(Arc::new(d)));
+            let error = tool()
+                .execute(
+                    edit(
+                        "plan",
+                        vec![json!({
+                            "type":"replace","old_text":"out of date","new_text":"replacement"
+                        })],
+                    ),
+                    &ctx,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error.contains("shell_read_only"),
+                sees == Sees::Contents,
+                "{error}"
+            );
+            assert!(
+                !error.contains("shell_list_only") && !error.contains("file_read"),
+                "{error}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("plan")).unwrap(),
+                "updated"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn two_names_for_the_same_file_cannot_overwrite_each_others_edits() {
@@ -942,7 +1004,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(err.to_string().contains("current section"), "got: {err}");
+        assert!(err.to_string().contains("Plan"), "got: {err}");
         assert!(
             std::fs::read_to_string(dir.path().join("note.md"))
                 .unwrap()
@@ -1110,7 +1172,6 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(err.to_string().contains("did not match"), "got: {err}");
         assert!(err.to_string().contains("b.txt (edit 1)"));
         assert!(err.to_string().contains("No files were changed"));
         assert_eq!(

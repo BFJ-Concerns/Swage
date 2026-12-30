@@ -161,7 +161,7 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
             Arc::new(echo_tool()) as Arc<dyn Tool>,
-            Arc::new(crate::tool::tool_result_read::ToolResultReadTool {
+            Arc::new(crate::tool::reference_read::ReferenceReadTool {
                 max_output_bytes: 65536,
             }),
         ]),
@@ -203,7 +203,7 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
         request
             .tool_definitions
             .iter()
-            .any(|tool| tool["name"] == "tool_result_read"),
+            .any(|tool| tool["name"] == "reference_read"),
         offered
     );
     let replay = request
@@ -245,7 +245,7 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
         envelope["note"]
             .as_str()
             .unwrap()
-            .contains("`tool_result_read`"),
+            .contains("`reference_read`"),
         offered,
         "the note names the read tool only where the child is offered it"
     );

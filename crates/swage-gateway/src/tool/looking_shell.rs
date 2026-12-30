@@ -147,6 +147,10 @@ const LISTS: &str = "Find files by name, with a command that can list the sessio
 
 #[async_trait]
 impl Tool for LookingShellTool {
+    fn continuation_fields(&self) -> &[&str] {
+        &["stdout_follow_up", "stderr_follow_up", "follow_up"]
+    }
+
     fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
@@ -182,6 +186,11 @@ impl Tool for LookingShellTool {
     }
 
     fn stands_in_for(&self, tool: &str, arguments: &Value) -> Option<Value> {
+        if self.sees == Sees::Names
+            && !super::lone_command::is_saved_output(arguments["path"].as_str()?)
+        {
+            return None;
+        }
         super::shell::reading_as(tool, arguments, self.max_output_bytes)
     }
 
@@ -204,7 +213,7 @@ impl Tool for LookingShellTool {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_SHELL_TIMEOUT_SECS,
-                    "description": format!("Time limit in whole seconds, from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit for {} seconds.", self.timeout.as_secs())
+                    "description": format!("Time limit in whole seconds, from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit for {} seconds here, or a paired device's own setting.", self.timeout.as_secs())
                 },
                 (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },
@@ -228,6 +237,8 @@ impl Tool for LookingShellTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let command = shell_command(&params, self.name())?;
         let timeout = shell_timeout(&params, self.timeout)?;
+        let page = super::lone_command::Stretch::saved_page(command, self.max_output_bytes);
+        let command = page.as_ref().map_or(command, |page| page.command.as_str());
         let failed = |message: String| {
             ToolError::ExecutionFailed {
                 name: self.name().to_owned(),
@@ -253,6 +264,14 @@ impl Tool for LookingShellTool {
         process
             .current_dir(ctx.working_directory())
             .stdin(std::process::Stdio::null());
-        run_process(process, self.name(), timeout, self.max_output_bytes, ctx).await
+        run_process(
+            process,
+            self.name(),
+            timeout,
+            self.max_output_bytes,
+            ctx,
+            page,
+        )
+        .await
     }
 }

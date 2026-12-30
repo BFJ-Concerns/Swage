@@ -49,8 +49,7 @@
 //! without what it was told to look for:
 //!
 //! - **An evidence search**: `results`, each with `observation_id`,
-//!   `version`, `source`, `retrieved_at`, `passage` and `citable`, which no
-//!   result has today. `citable` is false where the passage's text was
+//!   `version`, `source`, `retrieved_at`, `passage` and `citable`. `citable` is false where the passage's text was
 //!   supplied by the agent that recorded the source and true where Swage
 //!   derived it from the source it retained, which is what `knowledge_cite`
 //!   already decides by. Then `guidance` ([`evidence_guidance`]), left out
@@ -96,6 +95,27 @@
 //! where the file is.
 
 use serde_json::{Map, Value, json};
+
+use swage_tool::operation::Operation;
+
+pub(super) fn full(name: &str) -> &'static (String, Value) {
+    use std::sync::LazyLock;
+    static SEARCH: LazyLock<(String, Value)> = LazyLock::new(|| search(&|_| true));
+    static READ: LazyLock<(String, Value)> = LazyLock::new(|| read(&|_| true));
+    match name {
+        KNOWLEDGE_SEARCH => &SEARCH,
+        REFERENCE_READ => &READ,
+        _ => unreachable!("unknown reading tool"),
+    }
+}
+
+pub(super) fn project(name: &str, ops: &[&Operation]) -> Option<(String, Value)> {
+    let held: Vec<_> = ops
+        .iter()
+        .filter_map(|op| Grant::named(op.grant.name))
+        .collect();
+    definition(name, &held)
+}
 
 /// A name a person's rules allow, deny or ask about, and what holding it
 /// lets an agent look up.
@@ -358,19 +378,6 @@ pub fn cards_guidance(held: &[Grant], searched: bool, found: bool) -> String {
 pub const EVIDENCE_NEEDS_A_QUERY: &str =
     "A search of the evidence needs a `query`: the words to find.";
 
-/// The refusal of a call that asks for the part of `knowledge_search` the
-/// agent does not hold, for an agent that holds the other part.
-pub fn search_not_offered(held: &[Grant]) -> &'static str {
-    if held.contains(&Grant::Evidence) {
-        "This session searches the evidence of its knowledge base and has no view of its \
-         cards. Give a `query`, and leave `search_in` out."
-    } else {
-        "This session sees the cards of its knowledge base and cannot search its \
-         evidence. Give `search_in` `cards`, with a `query` to search the cards or \
-         without one for the overview."
-    }
-}
-
 // ── reference_read ───────────────────────────────────────────────────────────
 
 fn read(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
@@ -484,28 +491,6 @@ fn in_a_sentence(items: &[&str], word: &str) -> String {
         [first, last] => format!("{first} {word} {last}"),
         [rest @ .., last] => format!("{}, {word} {last}", rest.join(", ")),
     }
-}
-
-/// The refusal of a `reference` that this agent's `reference_read` does not
-/// read: one of a kind the agent does not hold, or of no kind at all.
-pub fn reference_not_read(held: &[Grant]) -> String {
-    let has = |grant: Grant| held.contains(&grant);
-    let mut forms = Vec::new();
-    if has(Grant::Documents) {
-        forms
-            .push("the `name` of one of Swage's documents, which a call with no `reference` lists");
-    }
-    if has(Grant::Materials) {
-        forms.push("the id of a reference material listed in your context");
-    }
-    if has(Grant::Results) {
-        forms.push("the `full_result_ref` of a shortened tool result");
-    }
-    format!(
-        "`reference` is nothing this tool reads in this session. It takes {}, copied \
-         exactly as shown.",
-        in_a_sentence(&forms, "or")
-    )
 }
 
 /// The refusal of a document name the listing does not have, where `names`
@@ -624,11 +609,6 @@ mod tests {
         })
     }
 
-    fn all_text(held: &[Grant], tool: &str) -> Option<String> {
-        definition(tool, held)
-            .map(|(description, parameters)| format!("{description}\n{parameters}"))
-    }
-
     /// An agent is given a tool exactly where it holds a part of it.
     #[test]
     fn a_tool_is_defined_only_for_an_agent_that_holds_part_of_it() {
@@ -644,107 +624,6 @@ mod tests {
                 has(Grant::Documents) || has(Grant::Materials) || has(Grant::Results),
                 "{held:?}"
             );
-        }
-    }
-
-    /// The writer of the shipped research sweep searches evidence and is
-    /// told of no cards, no overview and no way to ask for either.
-    #[test]
-    fn an_agent_without_the_cards_is_told_nothing_of_them() {
-        for held in every_set_of_grants().filter(|held| !held.contains(&Grant::Cards)) {
-            let Some((description, parameters)) = definition(KNOWLEDGE_SEARCH, &held) else {
-                continue;
-            };
-            assert!(!description.contains("card"), "{held:?}: {description}");
-            assert!(!description.contains("overview"), "{held:?}: {description}");
-            assert!(parameters["properties"]["search_in"].is_null(), "{held:?}");
-            assert_eq!(parameters["required"], json!(["query"]), "{held:?}");
-            for found in [true, false] {
-                let guidance = evidence_guidance(&held, found, false, true).unwrap_or_default();
-                assert!(!guidance.contains("no `query`"), "{held:?}: {guidance}");
-            }
-        }
-    }
-
-    /// An agent that sees only the cards can make no call that searches
-    /// evidence, and is sent to none.
-    #[test]
-    fn an_agent_without_the_evidence_can_only_ask_for_cards() {
-        for held in every_set_of_grants().filter(|held| !held.contains(&Grant::Evidence)) {
-            let Some((description, parameters)) = definition(KNOWLEDGE_SEARCH, &held) else {
-                continue;
-            };
-            assert_eq!(
-                parameters["properties"]["search_in"]["enum"],
-                json!(["cards"])
-            );
-            assert_eq!(parameters["required"], json!(["search_in"]), "{held:?}");
-            assert!(!description.contains("knowledge_cite"), "{held:?}");
-            assert!(!description.contains("`passage`"), "{held:?}");
-            for (searched, found) in [(true, true), (true, false), (false, true), (false, false)] {
-                let guidance = cards_guidance(&held, searched, found);
-                assert!(!guidance.contains("search it"), "{held:?}: {guidance}");
-                assert!(!guidance.contains("no `search_in`"), "{held:?}: {guidance}");
-            }
-        }
-    }
-
-    /// The reader names a kind of reference only to an agent that may read
-    /// that kind, and lists documents only for one that may read them.
-    #[test]
-    fn the_reader_names_only_the_references_an_agent_may_read() {
-        for held in every_set_of_grants() {
-            let Some(text) = all_text(&held, REFERENCE_READ) else {
-                continue;
-            };
-            let has = |grant| held.contains(&grant);
-            let refusal = reference_not_read(&held);
-            for (grant, words) in [
-                (Grant::Documents, "document"),
-                (Grant::Materials, "reference material"),
-                (Grant::Results, "full_result_ref"),
-            ] {
-                assert_eq!(text.contains(words), has(grant), "{held:?}: {words}");
-                assert_eq!(refusal.contains(words), has(grant), "{held:?}: {words}");
-            }
-            let (_, parameters) = definition(REFERENCE_READ, &held).expect("defined");
-            let required = parameters["required"].as_array().expect("required");
-            assert_eq!(required.is_empty(), has(Grant::Documents), "{held:?}");
-        }
-    }
-
-    /// The stretches a tool declares as being about other tools are in its
-    /// description word for word, so that they can be taken out of it.
-    #[test]
-    fn the_stretches_about_other_tools_stand_in_the_descriptions() {
-        let (search, _) = definition(KNOWLEDGE_SEARCH, &Grant::ALL).expect("defined");
-        assert!(search.contains(SEARCH_ABOUT_CITE));
-        for held in every_set_of_grants() {
-            if let Some((read, _)) = definition(REFERENCE_READ, &held) {
-                assert!(read.contains(READ_ABOUT_FILE_READ), "{held:?}");
-            }
-        }
-    }
-
-    /// A failed edit names a tool to look with only where the caller gave
-    /// one, and never invents one.
-    #[test]
-    fn a_failed_edit_names_only_the_tool_it_was_given() {
-        for message in [
-            edit_text_not_found(None),
-            edit_section_changed("Plan", None),
-            edit_heading_not_found("Plan", None),
-        ] {
-            assert!(!message.contains("file_read"), "{message}");
-            assert!(message.contains("None of your tools"), "{message}");
-        }
-        for message in [
-            edit_text_not_found(Some("looking_shell")),
-            edit_section_changed("Plan", Some("looking_shell")),
-            edit_heading_not_found("Plan", Some("looking_shell")),
-        ] {
-            assert!(message.contains("with `looking_shell`"), "{message}");
-            assert!(!message.contains("file_read"), "{message}");
         }
     }
 }

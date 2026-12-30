@@ -55,6 +55,10 @@ impl PythonExecuteTool {
 
 #[async_trait]
 impl Tool for PythonExecuteTool {
+    fn continuation_fields(&self) -> &[&str] {
+        &["follow_up"]
+    }
+
     fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Run
     }

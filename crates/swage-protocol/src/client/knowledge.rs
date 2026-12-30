@@ -13,6 +13,8 @@ pub struct KnowledgeSearchResult {
     pub source: Option<String>,
     pub retrieved_at: String,
     pub passage: String,
+    /// Whether the passage was derived from retained source material.
+    pub citable: bool,
     /// Byte offset of `passage` when it can be located in the derivation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<usize>,
@@ -22,7 +24,8 @@ pub struct KnowledgeSearchResult {
 #[ts(optional_fields = nullable)]
 pub struct KnowledgeSearchResponse {
     pub results: Vec<KnowledgeSearchResult>,
-    pub guidance: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -57,8 +60,9 @@ mod tests {
                 retrieved_at: "1970-01-01T00:00:00+00:00".into(),
                 passage: "search-produced passage".into(),
                 offset: None,
+                citable: true,
             }],
-            guidance: "test".into(),
+            guidance: None,
         };
 
         let value = serde_json::to_value(response).expect("search response serialises");

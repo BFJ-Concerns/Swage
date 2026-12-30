@@ -1074,7 +1074,11 @@ impl ToolDispatcher {
                     })
                 })?;
                 for stretch in tool.about_other_tools() {
-                    if !stretch.tools.iter().all(|name| listed(name)) {
+                    if !stretch
+                        .tools
+                        .iter()
+                        .all(|name| listed(name) || self.offers_key(name))
+                    {
                         description = description.replacen(stretch.text, "", 1);
                     }
                 }
@@ -1407,64 +1411,73 @@ impl ToolDispatcher {
         Ok(self.after_run(tool_name, output, ctx).await)
     }
 
-    /// Have each call that `result` says to make next be of a tool the agent
-    /// is told of: the one named or, where it is not told of that, one that
-    /// does the same (`Tool::stands_in_for`). Where there is none, the call
-    /// stays if it would run and is left out if not.
+    /// Find an available route that asks as little as possible. Prefer
+    /// the original call on a tie. No grant is taken just to suggest one.
+    pub fn continuation<'a>(&'a self, name: &str, args: &Value) -> Option<(&'a str, Value)> {
+        self.registry
+            .list()
+            .into_iter()
+            .filter_map(|candidate| {
+                let tool = self.registry.get(candidate)?;
+                let direct = name == candidate;
+                let arguments = if direct {
+                    args.clone()
+                } else {
+                    tool.stands_in_for(name, args)?
+                };
+                if !self.advertised(tool.as_ref()) {
+                    return None;
+                }
+                let key = operation::permission_name(candidate, &arguments).ok()?;
+                let listed = self.offers_grant(candidate, key);
+                if !listed && !direct {
+                    return None;
+                }
+                let review = |grants| {
+                    review_call(grants, self.call_policy.as_ref(), tool.as_ref(), &arguments)
+                };
+                let permission = match review(&self.permissions) {
+                    Ok(status) => status,
+                    Err(ToolError::PermissionDenied {
+                        reason: swage_core::PermissionDeniedReason::NotAllowed,
+                        ..
+                    }) if listed && self.has_taken(key) => {
+                        let mut grants = self.permissions.clone();
+                        grants.allow.push(key.to_owned());
+                        review(&grants).ok()?
+                    }
+                    Err(_) => return None,
+                };
+                let waits = matches!(permission, PermissionCheckResult::RequiresApproval { .. });
+                Some(((waits, !listed, !direct), candidate, arguments))
+            })
+            .min_by_key(|(rank, ..)| *rank)
+            .map(|(_, name, args)| (name, args))
+    }
+
+    /// A field resembling a call in somebody else's output is ordinary data.
     fn point_to_tools_held(&self, producer: &dyn Tool, result: &mut Value) {
-        let continuations = producer.continuation_fields();
-        if continuations.is_empty() {
-            return;
-        }
         let Some(fields) = result.as_object_mut() else {
             return;
         };
-        fields.retain(|field, next| {
-            if !continuations.contains(&field.as_str()) {
-                return true;
-            }
-            let Some(tool) = next["tool"].as_str() else {
-                return true;
+        for &field in producer.continuation_fields() {
+            let Some(next) = fields.get_mut(field) else {
+                continue;
             };
-            if !crate::registry::is_built_in_name(tool) || self.offered_tool(tool).is_some() {
-                return true;
-            }
-            let stand_in = self
-                .registry
-                .list()
-                .into_iter()
-                .filter_map(|name| {
-                    let offered = self.offered_tool(name)?;
-                    let arguments = offered.stands_in_for(tool, &next["arguments"])?;
-                    Some((name, arguments))
-                })
-                .min_by_key(|(name, _)| self.waits_for_a_yes(name));
-            let Some((stand_in, arguments)) = stand_in else {
-                return self.would_run(tool);
+            let Some(name) = next["tool"].as_str() else {
+                continue;
             };
-            *next = serde_json::json!({ "tool": stand_in, "arguments": arguments });
-            true
-        });
-    }
-
-    /// Whether a call of the tool `name` waits for a yes first.
-    fn waits_for_a_yes(&self, name: &str) -> bool {
-        matches!(
-            check_permission(&self.permissions, name),
-            Ok(PermissionCheckResult::RequiresApproval { .. })
-        )
-    }
-
-    /// Whether a call of the tool `name` by this agent would run, told of it
-    /// or not.
-    fn would_run(&self, name: &str) -> bool {
-        let is_granted = check_permission(&self.permissions, name).is_ok();
-        (is_granted || self.has_taken(name))
-            && self.registry.get(name).is_some_and(|tool| {
-                self.advertisement_filter
-                    .as_ref()
-                    .is_none_or(|filter| filter(tool.as_ref()))
-            })
+            match self.continuation(name, &next["arguments"]) {
+                Some((target, arguments)) if target != name => {
+                    next["tool"] = Value::from(target);
+                    next["arguments"] = arguments;
+                }
+                Some(_) => {}
+                None => {
+                    fields.remove(field);
+                }
+            }
+        }
     }
 
     /// Whether the turn has taken the tool `name` since it began.
@@ -3212,6 +3225,18 @@ mod tests {
             .dispatch("refused", json!({}), &ctx, "agent")
             .await
             .expect_err("a refused call never reaches the hook's after step");
+    }
+
+    #[tokio::test]
+    async fn a_plugins_own_follow_up_fields_are_data_even_when_they_look_like_calls() {
+        let d = make_dispatcher("echo", true, false);
+        let call = json!({"tool":"file_read","arguments":{"path":"report"}});
+        let fields = json!({"text":"saved","follow_up":call,"stdout_follow_up":call});
+        let output = d
+            .dispatch("echo", fields.clone(), &ctx(), "agent")
+            .await
+            .unwrap();
+        assert_eq!(output.result, fields);
     }
 
     struct NamedTool(&'static str);

@@ -112,6 +112,11 @@ fn tools(state: &AppState) -> Vec<SettingsChoice> {
     let built_in = names.iter().map(|(&name, owners)| {
         let description = match operation::keys(name).as_slice() {
             [key] if *key == name => match registry.get(name) {
+                _ if name == "knowledge_search" => "Search gathered evidence for passages.".to_owned(),
+                _ if name == "knowledge_orient" => "See and search the knowledge base’s overview cards.".to_owned(),
+                _ if name == "docs_read" => "List and read Swage’s documentation.".to_owned(),
+                _ if name == "material_read" => "Read material attached to this conversation or its topic.".to_owned(),
+                _ if name == "tool_result_read" => "Read a stored tool result from this conversation.".to_owned(),
                 Some(tool) => opening_sentence(tool.description()),
                 None if name == operation::surfaces::ANY => "Read and change surfaces in any conversation, restore removed items and read, edit or delete saved Library entries.".to_owned(),
                 None => format!(

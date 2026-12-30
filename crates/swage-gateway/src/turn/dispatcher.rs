@@ -183,9 +183,8 @@ pub(super) async fn session_tool_surface(
         &base_registry,
         &state.tool_names(),
     );
-    let mut unlisted =
+    let unlisted =
         tools_of_skills_not_in_use(state, config, agent_id, topic_id, &base_registry).await;
-    unlisted.extend(shells_with_no_use(config, &permissions).map(str::to_owned));
     base_registry.leave_unlisted(unlisted);
     let runs_here = device
         .as_ref()
@@ -224,19 +223,29 @@ pub(super) async fn session_tool_surface(
 /// that does more and waits for nobody. Where that one does wait, looking is
 /// worth having without a question.
 fn shells_with_no_use(
-    config: &swage_config::ResolvedConfig,
+    registry: &swage_tool::registry::ToolRegistry,
     permissions: &swage_tool::permission::PermissionConfig,
-) -> impl Iterator<Item = &'static str> {
-    use swage_tool::permission::{
-        LISTING_SHELL, PermissionCheckResult, READ_ONLY_SHELL, check_permission,
+    policy: swage_tool::session_policy::TurnCallPolicy,
+    filter: Option<&GatewayToolAdvertisementFilter>,
+) -> impl Iterator<Item = &'static str> + use<> {
+    use swage_tool::permission::{LISTING_SHELL, PermissionCheckResult, READ_ONLY_SHELL};
+    let waits_for_nobody = |name| {
+        registry.is_listed(name)
+            && registry.get(name).is_some_and(|tool| {
+                filter.is_none_or(|available| available(tool.as_ref()))
+                    && matches!(
+                        policy.session.check_call(
+                            permissions,
+                            tool.as_ref(),
+                            &serde_json::json!({"command":"ls"}),
+                            policy.sandboxed,
+                            |_| false
+                        ),
+                        Ok(PermissionCheckResult::Allowed)
+                    )
+            })
     };
-    let waits_for_nobody = |tool| {
-        matches!(
-            check_permission(permissions, tool),
-            Ok(PermissionCheckResult::Allowed)
-        )
-    };
-    let changes = !config.ask_before_changes && waits_for_nobody("shell");
+    let changes = waits_for_nobody("shell");
     let reads = changes || waits_for_nobody(READ_ONLY_SHELL);
     [(changes, READ_ONLY_SHELL), (reads, LISTING_SHELL)]
         .into_iter()
@@ -2162,6 +2171,19 @@ impl DispatcherEnvironment {
         let state = &self.state;
         let call_policy = self.call_policy;
         let permissions = self.permissions.clone();
+        // Only now do we know whether this machine will run a command
+        // inside the requested sandbox, and which shells it can run.
+        let mut registry = registry;
+        let mut hidden = shells_with_no_use(
+            &registry,
+            &permissions,
+            call_policy,
+            self.advertisement_filter.as_deref(),
+        )
+        .peekable();
+        if hidden.peek().is_some() {
+            Arc::make_mut(&mut registry).leave_unlisted(hidden.map(str::to_owned));
+        }
         let strategy = || {
             GatewayExecutionStrategy::new(
                 self.inner_strategy.clone(),
@@ -2219,6 +2241,10 @@ impl DispatcherEnvironment {
             false,
         )
         .with_call_policy(call_policy);
+        let session_dispatcher_base = match &self.advertisement_filter {
+            Some(filter) => session_dispatcher_base.with_advertisement_filter(filter.clone()),
+            None => session_dispatcher_base,
+        };
         // Calls from Python inherit the same permissions and question
         // policy as calls that come directly from the model.
         let nested_registry = Arc::new(

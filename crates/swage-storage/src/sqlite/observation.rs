@@ -387,7 +387,7 @@ impl ObservationStore for SqliteStorage {
             let mut stmt = conn.prepare(
                 "SELECT o.id, d.version, o.origin_url, o.origin_local_path, o.retrieved_at,
                         snippet(extraction_fts, 0, '', '', '…', 24) AS passage,
-                        d.extracted_text
+                        d.extracted_text, d.extractor
                  FROM extraction_fts
                  JOIN extraction_derivations d ON d.rowid = extraction_fts.rowid
                  JOIN source_observations o ON o.id = d.observation_id
@@ -431,6 +431,7 @@ impl ObservationStore for SqliteStorage {
                         let passage = snippet.trim_matches('…').to_string();
                         let snippet_offset = full_text.find(&passage);
                         Ok(KnowledgeSearchHit {
+                            citable: row.get::<_, String>(7)? != crate::AGENT_SUPPLIED_EXTRACTOR,
                             observation_id,
                             derivation_version: version,
                             origin: ObservationOrigin {

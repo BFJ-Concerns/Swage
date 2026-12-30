@@ -91,6 +91,11 @@ impl Capture {
         Self::new(cap + 4, 0, cap, filename)
     }
 
+    /// A bounded read of an existing file needs no second saved copy.
+    pub(super) fn page_bytes(&self) -> &[u8] {
+        &self.head
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.total_bytes == 0
     }
@@ -281,11 +286,13 @@ impl Capture {
         if self.not_utf8 {
             result[format!("{stream}_not_utf8")] = json!(true);
         }
+        let head = whole_characters(&self.head[..leading_cut(&self.head, kept.div_ceil(2))]);
+        let from = head.len();
         if let Some(path) = self.flush_artifact(ctx).await {
             result[format!("{stream}_artifact_path")] = json!(path);
             if self.sample.is_text() {
                 result[format!("{stream}_follow_up")] = json!({
-                    "tool": "file_read", "arguments": { "path": path }
+                    "tool": "file_read", "arguments": { "path": path, "offset_bytes": from }
                 });
             }
         } else {
@@ -302,7 +309,7 @@ impl Capture {
             // Nothing was let go between them.
             end = [self.head.as_slice(), &end].concat();
         }
-        let head = whole_characters(&self.head[..leading_cut(&self.head, kept.div_ceil(2))]);
+        let head = &self.head[..from];
         let rest_from = trailing_cut(&end, kept / 2);
         let rest = shown_to_the_end(&end[rest_from..], broken_off);
         let before_rest = &end[rest_from.saturating_sub(AROUND)..rest_from];
@@ -398,7 +405,7 @@ fn leading_cut(bytes: &[u8], limit: usize) -> usize {
     while end > 0 && end < bytes.len() && is_continuation(bytes[end]) && most - end < 3 {
         end -= 1;
     }
-    if end == 0 {
+    if end == 0 && !bytes.is_empty() {
         end = 1;
         while end < bytes.len().min(4) && is_continuation(bytes[end]) {
             end += 1;

@@ -167,6 +167,10 @@ async fn a_value_across_either_edge_of_what_a_long_output_leaves_out_is_not_show
             }
             // The count is of what is not here.
             let (head, rest) = output.split_once("\n[stdout cut here: ").unwrap();
+            assert_eq!(
+                result["stdout_follow_up"]["arguments"]["offset_bytes"],
+                head.len()
+            );
             let (left_out, rest) = rest.split_once(" of ").unwrap();
             let (total, tail) = rest.split_once(" bytes left out]\n").unwrap();
             assert_eq!(total, text.len().to_string());

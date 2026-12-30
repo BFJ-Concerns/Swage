@@ -1311,6 +1311,7 @@ impl ExtractionDerivation {
 /// lossy search transformation prevents the passage being located exactly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeSearchHit {
+    pub citable: bool,
     pub observation_id: Uuid,
     pub derivation_version: u32,
     pub origin: ObservationOrigin,

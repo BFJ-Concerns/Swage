@@ -6120,7 +6120,10 @@
     "KnowledgeSearchResponse": {
       "properties": {
         "guidance": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "results": {
           "items": {
@@ -6130,13 +6133,16 @@
         }
       },
       "required": [
-        "results",
-        "guidance"
+        "results"
       ],
       "type": "object"
     },
     "KnowledgeSearchResult": {
       "properties": {
+        "citable": {
+          "description": "Whether the passage was derived from retained source material.",
+          "type": "boolean"
+        },
         "observation_id": {
           "format": "uuid",
           "type": "string"
@@ -6172,7 +6178,8 @@
         "observation_id",
         "version",
         "retrieved_at",
-        "passage"
+        "passage",
+        "citable"
       ],
       "type": "object"
     },

@@ -2064,7 +2064,7 @@ async fn coordinate_turn(
         &remembered_answers,
     );
     let replay_retrieval = swage_core::ReplayRetrieval::with_read_tool(
-        offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
+        offered_tools.offers_grant("reference_read", "tool_result_read"),
     );
     let standing_opening = match context_choices.opening {
         opening::OpeningPolicy::KeptAsFirstSent => {
@@ -2114,7 +2114,7 @@ async fn coordinate_turn(
         session_id,
         &topic,
         swage_context::materials::MaterialReach::for_tools(
-            offered_tools.is_offered(crate::tool::material::MATERIAL_READ_TOOL),
+            offered_tools.offers_grant("reference_read", "material_read"),
         ),
         context_choices.material_quoting,
     )
@@ -2153,6 +2153,11 @@ async fn coordinate_turn(
     let dispatcher_build = match settled? {
         SettledDispatcher::Ready(build) => *build,
         SettledDispatcher::Ended => return Ok(()),
+    };
+    let offered_tools = if runtime_launch::tools_withheld(&config).is_some() {
+        offered_tools
+    } else {
+        dispatcher_build.dispatcher.offered()
     };
     let sandbox_guard = dispatcher_build.sandbox_guard;
     let reach = dispatcher_build.reach;
