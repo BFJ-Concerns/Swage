@@ -121,9 +121,9 @@ impl Feedback {
         }
     }
 
-    fn answered(&self) {
+    fn answered(&self, started: Instant) {
         if let Some(standing) = &self.standing {
-            standing.answered();
+            standing.answered(started);
         }
     }
 }
@@ -1026,9 +1026,10 @@ impl RecordingStream {
             | StreamChunk::Reasoning { .. }
             | StreamChunk::ToolUse { .. }
             | StreamChunk::Done { .. }
-                if !self.answered =>
+                if !self.answered
+                    && let Some(account) = self.pending.account() =>
             {
-                self.feedback.answered();
+                self.feedback.answered(account.started);
                 self.answered = true;
             }
             _ => {}
@@ -1196,12 +1197,12 @@ impl LlmProvider for RecordingProvider {
         let mut result = work
             .clone()
             .within(self.inner.complete_reporting(request, &report))
-            .await
-            .inspect(|_| self.feedback.answered());
+            .await;
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
             match &mut result {
                 Ok(response) => {
+                    self.feedback.answered(account.started);
                     account.take_response(response);
                     response.model.get_or_insert_with(|| account.model.clone());
                 }
@@ -1262,12 +1263,12 @@ impl LlmProvider for RecordingProvider {
         let mut result = work
             .clone()
             .within(self.inner.complete_with_tools_reporting(request, &report))
-            .await
-            .inspect(|_| self.feedback.answered());
+            .await;
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
             match &mut result {
                 Ok(response) => {
+                    self.feedback.answered(account.started);
                     account.take_tool_response(response);
                     response.model.get_or_insert_with(|| account.model.clone());
                 }

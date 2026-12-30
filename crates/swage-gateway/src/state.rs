@@ -450,8 +450,8 @@ pub struct GatewayState {
     pub(crate) active_workflow_runs:
         Arc<AsyncMutex<HashMap<Uuid, crate::workflow::ActiveWorkflowRun>>>,
     /// A run started by a turn shares its provider work across engine
-    /// generations. A child uses the parent's entry. A standalone run
-    /// has none, so each worker starts independently.
+    /// generations. A child inherits the parent's entry until it resumes.
+    /// A standalone run has none, so each worker starts independently.
     pub(crate) workflow_work: Arc<Mutex<HashMap<Uuid, swage_provider::live_work::LiveWork>>>,
     /// Fired once when graceful shutdown begins. Every run's engine halt is
     /// a child of it, so the gateway stopping halts each engine at once and
