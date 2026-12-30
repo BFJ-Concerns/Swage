@@ -141,6 +141,10 @@ fn places(offered: Offered) -> String {
         }
         (true, false) => {}
     }
+    text.push_str(
+        " Conversations in no topic are in General, which takes no starting agent of its own: \
+         they start with the installation's.",
+    );
     if offered.definitions {
         text.push_str(
             " The built-in assistant and the memory curator cannot be changed or deleted.",
@@ -223,13 +227,12 @@ fn scope(offered: Offered) -> Value {
     if offered.any_topic {
         description.push_str(" Leave it out where `topic` is given.");
     }
-    if offered.definitions {
-        description.push_str(" A topic's definition hides a global one with the same id there.");
-    }
     description.push_str(
-        " With `global`, `list` gives only the agents every topic sees: the global ones and \
-         the built-in ones. The installation's starting agent is a global definition or the \
-         built-in assistant, and a topic's is any agent `list` shows as `selectable` there.",
+        " With `global`, `list` gives only the global agents and the built-in ones. The \
+         installation's starting agent is a global agent or the built-in assistant, and a \
+         topic's is any agent `list` shows as `selectable` there. A topic's own agent hides a \
+         global one with the same id there, including where the topic follows the \
+         installation's choice.",
     );
     json!({"type": "string", "enum": SCOPES, "description": description})
 }
@@ -238,10 +241,9 @@ fn topic() -> Value {
     json!({
         "type": "string",
         "description": "Another topic, for `list`, `set_default` and `clear_default`: its \
-            name as the person gives it, or its id. `General` is where conversations in no \
-            topic are: `list` gives the agents they can start as, and they start with the \
-            installation's choice and take none of their own. A refusal names the topics \
-            there are."
+            name as the person gives it, or its id. `General` names where \
+            conversations in no topic are, for `list` of the agents they can start as. A \
+            refusal names the topics there are."
     })
 }
 
