@@ -37,6 +37,27 @@
 //! wherever it says to leave the `query` out. An agent that holds only
 //! `knowledge_search` is given no `search_in` and a required `query`.
 //!
+//! What a search matches is what the text says of it, so a change to the
+//! search is a change to make here too:
+//!
+//! - **Evidence** is matched over the whole of a source's text: the newest
+//!   text derived for each observation of the topic, leaving out an
+//!   observation whose latest judgement is duplicate, superseded or stale.
+//!   Those that hold every word are returned, best first. Only where none of
+//!   them does are those that hold at least one returned, which is also what
+//!   happens where every text that holds them all has been judged out. The
+//!   result does not say which of the two searches answered.
+//! - **A `passage`** is one excerpt of at most 24 words from the matched
+//!   text, so it can lack words the text holds elsewhere, and each
+//!   observation gives one result. Searching for a single word returns an
+//!   excerpt that holds it.
+//! - **Cards** are matched over `title` and `content` together and are
+//!   returned only where they hold every word. No card search falls back to
+//!   any word.
+//! - **A word** matches as a whole word in the form given, whatever its
+//!   case. Each word of a `query` is searched for as it stands, so `OR`, a
+//!   leading `-` and a trailing `*` are not operators.
+//!
 //! A document's name is never a UUID and never starts `tool_call:`, so the
 //! three kinds of reference cannot be taken for one another. A reference
 //! that starts `tool_call:` is a stored result's whether or not it is whole,
@@ -167,6 +188,11 @@ pub const REFERENCE_READ: &str = "reference_read";
 pub const SEARCH_ABOUT_CITE: &str = " To cite a passage, pass those two to `knowledge_cite` \
      with a quote copied exactly from it.";
 
+/// What `query` says of a word, which holds for evidence and for cards alike.
+const HOW_A_WORD_MATCHES: &str = "Each matches only as a whole word in the form given, without \
+     regard to capitals, so a plural or another tense is a different word. There are no \
+     operators or wildcards: `OR` is a word to find like any other.";
+
 /// The stretch of [`REFERENCE_READ`]'s description that is only about
 /// `file_read`.
 pub const READ_ABOUT_FILE_READ: &str = " A file is read with `file_read`, not with this.";
@@ -208,19 +234,24 @@ fn search(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
     );
     if evidence {
         text.push_str(
-            "\n\nGive a `query` to find evidence: passages of the gathered material that \
-             match it, best first. Each result has the `passage`, the `source` it came \
-             from, when it was retrieved, and the `observation_id` and `version` that \
-             identify the text it was found in.",
+            "\n\nGive a `query` to find evidence. The search reads the whole text of each \
+             gathered source, apart from those marked as a duplicate, superseded or \
+             stale, and returns the sources that hold every word of the `query`, in any \
+             order and any distance apart, best match first. Only where none of them \
+             holds every word does it return those that hold at least one. Each result \
+             is one source: where it came from (`source`), when it was retrieved, a \
+             `passage` from its text, and the `observation_id` and `version` which \
+             identify that text.",
         );
         text.push_str(SEARCH_ABOUT_CITE);
         text.push_str(
-            " `citable` is false for text that an agent supplied when it recorded a \
+            " The `passage` is a short excerpt, two dozen words at most, so it need not \
+             show every word of the `query`: a missing word may be elsewhere in the \
+             source's text or, where the search found no source with every word, not in \
+             it at all. To see the text around one word, search for that word alone. \
+             `citable` is false for text that an agent supplied when it recorded a \
              source. Such a passage can be found and can never support a citation: only \
-             text Swage took from a source it retained can. A search that finds nothing \
-             means that no gathered passage holds any of the words: the material may be \
-             here in other words or may not have been gathered, and neither says that it \
-             does not exist.",
+             text Swage took from a source it retained can.",
         );
     }
     if cards {
@@ -229,16 +260,18 @@ fn search(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
              know what the knowledge base covers or which words it uses. It returns the \
              newest cards: short signposts that agents have written from the evidence, \
              each saying what part of the knowledge base it covers and which words find \
-             it. To search the cards, give a `query` with `search_in` `cards`. A result \
-             holds passages or cards, never both. A card points the way and is not \
-             evidence: nothing can be cited from one, and a search for evidence needs no \
-             card first."
+             it. To search the cards, give a `query` with `search_in` `cards`. It returns \
+             the cards that hold every word, and no card at all where none does. A \
+             result holds passages or cards, never both. A card points the way and is \
+             not evidence: nothing can be cited from one, and a search for evidence \
+             needs no card first."
         } else {
             "\n\nA card is a short signpost that an agent has written from the gathered \
              material, saying what part of the knowledge base it covers and which words \
              it uses. Call with `search_in` `cards` alone for an overview, which returns \
-             the newest cards, and add a `query` to search them. A card points the way \
-             and is not evidence: nothing can be quoted or cited from one as a source."
+             the newest cards, and add a `query` to search them, which returns the cards \
+             that hold every word of it. A card points the way and is not evidence: \
+             nothing can be quoted or cited from one as a source."
         });
     }
 
@@ -248,9 +281,9 @@ fn search(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         json!({
             "type": "string",
             "description": match (evidence, cards) {
-                (true, true) => "Words to find. A passage returned holds every word, in any order, or, where no passage holds them all, at least one of them. Omit for the overview.",
-                (true, false) => "Words to find. A passage returned holds every word, in any order, or, where no passage holds them all, at least one of them.",
-                _ => "Words to find in the cards. Omit for the overview.",
+                (true, true) => format!("The words to find. {HOW_A_WORD_MATCHES} Omit for the overview."),
+                (true, false) => format!("The words to find. {HOW_A_WORD_MATCHES}"),
+                _ => format!("The words to find in the cards. {HOW_A_WORD_MATCHES} Omit for the overview."),
             }
         }),
     );
@@ -305,9 +338,10 @@ pub fn evidence_guidance(
 ) -> Option<String> {
     if !found {
         let mut text = String::from(
-            "No passage gathered into this knowledge base holds any of those words. The \
-             material may be here in other words, or may not have been gathered, and \
-             neither says that it does not exist.",
+            "No source searched holds any of those words in the form given. The material \
+             may be here in other words or in another form of these, may be in a source \
+             that is left out because it was marked as a duplicate, superseded or stale, \
+             or may not have been gathered, so this is no sign that it does not exist.",
         );
         if held.contains(&Grant::Cards) {
             text.push_str(
@@ -355,12 +389,13 @@ pub fn cards_guidance(held: &[Grant], searched: bool, found: bool) -> String {
              as a source."
         }
         (false, true, true) => {
-            "No card matches. Cards cover only what an agent chose to signpost, so this \
-             says nothing of the evidence: search it with a `query` and no `search_in`."
+            "No card holds all of those words in the form given. Cards cover only what \
+             an agent chose to signpost, so this says nothing of the evidence: search it \
+             with a `query` and no `search_in`."
         }
         (false, true, false) => {
-            "No card matches. `search_in` `cards` with no `query` returns the newest \
-             cards there are."
+            "No card holds all of those words in the form given. `search_in` `cards` \
+             with no `query` returns the newest cards there are."
         }
         (false, false, true) => {
             "No card has been written for this knowledge base, which says nothing of \
