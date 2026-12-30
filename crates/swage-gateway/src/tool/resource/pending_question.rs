@@ -50,12 +50,12 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         question can be allowed later from the conversation that asked, or on the Schedules \
         page for a schedule's question (`schedule_id` is set).\n\n\
         What is asked about at all is changed with `security_settings`. A question that a \
-        workflow run waits on is not among these. `workflow_inspect` shows those, and \
-        `workflow_control` answers them.",
+        workflow run waits on is not among these. `workflow_inspect` shows those, and says \
+        how each is answered.",
     about_other_tools: &[AboutOtherTools {
-        tools: &["workflow_inspect", "workflow_control"],
-        text: " `workflow_inspect` shows those, and \
-        `workflow_control` answers them.",
+        tools: &["workflow_inspect"],
+        text: " `workflow_inspect` shows those, and says \
+        how each is answered.",
     }],
     operations: &["list_pending_questions", "answer_pending_question"],
     admits: &[],

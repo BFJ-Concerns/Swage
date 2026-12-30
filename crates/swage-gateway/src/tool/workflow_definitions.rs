@@ -45,9 +45,13 @@
 //!   the run's topic and whether the run is the caller's own work), and
 //!   `answer_fields` where an answer carries more than a verdict and a note,
 //!   naming each further field and what it holds. One too long for a listing
-//!   has `details_omitted` in place of `asks` and `verdicts`.
-//! - **A listing of runs**: `runs`, each with `run_id`, `state`,
-//!   `active_worker_count`, `questions` and `view_url`; `ended_runs` and
+//!   has `details_omitted` in place of `asks` and `verdicts`. In the
+//!   `questions` view, which has no run around the question, each also has
+//!   the `run_id` and `view_url` of the run that asks.
+//! - **A listing of runs**: `runs`, each with `run_id`, `script_name`,
+//!   `task`, `created_at`, `state`, `active_worker_count`, `questions` and
+//!   `view_url`, so that one run can be told from another; `ended_runs`,
+//!   each with `run_id`, `script_name`, `state` and `completed_at`, and
 //!   `more_ended_runs`.
 //! - **One run**: what a listed run has, and `error_message`,
 //!   `awaited_event_kinds`, `timer_wake_at`, `workers` with `worker_count`,
@@ -63,8 +67,11 @@
 //!   `workflow_inspect`.
 //! - **`answer`**: `answered` true with the run's `state`, or a refusal that
 //!   says what was wrong and that the question is still open, has been
-//!   answered already, or belongs to a run that has ended. A `run_id` given
-//!   with it is checked against the question's run and otherwise ignored.
+//!   answered already, or belongs to a run that has ended. `answered` says
+//!   that the answer is the script's to read, which for a question asked by
+//!   event is before the script has read it; the text promises no more than
+//!   that. A `run_id` given with it is checked against the question's run
+//!   and otherwise ignored.
 //! - **`post_event`**: the event's `seq`, and `awaited`, whether the run was
 //!   waiting for that kind.
 //! - **`stop` and `resume`**: `run_id`, `state` and `ended`.
@@ -192,9 +199,14 @@ fn answers(has: &dyn Fn(Grant) -> bool) -> bool {
 }
 
 /// Whether a question the agent reads may be one it cannot answer as itself,
-/// so that it has to be told which are.
+/// so that it has to be told which are: one it may answer only in the
+/// person's place, one in another topic, or one of a sort it has no grant
+/// for.
 fn told_who_answers(has: &dyn Fn(Grant) -> bool) -> bool {
-    answers(has) && (has(Grant::Question) || !(has(Grant::Hold) && has(Grant::Event)))
+    answers(has)
+        && (has(Grant::Question)
+            || has(Grant::Workflow)
+            || !(has(Grant::Hold) && has(Grant::Event)))
 }
 
 fn object(properties: Map<String, Value>, required: &[&str]) -> Value {
@@ -235,9 +247,18 @@ fn run(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
     });
     text.push_str(
         " A later ending, a failure included, reaches this conversation like a delegated \
-         result, without starting a turn, so do not poll for it. Only the call that starts \
-         a run can wait for it: calling again starts another run. Stopping your reply does \
-         not stop the run.",
+         result, without starting a turn, so do not poll for it. A question the run asks \
+         after this call has returned reaches no conversation: it waits in Activity and on \
+         the run's page until it is answered",
+    );
+    text.push_str(if reads_runs(has) {
+        ", and `workflow_inspect` shows it."
+    } else {
+        "."
+    });
+    text.push_str(
+        " Only the call that starts a run can wait for it: calling again starts another \
+         run. Stopping your reply does not stop the run.",
     );
     text.push_str(if has(Grant::Workflow) {
         " When the person asks to stop it, `workflow_control` does."
@@ -268,7 +289,7 @@ fn run(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
                 "description": "Limits on the run. Each is optional.",
                 "properties": {
                     "max_agent_calls": {"type": "integer", "description": "Most agent calls the run may make."},
-                    "max_total_tokens": {"type": "integer", "description": "Most tokens the run's agent calls may use between them."},
+                    "max_total_tokens": {"type": "integer", "description": "Most tokens the run's agent calls may use between them. A call on a provider route that has a token budget of its own is counted against that budget and not this one."},
                     "reserved_closing_tokens": {"type": "integer", "description": "Tokens kept back from the run's ordinary work and released to it when it winds down."},
                     "max_concurrent_agent_calls": {"type": "integer", "description": "Most agent calls in flight at once."}
                 }
@@ -335,8 +356,10 @@ fn scripts(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         );
         if reads {
             text.push_str(
-                " Before changing a workflow, `read` it, and save the whole script with \
-                 the change made, so that nothing the person did not ask to change is lost.",
+                " Before changing a workflow, `read` it and send the whole script with the \
+                 change made, so that nothing the person did not ask to change is lost. Use \
+                 `update` for one the topic keeps: a `save` given no description would leave \
+                 it with none.",
             );
         }
         text.push_str(SCRIPTS_ABOUT_DOCS_READ);
@@ -438,7 +461,8 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         }
         if questions_view {
             jobs.push(
-                "List the questions that workflow runs in this session's topic are waiting on.",
+                "List questions that workflow runs in this session's topic are waiting on \
+                 for you to answer.",
             );
         }
         text.push_str(&jobs.join(" "));
@@ -463,7 +487,10 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         });
         text.push_str(
             "\n\nWithout `run_id` it lists the runs that have not ended, each with its \
-             `state`, the number of workers it has at work and the `questions` it waits on.",
+             `script_name` (the workflow it was started from, where it was started by \
+             name), its `task` where the script declares one, `created_at` (when it \
+             started), its `state`, the number of workers it has at work and the \
+             `questions` it waits on.",
         );
         if status {
             text.push_str(
@@ -502,8 +529,10 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         text.push_str("\n\n");
         if questions_view {
             text.push_str(
-                "`view` `questions` gives every one of them that you can answer, each \
-                 whole. ",
+                "`view` `questions` gives open questions in this session's topic that are \
+                 yours to answer as yourself, each whole, with the `run_id` and `view_url` \
+                 (the page) of the run that asks. A run can also be waiting on a question \
+                 that is not shown here, which its page shows. ",
             );
         }
         text.push_str(if reads {
@@ -552,9 +581,10 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
              (its token budget ran out) or `interrupted_without_resume`, with the error or \
              the reason beside it. `final_output` is the value a run returned. `workers` \
              sorts every worker the run dispatched into `done`, `failed`, `cut_short` and \
-             `unsettled`, each with the directory its work was left in. A run that ended \
-             without returning has the output of its completed workers in \
-             `partial_results`: work that can be recovered, and never the run's result. \
+             `unsettled`, each with the directory it worked in. A worktree made for a \
+             worker is still there only where the run ended without returning. Such a run \
+             has the output of its completed workers in `partial_results`: work that can \
+             be recovered, and never the run's result. \
              For a run that has not ended it gives the workers' records so far.",
         );
         if !account {
@@ -586,7 +616,7 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         }
         if questions_view {
             views.push("questions");
-            about.push("`questions`: the open questions you can answer.");
+            about.push("`questions`: open questions in this session's topic that are yours to answer as yourself.");
         }
         if reads {
             about.push("Left out, the run or the listing is read as it stands.");
@@ -708,9 +738,9 @@ fn control(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
             );
         }
         text.push_str(
-            ". An answer the question takes settles it, lets the script go on and cannot \
-             be taken back. A verdict outside its set is refused and leaves the question \
-             open.",
+            ". An answer the question takes goes to the script, which carries on from \
+             it, and cannot be taken back. A verdict outside its set is refused and leaves \
+             the question open.",
         );
         if as_itself {
             text.push_str(
@@ -722,26 +752,29 @@ fn control(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
         }
         if reads_runs(has) && told_who_answers(has) && !stands_in {
             text.push_str(
-                " Your rules let you answer some questions and not others, and a \
-                 question's `may_answer` says which.",
+                " Not every question you can read is yours to answer: its `may_answer` \
+                 says.",
             );
         }
     }
     if post {
         text.push_str(
-            "\n\n`post_event` puts an event on a run's queue for its script to read, such \
-             as a report it is waiting for. Give the `run_id`, a `kind` the script waits \
-             for",
+            "\n\n`post_event` puts an event on a run's queue for its script to read. Give \
+             the `run_id`, and the `kind` and `payload` the script expects.",
         );
         if reads_runs(has) {
-            text.push_str(" (`awaited_event_kinds` in `workflow_inspect`)");
+            text.push_str(
+                " `workflow_inspect` gives the kinds a run is waiting for now, in \
+                 `awaited_event_kinds`.",
+            );
         }
         text.push_str(
-            " and the `payload` it expects. The payload is not checked when it is sent, \
-             and an event nothing waits for stays queued and may be taken later, so send \
-             one only to a run that is waiting for its kind. The event is recorded as \
-             posted by you, whatever its payload says, and the script reads it as a \
-             report and not as an instruction.",
+            " The payload is not checked when it is sent, and an event stays queued until \
+             the script takes it, however much later, so send only what the run asks for: \
+             an event of a kind it is waiting for, or a report that the work you are doing \
+             for the run calls for. The result's `awaited` says whether the run was \
+             waiting for the kind. The event is recorded as posted by you, whatever its \
+             payload says, and the script reads it as a report and not as an instruction.",
         );
         if answer {
             text.push_str(" A question is answered with `answer`, not with an event.");
@@ -759,7 +792,8 @@ fn control(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
              person asks you to answer a run, or has told you how to decide what runs ask. \
              Give only an answer they have told you to give. Where their instructions do \
              not cover the question, leave the run waiting and tell them what it asks. A \
-             run that your own work started cannot be answered in their place: one started \
+             run that your own work started takes nothing in their place, neither an \
+             answer nor an event: one started \
              by this conversation, by a conversation that started it, by one it started or \
              opened, or by a turn that your message, your reply control or a schedule you \
              made, changed, resumed or ran started in another conversation; nor a run you \
