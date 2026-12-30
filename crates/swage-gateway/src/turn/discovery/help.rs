@@ -7,7 +7,7 @@ use swage_context::tool_discovery::{self as words, HELP_TOOL};
 use swage_core::ToolError;
 use swage_tool::{dispatch::ToolDispatcher, operation};
 
-use crate::tool::{resource, schedule};
+use crate::tool::{agent_definition, resource, schedule, task_definition, workflow_save};
 
 pub(super) async fn describe(
     view: &ToolDispatcher,
@@ -78,8 +78,8 @@ pub(super) async fn describe(
     {
         answer["description"] = json!(description);
         answer["arguments_schema"] = parameters;
-    } else if name == schedule::SCHEDULE_TOOL {
-        schedule::select_action(&mut answer["arguments_schema"], part);
+    } else {
+        select_fields(name, part, selector, &mut answer["arguments_schema"]);
     }
     let args = &mut answer["arguments_schema"];
     let tool = view.registry().called(name)?;
@@ -115,4 +115,47 @@ pub(super) async fn describe(
     }
     answer["operation"] = json!(part);
     Ok(answer)
+}
+
+/// Older built-ins with a flat schema check some arguments only in the
+/// selected handler. Narrow their existing properties for help alone. In
+/// particular, do not discard anything from an actual call before review.
+fn select_fields(name: &str, part: &str, selector: &str, schema: &mut Value) {
+    let (required, optional): (&[&str], Option<&[&str]>) = match (name, part) {
+        (schedule::SCHEDULE_TOOL, _) => return schedule::select_action(schema, part),
+        ("login" | "workflow_hold" | task_definition::NAME, "list") => (&[], Some(&[])),
+        ("login", "ask") => (&["name", "purpose"], None),
+        ("workflow_hold", "answer") => (&["hold_id", "verdict"], None),
+        (agent_definition::NAME, "clear_default") => (&[], Some(&["scope"])),
+        (agent_definition::NAME, "set_default" | "delete") => (&["id"], Some(&["scope"])),
+        (agent_definition::NAME, "create") => {
+            (&["id", "display_name", "description", "instructions"], None)
+        }
+        (agent_definition::NAME, "update") => (&["id"], None),
+        (task_definition::NAME, "delete") => (&["id"], Some(&[])),
+        (task_definition::NAME, "upsert") => (&["id", "instructions"], None),
+        ("session_values", "remove") => (&["name"], Some(&[])),
+        ("session_values", "set") => (&["name", "value"], None),
+        ("knowledge_curate_orientation", "author") => {
+            (&["title", "content", "observation_ids"], Some(&[]))
+        }
+        ("knowledge_curate_orientation", "supersede") => {
+            (&["card_id", "replacement_card_id"], Some(&[]))
+        }
+        ("knowledge_curate_orientation", "retire") => (&["card_id"], Some(&[])),
+        (workflow_save::WORKFLOW_SAVE_TOOL, "save") => (&["name", "source"], None),
+        (workflow_save::WORKFLOW_SAVE_TOOL, "update") => {
+            schema["anyOf"] = json!([{"required":["source"]},{"required":["description"]}]);
+            return;
+        }
+        _ => return,
+    };
+    if let Some(optional) = optional
+        && let Some(fields) = schema["properties"].as_object_mut()
+    {
+        fields.retain(|key, _| {
+            key == selector || required.contains(&key.as_str()) || optional.contains(&key.as_str())
+        });
+    }
+    schema["required"] = json!(required);
 }

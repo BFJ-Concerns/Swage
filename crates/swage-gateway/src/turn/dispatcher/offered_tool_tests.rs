@@ -1172,3 +1172,164 @@ async fn discovery_starts_small_and_reaches_the_real_tool_after_a_bad_call() {
             .is_some()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_help_gives_just_the_fields_the_operation_takes() {
+    use serde_json::json;
+    use swage_tool::context::MockToolContext;
+
+    let (state, topic, _root) = install(&allowing(&["*"]), &[], MockProvider::new(vec![])).await;
+    let session = state
+        .storage
+        .create_session(new_session(topic.id))
+        .await
+        .unwrap();
+    let ctx = crate::tool_executor::GatewayToolContext::new(
+        &MockToolContext::new("gateway", session.id.to_string()),
+        mpsc::unbounded_channel().0,
+        state.storage.clone(),
+    )
+    .with_app_state(Some(state.clone()));
+    let view = state.active_tool_dispatcher();
+    let mut registry = view.registry().withholding(&[]);
+    crate::turn::discovery::register(&mut registry, view).unwrap();
+    let help = registry.called("tool_help").unwrap();
+    for (tool, operation, fields, needed) in [
+        ("login", "list", "action", "action"),
+        (
+            "login",
+            "ask",
+            "action name purpose kind username site",
+            "action name purpose",
+        ),
+        (
+            "agent_definition",
+            "clear_default",
+            "action scope",
+            "action",
+        ),
+        (
+            "agent_definition",
+            "set_default",
+            "action id scope",
+            "action id",
+        ),
+        ("agent_definition", "delete", "action id scope", "action id"),
+        ("agent_definition", "list", "action", "action"),
+        ("task_definition", "delete", "action id", "action id"),
+        ("task_definition", "list", "action", "action"),
+        ("session_values", "remove", "action name", "action name"),
+        (
+            "session_values",
+            "set",
+            "action name value",
+            "action name value",
+        ),
+        (
+            "workflow_save",
+            "save",
+            "action name source description",
+            "action name source",
+        ),
+        (
+            "workflow_save",
+            "update",
+            "action name source description",
+            "action name",
+        ),
+        ("workflow_hold", "list", "action", "action"),
+        (
+            "workflow_hold",
+            "answer",
+            "action hold_id verdict note",
+            "action hold_id verdict",
+        ),
+        (
+            "knowledge_curate_orientation",
+            "retire",
+            "operation card_id",
+            "operation card_id",
+        ),
+        (
+            "knowledge_curate_orientation",
+            "supersede",
+            "operation card_id replacement_card_id",
+            "operation card_id replacement_card_id",
+        ),
+        (
+            "knowledge_curate_orientation",
+            "author",
+            "operation title content observation_ids",
+            "operation title content observation_ids",
+        ),
+        ("schedule", "list", "action", "action"),
+        ("plugin_package", "list", "action", "action"),
+        ("session_effort", "read", "action", "action"),
+        ("plugin_settings", "list", "action", "action"),
+        ("model_provider", "list", "action", "action"),
+    ] {
+        let result = help
+            .execute(json!({"tool": tool, "operation": operation}), &ctx)
+            .await
+            .unwrap();
+        let schema = &result["arguments_schema"];
+        let actual = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            actual,
+            fields.split_whitespace().collect(),
+            "{tool} {operation}"
+        );
+        let required = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            required,
+            needed.split_whitespace().collect(),
+            "{tool} {operation}"
+        );
+        jsonschema::validator_for(schema).unwrap();
+    }
+
+    // Narrowing reads and deletions must leave writes complete.
+    for (tool, operation, call) in [
+        (
+            "agent_definition",
+            "create",
+            json!({"action":"create","id":"a","display_name":"A","description":"A","instructions":"Work","scope":"topic","tool_permissions":null}),
+        ),
+        (
+            "agent_definition",
+            "update",
+            json!({"action":"update","id":"a","output_schema":{}}),
+        ),
+        (
+            "task_definition",
+            "upsert",
+            json!({"action":"upsert","id":"a","instructions":"Work","output_max_retries":1}),
+        ),
+        (
+            "workflow_save",
+            "update",
+            json!({"action":"update","name":"plan","description":"Plan"}),
+        ),
+    ] {
+        let result = help
+            .execute(json!({"tool":tool, "operation":operation}), &ctx)
+            .await
+            .unwrap();
+        let validator = jsonschema::validator_for(&result["arguments_schema"]).unwrap();
+        assert!(validator.is_valid(&call), "{tool} {operation}");
+        assert!(
+            !validator.is_valid(&json!({"action":operation})),
+            "{tool} {operation}"
+        );
+    }
+}
