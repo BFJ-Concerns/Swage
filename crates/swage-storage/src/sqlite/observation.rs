@@ -365,23 +365,15 @@ impl ObservationStore for SqliteStorage {
         query: &str,
         limit: usize,
     ) -> Result<Vec<KnowledgeSearchHit>, StorageError> {
-        let query = query.to_owned();
+        let terms = super::quoted_search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
         self.with_conn(move |conn| {
             // Search only each observation's newest derivation: superseded
             // extractions stay addressable (citations pin them) but drop out
             // of default retrieval. bm25 ascends, so best matches come first.
-            //
-            // Quote each term independently so FTS5 first requires every term
-            // without requiring them to form one contiguous phrase. If that
-            // precise search finds nothing, retry with any term; both forms
-            // keep operators and punctuation in user input out of the grammar.
-            let terms = query
-                .split_whitespace()
-                .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
-                .collect::<Vec<_>>();
-            if terms.is_empty() {
-                return Ok(Vec::new());
-            }
+            // Require every term first. Only retry with any term on a miss.
             let all_terms_query = terms.join(" ");
             let any_term_query = terms.join(" OR ");
             let mut stmt = conn.prepare(

@@ -1733,7 +1733,7 @@ mod tests {
                 json!({
                     "operation": "author",
                     "title": "Preferred vocabulary",
-                    "content": "The current signpost",
+                    "content": "The current long-term signpost",
                     "observation_ids": [observation.id],
                 }),
                 &ctx,
@@ -1749,12 +1749,27 @@ mod tests {
         let found = KnowledgeSearchTool.execute(json!({}), &ctx).await.unwrap();
         assert_eq!(found["cards"].as_array().unwrap().len(), 2);
         assert!(found.get("results").is_none());
-        let searched = KnowledgeSearchTool
-            .execute(json!({"query":"Preferred", "search_in":"cards"}), &ctx)
-            .await
-            .unwrap();
-        assert_eq!(searched["cards"][0]["card_id"], json!(replacement_id));
-        assert!(searched.get("results").is_none());
+        for query in [
+            "Preferred",
+            "long-term",
+            "signpost: \"Preferred",
+            "long\0term",
+        ] {
+            let searched = KnowledgeSearchTool
+                .execute(json!({"query":query, "search_in":"cards"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(searched["cards"].as_array().unwrap().len(), 1, "{query}");
+            assert_eq!(searched["cards"][0]["card_id"], json!(replacement_id));
+            assert!(searched.get("results").is_none());
+        }
+        for query in ["Original OR Preferred", "---", "Foreign"] {
+            let miss = KnowledgeSearchTool
+                .execute(json!({"query":query, "search_in":"cards"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(miss["cards"], json!([]), "{query}");
+        }
         let preferred = found["cards"]
             .as_array()
             .unwrap()
@@ -1762,7 +1777,7 @@ mod tests {
             .find(|card| card["card_id"] == json!(replacement_id))
             .unwrap();
         assert_eq!(preferred["title"], "Preferred vocabulary");
-        assert_eq!(preferred["content"], "The current signpost");
+        assert_eq!(preferred["content"], "The current long-term signpost");
         assert_eq!(preferred["authored_by"], "curator");
         assert_eq!(preferred["observation_ids"], json!([observation.id]));
         assert!(preferred["created_at"].as_str().is_some());
