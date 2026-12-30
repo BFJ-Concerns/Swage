@@ -7523,6 +7523,77 @@ async fn a_page_taken_again_keeps_the_new_size_after_a_slow_picture() {
     pages.host.shutdown().await;
 }
 
+/// Hold a renderer in a synchronous request while its page is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_waiting_for_setup_leaves_the_other_pages_available() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let other = pages.open("/fields").await;
+    let router = &pages.router;
+    let (_, session) = http(router, "POST", "/api/conversations").await;
+    let session = session["id"].as_str().unwrap();
+    let agent = BrowserTurn::new(pages.host.clone(), session.to_owned(), &pages.browser);
+
+    let start = CancellationToken::new();
+    let busy = CancellationToken::new();
+    let release = CancellationToken::new();
+    let (begin, held, finish) = (start.clone(), busy.clone(), release.clone());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    let site = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                Html(
+                    r#"<h1>Working</h1><script>
+                fetch('/start').then(() => {
+                    const request = new XMLHttpRequest();
+                    request.open('GET', '/hold', false);
+                    request.send();
+                });
+            </script>"#,
+                )
+            }),
+        )
+        .route("/start", get(async move || begin.cancelled().await))
+        .route(
+            "/hold",
+            get(async move || {
+                held.cancel();
+                finish.cancelled().await;
+            }),
+        );
+    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, site).await.unwrap()
+    }));
+    agent.navigate(&address).await.expect("the page opens");
+    start.cancel();
+    soon("the busy page", busy.cancelled()).await;
+    let take = send_json(router, "/api/browser-pages", json!({"session_id": session}));
+    let (taken, listed) = tokio::join!(take, async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let list = http(router, "GET", "/api/browser-pages");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), list).await;
+        release.cancel();
+        result.expect("the list answers before setup finishes")
+    });
+    assert_eq!(listed.0, StatusCode::OK);
+    assert!(
+        listed.1["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|page| page["id"] == other)
+    );
+    assert_eq!(taken.0, StatusCode::OK, "{}", taken.1);
+    close_page(router, taken.1["id"].as_str().unwrap(), false).await;
+    close_page(router, &other, false).await;
+    pages.host.shutdown().await;
+}
+
 /// A page taken again while it is still being handed back is the person's
 /// from then on, and nobody else's page waits for it meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
