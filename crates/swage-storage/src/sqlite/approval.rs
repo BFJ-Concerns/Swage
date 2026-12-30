@@ -1478,7 +1478,8 @@ impl ApprovalStore for SqliteStorage {
                    started_at = MIN(COALESCE(approval_chat_deliveries.started_at, excluded.started_at), excluded.started_at),
                    sent_at = excluded.sent_at,
                    delivery_status = excluded.delivery_status,
-                   external_message_ids = excluded.external_message_ids",
+                   external_message_ids = excluded.external_message_ids,
+                   pending_part = NULL, pending_part_is_last = 0",
                 params![
                     approval_id.to_string(),
                     integration,
@@ -1516,6 +1517,57 @@ impl ApprovalStore for SqliteStorage {
             external_message_id.into_iter().collect(),
         )
         .await
+    }
+
+    async fn expect_question_part(
+        &self,
+        id: Uuid,
+        chat: &crate::model::PendingChannelOrigin,
+        digest: [u8; 48],
+        last: bool,
+    ) -> Result<(), StorageError> {
+        let chat = chat.clone();
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "UPDATE approval_chat_deliveries SET pending_part = ?5, pending_part_is_last = ?6
+                 WHERE approval_id = ?1 AND integration = ?2 AND account = ?3 AND conversation = ?4
+                   AND delivery_status = 'uncertain' AND pending_part IS NULL",
+                params![
+                    id.to_string(),
+                    chat.integration,
+                    chat.account,
+                    chat.conversation,
+                    digest.as_slice(),
+                    last
+                ],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn confirm_question_part(
+        &self,
+        chat: &crate::model::PendingChannelOrigin,
+        digest: [u8; 48],
+        message_id: i64,
+    ) -> Result<(), StorageError> {
+        let chat = chat.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE approval_chat_deliveries
+                 SET external_message_ids = json_insert(external_message_ids, '$[#]', ?5),
+                     sent_at = ?6,
+                     delivery_status = CASE WHEN pending_part_is_last THEN 'delivered' ELSE 'uncertain' END,
+                     pending_part = NULL, pending_part_is_last = 0
+                 WHERE integration = ?1 AND account = ?2 AND conversation = ?3 AND pending_part = ?4",
+                params![chat.integration, chat.account, chat.conversation, digest.as_slice(), message_id, Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        }).await
     }
 
     async fn remove_chat_delivery(

@@ -110,7 +110,8 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
     let (Some(session_id), false) = (question.session_id, chats.is_empty()) else {
         return;
     };
-    let text = text_of(state, question).await;
+    let label = code_of(state, question).await;
+    let text = as_text_with_code(question, &label);
     let attribution = DeliveryAttribution {
         turn_id: question.owner.turn_id(),
         ..Default::default()
@@ -150,17 +151,24 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
             );
             continue;
         }
-        let outcome =
-            deliver_question_to_chat(state, session_id, attribution, &chat.home_target(), &text)
-                .await;
+        let outcome = deliver_question_to_chat(
+            state,
+            session_id,
+            attribution,
+            &chat.home_target(),
+            &text,
+            (question.id, &label),
+        )
+        .await;
         match outcome {
             QuestionChatDelivery::Delivered {
                 external_message_ids,
             } => {
-                // Keep `started_at` alongside the finish timestamp and first
-                // chunk message ID so a reply sent between multipart chunks
-                // still sees this question as overlapping and cannot silently
-                // land on an earlier question.
+                // Transports with receipts have already committed each part,
+                // including completion, before returning from the send.
+                if !external_message_ids.is_empty() {
+                    continue;
+                }
                 let delivered_at = Utc::now();
                 if let Err(error) = state
                     .storage
@@ -260,6 +268,7 @@ fn replies(question: &ApprovalRequest, suffix: &str) -> String {
     }
 }
 
+#[cfg(test)]
 /// The question as a chat shows it, with its stored short speakable code.
 async fn text_of(state: &AppState, question: &ApprovalRequest) -> String {
     let label = code_of(state, question).await;

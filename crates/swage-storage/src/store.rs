@@ -2255,10 +2255,8 @@ pub trait ApprovalStore: Send + Sync {
         Ok(None)
     }
 
-    /// Record that `approval_id` was sent to the linked chat identified by
-    /// `(integration, account, conversation)` at `sent_at`.
-    /// Like [`Self::decide_session_question`], also recording the answering chat and consuming its inbox message
-    /// atomically in the same transaction when the decision commits.
+    /// Like [`Self::decide_session_question`], also recording the chat
+    /// and consuming its reply in the decision transaction.
     async fn decide_session_question_discarding(
         &self,
         session_id: Uuid,
@@ -2269,8 +2267,8 @@ pub trait ApprovalStore: Send + Sync {
         self.decide_session_question(session_id, id, decision).await
     }
 
-    /// Like [`Self::update_approval_state`], also recording the answering chat and consuming its inbox message
-    /// atomically in the same transaction when the update commits.
+    /// Like [`Self::update_approval_state`], also recording the chat
+    /// and consuming its reply in the decision transaction.
     async fn update_approval_state_discarding(
         &self,
         id: Uuid,
@@ -2281,8 +2279,8 @@ pub trait ApprovalStore: Send + Sync {
         self.update_approval_state(id, state, reason).await
     }
 
-    /// Like [`Self::approve_and_remember`], also recording the answering chat and consuming its inbox message
-    /// atomically in the same transaction when the decision commits.
+    /// Like [`Self::approve_and_remember`], also recording the chat
+    /// and consuming its reply in the decision transaction.
     #[allow(clippy::too_many_arguments)]
     async fn approve_and_remember_discarding(
         &self,
@@ -2349,6 +2347,32 @@ pub trait ApprovalStore: Send + Sync {
         _sent_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), StorageError> {
         Ok(())
+    }
+
+    /// Remember exactly which part is going out before handing it to the chat.
+    async fn expect_question_part(
+        &self,
+        _id: Uuid,
+        _chat: &crate::model::PendingChannelOrigin,
+        _digest: [u8; 48],
+        _last: bool,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed(
+            "Cannot track question delivery".into(),
+        ))
+    }
+
+    /// Accept a receipt once, whether from the send or from a native reply
+    /// that carries the original message. Only the last part completes delivery.
+    async fn confirm_question_part(
+        &self,
+        _chat: &crate::model::PendingChannelOrigin,
+        _digest: [u8; 48],
+        _message_id: i64,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed(
+            "Cannot confirm question delivery".into(),
+        ))
     }
 
     /// Remove a provisional chat delivery row after a clean pre-send failure
