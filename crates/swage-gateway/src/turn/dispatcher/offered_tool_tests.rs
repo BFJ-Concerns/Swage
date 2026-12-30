@@ -47,19 +47,49 @@ async fn an_approval_gated_tool_is_offered_on_either_runtime() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_plugin_tool_discloses_its_action_scope_before_it_is_offered() {
-    for (selector, alternatives) in [
-        ("operation", "oneOf"),
-        ("mode", "oneOf"),
-        ("action", "anyOf"),
+    for (selector, alternatives, shared, condition) in [
+        ("operation", "oneOf", "", ""),
+        ("mode", "oneOf", "", ""),
+        ("action", "anyOf", "", ""),
+        (
+            "mode",
+            "anyOf",
+            "dependentSchemas = { verbose = { required = [\"item\"] } }",
+            "",
+        ),
+        (
+            "mode",
+            "oneOf",
+            "",
+            r#", if = { properties = { verbose = { const = true } }, required = ["verbose"] }, then = { required = ["item"] }"#,
+        ),
+        (
+            "operation",
+            "anyOf",
+            "",
+            r#", if = { properties = { verbose = { const = false } } }, else = { required = ["item"] }"#,
+        ),
+        (
+            "action",
+            "oneOf",
+            "",
+            r#", dependentRequired = { verbose = ["item"] }"#,
+        ),
     ] {
-        check_plugin_scope_and_help(selector, alternatives).await;
+        check_plugin_scope_and_help(selector, alternatives, shared, condition).await;
     }
 }
 
-async fn check_plugin_scope_and_help(selector: &str, alternatives: &str) {
+async fn check_plugin_scope_and_help(
+    selector: &str,
+    alternatives: &str,
+    shared: &str,
+    condition: &str,
+) {
     use serde_json::json;
     use swage_storage::store::Storage;
 
+    let conditional = !shared.is_empty() || !condition.is_empty();
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::sqlite::SqliteStorage::in_memory().unwrap());
     let topic = TopicStore::create(
@@ -99,10 +129,12 @@ action_argument = "operation"
 [provides.tools.parameters]
 type = "object"
 required = ["operation"]
-properties = { operation = { enum = ["read", "clear"] }, item = { type = "string", description = "LONG" }, verbose = { type = "boolean" } }
+additionalProperties = false
+SHARED
+properties = { operation = { enum = ["read", "clear"] }, item = { type = "string" }, reason = { type = "string", description = "LONG" }, verbose = { type = "boolean" } }
 oneOf = [
-    { properties = { operation = { const = "read" } } },
-    { properties = { operation = { enum = ["clear"] } }, required = ["item"] },
+    { properties = { operation = { const = "read" } }CONDITION },
+    { properties = { operation = { enum = ["clear"] }, reason = true }, required = ["item"] },
 ]
 
 [[provides.tools]]
@@ -112,6 +144,8 @@ parameters = { type = "object" }
 "#
             .replace("operation", selector)
             .replace("oneOf", alternatives)
+            .replace("SHARED", shared)
+            .replace("CONDITION", condition)
             .replace("LONG", &"An item. ".repeat(400)),
     )
     .unwrap();
@@ -223,12 +257,29 @@ swage.provide.tool("whole_demo", () => null);
         let fields = &schema["properties"];
         assert_eq!(fields[selector]["enum"], json!([operation]));
         assert!(fields.get("verbose").is_some());
-        assert_eq!(fields.get("item").is_some(), operation == "clear");
+        assert_eq!(fields.get("reason").is_some(), operation == "clear");
+        assert_eq!(
+            fields.get("item").is_some(),
+            operation == "clear" || conditional
+        );
         let validator = jsonschema::validator_for(schema).unwrap();
         assert_eq!(
             validator.is_valid(&json!({(selector):"read", "verbose": true})),
-            operation == "read"
+            operation == "read" && !conditional
         );
+        if conditional {
+            let verbose = json!({(selector):"read","verbose":true,"item":"a"});
+            assert!(
+                jsonschema::validator_for(&tool.parameters())
+                    .unwrap()
+                    .is_valid(&verbose)
+            );
+            assert_eq!(validator.is_valid(&verbose), operation == "read");
+            assert_eq!(
+                validator.is_valid(&json!({(selector):"read"})),
+                operation == "read"
+            );
+        }
         assert_eq!(
             validator.is_valid(&json!({(selector):"clear", "item":"a"})),
             operation == "clear"

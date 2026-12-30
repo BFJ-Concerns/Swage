@@ -108,7 +108,7 @@ pub(super) async fn describe(
 /// A branch can name local arguments in its properties, its requirements,
 /// or alternatives such as "supply source or description". Fields that no
 /// branch singles out belong to the tool as a whole.
-fn mentions(branch: &Value, field: &str) -> bool {
+fn declares(branch: &Value, field: &str) -> bool {
     branch["properties"].get(field).is_some()
         || branch["required"]
             .as_array()
@@ -116,8 +116,23 @@ fn mentions(branch: &Value, field: &str) -> bool {
         || ["oneOf", "anyOf", "allOf"].iter().any(|key| {
             branch[key]
                 .as_array()
-                .is_some_and(|children| children.iter().any(|child| mentions(child, field)))
+                .is_some_and(|children| children.iter().any(|child| declares(child, field)))
         })
+}
+
+/// Only a declaration on another branch is evidence for removing a field.
+/// In the surviving constraints, even a mention is reason to keep it. A
+/// name may sit under a condition, a dependency, or in a shared definition.
+/// Leave the meaning of those constraints to the JSON Schema validator.
+fn mentions(value: &Value, field: &str) -> bool {
+    match value {
+        Value::String(text) => text == field,
+        Value::Object(map) => {
+            map.contains_key(field) || map.values().any(|child| mentions(child, field))
+        }
+        Value::Array(items) => items.iter().any(|child| mentions(child, field)),
+        _ => false,
+    }
 }
 
 fn select_branches(
@@ -151,14 +166,16 @@ fn select_branches(
             .expect("declared selector")
             .retain(|key, _| {
                 key == selector
-                    || schema["required"]
-                        .as_array()
-                        .is_some_and(|names| names.iter().any(|name| name == key))
+                    || schema.as_object().expect("declared selector").iter().any(
+                        |(name, constraint)| {
+                            name != "properties" && name != keyword && mentions(constraint, key)
+                        },
+                    )
                     || selected.iter().any(|branch| {
                         if let Some(allowed) = branch["propertyNames"]["enum"].as_array() {
                             return allowed.iter().any(|name| name == key);
                         }
-                        mentions(branch, key) || !others.iter().any(|other| mentions(other, key))
+                        mentions(branch, key) || !others.iter().any(|other| declares(other, key))
                     })
             });
         schema["properties"] = fields;
