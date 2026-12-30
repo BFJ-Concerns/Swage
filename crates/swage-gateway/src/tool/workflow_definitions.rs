@@ -968,7 +968,13 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
         }
         if board {
             views.push("discussions");
-            about.push("`discussions`: a run's board. By itself it lists the discussions, and `discussion_id` or `post_id` reads one.");
+            // A call in the person's place has to name its run, so only an
+            // agent with a board of its own is told the view works alone.
+            about.push(if board_own {
+                "`discussions`: a run's board. By itself it lists the discussions, and `discussion_id` or `post_id` reads one."
+            } else {
+                "`discussions`, with `run_id` and `for_person` true: a run's board. It lists the discussions, and `discussion_id` or `post_id` reads one."
+            });
         }
         if reads {
             about.push("Left out, the run or the listing is read as it stands.");
