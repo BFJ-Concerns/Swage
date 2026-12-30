@@ -45,6 +45,14 @@ export default defineConfig({
           "node_modules/svelte/src/store/index-client.js",
         ),
       },
+      // Mounted board components read drafts backed by SvelteMap.
+      {
+        find: /^svelte\/reactivity$/,
+        replacement: path.resolve(
+          frontendRoot,
+          "node_modules/svelte/src/reactivity/index-client.js",
+        ),
+      },
     ],
   },
   server: {
