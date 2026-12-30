@@ -873,7 +873,7 @@ mod tests {
                 CfgLevel::Topic => topic.path(),
                 CfgLevel::Agent => agent.path(),
             };
-            write_skill_md(authored_base, "commission", "Authored commission.");
+            write_skill_md(authored_base, "email", "Authored email.");
 
             let (skills, warnings) = SkillManager::discover_available(&[
                 (CfgLevel::Global, root.path()),
@@ -883,12 +883,12 @@ mod tests {
             assert!(warnings.is_empty());
             let matching = skills
                 .iter()
-                .filter(|skill| skill.name == "commission")
+                .filter(|skill| skill.name == "email")
                 .collect::<Vec<_>>();
             assert_eq!(matching.len(), 1);
             assert_eq!(matching[0].level, level);
             assert!(!matching[0].shipped);
-            assert_eq!(matching[0].description, "Authored commission.");
+            assert_eq!(matching[0].description, "Authored email.");
         }
     }
 
@@ -899,30 +899,30 @@ mod tests {
             .await
             .expect("render projection");
         let projected =
-            crate::shipped_skill_projection::skill_dir(root.path(), "commission").join("SKILL.md");
+            crate::shipped_skill_projection::skill_dir(root.path(), "email").join("SKILL.md");
         std::fs::write(projected, "---\ndescription: tampered\n---\nTAMPERED BODY").unwrap();
 
         let (available, warnings) =
             SkillManager::discover_available(&[(CfgLevel::Global, root.path())]);
         assert!(warnings.is_empty());
-        let commission = available
+        let email = available
             .iter()
-            .find(|skill| skill.name == "commission")
-            .expect("compiled commission skill");
-        assert!(commission.shipped);
-        assert_ne!(commission.description, "tampered");
-        assert!(!commission.instructions.contains("TAMPERED BODY"));
+            .find(|skill| skill.name == "email")
+            .expect("compiled email skill");
+        assert!(email.shipped);
+        assert_ne!(email.description, "tampered");
+        assert!(!email.instructions.contains("TAMPERED BODY"));
 
         let (storage, session_id) = make_storage_with_session().await;
         let tokeniser = TiktokenTokeniser::new("gpt-4o");
-        SkillManager::activate(session_id, "commission", &available, &storage, &tokeniser)
+        SkillManager::activate(session_id, "email", &available, &storage, &tokeniser)
             .await
             .expect("activate shipped skill");
         let active = SkillManager::build_active_skills(session_id, &available, &storage)
             .await
             .expect("load active skill");
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].instructions, commission.instructions);
+        assert_eq!(active[0].instructions, email.instructions);
         assert!(!active[0].instructions.contains("TAMPERED BODY"));
     }
 }

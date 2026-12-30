@@ -1009,6 +1009,26 @@ mod tests {
             );
         }
 
+        let existing_schedule = crate::schedule::create_schedule(
+            ctx.app_state().unwrap(),
+            swage_protocol::client::schedule::CreateScheduleRequest {
+                message: "Check status".into(),
+                spec: swage_protocol::client::schedule::ScheduleSpec::Interval {
+                    every: "every 1 hours".into(),
+                },
+                session: swage_protocol::client::schedule::SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: "gateway".into(),
+                },
+                routing: None,
+                gate: None,
+                script: None,
+            },
+            swage_storage::ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+
         for (tool, arguments) in [
             (
                 "task_definition",
@@ -1024,11 +1044,16 @@ mod tests {
             ),
             (
                 "schedule",
-                serde_json::json!({"action": "pause", "schedule_id": Uuid::nil()}),
+                serde_json::json!({"action": "pause", "schedule_id": existing_schedule.id}),
             ),
             ("surface_library", serde_json::json!({"add": Uuid::nil()})),
         ] {
-            let result = dispatcher.dispatch(tool, arguments, &ctx, "gateway").await;
+            let call_ctx = ctx
+                .clone()
+                .with_call_admission(swage_tool::admission::Admission::default());
+            let result = dispatcher
+                .dispatch(tool, arguments, &call_ctx, "gateway")
+                .await;
             assert!(
                 matches!(result, Err(ToolError::RequiresApproval { .. })),
                 "{tool}: {result:?}"

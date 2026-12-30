@@ -292,6 +292,19 @@ impl Said {
         self.bare
     }
 
+    /// Whether these words match the kind of `question` even if `question` has
+    /// already been withdrawn (`offered` cleared to empty). Used so a recently
+    /// withdrawn question never drops out and lets words answer a different
+    /// question behind it.
+    pub(super) fn matches_question_kind(self, question: &ApprovalRequest) -> bool {
+        if self.about == About::Change
+            && !matches!(question.subject, QuestionSubject::KeepChange { .. })
+        {
+            return false;
+        }
+        question.subject != QuestionSubject::Unrestricted
+    }
+
     /// The answer this gives `question`, or `None` where it cannot be about
     /// that question. A scope the question does not offer leaves it open.
     /// A wider choice needs an explicit scope the question offers.
@@ -408,6 +421,19 @@ impl Answer {
         self,
         state: &AppState,
     ) -> Result<Result<Answered, String>, GatewayError> {
+        self.give_discarding(state, None).await
+    }
+
+    /// Like [`Self::give`], discarding `discard_inbox_id` in the same SQLite
+    /// transaction as the committed approval decision when coming from a chat
+    /// inbox. Permanent refusals (`ValidationFailed`, `NotFound`, `Conflict`)
+    /// return `Ok(Err(explanation))` so the chat hears the final explanation
+    /// and the inbox message is discarded rather than retried forever.
+    pub(crate) async fn give_discarding(
+        self,
+        state: &AppState,
+        discard_inbox_id: Option<Uuid>,
+    ) -> Result<Result<Answered, String>, GatewayError> {
         let Self { question, decision } = self;
         if question.state == ApprovalState::Expired {
             return Ok(Err(TOO_LATE.into()));
@@ -421,8 +447,14 @@ impl Answer {
             decision.scope,
             decision.alternative,
         );
-        match crate::approval_scope::decide_approval_outcome(state, &question, decision, false)
-            .await
+        match crate::approval_scope::decide_approval_outcome_discarding(
+            state,
+            &question,
+            decision,
+            false,
+            discard_inbox_id,
+        )
+        .await
         {
             Ok(keep_change_undone) => Ok(Ok(Answered {
                 question,
@@ -432,11 +464,26 @@ impl Answer {
                 keep_change_undone,
             })),
             Err(error) if error.code() == ErrorCode::Conflict => {
+                let text = error.to_string();
                 tracing::debug!(approval_id = %question.id, %error, "a spoken answer found its question closed");
-                Ok(Err(TOO_LATE.into()))
+                if text.starts_with("This schedule changed")
+                    || text.starts_with("The login changed")
+                {
+                    Ok(Err(text))
+                } else {
+                    Ok(Err(TOO_LATE.into()))
+                }
             }
-            // The agent has no use for an answer that could not be taken, and
-            // the person is told.
+            Err(error)
+                if matches!(
+                    error.code(),
+                    ErrorCode::ValidationError | ErrorCode::NotFound
+                ) =>
+            {
+                tracing::debug!(approval_id = %question.id, %error, "a spoken answer could not be applied");
+                Ok(Err(error.to_string()))
+            }
+            // Only transient storage/internal failures propagate as errors.
             Err(error) => Err(GatewayError::RuntimeError(error.to_string())),
         }
     }
@@ -471,9 +518,21 @@ pub(crate) async fn answer(
             // agent), tell the person it is no longer open rather than
             // answering whatever sits behind it.
             let Some(closed) = state.storage.get_approval(target_id).await? else {
-                return Ok(None);
+                // Even if the row is gone altogether, a clear approval word
+                // aimed at a shown card must not be sent to the agent or fall
+                // through to another question.
+                if said.bare && waiting_agent(state, session_id, thread_id).await?.is_some() {
+                    return Ok(None);
+                }
+                return Err(GatewayError::RuntimeError(TOO_LATE.into()));
             };
-            if said.to(&closed).is_none() {
+            // A withdrawn question has `offered = []`, so `said.to(&closed)`
+            // returns `None` even when these words were meant for it. Check
+            // `matches_question_kind` too so a withdrawn shown question returns
+            // `TOO_LATE` instead of falling through.
+            if said.to(&closed).is_none()
+                && !(closed.offered.is_empty() && said.matches_question_kind(&closed))
+            {
                 return Ok(None);
             }
             if said.bare
@@ -632,6 +691,89 @@ fn is_question_mark(character: char) -> bool {
     )
 }
 
+/// Whether `before` looks like a URL or file/route path that could carry a
+/// query string after `?`.
+fn looks_like_url_or_path(before: &str) -> bool {
+    if before.contains("://")
+        || before.starts_with('/')
+        || before.starts_with("www.")
+        || before.starts_with("mailto:")
+    {
+        return true;
+    }
+    (before.contains('.') || before.contains('/'))
+        && !before.ends_with('.')
+        && before.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '~' | '%' | ':')
+        })
+}
+
+/// Whether `after` looks like a URL query string (such as `q=1`,
+/// `a=1&b=2#top`) rather than ordinary prose starting immediately after `?`.
+fn looks_like_query_string(after: &str) -> bool {
+    let trimmed = after.trim_end_matches(['.', ',', ';', ':']);
+    let query = trimmed.split_once('#').map_or(trimmed, |(q, _)| q);
+    if query.is_empty()
+        || !trimmed.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '=' | '&' | '_' | '-' | '.' | '%' | '+' | '/' | ':' | '~' | '#' | '[' | ']'
+                )
+        })
+    {
+        return false;
+    }
+    let Some((first_param, _)) = query.split_once('&').or(Some((query, ""))) else {
+        return false;
+    };
+    let Some((key, _)) = first_param.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '%' | '[' | ']'))
+}
+
+/// Whether a whitespace-delimited token carries a sentence-ending question
+/// mark (at its end or mid-token in an unspaced line such as
+/// `Continue?I can wait.`, `Continue?👍`, `続けますか？①`,
+/// `Continue?https://example.org`, `Read /home/ben?I can wait.`, or
+/// `Continue?A=1 is the default.`), ignoring `?` that separates a URL or path
+/// from a genuine query string (`https://example.org/?q=1`, `/search?q=1`,
+/// `page.html?x=1`).
+fn token_asks_something(word: &str) -> bool {
+    let trimmed = word.trim_end_matches([
+        '*', '_', ')', ']', '"', '”', '\'', '’', '」', '』', '）', '》',
+    ]);
+    if trimmed.chars().last().is_some_and(is_question_mark)
+        || word
+            .trim_start_matches(['*', '_', '(', '[', '"', '“', '\'', '‘'])
+            .starts_with('¿')
+    {
+        return true;
+    }
+    let bare = word.trim_matches([
+        '*', '_', '(', ')', '[', ']', '<', '>', '"', '\'', '“', '”', '‘', '’',
+    ]);
+    for (idx, ch) in bare.char_indices() {
+        if !is_question_mark(ch) {
+            continue;
+        }
+        let before = &bare[..idx];
+        let after = &bare[idx + ch.len_utf8()..];
+        if before.is_empty() && ch != '¿' {
+            continue;
+        }
+        if ch == '?' && looks_like_url_or_path(before) && looks_like_query_string(after) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// Whether a sentence of `reply` is a question, wherever in it that stands.
 /// Code and lines quoted from elsewhere ask the person nothing.
 fn asks_something(reply: &str) -> bool {
@@ -641,17 +783,7 @@ fn asks_something(reply: &str) -> bool {
             code = !code;
             return false;
         }
-        !code
-            && !line.starts_with('>')
-            && line.split_whitespace().any(|word| {
-                let trimmed = word.trim_end_matches([
-                    '*', '_', ')', ']', '"', '”', '\'', '’', '」', '』', '）', '》',
-                ]);
-                trimmed.chars().last().is_some_and(is_question_mark)
-                    || word
-                        .trim_start_matches(['*', '_', '(', '[', '"', '“', '\'', '‘'])
-                        .starts_with('¿')
-            })
+        !code && !line.starts_with('>') && line.split_whitespace().any(token_asks_something)
     })
 }
 

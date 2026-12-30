@@ -646,10 +646,11 @@ impl TurnAccess {
         Err(self.refused(call, lacks, &access).await)
     }
 
-    /// A delegated turn learns its session with the call that runs a
-    /// program. Its sandbox must consult the answers kept there too.
+    /// Use the helper's session as soon as its tools are bound. A command
+    /// without a bound turn can still supply a session for its calls.
     pub(super) fn answer_session(&self) -> Option<Uuid> {
         self.session_id
+            .or_else(|| self.delegated_session.get().map(|child| child.session_id))
             .or_else(|| lock(&self.logins.run).as_ref()?.session_id)
     }
 

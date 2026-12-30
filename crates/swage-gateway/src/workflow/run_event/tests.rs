@@ -175,77 +175,160 @@ async fn operator_event_wakes_awaiting_run_and_replay_returns_recorded_answer() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shipped_holds_acknowledge_only_the_answered_request_across_replay() {
-    for pipeline in [
-        include_str!("../../../../../shipped/skills/assembly/workflows/build-verify.js"),
-        include_str!("../../../../../shipped/skills/assembly/workflows/docs-update.js"),
-        include_str!("../../../../../shipped/skills/assembly/workflows/estate-unit.js"),
-    ] {
-        // Each run has several independent waits for parking and resumption.
-        tokio::time::timeout(std::time::Duration::from_secs(180), Box::pin(async {
+async fn a_question_settles_only_itself_across_replay() {
+    // A script that asks by event, takes the answer that echoes its nonce, and
+    // settles that question alone.
+    let source = r#"
+        const ask = async (nonce) => {
+            const request = await postEvent("decision.needed", { nonce, options: ["accept"] });
+            while (true) {
+                const { payload } = await awaitEvent({ kinds: ["decision.answer"] });
+                if (payload.nonce !== nonce || payload.verdict !== "accept") continue;
+                if (payload.note != null && typeof payload.note !== "string") continue;
+                await deliverEvents({ event_seq: request.seq });
+                return payload.nonce;
+            }
+        };
+        await postEvent("worker.progress", { message: "keep pending" });
+        await postEvent("decision.needed", { nonce: "parallel", options: ["accept"] });
+        return [await ask("first-1"), await ask("second-2")];
+    "#;
+    // The run has several independent waits for parking and resumption.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        Box::pin(async {
             let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
             let topic = storage.general_scope().await.expect("topic");
-            let make_state = || AppState::for_test(
-                Arc::clone(&storage) as Arc<dyn Storage>, Arc::clone(&storage) as Arc<dyn TopicStore>,
-                Arc::new(crate::test_support::MockProvider::new(vec![])),
-                swage_config::ResolvedConfig::default(), crate::tool::ToolDispatcher::allow_all(vec![]), None,
-            );
+            let make_state = || {
+                AppState::for_test(
+                    Arc::clone(&storage) as Arc<dyn Storage>,
+                    Arc::clone(&storage) as Arc<dyn TopicStore>,
+                    Arc::new(crate::test_support::MockProvider::new(vec![])),
+                    swage_config::ResolvedConfig::default(),
+                    crate::tool::ToolDispatcher::allow_all(vec![]),
+                    None,
+                )
+            };
             let state = make_state();
-            let start = pipeline.find("let holdCount = 0;").unwrap();
-            let end = pipeline[start..].find("// ---------------------------------------------------------------- restate").unwrap() + start;
-            let source = format!(r#"{}
-                await postEvent("worker.progress", {{ message: "keep pending" }});
-                await postEvent("decision.needed", {{ nonce: "parallel", options: ["accept"] }});
-                const first = await runHold("first", {{}}, ["accept"]);
-                const second = await runHold("second", {{}}, ["accept"]);
-                return [first.nonce, second.nonce];
-            "#, &pipeline[start..end]);
-            let Json(started) = start_inline_run(State(state.clone()), Path(topic.id), Json(StartInlineWorkflowRunRequest {
-                source, args: Value::Null, budget: None,
-            })).await.expect("start hold fixture");
+            let Json(started) = start_inline_run(
+                State(state.clone()),
+                Path(topic.id),
+                Json(StartInlineWorkflowRunRequest {
+                    source: source.into(),
+                    args: Value::Null,
+                    budget: None,
+                }),
+            )
+            .await
+            .expect("start hold fixture");
             wait_for_run_state(&storage, started.id, "parked").await;
             for payload in [
                 serde_json::json!({"nonce": "stale", "verdict": "accept"}),
                 serde_json::json!({"nonce": "first-1", "verdict": "unknown"}),
                 serde_json::json!({"nonce": "first-1", "verdict": "accept", "note": 17}),
             ] {
-                Box::pin(post_run_event(State(state.clone()),crate::config_change::RouteCaller::default(), Path(started.id), Json(PostWorkflowRunEventRequest {
-                    kind: "decision.answer".into(), payload,
-                }))).await.expect("invalid answer");
+                Box::pin(post_run_event(
+                    State(state.clone()),
+                    crate::config_change::RouteCaller::default(),
+                    Path(started.id),
+                    Json(PostWorkflowRunEventRequest {
+                        kind: "decision.answer".into(),
+                        payload,
+                    }),
+                ))
+                .await
+                .expect("invalid answer");
                 wait_for_run_state(&storage, started.id, "parked").await;
-                let pending = storage.list_pending_workflow_run_events(started.id).await.unwrap();
-                assert_eq!(pending.len(), 3, "invalid answer must not resolve the request");
-                assert!(pending.iter().any(|event| event.payload["nonce"] == "first-1"));
+                let pending = storage
+                    .list_pending_workflow_run_events(started.id)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    pending.len(),
+                    3,
+                    "invalid answer must not resolve the request"
+                );
+                assert!(
+                    pending
+                        .iter()
+                        .any(|event| event.payload["nonce"] == "first-1")
+                );
             }
-            Box::pin(post_run_event(State(state.clone()),crate::config_change::RouteCaller::default(), Path(started.id), Json(PostWorkflowRunEventRequest {
-                kind: "decision.answer".into(), payload: serde_json::json!({"nonce": "first-1", "verdict": "accept"}),
-            }))).await.expect("first answer");
+            Box::pin(post_run_event(
+                State(state.clone()),
+                crate::config_change::RouteCaller::default(),
+                Path(started.id),
+                Json(PostWorkflowRunEventRequest {
+                    kind: "decision.answer".into(),
+                    payload: serde_json::json!({"nonce": "first-1", "verdict": "accept"}),
+                }),
+            ))
+            .await
+            .expect("first answer");
             wait_for_run_state(&storage, started.id, "parked").await;
-            let pending = storage.list_pending_workflow_run_events(started.id).await.unwrap();
+            let pending = storage
+                .list_pending_workflow_run_events(started.id)
+                .await
+                .unwrap();
             assert_eq!(pending.len(), 3);
-            assert!(!pending.iter().any(|event| event.payload["nonce"] == "first-1"));
-            assert!(pending.iter().any(|event| event.payload["nonce"] == "second-2"));
+            assert!(
+                !pending
+                    .iter()
+                    .any(|event| event.payload["nonce"] == "first-1")
+            );
+            assert!(
+                pending
+                    .iter()
+                    .any(|event| event.payload["nonce"] == "second-2")
+            );
 
             // A fresh gateway reconstructs the parked run from its stored journal.
             drop(state);
-            storage.update_workflow_run_state(started.id, "interrupted", None, None, None).await.unwrap();
+            storage
+                .update_workflow_run_state(started.id, "interrupted", None, None, None)
+                .await
+                .unwrap();
             let state = make_state();
-            resume_workflow_run_record(state.clone(), storage.get_workflow_run(started.id).await.unwrap().unwrap())
-                .await.expect("resume on fresh gateway state");
+            resume_workflow_run_record(
+                state.clone(),
+                storage.get_workflow_run(started.id).await.unwrap().unwrap(),
+            )
+            .await
+            .expect("resume on fresh gateway state");
             wait_for_run_state(&storage, started.id, "parked").await;
-            Box::pin(post_run_event(State(state.clone()),crate::config_change::RouteCaller::default(), Path(started.id), Json(PostWorkflowRunEventRequest {
-                kind: "decision.answer".into(), payload: serde_json::json!({"nonce": "second-2", "verdict": "accept"}),
-            }))).await.expect("second answer");
+            Box::pin(post_run_event(
+                State(state.clone()),
+                crate::config_change::RouteCaller::default(),
+                Path(started.id),
+                Json(PostWorkflowRunEventRequest {
+                    kind: "decision.answer".into(),
+                    payload: serde_json::json!({"nonce": "second-2", "verdict": "accept"}),
+                }),
+            ))
+            .await
+            .expect("second answer");
             let completed = wait_for_run_state(&storage, started.id, "completed").await;
-            assert_eq!(completed.final_output, Some(serde_json::json!(["first-1", "second-2"])));
-            let pending = storage.list_pending_workflow_run_events(started.id).await.unwrap();
+            assert_eq!(
+                completed.final_output,
+                Some(serde_json::json!(["first-1", "second-2"]))
+            );
+            let pending = storage
+                .list_pending_workflow_run_events(started.id)
+                .await
+                .unwrap();
             assert_eq!(pending.len(), 2);
             assert_eq!(pending[0].kind, "worker.progress");
             assert_eq!(pending[1].payload["nonce"], "parallel");
             let events = storage.list_workflow_run_events(started.id).await.unwrap();
-            assert_eq!(events.len(), 9, "replay does not duplicate requests or erase audit history");
-        })).await.expect("holds settle within test deadline");
-    }
+            assert_eq!(
+                events.len(),
+                9,
+                "replay does not duplicate requests or erase audit history"
+            );
+        }),
+    )
+    .await
+    .expect("questions settle within test deadline");
 }
 
 #[tokio::test(flavor = "multi_thread")]

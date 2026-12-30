@@ -979,23 +979,16 @@ an event is called an answer only where it is a `decision.answer` the script
 would take for an open question, and otherwise the note says whether a started
 `await_event` names its kind.
 
-`dispositions` is for the build and documentation workflows of the Assembly
-skill. After automatic repairs, even a clean review needs a `land` to
-proceed. `park` returns `outcome: "parked"` before checking dispositions.
-For `fix` and `land`, `finding` is the
-finding's zero-based index and `disposition` is `fix`, `accept-with-note` or
-`contract-question`. Such a workflow refuses an answer, writes the reason to
-the run's log alone and asks again under a new nonce where:
-
-- an index repeats or is out of range, or the disposition is none of the
-  three;
-- an `accept-with-note` has no note;
-- a disposition is `contract-question`;
-- the verdict is `fix` and no finding is to be fixed;
-- either verdict requests fixes after five rounds including automatic ones;
-- the verdict is `land` and a severe finding has no disposition.
-
-A `land` that asks for fixes has them made and reviewed, and then asks again.
+`dispositions` answers a question about each of several findings. The run's
+page offers it where `content.findings` is a list and the options include
+`land`, `fix` and `park` (`frontend/src/lib/workflow-decisions.ts::triageQuestion`).
+`finding` is the finding's zero-based index and `disposition` is `fix`,
+`accept-with-note` or `contract-question`. The page withholds `land` while a
+finding whose `severity` is `severe` has no disposition or any is `fix`, `fix`
+while none is, and both while any is a `contract-question` or an
+`accept-with-note` has no note. It withholds `fix` too where
+`content.fix_rounds_used` reads `N of M` and N has reached M. An answer posted
+any other way is not checked, so the script checks what it takes.
 
 ### Run-ending notices
 
@@ -1508,21 +1501,20 @@ file stem (`carried_workflows`, `workflow/resolution.rs`). Invalid metadata
 leaves a file out, with an `excluded` audit event on `workflow_script`
 (`topic_id`, `skill`, `workflow`, `error`). The first carrier in skill
 precedence order shadows later ones of the same name. Of the shipped skills,
-commission, maestro, assembly, shakedown and research carry some. A session's
+only research carries one, `research-sweep`. A session's
 effective workflows (`workflow::list_scripts_for_session`) are the topic's
 saved scripts plus the workflows carried by every skill
 `discover_available_for_session` returns for it — available, not only
 activated. Discovery leaves out a skill switched off
 (`skill::switches::SkillSwitches::is_on`), so its workflows are not listed and
-do not start. `assembly`, `commission`, `email`, `maestro`, `project-docs`,
-`shakedown` and `workflow-authoring` ship off (`ShippedSkill::on_by_default`): switch one on in
-Settings → Skills or with the `skill` tool's `switch_skill`. `workflow_list`
+do not start. `research` and `workflow-authoring` ship on and `email` off
+(`ShippedSkill::on_by_default`): switch one in Settings → Skills or with the
+`skill` tool's `switch_skill`. `workflow_list`
 projects that list, and `workflow_run` starts any entry by `name`. Starting a
 carried workflow with `workflow_run` activates its skill in the calling
 session. `activated_skill` in the result names the skill when this start
 activated it, and is null when it was already active or could not be
-activated; a failed activation is logged and the run goes on. The research
-skill (`shipped/skills/research/`) carries `research-sweep`.
+activated; a failed activation is logged and the run goes on.
 
 ### Running a research sweep
 

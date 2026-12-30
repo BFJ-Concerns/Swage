@@ -174,24 +174,14 @@ impl Tool for AdministratorTool {
     fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
         Request::read(params).map(drop)
     }
+    fn reports_execution_start(&self) -> bool {
+        true
+    }
     fn execution_outcome(
         &self,
         result: &Value,
     ) -> swage_protocol::client::conversation::ToolExecution {
-        use swage_protocol::client::conversation::{ToolCompletion, ToolExecutionStage};
-        let mut outcome = super::program_outcome(result);
-        match result["termination"].as_str() {
-            Some("ending" | "unconfirmed") => {
-                outcome.stage = ToolExecutionStage::Started;
-                outcome.completion = ToolCompletion::Unknown;
-            }
-            Some("ended") => {
-                outcome.stage = ToolExecutionStage::Finished;
-                outcome.completion = ToolCompletion::Confirmed;
-            }
-            _ => {}
-        }
-        outcome
+        execution::outcome(result)
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
@@ -246,7 +236,8 @@ impl Tool for AdministratorTool {
             Standing::MustAsk if once => {}
             _ => return Err(failed("Permission changed before the command could start.")),
         }
-        let mut process = target::command(&request, digest.as_deref())?;
+        let tag = uuid::Uuid::new_v4().to_string();
+        let mut process = target::command(&request, digest.as_deref(), &tag)?;
         let control = target::private_input(
             &mut process,
             password.as_ref().map(|login| login.value.as_str()),
@@ -264,7 +255,7 @@ impl Tool for AdministratorTool {
                 .await
                 .map_err(|_| failed("The use of the password could not be recorded."))?;
         }
-        execution::run(process, control, &request, self.cap, ctx).await
+        execution::run(process, control, &tag, &request, self.cap, ctx).await
     }
 }
 

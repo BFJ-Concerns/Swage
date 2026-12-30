@@ -626,6 +626,14 @@ pub struct ChannelInboundMessage {
     pub turn_id: Option<Uuid>,
     pub received_at: DateTime<Utc>,
     pub presented_at: Option<DateTime<Utc>>,
+    /// Platform-reported send time (for example Telegram's `message.date`),
+    /// when available.
+    #[serde(default)]
+    pub sent_at: Option<DateTime<Utc>>,
+    /// Platform-reported message sequence ID (for example Telegram's
+    /// `message_id`), when available.
+    #[serde(default)]
+    pub external_message_id: Option<i64>,
 }
 
 /// A pending channel origin that has messages ready to drain.
@@ -637,7 +645,7 @@ pub struct PendingChannelOrigin {
 }
 
 /// Input for inserting a durable inbound channel message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NewChannelInboundMessage {
     pub integration: String,
     pub account: String,
@@ -645,6 +653,52 @@ pub struct NewChannelInboundMessage {
     pub external_id: String,
     pub sender: String,
     pub content: String,
+    pub sent_at: Option<DateTime<Utc>>,
+    pub external_message_id: Option<i64>,
+}
+
+/// Whether delivery of a question to a linked chat was confirmed or left
+/// uncertain (for example after a timeout, redirect or partial chunk failure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatDeliveryStatus {
+    Delivered,
+    Uncertain,
+}
+
+impl ChatDeliveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Uncertain => "uncertain",
+        }
+    }
+
+    pub fn from_column(value: &str) -> Self {
+        match value {
+            "uncertain" => Self::Uncertain,
+            _ => Self::Delivered,
+        }
+    }
+}
+
+/// A recorded question delivery to a linked chat.
+#[derive(Debug, Clone)]
+pub struct ChatQuestionDelivery {
+    pub question: ApprovalRequest,
+    pub chat_code: Option<u64>,
+    /// When sending this question to the chat started (preserved across
+    /// multipart completion so replies sent between parts are still seen as
+    /// overlapping this delivery).
+    pub started_at: DateTime<Utc>,
+    /// When delivery finished (or started, for an in-flight/uncertain send).
+    pub sent_at: DateTime<Utc>,
+    pub status: ChatDeliveryStatus,
+    /// Platform message ID of the first delivered chunk (for multipart sends).
+    pub first_external_message_id: Option<i64>,
+    /// Platform message ID of the final delivered chunk.
+    pub external_message_id: Option<i64>,
+    /// Whether this question was answered from this linked chat.
+    pub answered_here: bool,
 }
 
 /// A durable audit-trail event for operator inspection.
@@ -2952,6 +3006,13 @@ pub enum SessionQuestionDecision {
         remember: Vec<swage_protocol::client::question::RememberedAnswer>,
         reason: Option<String>,
     },
+    /// Allowed because a remembered answer already covers this question.
+    /// Consumes the single-use slot immediately so no stray one-time grant
+    /// remains, while scheduling follow-up so held work resumes.
+    AllowCovered {
+        scope: AnswerScope,
+        reason: Option<String>,
+    },
     AllowPreset {
         choice: swage_protocol::client::permission::PermissionChoice,
         remember: Option<swage_protocol::client::question::RememberedAnswer>,
@@ -3090,13 +3151,50 @@ pub fn with_tool_call_id(
     Some(serde_json::Value::Object(map))
 }
 
-/// The SHA-384 digest of a schedule's work (instructions, script and check),
-/// kept on questions about that schedule so an edit invalidates an earlier
-/// card's yes.
+/// The SHA-384 digest of a schedule's stored work definition, kept on
+/// questions about that schedule so an edit invalidates an earlier card's yes.
+///
+/// Destructures [`Schedule`] exhaustively with no `..` so any field added later
+/// must be explicitly included or justified for exclusion.
 pub fn schedule_work_digest(schedule: &Schedule) -> serde_json::Value {
     use sha2::{Digest, Sha384};
-    let definition = serde_json::to_vec(&(&schedule.message, &schedule.script, &schedule.gate))
-        .expect("schedule instructions, script and check serialise as JSON");
+    let Schedule {
+        // Excluded: immutable row identity and audit timestamps.
+        id: _,
+        created_at: _,
+        updated_at: _,
+        // Excluded: scheduling clock and pause/completion lifecycle state
+        // (ticking `next_run_at`/`last_run_at` or pausing/completing does not
+        // change what the schedule does).
+        status: _,
+        next_run_at: _,
+        last_run_at: _,
+        // Included: every field that determines what runs, when, where, as
+        // whom, under what handed-on limits, and where output goes.
+        // (`limits_handed_on` is only written on create/update/resume, never
+        // when answering a schedule's own questions, so it stays included.)
+        message,
+        kind,
+        expression,
+        session_policy,
+        creator,
+        delivery_routing,
+        gate,
+        limits_handed_on,
+        script,
+    } = schedule;
+    let definition = serde_json::to_vec(&(
+        message,
+        kind,
+        expression,
+        session_policy,
+        creator,
+        delivery_routing,
+        gate,
+        limits_handed_on,
+        script,
+    ))
+    .expect("schedule definition serialises as JSON");
     serde_json::json!(Sha384::digest(definition).as_slice())
 }
 
@@ -3143,9 +3241,15 @@ impl ApprovalRequest {
         call: Option<&(String, serde_json::Value)>,
         also_opens: &[AlsoOpens],
         schedule_id: Option<Uuid>,
+        expected_change_digest: Option<&str>,
     ) -> bool {
         let question_schedule = self.place.as_ref().and_then(|place| place.schedule_id);
         if question_schedule != schedule_id {
+            return false;
+        }
+        if swage_protocol::client::question::reviewed_change_digest(self.context.as_ref())
+            != expected_change_digest
+        {
             return false;
         }
         let raised_by_it = call.is_some_and(|(tool, arguments)| {

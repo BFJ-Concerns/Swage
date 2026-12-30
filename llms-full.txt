@@ -1,4 +1,4 @@
-<!-- generated from agent-docs/ by the project-docs skill (doc-indexes.sh); do not edit -->
+<!-- generated from agent-docs/ by scripts/doc-indexes.sh; do not edit -->
 
 
 <!-- source: agent-docs/agents-and-permissions.md -->
@@ -148,9 +148,27 @@ topic's) deletes one and answers with `schedules_without_agent`. A complete
 }
 ```
 
-`allow` narrows only the tools the agent starts with; under every preset except
-`workspace`, an agent can name and take any non-denied tool unasked, so a
-read-only definition withholds writing and execution tools in `deny`.
+The `deny` list above is only a partial blocklist, not a complete read-only
+boundary: other tools that write or act (`plugin_package`, `plugin_settings`,
+`workflow_save`, `workflow_run`, `conversation`, `secret`, `task_definition`,
+the `knowledge-curation` and `knowledge-citation` bundles, and any tools
+installed by plugins later) remain available unless also denied.
+
+Getting a tool by name is separate from permission to make the call. `allow`
+narrows only the tools the agent starts with: under `workspace` with questions
+enabled, Swage asks before the agent gets a non-denied tool outside `allow`;
+under `takes_what_it_needs`, `unrestricted_but_asks`, `unrestricted` or
+`dangerously_skip_permissions`, the agent gets any non-denied tool by name
+without asking (unless it is listed in `waits_for_yes`, which still waits
+under `takes_what_it_needs` and `unrestricted_but_asks`). Making the call then
+still waits if the tool is in `waits_for_yes` or `require_approval` when the
+session reviews calls, or — for any non-`Observe` call (not read-only tools
+such as `file_read`) — whenever `ask_before_changes` is on. `unrestricted`
+and `dangerously_skip_permissions` pass over `waits_for_yes` and
+`require_approval`, while `deny` and `ask_before_changes` (for non-`Observe`
+calls) still apply under every preset. To keep an agent read-only as tools are added, run it under
+`workspace` with questions enabled and/or `ask_before_changes`, alongside any
+specific `deny` entries.
 
 `description` is required. `topic_id` scopes the definition to one topic;
 omit it for a global definition. `tool_permissions` is a JSON object with
@@ -1227,13 +1245,20 @@ denies is not listed, nor is anything for a definition without
 
 When an agent definition sets `allow: ["tool_a", "tool_b"]`, the overlay
 intersects with the config's default `["*"]`. With that default the agent
-starts with `tool_a` and `tool_b`. A tool it names later is still subject
-to `require_approval` when the session reviews calls. With `allow: []` the
-agent starts with no tools. Only `workspace` with questions enabled asks for a
-missing tool. The other three presets and `dangerously_skip_permissions`
-allow it by name. Check approval for the call separately. A tool listed in `deny`
-stays unavailable under every preset. The separate
-`ask_before_changes` choice still applies.
+starts with `tool_a` and `tool_b`. With `allow: []` the agent starts with no
+tools. Getting a missing tool by name is separate from permission to make the
+call: only `workspace` with questions enabled asks before granting a
+non-denied tool outside `allow`, while `takes_what_it_needs`,
+`unrestricted_but_asks`, `unrestricted` and `dangerously_skip_permissions`
+grant it by name without asking (unless it is in `waits_for_yes`, which still
+waits under `takes_what_it_needs` and `unrestricted_but_asks`). Once granted,
+the call still waits if the tool is in `waits_for_yes` or `require_approval`
+and the session reviews calls, or — for any non-`Observe` call (not read-only
+tools such as `file_read`) — whenever `ask_before_changes` is on.
+`unrestricted` and `dangerously_skip_permissions` pass over `waits_for_yes`
+and `require_approval`, whereas `deny` and `ask_before_changes` (for
+non-`Observe` calls) still hold under every preset. A `deny` list withholds only the tools and bundles it
+names, not tools or plugins added later.
 
 ## Dispatch-bound grant intersection
 
@@ -6739,25 +6764,31 @@ device running this release has it too.
 `shell_read_only` and `shell_list_only` confine themselves, in or out of the sandbox
 (`SandboxPolicy::looks_only`, `swage_sandbox::looking_shell`): Landlock leaves
 readable `LookOnly::places` and the machine's program directories, listable
-`LookOnly::listed`, writable nothing, and a seccomp filter refuses sockets and
+`LookOnly::listed` (and `LookOnly::closed`, whose files cannot be read),
+writable nothing, and a seccomp filter refuses sockets and
 changes to a file's metadata. Where the kernel lacks what that takes
 (`KernelRefusals::holds_to_looking`) a call takes one `rg` or `ls` command and
-no shell syntax (`tool/lone_command.rs`). The gateway's own executable runs it
-as the bundled ripgrep or its own listing, and checks each path it opens itself
-(`swage_sandbox::held_program`, `ripgrep::main_held`). `ls` and `rg --files`
-need a folder to be listable and a search needs it readable. The one pipe
-taken is `tail -c +N -- <path> | head -c M`, the command a result's follow-up
-gives, so that a follow-up works on either kind of system. For a session on a
-paired device, that device's kernel decides, and the device checks the command.
-Name a further folder in `needs` as `folder.read:<path>`. Each is unlisted, and
-still callable, beside a shell that does more and runs without asking.
+no shell syntax (`tool/lone_command.rs`), without reading system files. The
+gateway's own executable runs it as the bundled ripgrep or its own listing,
+and checks each path it opens itself (`swage_sandbox::held_program`,
+`ripgrep::main_held`): `ls` and `rg --files` need a folder to be listable
+(reading only ignore files that are themselves readable), a content search
+with `rg` needs it readable, and the one pipe taken is
+`tail -c +N -- <path> | head -c M`, the command a result's follow-up gives to
+continue a saved result, which needs the saved file readable. For a session
+on a paired device, that device's kernel decides, and the device checks the
+command. Name a further folder in `needs` as `folder.read:<path>`. Each is
+unlisted, and still callable, beside a shell that does more and runs without
+asking.
 
 `permission.rs` reads `file_list` and `file_search`, tools of 0.4.0 and
 earlier, as `shell_list_only` and `shell_read_only` in every rule: allow,
-deny, approval and bundle. A denial of `file_read` or `file_list` also
-withholds `shell_read_only`, except where `*` or the name `file_search` grants
-it (`permission::withholds`). A review asked for on either holds for
-`shell_read_only` too.
+deny, approval and bundle (including a bundle that shares either old name).
+A denial of `file_read` or `file_list` also withholds `shell_read_only`,
+including under `*`, except where `file_search` or `shell_read_only` itself
+grants it (`permission::withholds`). A review asked for on `file_read`,
+`file_list` or `shell_list_only` holds for `shell_read_only` too, with each
+tool checked against its own remembered answers.
 
 A result's `follow_up` fields name a tool the agent holds: where it lacks
 `file_read`, the dispatcher gives the same read as a command of a shell it
@@ -6994,7 +7025,7 @@ and is unlisted unless a skill that is on names it in its frontmatter's
 it, and a run that names it in `needs` is told of it. `workflow_list`,
 `workflow_save`, `workflow_hold`, `workflow_run_account`, `run_event_post`,
 `workflow` and `workflow_question` are such tools, named by
-`workflow-authoring` (`assembly` names some).
+`workflow-authoring`, which ships on.
 
 | Tool | Use |
 |---|---|
@@ -7219,9 +7250,10 @@ standard input from `/dev/null`. Omit `sudo` and `ssh` prefixes.
 
 SSH uses the gateway account’s `/usr/bin/ssh` in batch mode, strict host key
 checking, no terminal or forwarding. Configure authentication separately.
-The target needs `/bin/sh`, `/bin/bash` and `/usr/bin/sudo`. The account must
+The target needs `/bin/sh`, trusted Python 3.9+ at `/usr/bin/python3` and
+`/usr/bin/sudo`. The account must
 be able to read the executable or script, pass `sudo -k -l` for the command
-and run the Bash supervisor via `sudo`. A rule for the executable alone is
+and run the Python supervisor via `sudo`. A rule for the executable alone is
 insufficient. Password mode uses `-S` for the check and `-A` with a temporary
 askpass executable for the supervisor. Without a login both use `-n`.
 Allow execution in the target’s `${TMPDIR:-/tmp}` for askpass and for a
@@ -7237,8 +7269,9 @@ password must be 1–511 bytes without CR, LF or NUL.
 Exact approval matches SSH destination (or local), login ID and
 `times_marked` (or no login), argument vector, script path and script
 digest where present. It excludes the timeout. Use `script` for a checked
-copy, run by its shebang or `/bin/sh`. In `command` mode Swage checks the
-version of a recognised script again before running the original path.
+copy, run by its shebang or `/bin/sh`. In `command` mode Swage runs
+a checked copy of a recognised script, checking both the original
+command and the invocation with the copy against `sudo` policy.
 The target checks the executable for a shebang and can identify a script
 operand of `sh`, `bash`, `dash`, `ksh` or `zsh`. Do not assume binary
 contents, files read by inline code or dependencies are covered. Only
@@ -7268,12 +7301,14 @@ or loss of contact, read `termination`.
 
 - `ended` confirms exit.
 - `ending` acknowledges the interrupt without confirming exit.
-- `unconfirmed` leaves execution uncertain, including SSH status 255.
+- `unconfirmed` leaves execution uncertain if the target lost contact
+  before reporting exit. A reported exit code of 255 still stands.
 
 Stop, timeout or control stream EOF triggers SIGINT to the process group.
 Allow up to 900 seconds for the command to finish. On exit or expiry the
 supervisor sends SIGTERM to the remaining group, then SIGKILL after up to
-60 seconds. Before repeating interrupted or failed work, check the target,
+60 seconds. Linux also tracks orphaned jobs in the same session.
+Separate sessions are independent. Before repeating interrupted or failed work, check the target,
 including detached services, package state and locks.
 
 ### Shell commands
@@ -9259,23 +9294,16 @@ an event is called an answer only where it is a `decision.answer` the script
 would take for an open question, and otherwise the note says whether a started
 `await_event` names its kind.
 
-`dispositions` is for the build and documentation workflows of the Assembly
-skill. After automatic repairs, even a clean review needs a `land` to
-proceed. `park` returns `outcome: "parked"` before checking dispositions.
-For `fix` and `land`, `finding` is the
-finding's zero-based index and `disposition` is `fix`, `accept-with-note` or
-`contract-question`. Such a workflow refuses an answer, writes the reason to
-the run's log alone and asks again under a new nonce where:
-
-- an index repeats or is out of range, or the disposition is none of the
-  three;
-- an `accept-with-note` has no note;
-- a disposition is `contract-question`;
-- the verdict is `fix` and no finding is to be fixed;
-- either verdict requests fixes after five rounds including automatic ones;
-- the verdict is `land` and a severe finding has no disposition.
-
-A `land` that asks for fixes has them made and reviewed, and then asks again.
+`dispositions` answers a question about each of several findings. The run's
+page offers it where `content.findings` is a list and the options include
+`land`, `fix` and `park` (`frontend/src/lib/workflow-decisions.ts::triageQuestion`).
+`finding` is the finding's zero-based index and `disposition` is `fix`,
+`accept-with-note` or `contract-question`. The page withholds `land` while a
+finding whose `severity` is `severe` has no disposition or any is `fix`, `fix`
+while none is, and both while any is a `contract-question` or an
+`accept-with-note` has no note. It withholds `fix` too where
+`content.fix_rounds_used` reads `N of M` and N has reached M. An answer posted
+any other way is not checked, so the script checks what it takes.
 
 ### Run-ending notices
 
@@ -9788,21 +9816,20 @@ file stem (`carried_workflows`, `workflow/resolution.rs`). Invalid metadata
 leaves a file out, with an `excluded` audit event on `workflow_script`
 (`topic_id`, `skill`, `workflow`, `error`). The first carrier in skill
 precedence order shadows later ones of the same name. Of the shipped skills,
-commission, maestro, assembly, shakedown and research carry some. A session's
+only research carries one, `research-sweep`. A session's
 effective workflows (`workflow::list_scripts_for_session`) are the topic's
 saved scripts plus the workflows carried by every skill
 `discover_available_for_session` returns for it — available, not only
 activated. Discovery leaves out a skill switched off
 (`skill::switches::SkillSwitches::is_on`), so its workflows are not listed and
-do not start. `assembly`, `commission`, `email`, `maestro`, `project-docs`,
-`shakedown` and `workflow-authoring` ship off (`ShippedSkill::on_by_default`): switch one on in
-Settings → Skills or with the `skill` tool's `switch_skill`. `workflow_list`
+do not start. `research` and `workflow-authoring` ship on and `email` off
+(`ShippedSkill::on_by_default`): switch one in Settings → Skills or with the
+`skill` tool's `switch_skill`. `workflow_list`
 projects that list, and `workflow_run` starts any entry by `name`. Starting a
 carried workflow with `workflow_run` activates its skill in the calling
 session. `activated_skill` in the result names the skill when this start
 activated it, and is null when it was already active or could not be
-activated; a failed activation is logged and the run goes on. The research
-skill (`shipped/skills/research/`) carries `research-sweep`.
+activated; a failed activation is logged and the run goes on.
 
 ### Running a research sweep
 

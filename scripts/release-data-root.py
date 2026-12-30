@@ -151,6 +151,8 @@ ASKED_ABOUT = LISTED_WITH
 # A skill every release ships switched on, for a person to have switched off.
 # Every other skill is left as the release has it.
 SWITCHED_OFF = "research"
+# Skills 0.4.0 and the releases before it shipped and later ones do not.
+NO_LONGER_SHIPPED = {"assembly", "commission", "maestro", "project-docs", "shakedown"}
 
 
 class Failed(Exception):
@@ -725,7 +727,8 @@ def found(gateway, work, kept, upgraded):
         now = skills(gateway)
         changed = [f"{name} was {'on' if on else 'off'} and is "
                    + {True: "on", False: "off", None: "gone"}[now.get(name)]
-                   for name, on in kept["skills"].items() if now.get(name) != on]
+                   for name, on in kept["skills"].items()
+                   if now.get(name) != on and not (name in NO_LONGER_SHIPPED and name not in now)]
         if changed:
             raise Failed("; ".join(changed))
         return True

@@ -1695,12 +1695,12 @@ async fn a_skill_switched_on_by_an_agent_is_offered_and_recorded_against_its_ses
         .execute(json!({"operation": "list_skills"}), &context)
         .await
         .expect("a listing");
-    assert_eq!(switched_on(&listed, "assembly"), false);
+    assert_eq!(switched_on(&listed, "email"), false);
     assert_eq!(switched_on(&listed, "research"), true);
-    assert!(!offered(&state).await.contains(&"assembly".to_owned()));
+    assert!(!offered(&state).await.contains(&"email".to_owned()));
 
     tool.execute(
-        json!({"operation": "switch_skill", "path": {"name": "assembly"}, "body": {"switched_on": true}}),
+        json!({"operation": "switch_skill", "path": {"name": "email"}, "body": {"switched_on": true}}),
         &context,
     )
     .await
@@ -1709,13 +1709,13 @@ async fn a_skill_switched_on_by_an_agent_is_offered_and_recorded_against_its_ses
         .execute(json!({"operation": "list_skills"}), &context)
         .await
         .unwrap();
-    assert_eq!(switched_on(&listed, "assembly"), true);
-    assert!(offered(&state).await.contains(&"assembly".to_owned()));
+    assert_eq!(switched_on(&listed, "email"), true);
+    assert!(offered(&state).await.contains(&"email".to_owned()));
 
     let recorded = changes_by(&state, "skill").await;
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].session_id, Some(session_id));
-    assert_eq!(recorded[0].entity_id, "assembly");
+    assert_eq!(recorded[0].entity_id, "email");
 
     let error = tool
         .execute(

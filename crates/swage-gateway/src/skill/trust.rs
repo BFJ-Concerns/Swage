@@ -364,7 +364,7 @@ mod tests {
         crate::shipped_skill_projection::regenerate(root.path())
             .await
             .unwrap();
-        let relative = Path::new("generated/shipped-skills/commission");
+        let relative = Path::new("generated/shipped-skills/email");
         let restored = bundle::release_and_current(root.path(), &root.path().join(relative))
             .map(
                 |(release, current)| swage_storage::sqlite::SkillBundleDigests { release, current },
@@ -432,7 +432,7 @@ mod tests {
         crate::shipped_skill_projection::regenerate(root.path())
             .await
             .unwrap();
-        let relative = Path::new("generated/shipped-skills/commission");
+        let relative = Path::new("generated/shipped-skills/email");
         let projected = root.path().join(relative);
         assert_eq!(
             fs::metadata(projected.join("SKILL.md"))

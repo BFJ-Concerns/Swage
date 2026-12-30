@@ -105,55 +105,78 @@ pub(crate) async fn leave(
     let call = (question.tool_name, question.arguments);
     let also_opens = AlsoOpens::told_in(question.context.as_ref());
     let earlier = match place.schedule_id {
-        Some(schedule_id) => state
-            .storage
-            .list_approvals()
-            .await?
-            .into_iter()
-            .filter(|asked| {
-                asked
-                    .place
-                    .as_ref()
-                    .is_some_and(|place| place.schedule_id == Some(schedule_id))
-            })
-            .find(|asked| {
-                let refused = asked.state == ApprovalState::Rejected;
-                let pending = asked.state == ApprovalState::Pending
-                    && matches!(asked.owner, QuestionOwner::Session(_));
-                if !refused && !pending {
-                    return false;
+        Some(schedule_id) if !super::validity::is_limits_change(&question.subject) => {
+            let schedule_access = match state.storage.get_schedule(schedule_id).await? {
+                Some(schedule) => {
+                    Some(super::validity::run_access_for_schedule(state, &schedule).await?)
                 }
-                match &asked.subject {
-                    together @ QuestionSubject::ScheduleNeeds { .. } => {
-                        together.allows().iter().any(|part| {
-                            part.covers(&question.subject)
-                                || (refused && takes_in(part, &question.subject))
-                        })
+                None => None,
+            };
+            let covers = |grant: &QuestionSubject, asked: &QuestionSubject| match &schedule_access {
+                Some(access) => access.subject_covers(grant, asked),
+                None => !super::validity::is_limits_change(grant) && grant.covers(asked),
+            };
+            state
+                .storage
+                .list_approvals()
+                .await?
+                .into_iter()
+                .filter(|asked| {
+                    asked
+                        .place
+                        .as_ref()
+                        .is_some_and(|place| place.schedule_id == Some(schedule_id))
+                })
+                .find(|asked| {
+                    let refused = asked.state == ApprovalState::Rejected;
+                    let pending = asked.state == ApprovalState::Pending
+                        && matches!(asked.owner, QuestionOwner::Session(_));
+                    if !refused && !pending {
+                        return false;
                     }
-                    subject => {
-                        let matches_subject = subject.covers(&question.subject)
-                            || (refused && takes_in(subject, &question.subject));
-                        if !matches_subject {
-                            return false;
+                    match &asked.subject {
+                        together @ QuestionSubject::ScheduleNeeds { .. } => {
+                            together.allows().iter().any(|part| {
+                                covers(part, &question.subject)
+                                    || (refused && takes_in(part, &question.subject))
+                            })
                         }
-                        refused || {
-                            let told = AlsoOpens::told_in(asked.context.as_ref());
-                            also_opens
-                                .iter()
-                                .all(|needed| told.iter().any(|opens| opens.allows(needed)))
+                        subject => {
+                            let matches_subject = covers(subject, &question.subject)
+                                || (refused && takes_in(subject, &question.subject));
+                            if !matches_subject {
+                                return false;
+                            }
+                            refused || {
+                                let told = AlsoOpens::told_in(asked.context.as_ref());
+                                also_opens
+                                    .iter()
+                                    .all(|needed| told.iter().any(|opens| opens.allows(needed)))
+                            }
                         }
                     }
-                }
-            }),
-        None => state
-            .storage
-            .list_pending_by_session(conversation)
-            .await?
-            .into_iter()
-            .find(|asked| {
-                asked.subject == question.subject
-                    && asked.allows_once(&question.subject, Some(&call), &also_opens, None)
-            }),
+                })
+        }
+        Some(_) => None,
+        None => {
+            let expected_change_digest =
+                swage_protocol::client::question::reviewed_change_digest(question.context.as_ref());
+            state
+                .storage
+                .list_pending_by_session(conversation)
+                .await?
+                .into_iter()
+                .find(|asked| {
+                    asked.subject == question.subject
+                        && asked.allows_once(
+                            &question.subject,
+                            Some(&call),
+                            &also_opens,
+                            None,
+                            expected_change_digest,
+                        )
+                })
+        }
     };
     match earlier.map(|asked| (asked.state, asked.owner)) {
         Some((ApprovalState::Pending, QuestionOwner::Session(_))) => {
@@ -168,7 +191,15 @@ pub(crate) async fn leave(
         offered.retain(|scope| *scope != AnswerScope::Session);
     }
     let mut context = question.context;
-    if let Some(schedule_id) = place.schedule_id
+    // Preserve the `schedule_work` digest already stamped from the reading
+    // that composed `question.prompt`; only read the schedule here if no
+    // digest was stamped yet (for example on a hook-worded question).
+    let already_stamped = context
+        .as_ref()
+        .and_then(|value| value.get(swage_storage::model::SCHEDULE_WORK_KEY))
+        .is_some();
+    if !already_stamped
+        && let Some(schedule_id) = place.schedule_id
         && let Some(schedule) = state.storage.get_schedule(schedule_id).await?
     {
         context = swage_storage::model::with_schedule_work(context, &schedule);
@@ -222,27 +253,31 @@ fn outlives_its_turn(question: &ApprovalRequest) -> bool {
         )
 }
 
-/// Let the turn that waits in `session_id` go on without its answer, since
-/// the person has turned to something else. Questions that outlive their turn
-/// stay open in the conversation; turn-only questions (unsandboxed or sign-in)
-/// are closed so the turn resumes without holding the new message behind them.
+/// Let the turn `holding_turn_id` that waits in `session_id` go on without its
+/// answer, since the person has turned to something else. Questions that
+/// outlive their turn stay open in the conversation; turn-only questions
+/// (unsandboxed or sign-in) are closed so the turn resumes without holding the
+/// new message behind them.
 ///
-/// When `holding_turn_id` is `Some`, only questions belonging to that turn are
-/// released — a later turn's question is never released by a queued message
-/// that arrived while an earlier turn held the session.
+/// Only questions belonging to `holding_turn_id` are released — a later turn's
+/// question is never released by a queued message that arrived when no turn or
+/// an earlier turn held the session.
 pub(crate) async fn let_go(
     state: &AppState,
     session_id: Uuid,
-    holding_turn_id: Option<Uuid>,
+    holding_turn_id: Uuid,
 ) -> Result<(), GatewayError> {
     for question in state.storage.list_pending_by_session(session_id).await? {
         let Some(turn_id) = question.owner.turn_id() else {
             continue;
         };
-        if holding_turn_id.is_some_and(|holding| holding != turn_id) {
+        if holding_turn_id != turn_id {
             continue;
         }
-        if question.hook_name.is_some() {
+        // Real unsandboxed requests carry `hook_name: Some("sandbox_degradation")`
+        // and must still be released when the person sends another message.
+        if question.hook_name.is_some() && !matches!(question.subject, QuestionSubject::Unsandboxed)
+        {
             continue;
         }
         // Taken first, so that no answer can be given to the wait while it
@@ -335,12 +370,35 @@ pub(crate) async fn keep_through_restart(
 }
 
 /// The sessions whose questions are those of the work in `session_id`: its
-/// own, and the conversation's it was handed on from.
-async fn asked_from(state: &AppState, session_id: Uuid) -> Result<Vec<Uuid>, GatewayError> {
+/// own, the conversation it was handed on from, and (for a schedule run) the
+/// schedule's maker and notice conversations where reopened or left-waiting
+/// questions for that schedule sit.
+async fn asked_from(
+    state: &AppState,
+    session_id: Uuid,
+    schedule_id: Option<Uuid>,
+) -> Result<Vec<Uuid>, GatewayError> {
     let mut sessions = vec![session_id];
     let conversation = conversation_of(state, session_id).await?;
-    if conversation != session_id {
+    if !sessions.contains(&conversation) {
         sessions.push(conversation);
+    }
+    let effective_schedule_id = match schedule_id {
+        Some(id) => Some(id),
+        None => match state.storage.get_session(session_id).await? {
+            Some(session) => match session.origin {
+                swage_storage::SessionOrigin::ScheduleRun { schedule_id } => Some(schedule_id),
+                _ => None,
+            },
+            None => None,
+        },
+    };
+    if let Some(schedule_id) = effective_schedule_id {
+        for notice_conv in super::notice::conversations_for_schedule(state, schedule_id).await? {
+            if !sessions.contains(&notice_conv) {
+                sessions.push(notice_conv);
+            }
+        }
     }
     Ok(sessions)
 }
@@ -358,17 +416,42 @@ pub(crate) async fn use_answer(
     call: Option<(String, serde_json::Value)>,
     also_opens: &[AlsoOpens],
 ) -> Result<Option<TakenYes>, GatewayError> {
-    let sessions = asked_from(state, session_id).await?;
+    use_answer_for_change(
+        state,
+        session_id,
+        turn_id,
+        schedule_id,
+        asked,
+        call,
+        also_opens,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn use_answer_for_change(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
+    schedule_id: Option<Uuid>,
+    asked: &QuestionSubject,
+    call: Option<(String, serde_json::Value)>,
+    also_opens: &[AlsoOpens],
+    expected_change_digest: Option<&str>,
+) -> Result<Option<TakenYes>, GatewayError> {
+    let sessions = asked_from(state, session_id, schedule_id).await?;
     let login_marks = super::login_marks(state, asked).await?;
     Ok(state
         .storage
-        .use_answer(
+        .use_answer_for_change(
             sessions,
             turn_id,
             schedule_id,
             asked.clone(),
             call,
             also_opens.to_vec(),
+            expected_change_digest.map(str::to_owned),
         )
         .await?
         .map(|answered| TakenYes {
@@ -385,8 +468,9 @@ pub(crate) async fn is_open(
     schedule_id: Option<Uuid>,
     asked: &QuestionSubject,
     call: Option<&(String, serde_json::Value)>,
+    expected_change_digest: Option<&str>,
 ) -> Result<bool, GatewayError> {
-    for session_id in asked_from(state, session_id).await? {
+    for session_id in asked_from(state, session_id, schedule_id).await? {
         let pending = state.storage.list_pending_by_session(session_id).await?;
         let pending = deadline::pending_questions(state, pending)
             .await
@@ -394,7 +478,7 @@ pub(crate) async fn is_open(
         if pending.iter().any(|question| {
             matches!(question.owner, QuestionOwner::Session(_))
                 && question.subject == *asked
-                && question.allows_once(asked, call, &[], schedule_id)
+                && question.allows_once(asked, call, &[], schedule_id, expected_change_digest)
         }) {
             return Ok(true);
         }
@@ -426,16 +510,24 @@ pub(crate) fn allowable_after_all(question: &ApprovalRequest) -> bool {
 /// For a refused `KeepChange` question, returns `Some(true)` if the change
 /// went back or `Some(false)` if the person's later choice stayed in place.
 /// What follows from an answer that was stored is done though its caller goes.
-pub(crate) async fn decide(
+pub(crate) async fn decide_discarding(
     state: &AppState,
     question: &ApprovalRequest,
     decision: ApprovalDecision,
     allow_after_all: bool,
+    discard_inbox_id: Option<Uuid>,
 ) -> Result<Option<bool>, ApiError> {
     let (state, question) = (state.clone(), question.clone());
-    tokio::spawn(
-        async move { decide_and_follow(&state, &question, decision, allow_after_all).await },
-    )
+    tokio::spawn(async move {
+        decide_and_follow(
+            &state,
+            &question,
+            decision,
+            allow_after_all,
+            discard_inbox_id,
+        )
+        .await
+    })
     .await
     .map_err(|error| ApiError::internal(format!("The answer was not finished: {error}")))?
 }
@@ -445,6 +537,7 @@ async fn decide_and_follow(
     question: &ApprovalRequest,
     decision: ApprovalDecision,
     allow_after_all: bool,
+    discard_inbox_id: Option<Uuid>,
 ) -> Result<Option<bool>, ApiError> {
     let storage = |error: swage_core::StorageError| ApiError::internal(error.to_string());
     let approved = decision.is_approved();
@@ -453,15 +546,33 @@ async fn decide_and_follow(
         .session_id
         .ok_or_else(|| ApiError::not_found("question owner", question.id))?;
     let conversation = conversation_of(state, asked_in).await?;
-    let schedule_changed = || {
-        ApiError::conflict(
-            "This schedule changed. Nothing was allowed. Review the new question in the conversation that asked."
-                .into(),
-        )
+    let schedule_changed = |currency: super::validity::ScheduleCurrency| {
+        let message = match currency {
+            super::validity::ScheduleCurrency::StaleWithdrawn => {
+                "This schedule changed, so this older question is closed and nothing was allowed. \
+                 The next run will ask for what it needs."
+            }
+            super::validity::ScheduleCurrency::StaleReasked => {
+                "This schedule changed. Nothing was allowed. Review the new question in the \
+                 conversation that asked."
+            }
+            super::validity::ScheduleCurrency::StaleRefused
+            | super::validity::ScheduleCurrency::Current => {
+                "This schedule changed. Nothing was allowed."
+            }
+        };
+        ApiError::conflict(message.into())
     };
     if approved {
-        if !super::for_schedule::still_current(state, conversation, question).await? {
-            return Err(schedule_changed());
+        let currency = super::validity::check_schedule_currency(
+            state,
+            conversation,
+            question,
+            allow_after_all,
+        )
+        .await?;
+        if currency != super::validity::ScheduleCurrency::Current {
+            return Err(schedule_changed(currency));
         }
         super::login_at_answer(state, &question.subject).await?;
     }
@@ -470,6 +581,7 @@ async fn decide_and_follow(
     } else {
         Vec::new()
     };
+    let remembered_for_siblings = remember.clone();
     let closed =
         || ApiError::conflict("this question is already closed; ask again to go on".to_string());
     if question.state == ApprovalState::Pending {
@@ -487,7 +599,7 @@ async fn decide_and_follow(
         };
         match state
             .storage
-            .decide_session_question(asked_in, question.id, decided)
+            .decide_session_question_discarding(asked_in, question.id, decided, discard_inbox_id)
             .await
             .map_err(storage)?
         {
@@ -497,12 +609,19 @@ async fn decide_and_follow(
                 return Err(closed());
             }
             SessionQuestionResult::Closed => {
-                // The schedule may have changed between `still_current` and
-                // the atomic transaction check in storage.
-                if approved
-                    && !super::for_schedule::still_current(state, conversation, question).await?
-                {
-                    return Err(schedule_changed());
+                // The schedule may have changed between `check_schedule_currency`
+                // and the atomic transaction check in storage.
+                if approved {
+                    let currency = super::validity::check_schedule_currency(
+                        state,
+                        conversation,
+                        question,
+                        allow_after_all,
+                    )
+                    .await?;
+                    if currency != super::validity::ScheduleCurrency::Current {
+                        return Err(schedule_changed(currency));
+                    }
                 }
                 return Err(closed());
             }
@@ -523,11 +642,17 @@ async fn decide_and_follow(
                 .await
                 .map_err(storage)?;
         if !allowed {
-            if allow_after_all
-                && approved
-                && !super::for_schedule::still_current(state, conversation, question).await?
-            {
-                return Err(schedule_changed());
+            if allow_after_all && approved {
+                let currency = super::validity::check_schedule_currency(
+                    state,
+                    conversation,
+                    question,
+                    allow_after_all,
+                )
+                .await?;
+                if currency != super::validity::ScheduleCurrency::Current {
+                    return Err(schedule_changed(currency));
+                }
             }
             return Err(closed());
         }
@@ -557,6 +682,14 @@ async fn decide_and_follow(
         crate::service::announce_session_updated(&state.broadcast, helper_session);
     }
     let keep_change_undone = follow_up_with_outcome(state, question.id).await;
+    if approved && !remembered_for_siblings.is_empty() {
+        Box::pin(super::validity::settle_covered_open_questions(
+            state,
+            Some(question.id),
+            &remembered_for_siblings,
+        ))
+        .await;
+    }
     Ok(keep_change_undone)
 }
 
@@ -696,13 +829,53 @@ async fn follow_decision(
             (QuestionSubject::KeepChange { .. }, _) => {
                 return super::keep_change::undo(state, question).await;
             }
-            (_, ApprovalState::Approved) => take_up_again(state, conversation, question).await?,
+            (_, ApprovalState::Approved) => {
+                if belongs_to_conversation(state, conversation, question).await? {
+                    take_up_again(state, conversation, question).await?;
+                }
+            }
             (_, ApprovalState::Rejected) => tell_refused(state, conversation, question).await?,
             // Nobody has decided anything, and the work went on without it.
             (_, ApprovalState::Expired | ApprovalState::Pending) => {}
         }
     }
     Ok(None)
+}
+
+/// Whether an approved waiting question actually belongs to work in
+/// `conversation` that should resume there. A schedule question reopened in a
+/// notice or maker conversation has no asking turn there (its next run takes
+/// up the permission), and a question whose `place.session_id` belongs to
+/// another conversation must never resume this one.
+async fn belongs_to_conversation(
+    state: &AppState,
+    conversation: Uuid,
+    question: &ApprovalRequest,
+) -> Result<bool, GatewayError> {
+    if asked_in(question).is_some() {
+        return Ok(true);
+    }
+    if let Some(place) = &question.place {
+        if let Some(schedule_id) = place.schedule_id {
+            let is_schedule_run_session = state
+                .storage
+                .get_session(conversation)
+                .await?
+                .is_some_and(|session| {
+                    session.origin == swage_storage::SessionOrigin::ScheduleRun { schedule_id }
+                });
+            if !is_schedule_run_session {
+                return Ok(false);
+            }
+        }
+        if !place.session_id.is_nil() {
+            let origin_conversation = conversation_of(state, place.session_id).await?;
+            if origin_conversation != conversation {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Start the work again where the question was left, now that it is allowed.

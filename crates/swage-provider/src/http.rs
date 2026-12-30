@@ -246,7 +246,7 @@ fn credential_error(provider: &str, error: &Value) -> Option<ProviderError> {
             model: None,
             provider: provider.to_owned(),
         })
-    } else if error["status"] == "PERMISSION_DENIED" && bare_denial(error) {
+    } else if unexplained_permission_denial(error) {
         Some(ProviderError::HttpError {
             status: 403,
             body: String::new(),
@@ -254,6 +254,14 @@ fn credential_error(provider: &str, error: &Value) -> Option<ProviderError> {
     } else {
         None
     }
+}
+
+fn unexplained_permission_denial(error: &Value) -> bool {
+    let forbidden = |value: &Value| value.as_u64() == Some(403) || value.as_str() == Some("403");
+    (error["status"] == "PERMISSION_DENIED"
+        || forbidden(&error["code"])
+        || forbidden(&error["status"]))
+        && bare_denial(error)
 }
 
 /// A 403 that gives no reason for refusing this particular request.
@@ -968,6 +976,7 @@ pub fn reply_error(reply: &Value) -> Option<&Value> {
                     reply["status"].as_str(),
                     Some("INVALID_ARGUMENT" | "PERMISSION_DENIED")
                 )
+                || unexplained_permission_denial(reply)
                 || identifies_key_failure(reply);
             bare_error.then_some(reply)
         })
@@ -1666,33 +1675,40 @@ mod tests {
         use crate::test_support::{empty_completion_request, serve_http_once, serve_sse_once};
         use crate::{LlmProvider, ProviderConfig};
 
-        let denied = r#"{"status":"PERMISSION_DENIED"}"#;
-        let server = serve_sse_once(format!("data: {denied}\n\n"));
-        let provider =
-            |url| GoogleProvider::from_config(ProviderConfig::new("test-key", "model", url));
-        let chunks: Vec<_> = provider(server.base_url())
-            .stream(empty_completion_request())
-            .collect()
-            .await;
-        assert!(
-            matches!(
-                chunks.last(),
-                Some(StreamChunk::ProviderFailure(ProviderError::HttpError {
-                    status: 403,
-                    ..
-                }))
-            ),
-            "{chunks:?}"
-        );
-        let server = serve_http_once("200 OK", "application/json", denied.into());
-        let failure = provider(server.base_url())
-            .complete(empty_completion_request())
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(failure, ProviderError::HttpError { status: 403, .. }),
-            "{failure}"
-        );
+        for denied in [
+            r#"{"status":"PERMISSION_DENIED"}"#,
+            r#"{"code":403}"#,
+            r#"{"code":"403"}"#,
+            r#"{"error":{"code":403,"message":"Forbidden"}}"#,
+            r#"[{"error":{"code":"403"}}]"#,
+        ] {
+            let server = serve_sse_once(format!("data: {denied}\n\n"));
+            let provider =
+                |url| GoogleProvider::from_config(ProviderConfig::new("test-key", "model", url));
+            let chunks: Vec<_> = provider(server.base_url())
+                .stream(empty_completion_request())
+                .collect()
+                .await;
+            assert!(
+                matches!(
+                    chunks.last(),
+                    Some(StreamChunk::ProviderFailure(ProviderError::HttpError {
+                        status: 403,
+                        ..
+                    }))
+                ),
+                "{chunks:?}"
+            );
+            let server = serve_http_once("200 OK", "application/json", denied.into());
+            let failure = provider(server.base_url())
+                .complete(empty_completion_request())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(failure, ProviderError::HttpError { status: 403, .. }),
+                "{failure}"
+            );
+        }
     }
 
     // --- HTTP error mapping ---

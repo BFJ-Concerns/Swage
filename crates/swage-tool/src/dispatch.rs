@@ -146,6 +146,7 @@ pub trait ToolExecutionStrategy: Send + Sync {
         _subject: &QuestionSubject,
         _call: Option<(String, Value)>,
         _also_opens: &[AlsoOpens],
+        _expected_change_digest: Option<&str>,
         _ctx: &dyn ToolContext,
     ) -> Option<crate::question::TakenYes> {
         None
@@ -162,6 +163,7 @@ pub trait ToolExecutionStrategy: Send + Sync {
         &self,
         _subject: &QuestionSubject,
         _call: Option<&(String, Value)>,
+        _expected_change_digest: Option<&str>,
         _ctx: &dyn ToolContext,
     ) -> bool {
         false
@@ -169,12 +171,15 @@ pub trait ToolExecutionStrategy: Send + Sync {
 
     /// The question about `subject`, raised by `call`, as the person reads
     /// it. `asked` is the question as its asker put it, which is what stands
-    /// where nothing knows the things it names by their names.
+    /// where nothing knows the things it names by their names. May also stamp
+    /// `context` with the exact schedule work reading used to compose the
+    /// question so prompt and recorded work digest never come from two reads.
     async fn question_in_words(
         &self,
         _subject: &QuestionSubject,
         _call: Option<&(String, Value)>,
         asked: String,
+        _context: &mut Option<Value>,
         _ctx: &dyn ToolContext,
     ) -> String {
         asked
@@ -260,6 +265,20 @@ pub trait ToolExecutionStrategy: Send + Sync {
     }
 }
 
+/// Run a tool in this process, with the executing context of this call.
+pub async fn execute_direct(
+    tool: &dyn Tool,
+    params: Value,
+    ctx: &dyn ToolContext,
+) -> Result<Value, ToolError> {
+    if !tool.reports_execution_start() {
+        ctx.mark_execution_started();
+    }
+    tool.execute(params, ctx)
+        .await
+        .map_err(ToolError::execution_uncertain)
+}
+
 /// Calls `tool.execute(params, ctx)` directly — the baseline behaviour.
 pub struct DefaultExecutionStrategy;
 
@@ -272,10 +291,7 @@ impl ToolExecutionStrategy for DefaultExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
-        ctx.mark_execution_started();
-        tool.execute(params.clone(), ctx)
-            .await
-            .map_err(ToolError::execution_uncertain)
+        execute_direct(tool, params.clone(), ctx).await
     }
 }
 
@@ -464,6 +480,7 @@ impl ToolDispatcher {
                 deny: vec![],
                 bundles: Default::default(),
                 require_approval: vec![],
+                ..Default::default()
             },
             rate_limiter: Arc::new(RateLimiter::new()),
             rate_config: RateLimitConfig::default(),
@@ -624,10 +641,15 @@ impl ToolDispatcher {
         subject: &swage_protocol::client::question::QuestionSubject,
         call: Option<(String, Value)>,
         also_opens: &[AlsoOpens],
+        expected_change_digest: Option<&str>,
         ctx: &dyn ToolContext,
     ) -> Option<crate::question::TakenYes> {
         match &self.execution_strategy {
-            Some(strategy) => strategy.use_answer(subject, call, also_opens, ctx).await,
+            Some(strategy) => {
+                strategy
+                    .use_answer(subject, call, also_opens, expected_change_digest, ctx)
+                    .await
+            }
             None => None,
         }
     }
@@ -646,25 +668,36 @@ impl ToolDispatcher {
         &self,
         subject: &swage_protocol::client::question::QuestionSubject,
         call: Option<&(String, Value)>,
+        expected_change_digest: Option<&str>,
         ctx: &dyn ToolContext,
     ) -> bool {
         match &self.execution_strategy {
-            Some(strategy) => strategy.question_waits(subject, call, ctx).await,
+            Some(strategy) => {
+                strategy
+                    .question_waits(subject, call, expected_change_digest, ctx)
+                    .await
+            }
             None => false,
         }
     }
 
     /// The question about `subject` as the person reads it
-    /// (`ToolExecutionStrategy::question_in_words`).
+    /// (`ToolExecutionStrategy::question_in_words`), stamping `context` from
+    /// the same reading when the question belongs to a schedule.
     pub async fn question_in_words(
         &self,
         subject: &swage_protocol::client::question::QuestionSubject,
         call: Option<&(String, Value)>,
         asked: String,
+        context: &mut Option<Value>,
         ctx: &dyn ToolContext,
     ) -> String {
         match &self.execution_strategy {
-            Some(strategy) => strategy.question_in_words(subject, call, asked, ctx).await,
+            Some(strategy) => {
+                strategy
+                    .question_in_words(subject, call, asked, context, ctx)
+                    .await
+            }
             None => asked,
         }
     }
@@ -702,7 +735,16 @@ impl ToolDispatcher {
         {
             admission.tell(strategy.also_opens(tool.as_ref(), arguments, ctx).await);
         }
-        AlsoOpens::kept_in(&admission.to_tell(), context)
+        let mut context = AlsoOpens::kept_in(&admission.to_tell(), context);
+        if let Some(change) = admission.reviewed_change() {
+            let digest = swage_core::canonical_json_hash(&change);
+            context =
+                swage_protocol::client::question::keep_reviewed_change_digest(&digest, context);
+        }
+        if let Some(note) = admission.review_note(tool_name) {
+            context = swage_protocol::client::question::keep_reviewed_version_note(&note, context);
+        }
+        context
     }
 
     /// What a person is told beneath the question about a held call of
@@ -1234,14 +1276,14 @@ impl ToolDispatcher {
         let start = Instant::now();
         let mut raw_output = match &self.execution_strategy {
             Some(strategy) => strategy.execute(tool, tool_name, &params, ctx).await,
-            None => {
-                ctx.mark_execution_started();
-                tool.execute(params, ctx).await
-            }
+            None => execute_direct(tool, params, ctx).await,
         }
         .map_err(ToolError::execution_uncertain)?;
         self.point_to_tools_held(&mut raw_output);
         let execution = tool.execution_outcome(&raw_output);
+        if let Some(stop) = ctx.call_stop() {
+            stop.report_execution(execution);
+        }
         let duration = start.elapsed();
 
         // Step 6: Scan every result. Reuse the original JSON when the
@@ -1422,6 +1464,7 @@ mod tests {
             deny: vec![],
             bundles: HashMap::new(),
             require_approval: vec![],
+            ..Default::default()
         };
 
         ToolDispatcher::new(
@@ -1644,6 +1687,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -1679,6 +1723,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -1712,6 +1757,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -1744,6 +1790,7 @@ mod tests {
             deny: vec!["hidden".into()],
             bundles: HashMap::new(),
             require_approval: vec![],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -1900,6 +1947,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -1953,6 +2001,7 @@ mod tests {
                 timeout_secs: Some(300),
                 timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -2154,6 +2203,7 @@ mod tests {
             deny: vec![],
             bundles: HashMap::new(),
             require_approval: vec![],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -2211,6 +2261,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(
@@ -2254,6 +2305,7 @@ mod tests {
                 timeout_secs: None,
                 timeout_policy: None,
             }],
+            ..Default::default()
         };
 
         let dispatcher = ToolDispatcher::new(

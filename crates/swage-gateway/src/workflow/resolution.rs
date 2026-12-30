@@ -17,24 +17,24 @@ use crate::{state::AppState, turn::Limits, work_behind::HeldBy};
 pub(super) const CARRIED_WORKFLOW_ID_DOMAIN: &[u8] = b"swage skill carried workflow";
 
 #[derive(Clone)]
-pub(super) struct EffectiveWorkflow {
-    pub(super) id: Uuid,
-    pub(super) topic_id: Uuid,
-    pub(super) name: String,
-    pub(super) description: String,
-    pub(super) head_version: u32,
-    pub(super) source: String,
-    pub(super) script_version_id: Option<Uuid>,
-    pub(super) delivery_grant: Option<Value>,
-    pub(super) captured_sources_grant: bool,
-    pub(super) created_at: chrono::DateTime<chrono::Utc>,
-    pub(super) updated_at: chrono::DateTime<chrono::Utc>,
-    pub(super) immutable: bool,
-    pub(super) carrying_skill: Option<String>,
-    pub(super) argument_schema: Option<Value>,
-    pub(super) task: Option<String>,
+pub(crate) struct EffectiveWorkflow {
+    pub(crate) id: Uuid,
+    pub(crate) topic_id: Uuid,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) head_version: u32,
+    pub(crate) source: String,
+    pub(crate) script_version_id: Option<Uuid>,
+    pub(crate) delivery_grant: Option<Value>,
+    pub(crate) captured_sources_grant: bool,
+    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) immutable: bool,
+    pub(crate) carrying_skill: Option<String>,
+    pub(crate) argument_schema: Option<Value>,
+    pub(crate) task: Option<String>,
     /// What holds its runs, as the agents that saved it left it.
-    pub(super) held: WorkflowScriptLimits,
+    pub(crate) held: WorkflowScriptLimits,
 }
 
 /// What every run of a script is held to, whoever starts it.
@@ -79,6 +79,77 @@ impl EffectiveWorkflow {
             None => Limits::NONE,
         };
         Ok(ScriptHold { limits, by })
+    }
+
+    /// Whole-record reviewed identity for a named `workflow_run` call, shared
+    /// between `WorkflowRunTool::inspect` and
+    /// `GatewayWorkflowLauncher::start_by_name_expecting`.
+    ///
+    /// Destructures `EffectiveWorkflow` and `WorkflowScriptLimits` exhaustively
+    /// with no `..` so any field added later must be explicitly decided.
+    pub(crate) fn reviewed_run_identity(
+        &self,
+        args: &Value,
+        budget: Option<&swage_protocol::client::workflow::WorkflowBudget>,
+    ) -> Value {
+        let EffectiveWorkflow {
+            // Excluded: row/version timestamps alone do not change what runs.
+            created_at: _,
+            updated_at: _,
+            // Included: every field determining which script runs, its grants,
+            // limits, carrying skill, task, and argument contract.
+            id,
+            topic_id,
+            name,
+            description,
+            head_version,
+            source,
+            script_version_id,
+            delivery_grant,
+            captured_sources_grant,
+            immutable,
+            carrying_skill,
+            argument_schema,
+            task,
+            held:
+                WorkflowScriptLimits {
+                    limits_handed_on,
+                    held_by,
+                },
+        } = self;
+        serde_json::json!({
+            "kind": "named",
+            "id": id,
+            "topic_id": topic_id,
+            "name": name,
+            "description": description,
+            "head_version": head_version,
+            "source": source,
+            "script_version_id": script_version_id,
+            "delivery_grant": delivery_grant,
+            "captured_sources_grant": captured_sources_grant,
+            "immutable": immutable,
+            "carrying_skill": carrying_skill,
+            "argument_schema": argument_schema,
+            "task": task,
+            "limits_handed_on": limits_handed_on,
+            "held_by": held_by,
+            "args": args,
+            "budget": budget,
+        })
+    }
+
+    pub(crate) fn inline_run_identity(
+        source: &str,
+        args: &Value,
+        budget: Option<&swage_protocol::client::workflow::WorkflowBudget>,
+    ) -> Value {
+        serde_json::json!({
+            "kind": "inline",
+            "source": source,
+            "args": args,
+            "budget": budget,
+        })
     }
 
     pub(super) fn inline_identity(&self) -> Option<InlineWorkflowIdentity> {
@@ -290,20 +361,35 @@ fn authored_workflow(record: WorkflowScriptRecord) -> Result<EffectiveWorkflow, 
     // See service::workflow_script.
     let delivery_grant = record.effective_delivery_grant();
     let held = record.limits();
-    let head = record.head;
+    let WorkflowScriptRecord {
+        id,
+        topic_id,
+        name,
+        description,
+        // Computed above via `effective_delivery_grant()` and `limits()`, which
+        // also account for `authoring_session_id`.
+        delivery_grant: _,
+        authoring_session_id: _,
+        limits_handed_on: _,
+        held_by: _,
+        captured_sources_grant,
+        head,
+        created_at,
+        updated_at,
+    } = record;
     let meta = swage_workflow::script_meta(&head.source)?;
     Ok(EffectiveWorkflow {
-        id: record.id,
-        topic_id: record.topic_id,
-        name: record.name,
-        description: record.description,
+        id,
+        topic_id,
+        name,
+        description,
         head_version: head.version,
         source: head.source,
         script_version_id: Some(head.id),
         delivery_grant,
-        captured_sources_grant: record.captured_sources_grant,
-        created_at: record.created_at,
-        updated_at: record.updated_at,
+        captured_sources_grant,
+        created_at,
+        updated_at,
         immutable: false,
         carrying_skill: None,
         argument_schema: meta.argument_schema,
@@ -312,7 +398,7 @@ fn authored_workflow(record: WorkflowScriptRecord) -> Result<EffectiveWorkflow, 
     })
 }
 
-pub(super) async fn resolve_workflow_by_name(
+pub(crate) async fn resolve_workflow_by_name(
     state: &AppState,
     topic_id: Uuid,
     name: &str,

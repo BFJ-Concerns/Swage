@@ -13,7 +13,7 @@ then go to [provider setup](interfaces-and-tooling.md#provider-setup), then
 [first session](first-session.md). The remaining pages cover operating the
 platform and inspecting its behaviour.
 
-<!-- doc-index:start (generated region; do not hand-edit. Regenerate with the project-docs skill: doc-indexes.sh) -->
+<!-- doc-index:start (generated region; do not hand-edit. Regenerate with scripts/doc-indexes.sh) -->
 ## General
 
 - **[Agents and permissions](agents-and-permissions.md)** — How Swage defines agents (including conversational authoring and the API), reads operator guidance from AGENTS.md, resolves tool permissions, enforces approval, isolates tool execution, handles delegated grant inheritance, resolves effort per model, configures context assembly and compaction, controls experimentation and variant selection, carries on a session whose calls keep failing, and configures voice transcription and synthesis

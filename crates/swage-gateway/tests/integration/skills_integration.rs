@@ -76,7 +76,7 @@ fn fixed_response_provider_with_capture(
 async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
     let tmp = tempfile::TempDir::new().unwrap();
     let root = tmp.path();
-    let (provider, requests) = fixed_response_provider_with_capture("Commission ready.");
+    let (provider, requests) = fixed_response_provider_with_capture("No new mail.");
     let (router, addr, storage) =
         start_test_server_with_config(root, provider, sandboxed_config_with_approvals(vec![]))
             .await;
@@ -91,7 +91,7 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(catalogue["skills"].as_array().unwrap().len(), 8);
+    assert_eq!(catalogue["skills"].as_array().unwrap().len(), 3);
     assert!(
         catalogue["skills"]
             .as_array()
@@ -107,28 +107,19 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
         .filter(|skill| skill["switched_on"] == false)
         .map(|skill| skill["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(
-        switched_off,
-        [
-            "assembly",
-            "commission",
-            "email",
-            "maestro",
-            "project-docs",
-            "shakedown",
-            "workflow-authoring"
-        ]
-    );
+    assert_eq!(switched_off, ["email"]);
 
-    let (status, switched) = http_with_body(
-        &router,
-        "PUT",
-        "/api/skills/commission/switch",
-        Some(json!({"switched_on": true})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{switched}");
-    assert_eq!(switched, json!({"name": "commission", "switched_on": true}));
+    for (name, on) in [("email", true), ("workflow-authoring", false)] {
+        let (status, switched) = http_with_body(
+            &router,
+            "PUT",
+            &format!("/api/skills/{name}/switch"),
+            Some(json!({"switched_on": on})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{switched}");
+        assert_eq!(switched, json!({"name": name, "switched_on": on}));
+    }
 
     let (status, conversation) = http(&router, "POST", "/api/conversations").await;
     assert_eq!(status, StatusCode::CREATED);
@@ -136,12 +127,12 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
     let (mut sink, mut stream) = connect_ws(addr, conversation_id).await;
     ws_send(
         &mut sink,
-        json!({"type": "send_message", "content": "/commission shape this project"}),
+        json!({"type": "send_message", "content": "/email what is new"}),
     )
     .await;
     let activated =
         ws_wait_for_event(&mut stream, "skill_activated", WEBSOCKET_EVENT_DEADLINE).await;
-    assert_eq!(activated["name"], "commission");
+    assert_eq!(activated["name"], "email");
     ws_wait_for_event(&mut stream, "turn_complete", WEBSOCKET_EVENT_DEADLINE).await;
 
     let captured = requests.lock().unwrap();
@@ -151,18 +142,16 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
         .map(|message| message.text_content())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(prompt.contains("commission —"));
+    assert!(prompt.contains("email —"));
     assert!(prompt.contains("research —"));
     assert!(
-        !prompt.contains("assembly —"),
-        "assembly is still off: {prompt}"
+        !prompt.contains("workflow-authoring —"),
+        "workflow-authoring was switched off: {prompt}"
     );
     assert!(!prompt.contains("(shipped)"));
-    assert!(
-        prompt.contains("Planning is building joint understanding between the user and the model")
-    );
-    let projected_dir = root.join("generated/shipped-skills/commission");
-    assert!(prompt.contains("Active skill: commission."), "{prompt}");
+    assert!(prompt.contains("Himalaya is a command-line mail program"));
+    let projected_dir = root.join("generated/shipped-skills/email");
+    assert!(prompt.contains("Active skill: email."), "{prompt}");
     assert!(
         prompt.contains(&projected_dir.display().to_string()),
         "the skill's own directory is named: {prompt}"

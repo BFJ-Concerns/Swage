@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 use swage_config::ProviderAccount;
 use swage_core::ProviderError;
 
@@ -28,11 +29,15 @@ use swage_core::ProviderError;
 /// [`ProviderAccount`](swage_config::ProviderAccount).
 #[derive(Default)]
 pub struct WorkState {
-    refused: Mutex<HashMap<ProviderAccount, RefusedRequest>>,
+    refused: Arc<Mutex<HashMap<ProviderAccount, RefusedRequest>>>,
+    // A resumed run can set aside a particular refusal. The original
+    // turn keeps it, and a subsequent refusal applies to both.
+    recovered: HashMap<ProviderAccount, Instant>,
 }
 
 /// The request on which a server refused an account's key.
 struct RefusedRequest {
+    at: Instant,
     provider: String,
     model: Option<String>,
 }
@@ -72,6 +77,37 @@ impl LiveWork {
         self
     }
 
+    /// Reconsider refusals once, when work that was waiting resumes.
+    /// Only the resumed callers see the recovery. They still share new
+    /// refusals with everyone who was doing the same work.
+    pub fn resumed(&self, recovered: impl Fn(&ProviderAccount, Instant) -> bool) -> Self {
+        let roots = self
+            .participants()
+            .into_iter()
+            .map(|root| {
+                let mut released = root.recovered.clone();
+                for (account, refusal) in root
+                    .refused
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                {
+                    if recovered(account, refusal.at) {
+                        released.insert(account.clone(), refusal.at);
+                    }
+                }
+                Arc::new(WorkState {
+                    refused: Arc::clone(&root.refused),
+                    recovered: released,
+                })
+            })
+            .collect();
+        Self {
+            roots: Arc::new(Mutex::new(roots)),
+            account: None,
+        }
+    }
+
     /// Why a request to this account is held back: its key was refused
     /// earlier in the same work. The failure is this machine's own, so it
     /// is never the server's refusal over again.
@@ -82,6 +118,7 @@ impl LiveWork {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(account.as_ref())
+                .filter(|refusal| root.recovered.get(account.as_ref()) != Some(&refusal.at))
                 .map(|refused| ProviderError::KeyRefusedBefore {
                     provider: refused.provider.clone(),
                     model: refused.model.clone(),
@@ -97,15 +134,19 @@ impl LiveWork {
         if let Some(account) = &self.account
             && let ProviderError::Auth { provider, model } = error
         {
+            let at = Instant::now();
             for root in self.participants() {
                 root.refused
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .entry(account.as_ref().clone())
-                    .or_insert_with(|| RefusedRequest {
-                        provider: provider.clone(),
-                        model: model.clone(),
-                    });
+                    .insert(
+                        account.as_ref().clone(),
+                        RefusedRequest {
+                            at,
+                            provider: provider.clone(),
+                            model: model.clone(),
+                        },
+                    );
             }
             true
         } else {

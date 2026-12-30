@@ -70,6 +70,8 @@ pub enum AgentError {
     /// A question from inside a running tool expired under the interrupt policy.
     #[error("approval timed out during tool execution; turn interrupted")]
     ToolQuestionTimedOut {
+        /// What ran before the question expired, independently of its answer.
+        execution: swage_protocol::client::conversation::ToolExecution,
         /// What the tool had reported doing by then, with secrets masked.
         account: Option<String>,
     },

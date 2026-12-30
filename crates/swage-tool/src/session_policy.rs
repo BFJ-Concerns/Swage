@@ -252,6 +252,7 @@ mod tests {
                     timeout_policy: None,
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 

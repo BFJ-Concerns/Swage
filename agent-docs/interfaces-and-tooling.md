@@ -3925,25 +3925,31 @@ device running this release has it too.
 `shell_read_only` and `shell_list_only` confine themselves, in or out of the sandbox
 (`SandboxPolicy::looks_only`, `swage_sandbox::looking_shell`): Landlock leaves
 readable `LookOnly::places` and the machine's program directories, listable
-`LookOnly::listed`, writable nothing, and a seccomp filter refuses sockets and
+`LookOnly::listed` (and `LookOnly::closed`, whose files cannot be read),
+writable nothing, and a seccomp filter refuses sockets and
 changes to a file's metadata. Where the kernel lacks what that takes
 (`KernelRefusals::holds_to_looking`) a call takes one `rg` or `ls` command and
-no shell syntax (`tool/lone_command.rs`). The gateway's own executable runs it
-as the bundled ripgrep or its own listing, and checks each path it opens itself
-(`swage_sandbox::held_program`, `ripgrep::main_held`). `ls` and `rg --files`
-need a folder to be listable and a search needs it readable. The one pipe
-taken is `tail -c +N -- <path> | head -c M`, the command a result's follow-up
-gives, so that a follow-up works on either kind of system. For a session on a
-paired device, that device's kernel decides, and the device checks the command.
-Name a further folder in `needs` as `folder.read:<path>`. Each is unlisted, and
-still callable, beside a shell that does more and runs without asking.
+no shell syntax (`tool/lone_command.rs`), without reading system files. The
+gateway's own executable runs it as the bundled ripgrep or its own listing,
+and checks each path it opens itself (`swage_sandbox::held_program`,
+`ripgrep::main_held`): `ls` and `rg --files` need a folder to be listable
+(reading only ignore files that are themselves readable), a content search
+with `rg` needs it readable, and the one pipe taken is
+`tail -c +N -- <path> | head -c M`, the command a result's follow-up gives to
+continue a saved result, which needs the saved file readable. For a session
+on a paired device, that device's kernel decides, and the device checks the
+command. Name a further folder in `needs` as `folder.read:<path>`. Each is
+unlisted, and still callable, beside a shell that does more and runs without
+asking.
 
 `permission.rs` reads `file_list` and `file_search`, tools of 0.4.0 and
 earlier, as `shell_list_only` and `shell_read_only` in every rule: allow,
-deny, approval and bundle. A denial of `file_read` or `file_list` also
-withholds `shell_read_only`, except where `*` or the name `file_search` grants
-it (`permission::withholds`). A review asked for on either holds for
-`shell_read_only` too.
+deny, approval and bundle (including a bundle that shares either old name).
+A denial of `file_read` or `file_list` also withholds `shell_read_only`,
+including under `*`, except where `file_search` or `shell_read_only` itself
+grants it (`permission::withholds`). A review asked for on `file_read`,
+`file_list` or `shell_list_only` holds for `shell_read_only` too, with each
+tool checked against its own remembered answers.
 
 A result's `follow_up` fields name a tool the agent holds: where it lacks
 `file_read`, the dispatcher gives the same read as a command of a shell it
@@ -4180,7 +4186,7 @@ and is unlisted unless a skill that is on names it in its frontmatter's
 it, and a run that names it in `needs` is told of it. `workflow_list`,
 `workflow_save`, `workflow_hold`, `workflow_run_account`, `run_event_post`,
 `workflow` and `workflow_question` are such tools, named by
-`workflow-authoring` (`assembly` names some).
+`workflow-authoring`, which ships on.
 
 | Tool | Use |
 |---|---|
@@ -4405,9 +4411,10 @@ standard input from `/dev/null`. Omit `sudo` and `ssh` prefixes.
 
 SSH uses the gateway account’s `/usr/bin/ssh` in batch mode, strict host key
 checking, no terminal or forwarding. Configure authentication separately.
-The target needs `/bin/sh`, `/bin/bash` and `/usr/bin/sudo`. The account must
+The target needs `/bin/sh`, trusted Python 3.9+ at `/usr/bin/python3` and
+`/usr/bin/sudo`. The account must
 be able to read the executable or script, pass `sudo -k -l` for the command
-and run the Bash supervisor via `sudo`. A rule for the executable alone is
+and run the Python supervisor via `sudo`. A rule for the executable alone is
 insufficient. Password mode uses `-S` for the check and `-A` with a temporary
 askpass executable for the supervisor. Without a login both use `-n`.
 Allow execution in the target’s `${TMPDIR:-/tmp}` for askpass and for a
@@ -4423,8 +4430,9 @@ password must be 1–511 bytes without CR, LF or NUL.
 Exact approval matches SSH destination (or local), login ID and
 `times_marked` (or no login), argument vector, script path and script
 digest where present. It excludes the timeout. Use `script` for a checked
-copy, run by its shebang or `/bin/sh`. In `command` mode Swage checks the
-version of a recognised script again before running the original path.
+copy, run by its shebang or `/bin/sh`. In `command` mode Swage runs
+a checked copy of a recognised script, checking both the original
+command and the invocation with the copy against `sudo` policy.
 The target checks the executable for a shebang and can identify a script
 operand of `sh`, `bash`, `dash`, `ksh` or `zsh`. Do not assume binary
 contents, files read by inline code or dependencies are covered. Only
@@ -4454,12 +4462,14 @@ or loss of contact, read `termination`.
 
 - `ended` confirms exit.
 - `ending` acknowledges the interrupt without confirming exit.
-- `unconfirmed` leaves execution uncertain, including SSH status 255.
+- `unconfirmed` leaves execution uncertain if the target lost contact
+  before reporting exit. A reported exit code of 255 still stands.
 
 Stop, timeout or control stream EOF triggers SIGINT to the process group.
 Allow up to 900 seconds for the command to finish. On exit or expiry the
 supervisor sends SIGTERM to the remaining group, then SIGKILL after up to
-60 seconds. Before repeating interrupted or failed work, check the target,
+60 seconds. Linux also tracks orphaned jobs in the same session.
+Separate sessions are independent. Before repeating interrupted or failed work, check the target,
 including detached services, package state and locks.
 
 ### Shell commands

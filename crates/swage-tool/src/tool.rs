@@ -217,6 +217,13 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// A tool with preparation before its work can take responsibility for
+    /// calling [`ToolContext::mark_execution_started`] itself. This applies
+    /// only to direct execution. A separate worker owns its own handover.
+    fn reports_execution_start(&self) -> bool {
+        false
+    }
+
     /// Classify a structured response whose transport succeeded.
     fn execution_outcome(
         &self,

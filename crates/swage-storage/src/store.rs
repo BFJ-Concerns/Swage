@@ -2041,6 +2041,22 @@ pub trait ApprovalStore: Send + Sync {
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError>;
 
+    /// Persist a reopened copy of `from_approval_id`, carrying forward its
+    /// unmasked call digest when one was stored so a call containing a masked
+    /// secret still matches on retry. If the source was an upgraded masked
+    /// row with no digest, one-time scope is stripped; returns `None` if no
+    /// answer scope remains to offer.
+    async fn reopen_approval_carrying_digest(
+        &self,
+        approval: NewApprovalRequest,
+        _from_approval_id: Uuid,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        if approval.offered.is_empty() {
+            return Ok(None);
+        }
+        self.create_approval(approval).await.map(Some)
+    }
+
     /// Fetch a single approval request by id. Returns `None` if not found.
     async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError>;
 
@@ -2206,6 +2222,32 @@ pub trait ApprovalStore: Send + Sync {
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
         also_opens: Vec<AlsoOpens>,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        self.use_answer_for_change(
+            sessions,
+            turn_id,
+            schedule_id,
+            asked,
+            call,
+            also_opens,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::use_answer`], also requiring the stored question's
+    /// inspected change digest (for definition-tool limits changes) to match
+    /// `expected_change_digest`.
+    #[allow(clippy::too_many_arguments)]
+    async fn use_answer_for_change(
+        &self,
+        sessions: Vec<Uuid>,
+        turn_id: Option<Uuid>,
+        schedule_id: Option<Uuid>,
+        asked: swage_protocol::client::question::QuestionSubject,
+        call: Option<(String, serde_json::Value)>,
+        also_opens: Vec<AlsoOpens>,
+        expected_change_digest: Option<String>,
     ) -> Result<Option<ApprovalRequest>, StorageError>;
 
     /// The short speakable chat code assigned to `id`, if one was recorded.
@@ -2215,6 +2257,90 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Record that `approval_id` was sent to the linked chat identified by
     /// `(integration, account, conversation)` at `sent_at`.
+    /// Like [`Self::decide_session_question`], also discarding `discard_inbox_id`
+    /// atomically in the same transaction when the decision commits.
+    async fn decide_session_question_discarding(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+        decision: crate::model::SessionQuestionDecision,
+        _discard_inbox_id: Option<Uuid>,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+        self.decide_session_question(session_id, id, decision).await
+    }
+
+    /// Like [`Self::update_approval_state`], also discarding `discard_inbox_id`
+    /// atomically in the same transaction when the update commits.
+    async fn update_approval_state_discarding(
+        &self,
+        id: Uuid,
+        state: ApprovalState,
+        reason: Option<&str>,
+        _discard_inbox_id: Option<Uuid>,
+    ) -> Result<bool, StorageError> {
+        self.update_approval_state(id, state, reason).await
+    }
+
+    /// Like [`Self::approve_and_remember`], also discarding `discard_inbox_id`
+    /// atomically in the same transaction when the decision commits.
+    #[allow(clippy::too_many_arguments)]
+    async fn approve_and_remember_discarding(
+        &self,
+        id: Uuid,
+        reason: Option<&str>,
+        alternative: Option<u32>,
+        answer: swage_protocol::client::question::RememberedAnswer,
+        login: Option<(Uuid, u32)>,
+        _discard_inbox_id: Option<Uuid>,
+    ) -> Result<Option<bool>, StorageError> {
+        self.approve_and_remember(id, reason, alternative, answer, login)
+            .await
+    }
+
+    /// Record that `approval_id` was delivered to (or left uncertain on) the
+    /// linked chat identified by `(integration, account, conversation)`,
+    /// keeping both the start and finish bounds of a multipart send.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_chat_delivery_range(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+        _started_at: chrono::DateTime<chrono::Utc>,
+        sent_at: chrono::DateTime<chrono::Utc>,
+        status: crate::model::ChatDeliveryStatus,
+        _first_external_message_id: Option<i64>,
+        external_message_id: Option<i64>,
+    ) -> Result<(), StorageError> {
+        self.record_chat_delivery_outcome(
+            approval_id,
+            integration,
+            account,
+            conversation,
+            sent_at,
+            status,
+            external_message_id,
+        )
+        .await
+    }
+
+    /// Record that `approval_id` was delivered to (or left uncertain on) the
+    /// linked chat identified by `(integration, account, conversation)`.
+    async fn record_chat_delivery_outcome(
+        &self,
+        approval_id: Uuid,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+        sent_at: chrono::DateTime<chrono::Utc>,
+        _status: crate::model::ChatDeliveryStatus,
+        _external_message_id: Option<i64>,
+    ) -> Result<(), StorageError> {
+        self.record_chat_delivery(approval_id, integration, account, conversation, sent_at)
+            .await
+    }
+
     async fn record_chat_delivery(
         &self,
         _approval_id: Uuid,
@@ -2224,6 +2350,59 @@ pub trait ApprovalStore: Send + Sync {
         _sent_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), StorageError> {
         Ok(())
+    }
+
+    /// Remove a provisional chat delivery row after a clean pre-send failure
+    /// where nothing reached the chat.
+    async fn remove_chat_delivery(
+        &self,
+        _approval_id: Uuid,
+        _integration: &str,
+        _account: &str,
+        _conversation: &str,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Record that `approval_id` was answered from the linked chat
+    /// `(integration, account, conversation)`.
+    async fn mark_chat_delivery_answered(
+        &self,
+        _approval_id: Uuid,
+        _integration: &str,
+        _account: &str,
+        _conversation: &str,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Every question delivery recorded for the linked chat identified by
+    /// `(integration, account, conversation)`, including delivery status and
+    /// external message id.
+    async fn chat_delivery_records_for(
+        &self,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+    ) -> Result<Vec<crate::model::ChatQuestionDelivery>, StorageError> {
+        let rows = self
+            .chat_deliveries_for(integration, account, conversation)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(question, chat_code, sent_at)| crate::model::ChatQuestionDelivery {
+                    question,
+                    chat_code,
+                    started_at: sent_at,
+                    sent_at,
+                    status: crate::model::ChatDeliveryStatus::Delivered,
+                    first_external_message_id: None,
+                    external_message_id: None,
+                    answered_here: false,
+                },
+            )
+            .collect())
     }
 
     /// Every question that was actually sent to the linked chat identified by
@@ -2438,6 +2617,24 @@ pub trait ScheduleStore: Send + Sync {
     ) -> Result<Schedule, StorageError>;
 
     async fn delete_schedule(&self, id: Uuid) -> Result<bool, StorageError>;
+
+    /// Delete `id` only if its stored `updated_at` still equals
+    /// `expected_updated_at`; otherwise fail with [`StorageError::Superseded`].
+    async fn delete_schedule_at_revision(
+        &self,
+        id: Uuid,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        let Some(current) = self.get_schedule(id).await? else {
+            return Ok(false);
+        };
+        if current.updated_at != expected_updated_at {
+            return Err(StorageError::Superseded {
+                entity: "schedule".into(),
+            });
+        }
+        self.delete_schedule(id).await
+    }
 
     /// Spend a due occurrence and record its pending run or overlap skip in
     /// one write. A stale snapshot leaves both the clock and history alone.
@@ -5004,7 +5201,7 @@ mod tests {
         ) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn use_answer(
+        async fn use_answer_for_change(
             &self,
             _: Vec<Uuid>,
             _: Option<Uuid>,
@@ -5012,6 +5209,7 @@ mod tests {
             _: swage_protocol::client::question::QuestionSubject,
             _: Option<(String, serde_json::Value)>,
             _: Vec<AlsoOpens>,
+            _: Option<String>,
         ) -> Result<Option<ApprovalRequest>, StorageError> {
             unimplemented!()
         }

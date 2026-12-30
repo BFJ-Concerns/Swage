@@ -124,7 +124,6 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
         ModelEndpointConfig {
             provider_id: "test-provider".into(),
             model_id: "test-builder-upstream".into(),
-            aliases: vec!["builder-alias".into()],
             ..Default::default()
         },
     );
@@ -138,16 +137,15 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
     );
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
-    state.skill_switches.switch_on_unrecorded(&["assembly"]);
     let Json(list) = list_scripts(State(state.clone()), RouteCaller::default(), Path(topic.id))
         .await
         .expect("workflow list");
     let listed = list
         .scripts
         .into_iter()
-        .find(|script| script.name == "build-verify")
+        .find(|script| script.name == "research-sweep")
         .expect("shipped carried workflow");
-    assert_eq!(listed.carrying_skill.as_deref(), Some("assembly"));
+    assert_eq!(listed.carrying_skill.as_deref(), Some("research"));
 
     let update_error = update_script(
         State(state.clone()),
@@ -168,17 +166,7 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
         State(state.clone()),
         Path(listed.id),
         Json(StartWorkflowRunRequest {
-            args: serde_json::json!({
-                "briefPath": "/workspace/brief.md",
-                "worktree": "/workspace",
-                "commissionPath": "/workspace/commission.md",
-                "spinePath": "/workspace/spine.md",
-                "verificationPath": "/workspace/verification.md",
-                "unitDir": "/workspace/unit",
-                "mergePolicy": "direct-merge",
-                "annexeConfigPath": "/workspace/config.toml",
-                "models": {"builder": "builder-alias"}
-            }),
+            args: serde_json::json!({"subject": "notes", "purpose": "to keep them"}),
             budget: None,
         }),
     )
@@ -190,61 +178,22 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
         .await
         .expect("run query")
         .expect("run");
-    let embedded = crate::shipped_skills::workflow_files("assembly")
-        .find(|file| file.path.ends_with("/build-verify.js"))
-        .expect("embedded build verify")
+    let embedded = crate::shipped_skills::workflow_files("research")
+        .find(|file| file.path.ends_with("/research-sweep.js"))
+        .expect("embedded research sweep")
         .contents;
-    assert_eq!(run.carrying_skill.as_deref(), Some("assembly"));
+    assert_eq!(run.carrying_skill.as_deref(), Some("research"));
     assert_eq!(run.source.as_deref(), Some(embedded));
     assert_eq!(run.source_hash, source_hash(embedded));
-    assert_eq!(run.models.roles["builder"].as_deref(), Some("test-builder"));
     let journal = storage
         .list_workflow_journal(started.id)
         .await
         .expect("workflow journal");
     assert!(
         journal.iter().any(|entry| {
-            entry.kind == "phase" && entry.request == serde_json::json!({ "message": "restate" })
+            entry.kind == "phase"
+                && entry.request == serde_json::json!({ "message": "Scope: choose sources" })
         }),
         "run: {run:?}; journal: {journal:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shipped_blind_rederivation_resolves_only_the_roles_for_its_stages() {
-    use crate::workflow::staffing::capture_models;
-    use serde_json::json;
-
-    let (state, storage) = workflow_test_state();
-    let topic = storage.general_scope().await.expect("topic");
-    let source = crate::shipped_skills::workflow_files("commission")
-        .find(|file| file.path.ends_with("/blind-rederivation.js"))
-        .expect("shipped blind rederivation")
-        .contents;
-    for args in [
-        json!({}),
-        json!({"existing": null}),
-        json!({"existing": ""}),
-        json!({"existing": " \t\r\n"}),
-        json!({"existing": "\u{a0}\u{1680}\u{2009}\u{2028}\u{202f}\u{3000}\u{feff}"}),
-    ] {
-        let bindings = capture_models(&state, topic.id, source, &args, Default::default())
-            .await
-            .expect("derivation needs only the designer");
-        assert_eq!(
-            bindings.roles,
-            [("designer".to_owned(), None)].into(),
-            "{args}"
-        );
-    }
-
-    // U+0085 is Unicode whitespace but JavaScript trim() leaves it in the text.
-    let args = json!({"existing": " \u{85}\n "});
-    let bindings = capture_models(&state, topic.id, source, &args, Default::default())
-        .await
-        .expect("comparison adds the two readers");
-    assert_eq!(
-        bindings.roles.into_keys().collect::<Vec<_>>(),
-        ["designer", "first", "second"]
     );
 }
