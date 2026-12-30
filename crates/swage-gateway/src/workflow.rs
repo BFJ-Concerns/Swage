@@ -30,6 +30,8 @@
 //! - `captured_sources`: the run's read of the sources its workers
 //!   captured.
 //! - `hold`: decisions a run raises and waits on.
+//! - `incoming_posts`: what a member worker reads around the posts its
+//!   run's board sends it.
 //! - `run_event`: events posted to a run, awaited and delivered.
 //! - `wake_gate`: the model's verdict on whether pending events are worth a
 //!   wake.
@@ -73,6 +75,7 @@ mod handover;
 mod held_worker;
 mod hold;
 mod host;
+pub mod incoming_posts;
 mod journal;
 mod launcher;
 mod parking;
