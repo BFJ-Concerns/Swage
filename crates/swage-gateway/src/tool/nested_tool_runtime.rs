@@ -2939,7 +2939,7 @@ mod tests {
             .unwrap();
         let target_root = if scenario == "child" {
             child.as_path()
-        } else if scenario == "trimmed" {
+        } else if scenario == "separate" {
             other.path()
         } else {
             root.path()
@@ -2993,14 +2993,17 @@ mod tests {
             "python_parent".into(),
             serialise_tool_context(&context),
         );
-        let path = if scenario == "trimmed" {
-            format!("  {}  ", target.display())
-        } else {
-            "existing.txt".into()
+        let change = |path: &std::path::Path| {
+            json!({"changes": [
+                {"path": path, "edits": [{"type": "replace", "old_text": "original", "new_text": "edited"}]}
+            ]})
         };
-        let edit = runtime.dispatch_tool("file_edit", json!({"changes": [
-            {"path": path, "edits": [{"type": "replace", "old_text": "original", "new_text": "edited"}]}
-        ]})).await;
+        let path = if scenario == "separate" {
+            target.as_path()
+        } else {
+            std::path::Path::new("existing.txt")
+        };
+        let edit = runtime.dispatch_tool("file_edit", change(path)).await;
         if scenario == "child" {
             assert!(edit.is_ok(), "active writable child edit failed: {edit:?}");
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "edited");
@@ -3027,6 +3030,20 @@ mod tests {
                     "{error:?}"
                 );
             }
+        }
+        if scenario == "separate" {
+            // Spaces before the slash make this a different, relative path.
+            let relative = std::path::PathBuf::from(format!("  {}  ", target.display()));
+            let writable = root.path().join(&relative);
+            std::fs::create_dir_all(writable.parent().unwrap()).unwrap();
+            std::fs::write(&writable, "original").unwrap();
+            let result = runtime
+                .dispatch_tool("file_edit", change(&relative))
+                .await
+                .unwrap();
+            assert_eq!(result["files"][0]["path"], json!(relative));
+            assert_eq!(std::fs::read_to_string(writable).unwrap(), "edited");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
         }
         let write = runtime
             .dispatch_tool(
@@ -3078,14 +3095,15 @@ mod tests {
             match scenario {
                 "child" => vec!["success", "success"],
                 "lookup" => vec!["error", "error"],
-                _ => vec!["error", "success"],
+                "separate" => vec!["error", "success", "success"],
+                _ => panic!("unknown scenario: {scenario}"),
             }
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn nested_file_edit_refuses_trimmed_read_only_path() {
-        nested_attachment_regression("trimmed").await;
+    async fn nested_file_edit_checks_the_exact_path_across_attachments() {
+        nested_attachment_regression("separate").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

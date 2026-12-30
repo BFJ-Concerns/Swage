@@ -314,7 +314,6 @@ pub(super) fn parse_change_path<'a>(
     change
         .get("path")
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|path| !path.is_empty())
         .ok_or_else(|| invalid(tool_name, "change.path must be a non-empty string"))
 }

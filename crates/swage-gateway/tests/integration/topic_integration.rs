@@ -1735,26 +1735,48 @@ async fn additional_native_attachment(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn native_file_edit_remote_preflight_refuses_trimmed_read_only_path() {
+async fn native_file_edit_remote_preflight_checks_the_exact_path_across_attachments() {
     use swage_gateway::tool::file_edit::FileEditTool;
     use swage_tool::dispatch::ToolExecutionStrategy;
     let home = tempfile::tempdir().unwrap();
     let mut env_guard = ProcessEnvGuard::new();
     env_guard.set_swage_home(home.path());
     let writable = tempfile::tempdir().unwrap();
-    let read_only = tempfile::tempdir().unwrap();
-    let target = read_only.path().join("existing.txt");
-    std::fs::write(&target, "original").unwrap();
-    let (mut ctx, strategy, storage) =
+    let read_only = writable.path().join(" notes");
+    let protected = " notes/existing.txt ";
+    let ordinary = "notes/existing.txt";
+    for name in [protected, ordinary] {
+        let file = writable.path().join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "original").unwrap();
+    }
+    let (ctx, strategy, storage) =
         native_file_fixture(writable.path(), true, false, true, true).await;
-    additional_native_attachment(&storage, &ctx, read_only.path(), false).await;
-    ctx.allowed_paths = vec![read_only.path().to_path_buf()];
-    let result = strategy.execute(&FileEditTool, "file_edit", &json!({"changes": [
-        {"path": format!("  {}  ", target.display()), "edits": [{"type": "replace", "old_text": "original", "new_text": "bad"}]}
-    ]}), &ctx).await;
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
-    let error = result.expect_err("remote preflight must refuse the trimmed read-only target");
-    assert!(error.to_string().contains("read-only access"), "{error}");
+    additional_native_attachment(&storage, &ctx, &read_only, false).await;
+
+    // Trimming the relative name would route a protected edit to the device.
+    // Only the writable neighbour may reach this fixture's transport boundary.
+    let target = writable.path().join(protected);
+    for (path, expected) in [
+        (protected, "read-only access"),
+        (target.to_str().unwrap(), "read-only access"),
+        (ordinary, "device execution needs the live gateway state"),
+    ] {
+        let changes = json!({"changes": [
+            {"path": path, "edits": [{"type": "replace", "old_text": "original", "new_text": "changed"}]}
+        ]});
+        let error = strategy
+            .execute(&FileEditTool, "file_edit", &changes, &ctx)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{path:?}: {error}");
+    }
+    for name in [protected, ordinary] {
+        assert_eq!(
+            std::fs::read_to_string(writable.path().join(name)).unwrap(),
+            "original"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
