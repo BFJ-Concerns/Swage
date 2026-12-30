@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use async_trait::async_trait;
+use futures::{StreamExt, stream::FuturesOrdered};
 use serde_json::{Value, json};
 use swage_agent::{ActionReview, AgentError, HostedToolResult, HostedTurn, ProposedAction};
 use swage_core::{ToolCall, ToolError};
@@ -181,10 +182,9 @@ pub(super) struct TakenUp {
     pub(super) calls: AtomicU32,
 }
 
-/// Serve the turn's requests one at a time in the order they were made,
-/// until `closing`. One being served by then is seen to its end where the
-/// program still waits on it, and stopped where it does not; any left after
-/// it was asked by a program that has gone. An error ends the turn.
+/// Keep taking requests while calls run. HostedTurn orders calls by
+/// effect. A request for leave to act is a barrier, including the parts
+/// of its review outside HostedTurn. See every accepted call to its end.
 pub(super) async fn serve(
     state: &AppState,
     turn: &HostedTurn,
@@ -194,22 +194,63 @@ pub(super) async fn serve(
     closing: &CancellationToken,
     asked: &mut mpsc::UnboundedReceiver<Asked>,
 ) -> Result<(), AgentError> {
+    struct FinishedCall {
+        answer: oneshot::Sender<HostedToolResult>,
+        result: Result<HostedToolResult, AgentError>,
+    }
+    let mut running = FuturesOrdered::new();
+    let mut waiting = None;
+    let mut closed = false;
+    let mut failure = None;
     loop {
-        let next = tokio::select! {
-            biased;
-            () = closing.cancelled() => None,
-            next = asked.recv() => next,
+        // Poll calls together and deliver their replies in request order.
+        // On a fatal error, stop siblings immediately, including an earlier
+        // call whose answer would otherwise hold the error back.
+        let next = if running.is_empty() && waiting.is_some() {
+            waiting.take()
+        } else if closed && running.is_empty() {
+            return failure.map_or(Ok(()), Err);
+        } else {
+            tokio::select! {
+                biased;
+                Some(FinishedCall { answer, result }) = running.next(), if !running.is_empty() => {
+                    match result {
+                        Ok(result) if !turn.is_stopped() => {
+                            let _ = answer.send(result);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            if failure.is_none() || matches!(failure, Some(AgentError::Cancelled)) {
+                                failure = Some(error);
+                            }
+                            closed = true;
+                            waiting = None;
+                        }
+                    }
+                    continue;
+                }
+                () = closing.cancelled(), if !closed => None,
+                next = asked.recv(), if !closed && waiting.is_none() => next,
+            }
         };
         let Some(next) = next else {
-            return Ok(());
+            closed = true;
+            waiting = None;
+            continue;
         };
         taken_up.any.store(true, Ordering::Relaxed);
         match next {
             Asked::Call { call, mut answer } => {
                 taken_up.calls.fetch_add(1, Ordering::Relaxed);
-                let result = turn.call_tool(&call, round, answer.closed()).await?;
-                let _ = answer.send(result);
+                running.push_back(Box::pin(async move {
+                    let result = turn.call_tool(&call, round, answer.closed()).await;
+                    if result.is_err() {
+                        turn.stop();
+                    }
+                    FinishedCall { answer, result }
+                }));
             }
+            action @ Asked::Action { .. } if !running.is_empty() => waiting = Some(action),
             Asked::Action { action, mut answer } => {
                 let gone = CancellationToken::new();
                 let mut judging = std::pin::pin!(judge(state, turn, reach, action, &gone));

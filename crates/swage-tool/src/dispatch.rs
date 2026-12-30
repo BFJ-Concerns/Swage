@@ -512,6 +512,18 @@ impl ToolDispatcher {
         &self.registry
     }
 
+    /// Whether this resolved call can overlap other observations. A
+    /// dispatch hook can still change the tool or its effect, so until
+    /// that decision is known the call needs exclusive access.
+    pub fn only_observes(&self, name: &str, arguments: &Value) -> bool {
+        self.call_hook.is_none()
+            && self.registry.get(name).is_some_and(|tool| {
+                let params = tool.normalise_call(arguments.clone());
+                tool.effect(&params) == crate::session_policy::CallEffect::Observe
+                    && !tool.changes_limits(&params)
+            })
+    }
+
     /// Scan plain text with the dispatcher's leak detector, applying the same
     /// credential-pattern redaction as a tool call that returned normally.
     pub fn scan_output_text(&self, text: &str) -> String {

@@ -36,6 +36,7 @@ use crate::message::{OutboundMessage, TurnRequest};
 use crate::model_call::{ModelReply, ReplyCalls};
 
 pub(crate) mod hosted_turn;
+mod round_calls;
 mod tool_call;
 
 // ---------------------------------------------------------------------------
@@ -458,6 +459,7 @@ mod approval_tests {
             let mut scope = TurnApprovalScope::default();
             let cancel = tokio_util::sync::CancellationToken::new();
             let gate = agent.handle_approval_gate(
+                None,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -521,6 +523,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            None,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -621,6 +624,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            None,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -759,6 +763,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            None,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -833,6 +838,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            None,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -946,6 +952,7 @@ mod approval_tests {
         let (agent, execution) = approval_fixture(registrar).await;
         let outcome = agent
             .handle_approval_gate(
+                None,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -1006,6 +1013,7 @@ mod approval_tests {
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         let outcome = agent
             .handle_approval_gate(
+                None,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -1060,6 +1068,7 @@ mod approval_tests {
         let recorder = TraceRecorder::default();
         let outcome = recorder
             .capture(agent.handle_approval_gate(
+                None,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -1125,6 +1134,7 @@ mod approval_tests {
 
         let outcome = agent
             .handle_approval_gate(
+                None,
                 &execution,
                 QuestionSubject::ToolCall {
                     tool: "file_write".into(),
@@ -1923,14 +1933,16 @@ pub(crate) struct TurnApprovalScope {
     /// it runs otherwise, and no judge decides in their place.
     asks_before_changes: bool,
     unattended: bool,
-    allowed: Vec<QuestionSubject>,
+    allowed: Arc<std::sync::Mutex<Vec<QuestionSubject>>>,
+    /// Only one question can own the turn's waiting state at a time.
+    question: Arc<tokio::sync::Mutex<()>>,
     /// The answers given for one time that the call being judged has taken
     /// so far.
     taken: TakenAnswers,
     /// The question last left unanswered because what it was about was
     /// stopped. A turn that goes on all the same takes it back from its
     /// views.
-    interrupted: Option<Uuid>,
+    interrupted: Option<(Uuid, tokio::sync::OwnedMutexGuard<()>)>,
 }
 
 /// Answers given for one time, taken for a call that has not run yet: it may
@@ -1965,9 +1977,56 @@ impl TurnApprovalScope {
     /// for this session.
     fn starting_with(allowed: Vec<QuestionSubject>) -> Self {
         Self {
-            allowed,
+            allowed: Arc::new(std::sync::Mutex::new(allowed)),
             ..Self::default()
         }
+    }
+
+    /// A remembered answer belongs to the turn. A one-time answer
+    /// and any interruption belong only to the call that took them.
+    fn for_call(&self) -> Self {
+        Self {
+            bypasses_permissions: self.bypasses_permissions,
+            asks_before_changes: self.asks_before_changes,
+            unattended: self.unattended,
+            allowed: Arc::clone(&self.allowed),
+            question: Arc::clone(&self.question),
+            ..Self::default()
+        }
+    }
+
+    fn remembered(&self) -> std::sync::MutexGuard<'_, Vec<QuestionSubject>> {
+        self.allowed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn wait_to_ask(
+        &self,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, AgentError> {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(AgentError::Cancelled),
+            guard = self.question.clone().lock_owned() => Ok(guard),
+        }
+    }
+
+    /// A concurrent call may already be asking for this permission.
+    /// Recheck after its answer. A call needing no permission never
+    /// queues behind a question.
+    async fn review_needed(
+        &mut self,
+        dispatcher: Option<&ToolDispatcher>,
+        stop: &tokio_util::sync::CancellationToken,
+        covered: impl Fn(&Self) -> bool,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, AgentError> {
+        if covered(self) {
+            return Ok(None);
+        }
+        let guard = self.wait_to_ask(stop).await?;
+        self.follow_what_was_taken_back(dispatcher).await;
+        Ok((!covered(self)).then_some(guard))
     }
 
     fn bypass_permissions(&mut self) {
@@ -2007,7 +2066,11 @@ impl TurnApprovalScope {
     /// Whether `asked` is reached only because the session asks nothing,
     /// with no answer covering it: such reach is recorded.
     fn reached_unanswered(&self, asked: &QuestionSubject) -> bool {
-        self.bypasses_permissions && !self.allowed.iter().any(|allowed| allowed.covers(asked))
+        self.bypasses_permissions
+            && !self
+                .remembered()
+                .iter()
+                .any(|allowed| allowed.covers(asked))
     }
 
     fn mark_unattended(&mut self) {
@@ -2017,28 +2080,35 @@ impl TurnApprovalScope {
     /// Keep an answer the person gave with a remembered scope, for the
     /// gates still to come in this turn.
     fn remember(&mut self, subject: QuestionSubject) {
-        if !self.allowed.contains(&subject) {
-            self.allowed.push(subject);
+        let mut allowed = self.remembered();
+        if !allowed.contains(&subject) {
+            allowed.push(subject);
         }
     }
 
     /// Drop the answers the person has taken back since they were kept here.
     async fn follow_what_was_taken_back(&mut self, dispatcher: Option<&ToolDispatcher>) {
-        if self.allowed.is_empty() {
+        let checked = self.remembered().clone();
+        if checked.is_empty() {
             return;
         }
         if let Some(dispatcher) = dispatcher
             && let Some(in_force) = dispatcher.answers_in_force().await
         {
-            self.allowed
-                .retain(|kept| in_force.iter().any(|allowed| allowed.covers(kept)));
+            self.remembered().retain(|kept| {
+                !checked.contains(kept) || in_force.iter().any(|allowed| allowed.covers(kept))
+            });
         }
     }
 
     /// Whether what `asked` asks about is already allowed: the gateway
     /// bypasses permissions, or an answer the person gave covers it.
     fn allows(&self, asked: &QuestionSubject) -> bool {
-        self.bypasses_permissions || self.allowed.iter().any(|allowed| allowed.covers(asked))
+        self.bypasses_permissions
+            || self
+                .remembered()
+                .iter()
+                .any(|allowed| allowed.covers(asked))
     }
 
     /// The root through which an answer already given opens the location
@@ -2059,7 +2129,7 @@ impl TurnApprovalScope {
             return Some(std::path::PathBuf::from(path));
         }
         let remembered: Vec<(std::path::PathBuf, LocationAccess)> = self
-            .allowed
+            .remembered()
             .iter()
             .filter_map(|allowed| match allowed {
                 QuestionSubject::Location { path, access } => {
@@ -2352,7 +2422,11 @@ impl Agent {
             .update_state(thread_id, ThreadState::Processing)
             .await?;
 
-        let mut approval_scope = self.starting_approval_scope();
+        let mut calls = round_calls::TurnCalls {
+            approval: self.starting_approval_scope(),
+            failures: tool_call::IdenticalFailures::default(),
+            position: 0,
+        };
 
         // The images the first request will carry are loaded before the
         // context is measured, so their size counts towards its budget; a
@@ -2467,8 +2541,6 @@ impl Agent {
         // which the turn's cost prices at the cache's rates.
         let mut cached_input = swage_protocol::client::runtime_settings::CachedInput::default();
         let mut total_tool_calls: u32 = 0;
-        let mut identical_failures = tool_call::IdenticalFailures::default();
-        let mut tool_position: i32 = 0;
         let mut round = 0usize;
         let mut incomplete_reason;
         let mut provider_explanation;
@@ -2499,7 +2571,7 @@ impl Agent {
                     &accumulated,
                     &mut totals,
                     &mut cached_input,
-                    true,
+                    Some(&mut calls),
                     round,
                 )
                 .await?;
@@ -2507,6 +2579,7 @@ impl Agent {
             provider_explanation = round_outcome.provider_explanation;
             let round_text = round_outcome.text;
             let round_tool_calls = round_outcome.tool_calls;
+            total_tool_calls += round_outcome.results.len() as u32;
             let round_native_reasoning = round_outcome.native_reasoning;
             accumulated.push_str(&round_text);
 
@@ -2545,93 +2618,19 @@ impl Agent {
                 break 'outer;
             }
 
-            // --- Tool dispatch cycle ---
             let mut round_result_images = Vec::new();
-            // A call the turn ends on — a question nobody answered in time —
-            // is settled in the turn's ending write, not before it.
-            let mut ending_calls = Vec::new();
-            let tool_dispatch_result: Result<Vec<ToolResult>, AgentError> = async {
-                let mut tool_results = Vec::with_capacity(round_tool_calls.len());
-
-                for call in &round_tool_calls {
-                    let settled = self
-                        .run_tool_call(
-                            call,
-                            round,
-                            tool_position,
-                            &execution,
-                            &llm_request.messages,
-                            &event_tx,
-                            &cancel_token,
-                            &mut approval_scope,
-                            &mut ending_calls,
-                        )
-                        .await?;
-                    tool_position += 1;
-                    total_tool_calls += 1;
-
-                    identical_failures.note(call, &settled, &self.config)?;
-
-                    // By the result's place: calls of a round can share an id.
-                    if !settled.images.is_empty() {
-                        round_result_images.push((tool_results.len(), settled.images));
-                    }
-                    tool_results.push(ToolResult {
-                        call_id: call.call_id.clone(),
-                        content: settled.content,
-                        is_error: settled.is_error,
-                    });
+            let mut tool_results = Vec::with_capacity(round_tool_calls.len());
+            for (call, settled) in round_tool_calls.iter().zip(round_outcome.results) {
+                // By the result's place: calls of a round can share an id.
+                if !settled.images.is_empty() {
+                    round_result_images.push((tool_results.len(), settled.images));
                 }
-
-                Ok(tool_results)
+                tool_results.push(ToolResult {
+                    call_id: call.call_id.clone(),
+                    content: settled.content,
+                    is_error: settled.is_error,
+                });
             }
-            .await;
-            let tool_results = match tool_dispatch_result {
-                Ok(tool_results) => tool_results,
-                Err(
-                    error
-                    @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut { .. }),
-                ) => {
-                    let reply = self.terminal_reply(&execution, &accumulated).await;
-                    self.end_turn_with_reply(
-                        thread_id,
-                        turn.id,
-                        reply,
-                        std::mem::take(&mut ending_calls),
-                        swage_storage::model::TurnEnding::Interrupted(error.to_string()),
-                        &mut reply_events,
-                    )
-                    .await;
-                    return Err(error);
-                }
-                Err(AgentError::Cancelled) => {
-                    // This function owns the accumulated partial: no cancellation
-                    // from tool dispatch may leave without recording it here.
-                    return Err(self
-                        .settle_stopped_turn_with_calls(
-                            thread_id,
-                            turn.id,
-                            &accumulated,
-                            std::mem::take(&mut ending_calls),
-                            &mut reply_events,
-                        )
-                        .await);
-                }
-                Err(error) => {
-                    self.record_failed_reply(
-                        &execution,
-                        &accumulated,
-                        AgentEvent::Error {
-                            message: error.to_string(),
-                            provider_failure: false,
-                        },
-                        &error.to_string(),
-                        &mut reply_events,
-                    )
-                    .await;
-                    return Err(error);
-                }
-            };
 
             // Build tool round messages and extend context for the next LLM call.
             let native_replay = if self.config.reasoning_replay == ReasoningReplay::Off {
@@ -2786,7 +2785,7 @@ impl Agent {
                         &prior_attempts,
                         &mut totals,
                         &mut cached_input,
-                        false,
+                        None,
                         round + attempt as usize,
                     )
                     .await?;
@@ -2957,7 +2956,7 @@ impl Agent {
         accumulated_prefix: &str,
         totals: &mut TurnUsage,
         cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
-        collect_tool_calls: bool,
+        turn_calls: Option<&mut round_calls::TurnCalls>,
         round: usize,
     ) -> Result<StreamRoundOutcome, AgentError> {
         use futures::StreamExt;
@@ -3017,6 +3016,16 @@ impl Agent {
         // keeps as the end of the partial reply.
         let mut held_by_stream = swage_core::ReportedHeldText::default();
         let mut finish_reason = swage_core::FinishReason::Unknown;
+        let collect_tool_calls = turn_calls.is_some();
+        let mut calls = round_calls::RoundCalls::new(
+            self,
+            execution,
+            &request.messages,
+            event_tx,
+            round,
+            turn_calls,
+            cancel_token,
+        );
         let mut tool_calls = Vec::new();
         let route = self
             .tool_dispatcher
@@ -3092,10 +3101,15 @@ impl Agent {
         // says: `Some(false)` from when it is ready until it leaves.
         let mut attempt_departure: Option<swage_core::RequestDeparture> = None;
 
+        let mut interruption = None;
         loop {
             tokio::select! {
                 biased;
-                _ = cancel_token.cancelled() => {
+                () = async {
+                    if interruption.is_none() {
+                        cancel_token.cancelled().await;
+                    }
+                } => {
                     // A stopped turn sends nothing more: dropping the
                     // stream ends its attempt and any retry it would start,
                     // before the stop's settlement is written.
@@ -3129,9 +3143,8 @@ impl Agent {
                         event_tx,
                     )
                     .await;
-                    let stopped = self.settle_stopped_turn(
-                        execution.thread_id,
-                        execution.turn_id,
+                    let stopped = calls.interrupt(
+                        interruption.unwrap_or((AgentError::Cancelled, Vec::new())),
                         &format!("{accumulated_prefix}{text}{held_text}"),
                         reply_events,
                     ).await;
@@ -3143,7 +3156,22 @@ impl Agent {
                     return Err(stopped);
                 }
                 () = withdrawal.cancelled(), if !withdrawn => withdrawn = true,
+                // Poll a submitted call before asking for another chunk, even
+                // when the provider has a whole reply buffered already.
+                result = calls.finish(), if calls.busy() => interruption = result.err(),
                 chunk = stream.next(), if !withdrawn => {
+                    // A failed reply can still own completed calls. Let
+                    // their records settle before writing its ending.
+                    if matches!(&chunk, Some(
+                        StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
+                        | StreamChunk::ProviderClientUnavailable { .. }
+                        | StreamChunk::ProviderRedirected { .. } | StreamChunk::ProviderCallStopped { .. }
+                        | StreamChunk::ProviderAnomaly { .. }
+                        | StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }
+                    )) && let Err(error) = calls.finish().await {
+                        interruption = Some(error);
+                        continue;
+                    }
                     if let Some(chunk) = &chunk {
                         held_by_stream.follow(chunk);
                     }
@@ -3247,13 +3275,17 @@ impl Agent {
                             if last_tokens_flush
                                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500))
                             {
-                                self.storage
+                                if let Err(error) = self.storage
                                     .update_reported_tokens(
                                         execution.turn_id,
                                         totals.input_tokens.map(i64::from),
                                         totals.output_tokens.map(i64::from),
                                     )
-                                    .await?;
+                                    .await
+                                {
+                                    interruption = Some((error.into(), Vec::new()));
+                                    continue;
+                                }
                                 last_tokens_flush = Some(std::time::Instant::now());
                                 tokens_dirty = false;
                             } else {
@@ -3451,7 +3483,19 @@ impl Agent {
                             }
                         }
                         Some(StreamChunk::ToolUse { call_id, name, arguments }) if collect_tool_calls => {
-                            tool_calls.push(ToolCall { call_id, name, arguments });
+                            let mut call = ToolCall { call_id, name, arguments };
+                            if steps_after.is_none() {
+                                match self.resolve_call(&call) {
+                                    Ok(Some(target)) => call = target,
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        interruption = Some((error, Vec::new()));
+                                        continue;
+                                    }
+                                }
+                                calls.start(call.clone());
+                            }
+                            tool_calls.push(call);
                         }
                         Some(StreamChunk::ToolUse { .. }) => {}
                     }
@@ -3461,14 +3505,23 @@ impl Agent {
 
         flush_reasoning(&mut pending_reasoning);
         record_witness(&mut latest_witness);
-        if tokens_dirty {
-            self.storage
+        if tokens_dirty
+            && let Err(error) = self
+                .storage
                 .update_reported_tokens(
                     execution.turn_id,
                     totals.input_tokens.map(i64::from),
                     totals.output_tokens.map(i64::from),
                 )
-                .await?;
+                .await
+        {
+            return Err(calls
+                .interrupt(
+                    (error.into(), Vec::new()),
+                    &format!("{accumulated_prefix}{text}"),
+                    reply_events,
+                )
+                .await);
         }
         let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
             turn_id: execution.turn_id,
@@ -3477,7 +3530,7 @@ impl Agent {
                 tool_calls: tool_calls.len() as u32,
             },
         });
-        if incomplete_reason.is_none() {
+        if steps_after.is_some() && incomplete_reason.is_none() {
             for call in &mut tool_calls {
                 match self.resolve_call(call) {
                     Ok(Some(target)) => *call = target,
@@ -3495,7 +3548,7 @@ impl Agent {
         // the model call now settle the reply the turn goes on with, and the
         // person is shown the text they return.
         if let (Some(steps), Some(held)) = (steps_after, held) {
-            let calls = if collect_tool_calls && incomplete_reason.is_none() {
+            let permitted = if collect_tool_calls && incomplete_reason.is_none() {
                 ReplyCalls::Open
             } else {
                 tool_calls.clear();
@@ -3527,7 +3580,7 @@ impl Agent {
                         )
                         .await);
                 }
-                reply = steps.after(round, reply, calls) => reply,
+                reply = steps.after(round, reply, permitted) => reply,
             };
             if self.required_step_error().is_some() {
                 self.persist_terminal_reasoning_best_effort(
@@ -3545,6 +3598,23 @@ impl Agent {
             text = reply.text;
             tool_calls = reply.tool_calls;
             reply_events.show(&text);
+            for call in &tool_calls {
+                calls.start(call.clone());
+            }
+        }
+        if let Err(error) = calls.finish().await {
+            self.persist_terminal_reasoning_best_effort(
+                execution.turn_id,
+                round,
+                &text,
+                reply_events,
+                &mut passages,
+                event_tx,
+            )
+            .await;
+            return Err(calls
+                .interrupt(error, &format!("{accumulated_prefix}{text}"), reply_events)
+                .await);
         }
 
         // Kept with the conversation: the round's reasoning, and the text it
@@ -3570,6 +3640,7 @@ impl Agent {
             provider_explanation,
             text,
             tool_calls,
+            results: calls.ordered(),
             native_reasoning,
         })
     }
@@ -3813,6 +3884,7 @@ struct StreamRoundOutcome {
     provider_explanation: Option<String>,
     text: String,
     tool_calls: Vec<ToolCall>,
+    results: Vec<tool_call::SettledCall>,
     /// The round's reasoning in its provider's own form, sent back with the
     /// round unless the model is set to have none sent back: the adapter
     /// that returned it is the one that sends it, and only to the model on
@@ -4438,6 +4510,7 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn ask_about_call(
         &self,
+        asking: Option<tokio::sync::OwnedMutexGuard<()>>,
         execution: &TurnExecutionContext,
         call_id: Option<&str>,
         subject: QuestionSubject,
@@ -4457,6 +4530,7 @@ impl Agent {
         let context = swage_storage::model::with_tool_call_id(context, call_id);
         let outcome = self
             .handle_approval_gate(
+                asking,
                 execution,
                 subject.clone(),
                 Some(tool.to_owned()),
@@ -4595,6 +4669,7 @@ impl Agent {
                     cancel_token,
                     approval_scope,
                     &approved_ctx,
+                    within_private.as_deref(),
                     prompt,
                     subject,
                     timer.clone(),
@@ -4661,6 +4736,7 @@ impl Agent {
             cancel_token,
             approval_scope,
             &approved_ctx,
+            within_private.as_deref(),
             prompt,
             subject,
             timer,
@@ -4683,6 +4759,7 @@ impl Agent {
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
         approved_ctx: &AgentToolContext,
+        within_private: Option<&str>,
         prompt: String,
         subject: QuestionSubject,
         timer: Option<swage_core::QuestionTimer>,
@@ -4691,52 +4768,66 @@ impl Agent {
     ) -> Result<ToolDispatchResult, AgentError> {
         use crate::approval::ApprovalGateOutcome;
 
-        match self
-            .ask_about_call(
-                execution,
-                Some(&call.call_id),
-                subject,
-                &action.name,
-                &action.arguments,
-                prompt,
-                None,
-                timer,
-                event_tx,
-                cancel_token,
-                approval_scope,
-            )
-            .await?
-        {
-            ApprovalGateOutcome::Approved { scope, .. } => self
-                .dispatch_into_locations(
-                    dispatcher,
-                    call,
-                    action,
+        let asking = approval_scope
+            .review_needed(Some(dispatcher), cancel_token, |scope| {
+                scope.location_root(&subject, within_private).is_some()
+            })
+            .await?;
+        let answer = if let Some(guard) = asking {
+            match self
+                .ask_about_call(
+                    Some(guard),
                     execution,
+                    Some(&call.call_id),
+                    subject,
+                    &action.name,
+                    &action.arguments,
+                    prompt,
+                    None,
+                    timer,
                     event_tx,
                     cancel_token,
                     approval_scope,
-                    approved_ctx,
-                    dispatch_started_at,
-                    ending_calls,
                 )
-                .await
-                .map(|result| crate::approval::with_user_approval_note(result, scope)),
-            ApprovalGateOutcome::Rejected { feedback } => {
-                Ok((feedback, true, "rejected".to_string()).into())
+                .await?
+            {
+                ApprovalGateOutcome::Approved { scope, .. } => Some(scope),
+                ApprovalGateOutcome::Rejected { feedback } => {
+                    return Ok((feedback, true, "rejected".to_string()).into());
+                }
+                ApprovalGateOutcome::Expired { feedback, .. } => {
+                    return Ok((feedback, true, "expired".to_string()).into());
+                }
+                ApprovalGateOutcome::Waiting { feedback } => {
+                    return Ok((feedback, true, "waiting".to_string()).into());
+                }
+                ApprovalGateOutcome::NobodyToAsk { feedback } => {
+                    return Ok((feedback, true, "refused".to_string()).into());
+                }
+                ApprovalGateOutcome::TimedOut => return Err(AgentError::ApprovalTimedOut),
+                ApprovalGateOutcome::Interrupted => return Err(AgentError::Cancelled),
             }
-            ApprovalGateOutcome::Expired { feedback, .. } => {
-                Ok((feedback, true, "expired".to_string()).into())
-            }
-            ApprovalGateOutcome::Waiting { feedback } => {
-                Ok((feedback, true, "waiting".to_string()).into())
-            }
-            ApprovalGateOutcome::NobodyToAsk { feedback } => {
-                Ok((feedback, true, "refused".to_string()).into())
-            }
-            ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
-            ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
-        }
+        } else {
+            None
+        };
+        let result = self
+            .dispatch_into_locations(
+                dispatcher,
+                call,
+                action,
+                execution,
+                event_tx,
+                cancel_token,
+                approval_scope,
+                approved_ctx,
+                dispatch_started_at,
+                ending_calls,
+            )
+            .await?;
+        Ok(match answer {
+            Some(scope) => crate::approval::with_user_approval_note(result, scope),
+            None => result,
+        })
     }
 
     /// Run the call with the locations it has reached so far, and put each
@@ -5175,11 +5266,13 @@ impl Agent {
                     arguments: gated_arguments.clone(),
                     ..call.clone()
                 };
-                // The question is about the subject the dispatcher gave
-                // the paused call, never one made here from its name.
-                if approval_scope.allows(&subject)
-                    && !dispatcher.asks_each_time(&subject, &gated_name, &gated_arguments)
-                {
+                let asking = approval_scope
+                    .review_needed(Some(dispatcher), cancel_token, |scope| {
+                        scope.allows(&subject)
+                            && !dispatcher.asks_each_time(&subject, &gated_name, &gated_arguments)
+                    })
+                    .await?;
+                if asking.is_none() {
                     match self
                         .race_tool_dispatch(
                             dispatcher,
@@ -5254,6 +5347,7 @@ impl Agent {
                     .await;
                 match self
                     .ask_about_call(
+                        asking,
                         execution,
                         Some(&call.call_id),
                         subject,
@@ -5725,6 +5819,7 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_approval_gate(
         &self,
+        asking: Option<tokio::sync::OwnedMutexGuard<()>>,
         execution: &TurnExecutionContext,
         subject: QuestionSubject,
         tool_name: Option<String>,
@@ -5737,10 +5832,18 @@ impl Agent {
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
+        // Hold the turn's question until the answer is recorded. When
+        // a program withdraws one call, keep it until the view is also
+        // restored, so a second question cannot be cleared by the first.
+        let asking = match asking {
+            Some(guard) => guard,
+            None => approval_scope.wait_to_ask(cancel_token).await?,
+        };
         let raised = tool_name.clone().zip(tool_arguments.clone());
         approval_scope.taken.asked(raised.as_ref(), &subject);
         let outcome = self
             .ask_at_gate(
+                asking,
                 execution,
                 subject,
                 tool_name,
@@ -5773,6 +5876,7 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     async fn ask_at_gate(
         &self,
+        asking: tokio::sync::OwnedMutexGuard<()>,
         execution: &TurnExecutionContext,
         subject: QuestionSubject,
         tool_name: Option<String>,
@@ -6094,7 +6198,7 @@ impl Agent {
                 // of timeout policy. The approval becomes stale. Whoever
                 // stopped the turn may already have recorded why (a person's
                 // Stop does); this reason is kept only where nobody did.
-                approval_scope.interrupted = Some(approval.id);
+                approval_scope.interrupted = Some((approval.id, asking));
                 self.interrupt_approval_gate(
                     approval.id,
                     crate::approval::WORK_STOPPED_REASON,
@@ -7883,7 +7987,10 @@ mod judge_seam_tests {
             assert!(result.content.contains("a recorded decision"));
         }
         assert!(
-            scope.allowed.is_empty() && !scope.bypasses_permissions,
+            !scope.allows(&QuestionSubject::Location {
+                path: OUTSIDE.into(),
+                access: LocationAccess::Read
+            }),
             "a judged yes cannot pre-approve later calls"
         );
     }

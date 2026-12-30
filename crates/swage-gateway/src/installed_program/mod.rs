@@ -1066,7 +1066,11 @@ impl Work<'_> {
         let calls = calls.saturating_add(u32::try_from(now.own_calls.len()).unwrap_or(u32::MAX));
         self.own_calls.extend(std::mem::take(&mut now.own_calls));
         let outcome = match (outcome, rest) {
-            (Ok(()), Err(error)) => Err(Ended::Turn(error)),
+            // A fatal tool error stops sibling calls first. The turn can
+            // hear that stop before the last sibling has settled.
+            (Ok(()) | Err(Ended::Turn(AgentError::Cancelled)), Err(error)) => {
+                Err(Ended::Turn(error))
+            }
             (Err(Ended::Program { failure, .. }), _) => Err(Ended::Program {
                 failure,
                 began: now.began || took_up,

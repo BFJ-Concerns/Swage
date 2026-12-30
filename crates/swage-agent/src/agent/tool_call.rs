@@ -99,6 +99,24 @@ fn reason_for_ending(tool: &str, times: u32, all_refused: bool, last: &str) -> S
 }
 
 impl Agent {
+    /// Tokio queues readers and writers fairly. A change waits for all
+    /// earlier observations and holds back later calls until it settles.
+    pub(super) async fn call_slot<'a>(
+        &self,
+        order: &'a tokio::sync::RwLock<()>,
+        call: &ToolCall,
+    ) -> impl Send + use<'a> {
+        if self
+            .tool_dispatcher
+            .as_ref()
+            .is_some_and(|dispatcher| dispatcher.only_observes(&call.name, &call.arguments))
+        {
+            (Some(order.read().await), None)
+        } else {
+            (None, Some(order.write().await))
+        }
+    }
+
     /// Read a call before the steps after the model call see it. The provider
     /// owns the id, even when the arguments supply the tool to call.
     pub(super) fn resolve_call(&self, call: &ToolCall) -> Result<Option<ToolCall>, AgentError> {
@@ -238,7 +256,12 @@ impl Agent {
                             Ok(question) => question,
                             Err(refusal) => return tool_dispatch_result(Err(refusal)),
                         };
-                        if approval_scope.passes_hook_review(&subject) {
+                        let asking = approval_scope
+                            .review_needed(self.tool_dispatcher.as_ref(), cancel_token, |scope| {
+                                scope.passes_hook_review(&subject)
+                            })
+                            .await?;
+                        if asking.is_none() {
                             self.dispatch_tool_call_in_turn(
                                 call,
                                 execution,
@@ -270,6 +293,7 @@ impl Agent {
                             };
                             match self
                                 .ask_about_call(
+                                    asking,
                                     execution,
                                     Some(&call.call_id),
                                     subject,

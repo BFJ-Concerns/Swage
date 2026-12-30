@@ -27,10 +27,9 @@
 //! or after it: a wider sandbox, network access, a path outside what the
 //! session may write. It never allows what a review refused.
 //!
-//! Calls and reviews are served one at a time, in the order they are asked
-//! for: a turn waits on one question at a time, and its recorded state says
-//! which wait it is in. The program may meanwhile be doing something itself,
-//! so what it does is recorded without that wait.
+//! Observations can run together. Changes and reviews wait for earlier
+//! calls, and only one question at a time owns the turn's waiting state.
+//! The program can meanwhile be doing something itself.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -140,6 +139,7 @@ pub struct HostedTurn {
     event_tx: mpsc::UnboundedSender<AgentEvent>,
     cancel_token: CancellationToken,
     progress: Mutex<Progress>,
+    order: tokio::sync::RwLock<()>,
     /// How many calls the turn has made, the program's own included.
     calls: AtomicU32,
     /// What the program is doing itself, by its own id for it.
@@ -184,6 +184,7 @@ impl HostedTurn {
             // stopping whatever else the caller's token reaches.
             cancel_token: cancel_token.child_token(),
             progress,
+            order: Default::default(),
             calls: AtomicU32::new(0),
             own_calls: std::sync::Mutex::default(),
         }
@@ -247,8 +248,19 @@ impl HostedTurn {
     ) -> Result<HostedToolResult, AgentError> {
         let target = self.agent.resolve_call(call)?;
         let call = target.as_ref().unwrap_or(call);
-        let progress = &mut *self.progress.lock().await;
+        tokio::pin!(withdrawn);
+        let _slot = tokio::select! {
+            biased;
+            () = self.stopped() => return Err(AgentError::Cancelled),
+            () = &mut withdrawn => return Ok(HostedToolResult {
+                content: NO_LONGER_WANTED.to_owned(),
+                is_error: true,
+            }),
+            slot = self.agent.call_slot(&self.order, call) => slot,
+        };
         let position = self.next_position();
+        let mut scope = self.progress.lock().await.approval_scope.for_call();
+        let mut ending = Vec::new();
         let wanted = self.cancel_token.child_token();
         let ran = {
             let mut running = std::pin::pin!(self.agent.run_tool_call(
@@ -259,8 +271,8 @@ impl HostedTurn {
                 &self.context,
                 &self.event_tx,
                 &wanted,
-                &mut progress.approval_scope,
-                &mut progress.ending_calls,
+                &mut scope,
+                &mut ending,
             ));
             tokio::select! {
                 biased;
@@ -274,15 +286,24 @@ impl HostedTurn {
         };
         let settled = match ran {
             Err(AgentError::Cancelled) if !self.is_stopped() => {
-                self.settle_withdrawn(progress, call, position).await?;
+                self.settle_withdrawn(&mut scope, ending, call, position)
+                    .await?;
                 return Ok(HostedToolResult {
                     content: NO_LONGER_WANTED.to_owned(),
                     is_error: true,
                 });
             }
-            ran => ran?,
+            Err(error) => {
+                self.progress.lock().await.ending_calls.extend(ending);
+                return Err(error);
+            }
+            Ok(settled) => settled,
         };
-        progress.failures.note(call, &settled, &self.agent.config)?;
+        self.progress
+            .lock()
+            .await
+            .failures
+            .note(call, &settled, &self.agent.config)?;
         Ok(HostedToolResult {
             content: settled.content,
             is_error: settled.is_error,
@@ -293,12 +314,13 @@ impl HostedTurn {
     /// nobody waited for it any more, so that no ending of the turn will.
     async fn settle_withdrawn(
         &self,
-        progress: &mut Progress,
+        scope: &mut TurnApprovalScope,
+        ending: Vec<swage_storage::model::ToolCallSettlement>,
         call: &ToolCall,
         position: i32,
     ) -> Result<(), AgentError> {
-        self.take_question_back(progress).await?;
-        for did in std::mem::take(&mut progress.ending_calls) {
+        self.take_question_back(scope).await?;
+        for did in ending {
             self.agent
                 .storage
                 .update_tool_call_result(
@@ -352,8 +374,8 @@ impl HostedTurn {
 
     /// Take back from the person the question that was open where only what
     /// it was about is no longer wanted: the turn goes on without it.
-    async fn take_question_back(&self, progress: &mut Progress) -> Result<(), AgentError> {
-        let Some(approval_id) = progress.approval_scope.interrupted.take() else {
+    async fn take_question_back(&self, scope: &mut TurnApprovalScope) -> Result<(), AgentError> {
+        let Some((approval_id, _asking)) = scope.interrupted.take() else {
             return Ok(());
         };
         self.agent
@@ -523,6 +545,7 @@ impl HostedTurn {
         withdrawn: impl Future<Output = ()>,
     ) -> Result<ActionReview, AgentError> {
         let wanted = self.cancel_token.child_token();
+        let _slot = self.order.write().await;
         let mut review = std::pin::pin!(self.review_wanted(parts, &wanted));
         let reviewed = tokio::select! {
             biased;
@@ -535,7 +558,7 @@ impl HostedTurn {
         };
         match reviewed {
             Err(AgentError::Cancelled) if !self.is_stopped() => {
-                self.take_question_back(&mut *self.progress.lock().await)
+                self.take_question_back(&mut self.progress.lock().await.approval_scope)
                     .await?;
                 Ok(ActionReview::declined(NO_LONGER_WANTED))
             }
@@ -621,6 +644,7 @@ impl HostedTurn {
     where
         F: Future<Output = T>,
     {
+        let _slot = self.order.write().await;
         let progress = &mut *self.progress.lock().await;
         let wanted = self.cancel_token.child_token();
         let settled = {
@@ -663,7 +687,8 @@ impl HostedTurn {
         };
         match settled {
             Err(AgentError::Cancelled) if !self.is_stopped() => {
-                self.take_question_back(progress).await?;
+                self.take_question_back(&mut progress.approval_scope)
+                    .await?;
                 Ok(None)
             }
             settled => settled.map(Some),
@@ -800,6 +825,7 @@ impl HostedTurn {
         let outcome = self
             .agent
             .ask_about_call(
+                None,
                 &self.execution,
                 Some(&id),
                 subject,
@@ -853,6 +879,7 @@ impl HostedTurn {
         let TurnExecutionContext {
             thread_id, turn_id, ..
         } = self.execution;
+        let _slot = self.order.write().await;
         let calls = std::mem::take(&mut self.progress.lock().await.ending_calls);
         let kept = match (text, &ending) {
             (None, _) => None,

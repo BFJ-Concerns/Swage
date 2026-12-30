@@ -1584,10 +1584,11 @@ everything else is shared:
   with `ProgramAction` (`turn/access/program.rs`) and reviews it with
   `HostedTurn::review`, all but one on files the program keeps for itself
   (Antigravity's notes on the conversation, the descriptions of the session's
-  tools), which is let go ahead. Requests are served one at a time in arrival
-  order. Each answer is recorded first as an `installed_program_action` audit
-  event (`request`, `reviewed_as` with each tool and its arguments, `allowed`,
-  `reason`); if the record cannot be written, the action is declined.
+  tools), which is let go ahead. Requests for leave wait for earlier calls,
+  and the turn asks one question at a time. Each answer is recorded first as
+  an `installed_program_action` audit event (`request`, `reviewed_as` with
+  each tool and its arguments, `allowed`, `reason`); if the record cannot be
+  written, the action is declined.
 - **What nobody waits for.** An action or a call the program no longer waits
   on is stopped and settled as cancelled, and its question withdrawn, so
   neither holds the turn open.
@@ -1843,8 +1844,9 @@ Antigravity and Claude Code are started once for each prompt:
 
 - `link.rs` serves the session's tools over MCP (Streamable HTTP, single JSON
   answers) at a loopback port with a bearer token, both made for one run of the
-  program. The server is named `session`. Calls run one at a time, and one
-  still open when the program fails is stopped with the turn.
+  program. The server is named `session`. Calls known to be observations
+  can run together, and every call still open when the program fails is
+  stopped with the turn.
 - `claude.rs` runs `claude -p` with `stream-json` output, `--tools ""`,
   `--strict-mcp-config` and `--setting-sources ""`. With `program_setup` on,
   the part of the person's `settings.json` (in `CLAUDE_CONFIG_DIR`, which is
