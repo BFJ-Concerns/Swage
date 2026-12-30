@@ -16,13 +16,14 @@ use swage_safety::LeakDetector;
 
 use crate::approval_subject::{ReviewedVersion, VersionReview};
 use crate::context::ToolContext;
+use crate::operation;
 use crate::output::ToolOutput;
 use crate::permission::{
     PermissionCheckResult, PermissionConfig, RequireApprovalEntry, check_permission,
 };
 use crate::rate_limit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use crate::registry::ToolRegistry;
-use crate::session_policy::TurnCallPolicy;
+use crate::session_policy::{CallEffect, TurnCallPolicy, review_grant};
 use crate::tool::Tool;
 use crate::validation::ValidatorCache;
 
@@ -363,19 +364,19 @@ fn review_call(
     tool: &dyn crate::tool::Tool,
     params: &Value,
 ) -> Result<PermissionCheckResult, ToolError> {
-    match policy {
-        Some(policy) => {
-            policy
-                .session
-                .check_call(permissions, tool, params, policy.sandboxed, |_| false)
-        }
-        None => check_permission(permissions, tool.name()),
-    }
+    let (name, effect) = operation::authority(tool, params)?;
+    review_grant(
+        permissions,
+        name,
+        effect,
+        policy.map(|policy| (&policy.session, policy.sandboxed)),
+        || tool.changes_limits(params),
+    )
 }
 
 /// The approvals calls meet under `permissions` and `policy`, one entry per
-/// tool, sorted by name: each of `tools` whose call is reviewed at dispatch
-/// (at the effect of a call with no arguments), with that review's timer;
+/// grant, sorted by name. Include each declared operation's review or, for
+/// an ordinary tool, the review of a call without arguments, with its timer,
 /// and each approval entry naming no tool among `tools`, where a call of it
 /// would be reviewed. A turn can name a tool outside its starting list.
 /// A tool the policy asks nothing about, or refuses, is not listed.
@@ -390,7 +391,7 @@ pub fn enforced_approvals(
     let mut named;
     let permissions = if policy.is_some() && !permissions.allow.iter().any(|name| name == "*") {
         named = permissions.clone();
-        named.allow = vec!["*".into()];
+        named.allow.push("*".into());
         &named
     } else {
         permissions
@@ -407,15 +408,26 @@ pub fn enforced_approvals(
         _ => None,
     };
     let asks = policy.is_none_or(|policy| policy.session.reviews_calls());
-    let mut approvals: Vec<RequireApprovalEntry> = tools
-        .iter()
-        .filter_map(|tool| {
-            entry(
+    let mut approvals = Vec::new();
+    for tool in tools {
+        if let Some(operations) = operation::operations(tool.name()) {
+            for op in operations {
+                let review = review_grant(
+                    permissions,
+                    op.grant.name,
+                    op.effect,
+                    policy.map(|policy| (&policy.session, policy.sandboxed)),
+                    || false,
+                );
+                approvals.extend(entry(op.grant.name, review));
+            }
+        } else {
+            approvals.extend(entry(
                 tool.name(),
                 review_call(permissions, policy, tool.as_ref(), &Value::Null),
-            )
-        })
-        .collect();
+            ));
+        }
+    }
     if asks {
         for configured in &permissions.require_approval {
             let named = permissions
@@ -424,7 +436,10 @@ pub fn enforced_approvals(
                 .cloned()
                 .unwrap_or_else(|| vec![configured.tool_name.clone()]);
             for tool_name in named {
-                if !tools.iter().any(|tool| tool.name() == tool_name) {
+                if !tools
+                    .iter()
+                    .any(|tool| operation::of_tool(tool.name()).any(|key| key == tool_name))
+                {
                     approvals.extend(entry(&tool_name, check_permission(permissions, &tool_name)));
                 }
             }
@@ -557,9 +572,11 @@ impl ToolDispatcher {
         arguments: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<QuestionSubject, ToolError> {
-        match self.registry.get(tool_name) {
+        let (target, params) = operation::adapt(tool_name, arguments.clone())?;
+        match self.registry.get(target) {
             Some(tool) => {
-                let params = tool.normalise_call(arguments.clone());
+                let params = tool.normalise_call(params);
+                operation::permission_name(target, &params)?;
                 self.bound_subject(tool.as_ref(), &params, ctx).await
             }
             None => Ok(self.approval_subject(tool_name, arguments)),
@@ -845,6 +862,11 @@ impl ToolDispatcher {
         tool_name: &str,
         arguments: &Value,
     ) -> bool {
+        if operation::select(tool_name, arguments)
+            .is_ok_and(|op| op.is_some_and(|op| op.effect == CallEffect::StandIn))
+        {
+            return true;
+        }
         self.call_policy.is_some_and(|policy| match subject {
             QuestionSubject::Location { access, .. } => {
                 policy.session.ask_before_changes && *access == LocationAccess::Write
@@ -929,10 +951,19 @@ impl ToolDispatcher {
         self.registry.offered(self.offered_tools())
     }
 
+    fn offers_grant(&self, tool_name: &str, key: &str) -> bool {
+        match check_permission(&self.permissions, key) {
+            Ok(_) => self.registry.is_listed(tool_name) || self.has_taken(key),
+            Err(ToolError::PermissionDenied {
+                reason: swage_core::PermissionDeniedReason::NotAllowed,
+                ..
+            }) => !operation::named_only(key) && self.has_taken(key),
+            Err(_) => false,
+        }
+    }
+
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
-        let granted = self.registry.is_listed(tool_name)
-            && check_permission(&self.permissions, tool_name).is_ok();
-        if !granted && !self.has_taken(tool_name) {
+        if !operation::of_tool(tool_name).any(|key| self.offers_grant(tool_name, key)) {
             return None;
         }
         let tool = self.registry.get(tool_name)?;
@@ -975,20 +1006,20 @@ impl ToolDispatcher {
             |name: &str| also_listed(name) || offered.iter().any(|tool| tool.name() == name);
         offered
             .iter()
-            .map(|tool| {
-                let mut description = tool.description().to_owned();
+            .filter_map(|tool| {
+                let (mut description, mut parameters) =
+                    operation::project(tool.as_ref(), |key| self.offers_grant(tool.name(), key))?;
                 for stretch in tool.about_other_tools() {
                     if !stretch.tools.iter().all(|name| listed(name)) {
                         description = description.replacen(stretch.text, "", 1);
                     }
                 }
-                let mut parameters = tool.parameters();
                 crate::run_access::explain_needs_once(tool.as_ref(), &mut parameters, listed);
-                serde_json::json!({
+                Some(serde_json::json!({
                     "name": tool.name(),
                     "description": description,
                     "parameters": parameters,
-                })
+                }))
             })
             .collect()
     }
@@ -1024,7 +1055,8 @@ impl ToolDispatcher {
             },
             None => (tool_name.to_owned(), params),
         };
-        let tool_name = tool_name.as_str();
+        let raised = tool_name.as_str();
+        let (tool_name, params) = operation::adapt(raised, params)?;
         // Step 1: Registry lookup — reject unknown tools immediately.
         let tool = self.registry.called(tool_name)?;
 
@@ -1032,6 +1064,10 @@ impl ToolDispatcher {
         // every gate below checks it, an approval is asked of it, and it is
         // what is handed to execution (`crate::normalisation`).
         let params = tool.normalise_call(params);
+        let key = operation::permission_name(tool_name, &params)?;
+        if raised != tool_name && !operation::matches(raised, key) {
+            return Err(operation::invalid(raised));
+        }
 
         // Step 2: Permission check — before rate limiting so denied calls
         // never consume a rate-limit slot.
@@ -1051,8 +1087,11 @@ impl ToolDispatcher {
                 let Some(strategy) = &self.execution_strategy else {
                     return Err(refusal);
                 };
+                if operation::named_only(key) {
+                    return Err(refusal);
+                }
                 let mut grants = self.permissions.clone();
-                grants.allow.push(tool_name.to_owned());
+                grants.allow.push(key.to_owned());
                 let review = review_call(&grants, policy, tool.as_ref(), &params);
                 let reviewed = goes_on_to_a_question(&review);
                 strategy
