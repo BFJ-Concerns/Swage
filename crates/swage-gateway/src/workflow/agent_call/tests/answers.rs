@@ -15,23 +15,35 @@ async fn asking_worker() -> (
         .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
         .await
         .unwrap();
-    let (state, provider) = scripted_state(
+    let (state, provider) = with_echo(
         &storage,
         vec![
-            vec![
-                swage_core::StreamChunk::ToolUse {
-                    call_id: "workflow-echo".into(),
-                    name: "echo".into(),
-                    arguments: serde_json::json!({ "text": "workflow" }),
-                },
-                swage_core::StreamChunk::Done {
-                    finish_reason: None,
-                },
-            ],
+            ask("workflow-echo"),
             scripted_text_output("Waiting for permission"),
             scripted_text_output("Result after the decision"),
         ],
     );
+    (state, run, provider)
+}
+
+fn ask(id: &str) -> Vec<swage_core::StreamChunk> {
+    vec![
+        swage_core::StreamChunk::ToolUse {
+            call_id: id.into(),
+            name: "echo".into(),
+            arguments: serde_json::json!({ "text": "workflow" }),
+        },
+        swage_core::StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]
+}
+
+fn with_echo(
+    storage: &Arc<SqliteStorage>,
+    outputs: Vec<Vec<swage_core::StreamChunk>>,
+) -> (AppState, Arc<ScriptedRecordingProvider>) {
+    let (state, provider) = scripted_state(storage, outputs);
     state.replace_runtime(
         crate::fixtures::sandboxed_config_with_approvals(vec![
             swage_config::model::RequireApprovalEntry::Simple("echo".into()),
@@ -39,7 +51,7 @@ async fn asking_worker() -> (
         state.active_provider(),
         crate::tool::ToolDispatcher::allow_all(vec![Arc::new(crate::test_support::echo_tool())]),
     );
-    (state, run, provider)
+    (state, provider)
 }
 
 fn request() -> AgentCallRequest {
@@ -92,16 +104,11 @@ async fn the_script_gets_the_workers_reply_after_either_answer() {
             assert_eq!(provider.requests.lock().unwrap().len(), 2);
             let approved = decision == "approved";
             if approved {
-                provider.outputs.lock().unwrap().push_front(vec![
-                    swage_core::StreamChunk::ToolUse {
-                        call_id: "echo-after-approval".into(),
-                        name: "echo".into(),
-                        arguments: serde_json::json!({ "text": "workflow" }),
-                    },
-                    swage_core::StreamChunk::Done {
-                        finish_reason: None,
-                    },
-                ]);
+                provider
+                    .outputs
+                    .lock()
+                    .unwrap()
+                    .push_front(ask("echo-after-approval"));
             }
             crate::approval_scope::decide_approval(
                 &state,
@@ -230,4 +237,108 @@ async fn a_restart_keeps_the_workers_question_until_stop_closes_it() {
         assert!(closed.offered.is_empty());
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_questions_survive_restart_and_leave_room_for_other_work() {
+    use super::{
+        Json, StartInlineWorkflowRunRequest, WorkflowBudget, start_inline_run,
+        wait_for_provider_requests, wait_for_run_state,
+    };
+    use crate::workflow::{
+        resumption::resume_owed_workflow_runs, test_support::wait_for_active_workflow_run_release,
+    };
+    use swage_storage::ApprovalStore;
+
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("work.db");
+    let (id, questions) = {
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let (state, provider) = with_echo(
+            &storage,
+            vec![
+                ask("one"),
+                scripted_text_output("Waiting for one"),
+                ask("two"),
+                scripted_text_output("Waiting for two"),
+                scripted_text_output("Independent result"),
+            ],
+        );
+        let Json(started) = start_inline_run(
+            State(state.clone()),
+            Path(topic.id),
+            Json(StartInlineWorkflowRunRequest {
+                source: r#"const replies = await Promise.all(["First", "Second", "Other"].map(
+                prompt => agent(prompt, {agent:"gateway"})));
+                return replies.map(r => r.output).sort();"#
+                    .into(),
+                args: serde_json::Value::Null,
+                budget: Some(WorkflowBudget {
+                    max_concurrent_agent_calls: Some(1),
+                    ..Default::default()
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        wait_for_provider_requests(&provider, 5).await;
+        tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+            loop {
+                let journal = storage.list_workflow_journal(started.id).await.unwrap();
+                if journal
+                    .iter()
+                    .any(|entry| entry.kind == "agent_call" && entry.status == "completed")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let questions = storage.list_all_pending().await.unwrap();
+        assert_eq!(questions.len(), 2);
+        assert_eq!(provider.requests.lock().unwrap().len(), 5);
+        crate::shutdown::shutdown_active_turns(&state).await;
+        wait_for_active_workflow_run_release(&state, started.id).await;
+        (started.id, questions)
+    };
+
+    let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+    storage
+        .record_gateway_interruption(chrono::Utc::now())
+        .await
+        .unwrap();
+    crate::shutdown::recover_expired_approvals(storage.as_ref())
+        .await
+        .unwrap();
+    let (state, provider) = with_echo(
+        &storage,
+        vec![
+            scripted_text_output("First answer"),
+            scripted_text_output("Second answer"),
+        ],
+    );
+    assert_eq!(resume_owed_workflow_runs(&state).await, 1);
+    let pending = storage.list_all_pending().await.unwrap();
+    assert_eq!(pending.len(), 2);
+    for (question, decision) in questions.iter().zip(["approved", "rejected"]) {
+        let current = pending.iter().find(|item| item.id == question.id).unwrap();
+        crate::approval_scope::decide_approval(
+            &state,
+            current,
+            serde_json::from_value(serde_json::json!({"decision":decision,"scope":"once"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let run = wait_for_run_state(&storage, id, "completed").await;
+    assert_eq!(
+        run.final_output.unwrap(),
+        serde_json::json!(["First answer", "Independent result", "Second answer"])
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert!(storage.list_all_pending().await.unwrap().is_empty());
 }

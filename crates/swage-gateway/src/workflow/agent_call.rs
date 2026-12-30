@@ -430,7 +430,13 @@ async fn run_ephemeral_agent_call_with_admission(
 ) -> Result<AgentCallResult, WorkflowHostError> {
     use super::worker_answers;
     let mut answer = if let Some(entry) = replay {
-        worker_answers::on_replay(state, entry, &cancellation).await?
+        worker_answers::on_replay(
+            state,
+            entry,
+            &cancellation,
+            attempt_budget.as_mut().map(|b| &mut *b.place),
+        )
+        .await?
     } else {
         None
     };
@@ -999,7 +1005,7 @@ async fn run_worker_attempt(
             let fallback_key =
                 resolve_call_model(fallback_config, &fallback_model, request.worker.is_some())
                     .map_err(|fallback_error| unavailable(fallback_error.to_string()))?;
-            let fallback_admission = if let Some(budget) = attempt_budget {
+            let fallback_admission = if let Some(budget) = attempt_budget.as_deref_mut() {
                 let route = swage_config::resolve_provider_route(
                     &fallback_config.models,
                     &fallback_config.providers,
@@ -1152,6 +1158,7 @@ async fn run_worker_attempt(
         thread_id,
         turn.id,
         &cancellation,
+        attempt_budget.map(|b| &mut *b.place),
     )
     .await?
     {
@@ -1941,7 +1948,49 @@ impl Drop for LiveWorker<'_> {
     }
 }
 
+/// A worker occupies one of the run's places while dispatching and
+/// settling, but gives it back while the person considers a question.
+pub(super) struct WorkerPlace {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl WorkerPlace {
+    pub(super) async fn take(
+        semaphore: Arc<tokio::sync::Semaphore>,
+        stop: &CancellationToken,
+    ) -> Result<Self, WorkflowHostError> {
+        let mut place = Self {
+            semaphore,
+            permit: None,
+        };
+        place.acquire(stop).await?;
+        Ok(place)
+    }
+
+    pub(super) fn release(&mut self) {
+        self.permit = None;
+    }
+
+    pub(super) async fn acquire(
+        &mut self,
+        stop: &CancellationToken,
+    ) -> Result<(), WorkflowHostError> {
+        let permit = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err("WorkflowCancelledError".into()),
+            permit = self.semaphore.clone().acquire_owned() => permit.map_err(|_| "workflow concurrency gate closed")?,
+        };
+        if stop.is_cancelled() {
+            return Err("WorkflowCancelledError".into());
+        }
+        self.permit = Some(permit);
+        Ok(())
+    }
+}
+
 pub(super) struct WorkerBudget<'a> {
+    pub(super) place: &'a mut WorkerPlace,
     pub(super) routes: &'a RouteAdmission,
     pub(super) primary: &'a AttemptAdmission,
     pub(super) legacy: &'a AttemptAdmission,

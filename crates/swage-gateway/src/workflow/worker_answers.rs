@@ -8,6 +8,7 @@ use swage_workflow::{AgentSessionRef, WorkflowHostError};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::agent_call::WorkerPlace;
 use super::journal::recorded_dispatch_attempts;
 use crate::question::waiting;
 use crate::state::AppState;
@@ -58,6 +59,7 @@ pub(super) async fn on_replay(
     state: &AppState,
     entry: &WorkflowJournalRecord,
     stop: &CancellationToken,
+    place: Option<&mut WorkerPlace>,
 ) -> Result<Option<Answer>, WorkflowHostError> {
     let Some(last) = recorded_dispatch_attempts(entry)?.and_then(|mut attempts| attempts.pop())
     else {
@@ -67,7 +69,7 @@ pub(super) async fn on_replay(
     else {
         return Ok(None);
     };
-    after_turn(state, entry.run_id, session, thread, turn, stop).await
+    after_turn(state, entry.run_id, session, thread, turn, stop, place).await
 }
 
 pub(super) async fn after_turn(
@@ -77,10 +79,15 @@ pub(super) async fn after_turn(
     thread_id: Uuid,
     turn: Uuid,
     stop: &CancellationToken,
+    place: Option<&mut WorkerPlace>,
 ) -> Result<Option<Answer>, WorkflowHostError> {
     let mut asked = questions(state.storage.as_ref(), session_id, turn).await?;
     if asked.is_empty() {
         return Ok(None);
+    }
+    let mut waiting = place.filter(|_| asked.iter().any(|q| q.state == ApprovalState::Pending));
+    if let Some(place) = &mut waiting {
+        place.release();
     }
     let _ = state
         .broadcast
@@ -119,6 +126,9 @@ pub(super) async fn after_turn(
         .collect::<Result<Vec<_>, _>>()
         .map_err(str::to_owned)?
         .join("\n\n");
+    if let Some(place) = waiting {
+        place.acquire(stop).await?;
+    }
     Ok(Some(Answer {
         session: AgentSessionRef {
             session_id,
