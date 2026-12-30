@@ -2304,9 +2304,9 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Record that `approval_id` was delivered to (or left uncertain on) the
     /// linked chat identified by `(integration, account, conversation)`,
-    /// keeping both the start and finish bounds of a multipart send.
+    /// keeping the timing and exact message IDs of a multipart send.
     #[allow(clippy::too_many_arguments)]
-    async fn record_chat_delivery_range(
+    async fn record_chat_delivery_parts(
         &self,
         approval_id: Uuid,
         integration: &str,
@@ -2315,8 +2315,7 @@ pub trait ApprovalStore: Send + Sync {
         _started_at: chrono::DateTime<chrono::Utc>,
         sent_at: chrono::DateTime<chrono::Utc>,
         status: crate::model::ChatDeliveryStatus,
-        _first_external_message_id: Option<i64>,
-        external_message_id: Option<i64>,
+        external_message_ids: Vec<i64>,
     ) -> Result<(), StorageError> {
         self.record_chat_delivery_outcome(
             approval_id,
@@ -2325,7 +2324,7 @@ pub trait ApprovalStore: Send + Sync {
             conversation,
             sent_at,
             status,
-            external_message_id,
+            external_message_ids.last().copied(),
         )
         .await
     }
@@ -2383,7 +2382,7 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Every question delivery recorded for the linked chat identified by
     /// `(integration, account, conversation)`, including delivery status and
-    /// external message id.
+    /// external message IDs.
     async fn chat_delivery_records_for(
         &self,
         integration: &str,
@@ -2402,8 +2401,7 @@ pub trait ApprovalStore: Send + Sync {
                     started_at: sent_at,
                     sent_at,
                     status: crate::model::ChatDeliveryStatus::Delivered,
-                    first_external_message_id: None,
-                    external_message_id: None,
+                    external_message_ids: Vec::new(),
                     answered_here: false,
                 },
             )

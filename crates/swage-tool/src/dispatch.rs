@@ -537,6 +537,14 @@ impl ToolDispatcher {
         crate::tool::display_summary(&tool.display_hints(), arguments)
     }
 
+    fn canonical_call(&self, tool: &dyn Tool, params: Value, session: &str) -> Value {
+        let mut params = tool.normalise_call(params);
+        operation::surfaces::bind_session(tool.name(), &mut params, session, |key| {
+            self.grant_for_tool(tool, key)
+        });
+        params
+    }
+
     /// What a person is asked to allow before a call of `tool_name` with
     /// `arguments` runs, for a gate that asks before `dispatch` has the
     /// call: `dispatch` reports the subject of a call it pauses itself
@@ -556,7 +564,7 @@ impl ToolDispatcher {
         match self.registry.get(tool_name) {
             Some(tool) => crate::approval_subject::approval_subject(
                 tool.as_ref(),
-                &tool.normalise_call(arguments.clone()),
+                &self.canonical_call(tool.as_ref(), arguments.clone(), ""),
             ),
             None => swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: tool_name.to_owned(),
@@ -579,7 +587,7 @@ impl ToolDispatcher {
         let (target, params) = operation::adapt(tool_name, arguments.clone())?;
         match self.registry.get(target) {
             Some(tool) => {
-                let params = tool.normalise_call(params);
+                let params = self.canonical_call(tool.as_ref(), params, ctx.session_id());
                 operation::permission_name(target, &params)?;
                 self.bound_subject(tool.as_ref(), &params, ctx).await
             }
@@ -975,7 +983,15 @@ impl ToolDispatcher {
         self.registry.offered(self.offered_tools())
     }
 
-    fn offers_grant(&self, tool: &dyn crate::tool::Tool, key: &str) -> bool {
+    /// Whether this grant contributes to an offered tool's definition.
+    /// A tool can use this to limit recovery hints to its available parts.
+    pub fn offers_grant(&self, tool_name: &str, key: &str) -> bool {
+        self.registry
+            .get(tool_name)
+            .is_some_and(|tool| self.grant_for_tool(tool.as_ref(), key))
+    }
+
+    fn grant_for_tool(&self, tool: &dyn Tool, key: &str) -> bool {
         if !tool.offers_grant(key) {
             return false;
         }
@@ -996,7 +1012,7 @@ impl ToolDispatcher {
             operation::of_tool(tool).any(|k| k == key)
                 && self
                     .offered_tool(tool)
-                    .is_some_and(|t| self.offers_grant(t.as_ref(), key))
+                    .is_some_and(|t| self.grant_for_tool(t.as_ref(), key))
         })
     }
 
@@ -1018,7 +1034,7 @@ impl ToolDispatcher {
 
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
         let tool = self.registry.get(tool_name)?;
-        if !operation::of_tool(tool_name).any(|key| self.offers_grant(tool.as_ref(), key)) {
+        if !operation::of_tool(tool_name).any(|key| self.grant_for_tool(tool.as_ref(), key)) {
             return None;
         }
         self.advertisement_filter
@@ -1064,7 +1080,7 @@ impl ToolDispatcher {
                 let (mut description, mut parameters) = operation::project(tool.as_ref(), |key| {
                     offered.iter().any(|other| {
                         operation::of_tool(other.name()).any(|k| k == key)
-                            && self.offers_grant(other.as_ref(), key)
+                            && self.grant_for_tool(other.as_ref(), key)
                     })
                 })?;
                 for stretch in tool.about_other_tools() {
@@ -1121,7 +1137,7 @@ impl ToolDispatcher {
         // The tool's own canonical form of the arguments, taken once, here:
         // every gate below checks it, an approval is asked of it, and it is
         // what is handed to execution (`crate::normalisation`).
-        let params = tool.normalise_call(params);
+        let params = self.canonical_call(tool.as_ref(), params, ctx.session_id());
         let key = operation::permission_name(tool_name, &params)?;
         if raised != tool_name && !operation::matches(raised, key) {
             return Err(operation::invalid(raised));

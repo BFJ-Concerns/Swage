@@ -1,2 +1,3 @@
-- If Swage stops as a schedule falls due, its history now shows an
-  interrupted run, or the work stays due. This includes one-off jobs.
+- A job could disappear from the schedule without a run in its history
+  if Swage stopped just as it fell due. Now the job stays due until
+  Swage records the run. This includes one-off jobs.

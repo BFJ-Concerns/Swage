@@ -4199,9 +4199,9 @@ Former calls keep their arguments and results. For the grants see
 
 | Tool | Use |
 |---|---|
-| `surface_read` | `surface.rs` — the calling session's surfaces |
-| `surface_write` | `surface.rs` — create, write, annotate, or save to the library |
-| `surface_library` | `surface.rs` — the whole catalogue, the entries carrying one of the session's topic tags first; one tag's entries on request, with a count of those left out; add an entry to the session |
+| `surface_read` | List the session's surfaces or open one by id or exact title with its page address, modules, revisions and open notes. The `surface` grant adds `session_id` and `resolved_notes`. |
+| `surface_write` | Create, rename, append, edit one passage, rewrite, move, remove, annotate, resolve or save a new library entry. The `surface` grant adds other sessions, note edits and removal, and restoration of modules and notes. |
+| `surface_library` | List summaries, optionally by tag, with topic matches first, or add a copy. The `surface` grant adds copies in other sessions and opening, updating and deleting saved entries. |
 
 ### Scheduling
 
@@ -4220,7 +4220,7 @@ Former calls keep their arguments and results. For the grants see
 ### Configuration
 
 `model_provider`, `topic`, `conversation`, `conversation_turn`,
-`pending_question`, `surface`,
+`pending_question`,
 `security_settings`, `plugin_settings`, `settings`, `skill`, `channel`,
 `turn_graph`, `secret`, `remembered_answer` and `recovery_export`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).

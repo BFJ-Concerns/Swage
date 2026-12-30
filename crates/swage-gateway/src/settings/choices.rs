@@ -113,6 +113,7 @@ fn tools(state: &AppState) -> Vec<SettingsChoice> {
         let description = match operation::keys(name).as_slice() {
             [key] if *key == name => match registry.get(name) {
                 Some(tool) => opening_sentence(tool.description()),
+                None if name == operation::surfaces::ANY => "Read and change surfaces in any conversation, restore removed items and read, edit or delete saved Library entries.".to_owned(),
                 None => format!(
                     "Used by {}.",
                     listed(&owners.iter().copied().collect::<Vec<_>>())

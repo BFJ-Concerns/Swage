@@ -345,7 +345,7 @@ async fn a_schedule_that_is_deleted_leaves_no_question() {
 /// What the person allowed the conversation that makes a schedule is not
 /// allowed its runs, which have conversations of their own.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_schedule_asks_for_what_only_its_maker_was_allowed() {
+async fn at_startup_a_grant_for_the_maker_reaches_only_its_own_conversation() {
     let gateway = started().await;
     let subject = QuestionSubject::for_resource(&swage_protocol::client::resource::Resource::here(
         swage_protocol::client::resource::ResourceItem::Administrator,
@@ -367,6 +367,10 @@ async fn a_schedule_asks_for_what_only_its_maker_was_allowed() {
         .unwrap();
     let made = made(&gateway, &["administrator"]).await;
     assert_eq!(made["asked_for"], json!(["administrator"]));
+    let [open] = gateway.waiting().await.try_into().unwrap();
+    crate::question::validity::reconcile_on_startup(&gateway.state).await;
+    let [still_open] = gateway.waiting().await.try_into().unwrap();
+    assert_eq!(still_open.id, open.id);
 }
 
 /// Where the person has switched questions off, for the installation or
@@ -1123,4 +1127,51 @@ async fn a_schedule_with_no_conversation_is_told_about_in_one() {
     let [again] = told_in().await.try_into().unwrap();
     assert_ne!(again, opened);
     assert_eq!(said_in(&gateway, again).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_grant_reaches_only_work_in_that_conversation() {
+    use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
+    use swage_protocol::client::question::AnswerScope;
+
+    let gateway = started().await;
+    made(&gateway, &["administrator"]).await;
+    let [schedule] = gateway.waiting().await.try_into().unwrap();
+    call(
+        &gateway,
+        json!({
+            "action": "create",
+            "message": "Continue the backup here",
+            "timing": "every",
+            "every": "every 1 days",
+            "session": "continuation",
+            "continuation_session_id": gateway.session_id,
+            "runs_need": ["administrator"],
+        }),
+    )
+    .await;
+    assert_eq!(gateway.waiting().await.len(), 2);
+    let own = gateway
+        .ask_for_administrator(
+            gateway.session_id,
+            "Allow administrator rights here?".into(),
+        )
+        .await;
+    crate::approval_scope::decide_approval_with_reopen(
+        &gateway.state,
+        &own,
+        ApprovalDecision {
+            decision: ApprovalDecisionValue::Approved,
+            scope: AnswerScope::Session,
+            reason: None,
+            alternative: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let [open] = gateway.waiting().await.try_into().unwrap();
+    assert_eq!(open.id, schedule.id);
+    gateway.say("allow").await;
+    assert!(gateway.waiting().await.is_empty());
 }
