@@ -865,7 +865,7 @@ impl NestedToolRuntime {
         let mut nested = GatewayToolContext::new(ctx, self.ws_tx.clone(), self.storage.clone())
             .with_app_state(self.app_state.clone())
             .with_questions(self.questions.clone())
-            .on_session_behalf();
+            .on_session_behalf(Arc::clone(&self.dispatcher));
         nested.access = self.access.clone();
         nested
     }

@@ -16,7 +16,11 @@ use swage_protocol::client::surface::{CreateSurfaceRequest, WriteSurfaceModuleRe
 /// A session of its own in a fresh topic, with a tool context speaking
 /// for an agent in it.
 async fn session_ctx() -> (GatewayToolContext, AppState, Uuid) {
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    context_with(SqliteStorage::in_memory().unwrap()).await
+}
+
+async fn context_with(storage: SqliteStorage) -> (GatewayToolContext, AppState, Uuid) {
+    let storage = Arc::new(storage);
     let topic = TopicStore::create(
         storage.as_ref(),
         NewTopic {
@@ -93,7 +97,11 @@ async fn a_saved_edit_can_delete_a_passage_at_revision_zero() {
         .await
         .unwrap()
         .result;
-    assert_eq!(edited["module"]["source"], "title");
+    let read = SurfaceReadTool
+        .execute(json!({"surface_id":surface}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(read["modules"][0]["source"], "title");
     assert_eq!(edited["module"]["revision"], 1);
 }
 
@@ -141,7 +149,12 @@ async fn unused_write_fields_do_not_select_operations_or_hide_invalid_arguments(
         .await
         .unwrap()
         .result;
-    assert_eq!(write["module"]["source"], "Text");
+    let read = SurfaceReadTool
+        .execute(json!({"surface_id":created["id"]}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(read["modules"][0]["source"], "Text");
+    assert_eq!(read["modules"][0]["id"], write["module"]["id"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -171,7 +184,7 @@ async fn an_empty_source_through_the_dispatcher_clears_the_module() {
         .unwrap()
         .result;
     assert_eq!(cleared["outcome"], "written");
-    assert_eq!(cleared["module"]["source"], "");
+    assert_eq!(cleared["module"]["id"], json!(ids[0]));
     let stored = state
         .storage
         .get_surface_module(ids[0])
@@ -686,7 +699,14 @@ async fn all_four_surface_permissions_remain_available_in_settings() {
     let offered = crate::settings::choices::read(&state).await.unwrap();
     let names = state.tool_names();
     for permission in [READ_TOOL, WRITE_TOOL, LIBRARY_TOOL, ANY] {
-        assert!(offered.offers(SettingsCatalogue::Tool, permission));
+        assert_eq!(
+            offered.offers(SettingsCatalogue::Tool, permission),
+            permission != ANY
+        );
+        assert_eq!(
+            offered.tool_grants.iter().any(|c| c.value == permission),
+            permission == ANY
+        );
         assert!(names.contains(permission));
     }
 }
@@ -817,6 +837,19 @@ async fn a_foreign_page_refusal_only_names_a_conversation_argument_the_agent_can
                 .dispatch(tool, args.clone(), &context, "gateway")
                 .await
                 .unwrap_err();
+            if !grants.contains(&ANY) {
+                assert_eq!(
+                    error.execution(),
+                    swage_protocol::client::conversation::ToolExecution::refused()
+                );
+                let message = swage_agent::agent::format_tool_error_for_model(&error);
+                assert!(!message.contains(&local.to_string()));
+                assert!(message.contains("another conversation"));
+                for private in ["session_id", "Private plans", &other.id.to_string()] {
+                    assert!(!message.contains(private));
+                }
+                continue;
+            }
             let ToolError::InvalidParameters { message, .. } = error else {
                 panic!("{error:?}");
             };
@@ -895,10 +928,11 @@ async fn a_surface_grant_alone_edits_another_page_and_restores_what_was_removed(
     let edit = json!({"action":"edit","session_id":other,"surface_id":id,"module_id":module["id"],
         "expected_revision":module["revision"],"old_text":"First","new_text":"Final"});
     let changed = call(WRITE_TOOL, edit.clone()).await;
-    assert_eq!(changed["module"]["source"], "Final draft");
+    assert_eq!(changed["module"]["revision"], 1);
     let stale = call(WRITE_TOOL, edit).await;
     assert_eq!(stale["outcome"], "stale");
-    assert_eq!(stale["current"], changed["module"]);
+    assert_eq!(stale["current"]["source"], "Final draft");
+    assert_eq!(stale["current"]["revision"], changed["module"]["revision"]);
     let note = call(
         WRITE_TOOL,
         json!({"action":"add_note","session_id":other,"surface_id":id,
@@ -923,14 +957,14 @@ async fn a_surface_grant_alone_edits_another_page_and_restores_what_was_removed(
         "note_id":note["id"],"module_id":module["id"],"note":"Checked"}),
     )
     .await;
-    assert_eq!(edited["body"], "Checked");
+    assert_eq!(edited["id"], note["id"]);
     let removed = call(
         WRITE_TOOL,
         json!({"action":"remove_note","session_id":other,"surface_id":id,"note_id":note["id"]}),
     )
     .await;
     let restored = call(WRITE_TOOL,json!({"action":"restore_note","session_id":other,"surface_id":id,"note_id":removed["note_id"]})).await;
-    assert_eq!(restored["body"], "Checked");
+    assert_eq!(restored["id"], note["id"]);
     call(WRITE_TOOL,json!({"action":"resolve_note","session_id":other,"surface_id":id,"module_id":module["id"],"note_id":note["id"]})).await;
     let removed = call(
         WRITE_TOOL,
@@ -1042,6 +1076,186 @@ async fn a_catalogue_reader_can_copy_but_cannot_open_or_change_a_saved_entry() {
     let update = call(json!({"action":"update","entry_id":entry,"add_tags":["Planning"]})).await;
     assert_eq!(update["id"], *entry);
     assert_eq!(update["tags"], json!(["planning"]));
+    assert!(!update.to_string().contains("Private content"));
     call(json!({"action":"remove","entry_id":entry})).await;
     assert_eq!(call(json!({"action":"list"})).await["entries"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn padded_actions_discard_only_declared_fields_the_action_never_reads() {
+    let (ctx, _, _) = session_ctx().await;
+    let d = dispatcher(&[WRITE_TOOL, LIBRARY_TOOL], &[]);
+    let created = d
+        .dispatch(
+            WRITE_TOOL,
+            json!({"action":"create","title":"Plan","source":"","tags":[],"module_id":null}),
+            &ctx,
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(created["title"], "Plan");
+    let list = d
+        .dispatch(
+            LIBRARY_TOOL,
+            json!({"action":"list","entry_id":"","title":"","tags":[]}),
+            &ctx,
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(list["entries"], json!([]));
+    for (tool, params) in [
+        (WRITE_TOOL, json!({"action":"create","title":42,"tags":[]})),
+        (
+            WRITE_TOOL,
+            json!({"action":"create","title":"Plan","sources":""}),
+        ),
+        (
+            WRITE_TOOL,
+            json!({"action":"create","title":"Plan","session_id":Uuid::new_v4()}),
+        ),
+        (LIBRARY_TOOL, json!({"action":"list","tag":[],"title":""})),
+        (
+            LIBRARY_TOOL,
+            json!({"action":"add","entry_id":"bad","tag":""}),
+        ),
+    ] {
+        assert!(d.dispatch(tool, params, &ctx, "gateway").await.is_err());
+    }
+}
+
+tokio::task_local! {
+    pub(super) static AFTER_READING: Arc<tokio::sync::Barrier>;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_racing_writer_keeps_their_revision_and_history_even_if_it_was_predicted() {
+    for action in ["edit", "rewrite"] {
+        for expected in [1, 0] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("store");
+            let (ctx, state, session) = context_with(SqliteStorage::open(&path).unwrap()).await;
+            let (page, modules) = surface_with(&ctx, &["Draft"]).await;
+            let module = modules[0];
+            let d = dispatcher(&[WRITE_TOOL], &[]);
+            let mut args = match action {
+                "edit" => json!({"action":"edit","old_text":"Draft","new_text":"Edited"}),
+                _ => json!({"action":"rewrite","source":"Rewritten"}),
+            };
+            args["surface_id"] = json!(page);
+            args["module_id"] = json!(module);
+            args["expected_revision"] = json!(expected);
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let first = AFTER_READING.scope(
+                barrier.clone(),
+                d.dispatch(WRITE_TOOL, args, &ctx, "gateway"),
+            );
+            let other = async {
+                barrier.wait().await;
+                surface::write_surface_module(
+                    &state,
+                    page,
+                    WriteSurfaceModuleRequest {
+                        module_id: Some(module),
+                        kind: None,
+                        source: "Their change".into(),
+                        expected_revision: Some(0),
+                    },
+                    "user",
+                    None,
+                )
+                .await
+                .unwrap();
+                barrier.wait().await;
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(first, other)
+            })
+            .await
+            .expect("the competing write ran after the read");
+            let result = result.unwrap().result;
+            assert_eq!(
+                result["outcome"], "stale",
+                "{action} expecting {expected}: {result}"
+            );
+            assert_eq!(
+                result["current"]["source"],
+                if expected == 1 {
+                    "Draft"
+                } else {
+                    "Their change"
+                }
+            );
+            drop(ctx);
+            drop(state);
+            let reopened = SqliteStorage::open(&path).unwrap();
+            let storage: &dyn Storage = &reopened;
+            let row = storage.get_surface_module(module).await.unwrap().unwrap();
+            assert_eq!((row.source.as_str(), row.revision), ("Their change", 1));
+            let history = storage.list_audit_events_by_session(session).await.unwrap();
+            let writes: Vec<_> = history
+                .iter()
+                .filter(|e| e.event_kind == "surface_module_written")
+                .collect();
+            assert_eq!(writes.len(), 2);
+            assert!(writes.iter().any(|e| e.metadata["prior_source"] == "Draft"
+                && e.metadata["new_source"] == "Their change"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_receipt_names_the_change_without_returning_the_page_or_resolved_notes() {
+    let (ctx, _, session) = session_ctx().await;
+    let d = dispatcher(&[WRITE_TOOL], &[]);
+    let call = async |args| {
+        d.dispatch(WRITE_TOOL, args, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    let (page, _) = surface_with(&ctx, &["First"]).await;
+    let link = format!("/conversations/{session}/surfaces/{page}");
+    let source = "draft ".repeat(2000);
+    let added = call(json!({"action":"append","surface_id":page,"source":source})).await;
+    assert_eq!(added["view_url"], link);
+    assert_eq!(added["module"]["revision"], 0);
+    let module = &added["module"]["id"];
+    let note = call(
+        json!({"action":"add_note","surface_id":page,"module_id":module,"note":"private note"}),
+    )
+    .await;
+    let resolve = json!({"action":"resolve_note","surface_id":page,"note_id":note["id"]});
+    let resolved = call(resolve.clone()).await;
+    let rename = call(json!({"action":"rename","surface_id":page,"title":"Changed"})).await;
+    let moved =
+        call(json!({"action":"move","surface_id":page,"module_id":module,"position":0})).await;
+    let saved = call(
+        json!({"action":"save_to_library","surface_id":page,"name":"Plan","description":"A plan"}),
+    )
+    .await;
+    assert!(saved["id"].is_string());
+    let rewrite = json!({"action":"rewrite","surface_id":page,"module_id":module,"expected_revision":0,"source":"Short"});
+    let written = call(rewrite.clone()).await;
+    assert_eq!(written["module"]["revision"], 1);
+    assert!(written["removed_extent"].is_object());
+    let conflict = call(rewrite).await;
+    assert_eq!(conflict["current"]["source"], "Short");
+    for result in [
+        &rename,
+        &moved,
+        &written,
+        &conflict,
+        &resolved,
+        &call(resolve).await,
+    ] {
+        assert!(!result.to_string().contains("private note"));
+        assert_eq!(result["view_url"], link);
+    }
+    for receipt in [added, rename, moved, saved, written] {
+        assert!(receipt.to_string().len() < 1024);
+    }
 }

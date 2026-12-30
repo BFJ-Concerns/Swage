@@ -588,14 +588,14 @@ it("lets a removed approval bundle be added back alongside newly installed tools
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
   vi.mocked(api.saveInstallSecuritySettings).mockResolvedValue(reading);
   component = mount(SecuritySettingsPanel, { target: document.body, props: {
-    choices: { catalogues: [{ catalogue: "tool", choices: [{ value: "fresh" }, { value: "shared" }] }] },
+    choices: { tool_grants: [{ value: "workflow_save" }], catalogues: [{ catalogue: "tool", choices: [{ value: "fresh" }, { value: "shared" }] }] },
     bundles: { review: ["fresh"], shared: ["fresh"] },
   } });
   await settle();
   document.querySelector<HTMLButtonElement>('[aria-label="Remove review approval"]')!.click();
   await settle();
   const select = document.querySelector<HTMLSelectElement>('[aria-label="Tool to require approval"]')!;
-  expect(Array.from(select.options, option => option.value)).toEqual(["", "fresh", "shared", "review"]);
+  expect(Array.from(select.options, option => option.value)).toEqual(["", "fresh", "shared", "workflow_save", "review"]);
   select.value = "review";
   select.dispatchEvent(new Event("change", { bubbles: true }));
   await settle();

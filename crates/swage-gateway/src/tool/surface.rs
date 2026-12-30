@@ -52,6 +52,23 @@ impl SurfaceTool {
             Self::Library => definition::library_parameters(offered),
         }
     }
+
+    /// Both help and dispatch use the fields of the handler's tagged enum.
+    fn variant(&self, action: &str) -> Option<&'static Value> {
+        static WRITE: LazyLock<Value> =
+            LazyLock::new(|| schemars::schema_for!(write::Change).to_value());
+        static LIBRARY: LazyLock<Value> =
+            LazyLock::new(|| schemars::schema_for!(library::Library).to_value());
+        let schema = match self {
+            Self::Read => return None,
+            Self::Write => &WRITE,
+            Self::Library => &LIBRARY,
+        };
+        schema["oneOf"]
+            .as_array()?
+            .iter()
+            .find(|v| v["properties"]["action"]["const"] == action)
+    }
 }
 
 #[async_trait]
@@ -89,18 +106,10 @@ impl Tool for SurfaceTool {
         if let Some(first) = ops.first()
             && ops.iter().all(|op| op.id == first.id)
         {
-            // The handler's tagged enum owns the fields for each change.
-            // Session and surface targets are resolved before deserialising it.
             let action = first.id;
-            let variants = match self {
-                Self::Read => return Some((description, schema)),
-                Self::Write => schemars::schema_for!(write::Change).to_value(),
-                Self::Library => schemars::schema_for!(library::Library).to_value(),
+            let Some(variant) = self.variant(action) else {
+                return Some((description, schema));
             };
-            let variant = variants["oneOf"]
-                .as_array()?
-                .iter()
-                .find(|v| v["properties"]["action"]["const"] == action)?;
             let target = matches!(self, Self::Write) && action != "create";
             schema["properties"].as_object_mut()?.retain(|key, _| {
                 variant["properties"].get(key).is_some()
@@ -124,16 +133,26 @@ impl Tool for SurfaceTool {
     }
 
     fn normalise_call(&self, mut params: Value) -> Value {
-        // A note is addressed by its id on the surface. Its module is
-        // commonly echoed from the open surface but is never an anchor here.
-        if matches!(self, Self::Write)
-            && matches!(
-                params["action"].as_str(),
-                Some("edit_note" | "resolve_note" | "remove_note" | "restore_note")
-            )
-            && let Some(fields) = params.as_object_mut()
+        static WRITE: LazyLock<Value> =
+            LazyLock::new(|| definition::write_parameters(Offered::SurfaceGrant));
+        static LIBRARY: LazyLock<Value> =
+            LazyLock::new(|| definition::library_parameters(Offered::SurfaceGrant));
+        if params.get("operation").is_none()
+            && let Some(action) = params["action"].as_str()
+            && let Some(variant) = self.variant(action)
         {
-            fields.remove("module_id");
+            let target = matches!(self, Self::Write) && action != "create";
+            let schema = if matches!(self, Self::Write) {
+                &WRITE
+            } else {
+                &LIBRARY
+            };
+            swage_tool::normalisation::retain_action_arguments(&mut params, schema, |key| {
+                // The session selects a grant before the handler runs.
+                key == "session_id"
+                    || (target && matches!(key, "surface_id" | "surface_name"))
+                    || variant["properties"].get(key).is_some()
+            });
         }
         params
     }
@@ -160,8 +179,9 @@ impl Tool for SurfaceTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let tool = self.key();
+        let old_call = params.get("action").is_none();
         // Direct callers include existing automation using the original fields.
-        let params = if params.get("action").is_none() && params.get("operation").is_none() {
+        let params = if old_call && params.get("operation").is_none() {
             match self {
                 Self::Read => params,
                 Self::Write => surfaces::old_write(&params).unwrap_or(params),
@@ -185,7 +205,7 @@ impl Tool for SurfaceTool {
         // recovery hint depends on that offer, never the target check.
         let offered = if op.grant.name == ANY
             || gateway
-                .session_dispatcher()
+                .tool_grants()
                 .is_some_and(|d| d.offers_grant(tool, ANY))
         {
             Offered::SurfaceGrant
@@ -206,10 +226,24 @@ impl Tool for SurfaceTool {
             .map_err(|e| failed(tool, e))?
             .ok_or_else(|| invalid(tool, "No such conversation"))?;
         let caller = RouteCaller::from(caller);
+        let full = old_call || gateway.called_by_program();
+        let module = params.get("module_id").cloned();
+        let receipt = |value| write::result(value, module, full, op.grant.name == ANY);
         let result = match self {
             Self::Read => read(state, &session, &params, offered).await,
-            Self::Write => write::run(state, &session, params, &caller, offered).await,
-            Self::Library => return library::run(state, &session, params, &caller).await,
+            Self::Write => write::run(state, &session, params, &caller, offered)
+                .await
+                .map(receipt),
+            Self::Library => {
+                // Opening or copying an entry is how a caller gets its
+                // contents. Relabelling one need not return them again.
+                let entry = library::run(state, &session, params, &caller).await?;
+                return Ok(if op.id == "update" {
+                    receipt(entry)
+                } else {
+                    entry
+                });
+            }
         };
         session_surface_result(tool, state, &session, result).await
     }
@@ -286,9 +320,13 @@ async fn surface_in_session(
         .get_page(surface_id)
         .await
         .map_err(|error| failed(tool, error))?
-        .filter(|page| page.session_id == session.id || offered == Offered::SurfaceGrant)
         .ok_or_else(|| invalid(tool, format!("no surface with id {surface_id}")))?;
     if surface.session_id != session.id {
+        if offered == Offered::OwnGrant {
+            return Err(
+                failed(tool, "That surface belongs to another conversation.").before_execution(),
+            );
+        }
         return Err(invalid(
             tool,
             "That surface belongs to another conversation. A call for another conversation needs its session_id.",

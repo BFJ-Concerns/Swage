@@ -901,8 +901,9 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
              (its token budget ran out) or `interrupted_without_resume`, with the error or \
              the reason beside it. `workers` \
              sorts every worker the run dispatched into `done`, `failed`, `cut_short` and \
-             `unsettled`, each with the directory it worked in. A worktree made for a \
-             worker is still there only where the run ended without returning. Such a run \
+             `unsettled`, each with the directory it worked in. A completed worker's \
+             worktree stays on disk if it has changes or new commits. An unchanged one \
+             is removed when the worker finishes. A run that ended without returning \
              has the output of its completed workers in `partial_results`: work that can \
              be recovered, and never the run's result. \
              For a run that has not ended it gives the workers' records so far.",

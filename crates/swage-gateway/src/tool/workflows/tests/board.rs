@@ -136,7 +136,8 @@ async fn a_worker_grant_only_reaches_the_board_that_admitted_the_session() {
         call(
             WORKFLOW_INSPECT,
             json!({
-                "view":"discussions","post_id":id,"discussion_id":id,"run_id":run,"any_topic":true
+                "view":"discussions","post_id":id,"discussion_id":id,"run_id":run,
+                "any_topic":true,"for_person":false,"worker_id":""
             })
         )
         .await

@@ -224,7 +224,8 @@ pub trait ToolExecutionStrategy: Send + Sync {
 
     /// Have `tool` for this call of it, which the grants gave `refusal` for:
     /// `Ok` where the turn now has it. `reviewed` says that the call goes on
-    /// to a question of its own.
+    /// to a question of its own. A strategy can require that same review
+    /// when the person has listed the tool since the turn began.
     async fn have_tool(
         &self,
         _tool: &dyn Tool,
@@ -232,7 +233,7 @@ pub trait ToolExecutionStrategy: Send + Sync {
         _ctx: &dyn ToolContext,
         _reviewed: bool,
         refusal: ToolError,
-    ) -> Result<(), ToolError> {
+    ) -> Result<PermissionCheckResult, ToolError> {
         Err(refusal)
     }
 
@@ -245,8 +246,8 @@ pub trait ToolExecutionStrategy: Send + Sync {
         _params: &Value,
         _ctx: &dyn ToolContext,
         _reviewed: bool,
-    ) -> Result<(), ToolError> {
-        Ok(())
+    ) -> Result<PermissionCheckResult, ToolError> {
+        Ok(PermissionCheckResult::Allowed)
     }
 
     /// The tools the turn has beside its grants, for the model to be offered
@@ -1152,12 +1153,24 @@ impl ToolDispatcher {
             return self.definitions_beside(|_| false);
         };
         let is_sent = |name: &str| sent.iter().any(|definition| definition["name"] == name);
-        // What the turn has taken since is not in the list it opened with.
-        let taken = self
-            .definitions_beside(is_sent)
-            .into_iter()
-            .filter(|definition| !definition["name"].as_str().is_some_and(is_sent));
-        sent.iter().cloned().chain(taken).collect()
+        // Taking another grant can widen a tool that was already sent.
+        // Keep the opening's order and any withdrawn definitions.
+        let mut definitions = sent.clone();
+        for fresh in self.definitions_beside(is_sent) {
+            let Some(name) = fresh["name"].as_str() else {
+                continue;
+            };
+            if let Some(prior) = definitions.iter_mut().find(|d| d["name"] == name) {
+                if operation::operations(name).is_some()
+                    && operation::of_tool(name).any(|key| self.has_taken(key))
+                {
+                    *prior = fresh;
+                }
+            } else {
+                definitions.push(fresh);
+            }
+        }
+        definitions
     }
 
     /// The offered tools' definitions for a request that also lists the tools
@@ -1337,39 +1350,42 @@ impl ToolDispatcher {
         // creating the approval request record, and re-dispatching once the
         // human approves. PermissionDenied short-circuits via the ? operator.
         let policy = self.call_policy.as_ref();
-        let goes_on_to_a_question = |review: &Result<PermissionCheckResult, ToolError>| {
-            matches!(review, Ok(PermissionCheckResult::RequiresApproval { .. }))
-        };
-        let review = match review_call(&self.permissions, policy, tool.as_ref(), &params) {
-            // Calling a tool names it, so a run that can take one it was not
-            // given has it now, and the call is reviewed as one of a tool it
-            // was given.
+        let review = review_call(&self.permissions, policy, tool.as_ref(), &params);
+        let (mut review, refusal) = match review {
             Err(refusal @ ToolError::PermissionDenied { .. }) => {
-                let Some(strategy) = &self.execution_strategy else {
-                    return Err(refusal);
-                };
-                if operation::named_only(key) {
+                if self.execution_strategy.is_none() || operation::named_only(key) {
                     return Err(refusal);
                 }
+                // Naming a tool can give the turn its grant. The call
+                // still meets every review it would under that grant.
                 let mut grants = self.permissions.clone();
                 grants.allow.push(key.to_owned());
-                let review = review_call(&grants, policy, tool.as_ref(), &params);
-                let reviewed = goes_on_to_a_question(&review);
-                strategy
-                    .have_tool(tool.as_ref(), &params, ctx, reviewed, refusal)
-                    .await?;
-                review
+                (
+                    review_call(&grants, policy, tool.as_ref(), &params),
+                    Some(refusal),
+                )
             }
-            review => {
-                if let (Ok(_), Some(strategy)) = (&review, &self.execution_strategy) {
-                    let reviewed = goes_on_to_a_question(&review);
+            Err(error) => return Err(error),
+            other => (other, None),
+        };
+        if let Some(strategy) = &self.execution_strategy {
+            let reviewed = matches!(review, Ok(PermissionCheckResult::RequiresApproval { .. }));
+            let live = match refusal {
+                Some(reason) => {
+                    strategy
+                        .have_tool(tool.as_ref(), &params, ctx, reviewed, reason)
+                        .await?
+                }
+                None => {
                     strategy
                         .have_granted_tool(tool.as_ref(), &params, ctx, reviewed)
-                        .await?;
+                        .await?
                 }
-                review
+            };
+            if matches!(review, Ok(PermissionCheckResult::Allowed)) {
+                review = Ok(live);
             }
-        };
+        }
         match review? {
             PermissionCheckResult::Allowed => {}
             PermissionCheckResult::RequiresApproval {

@@ -59,6 +59,7 @@ use swage_protocol::client::resource::{
 use swage_storage::{DecidedFor, Decision, ResourceDecision};
 use swage_tool::context::ToolContext;
 use swage_tool::operation;
+use swage_tool::permission::PermissionCheckResult;
 use swage_tool::question::{QuestionError, ToolQuestion};
 use swage_tool::run_access::{
     ABOUT_REFUSED, NEEDS, REFUSED, RunAccess, about_refused, names_needs,
@@ -1017,6 +1018,40 @@ impl TurnAccess {
     /// The current standing of `name` under this turn's limits.
     pub(crate) async fn tool_standing(&self, name: &str) -> Standing {
         self.now().await.standing(&tool_named(name))
+    }
+
+    /// A late question about an action or a particular version must go
+    /// through the call review too. Asking for the named resource would
+    /// give the turn every action, or every version, on one yes.
+    pub(crate) async fn review_for_dispatch(
+        &self,
+        reviewed: bool,
+        call: NamingCall<'_>,
+    ) -> Result<PermissionCheckResult, ToolError> {
+        let key = call.grant()?;
+        if !reviewed
+            && !self.skips_questions()
+            && (matches!(
+                swage_tool::approval_subject::approval_subject(call.tool, call.arguments),
+                QuestionSubject::ToolCall {
+                    action: Some(_),
+                    ..
+                }
+            ) || (call.tool.version_review().is_some() && call.ctx.call_admission().is_some()))
+            && self.tool_standing(key).await == Standing::MustAsk
+        {
+            let timer = self
+                .tool_rules()
+                .require_approval
+                .into_iter()
+                .find(|entry| entry.tool_name == key);
+            return Ok(PermissionCheckResult::RequiresApproval {
+                timeout_secs: timer.as_ref().and_then(|entry| entry.timeout_secs),
+                timeout_policy: timer.and_then(|entry| entry.timeout_policy),
+            });
+        }
+        self.have_tool(reviewed, call).await?;
+        Ok(PermissionCheckResult::Allowed)
     }
 
     /// Have `tool`, which the turn's grants do not reach, for the call that

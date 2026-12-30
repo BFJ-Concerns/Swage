@@ -155,8 +155,8 @@ pub(in crate::tool) async fn parked(
     ctx: &dyn ToolContext,
     result: &mut Value,
 ) -> Result<(), ToolError> {
-    let reads = may_read(ctx, Grant::Status) || may_read(ctx, Grant::Workflow);
-    if result["state"] != "parked" || !(reads || may_read(ctx, Grant::Hold)) {
+    let reads = may_read(ctx, Grant::Status).await || may_read(ctx, Grant::Workflow).await;
+    if result["state"] != "parked" || !(reads || may_read(ctx, Grant::Hold).await) {
         return Ok(());
     }
     let run = id(&result["id"], WORKFLOW_RUN, "run_id")?;

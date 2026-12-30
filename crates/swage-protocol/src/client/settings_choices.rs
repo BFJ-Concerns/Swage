@@ -138,6 +138,11 @@ pub struct OfferedCatalogue {
 #[serde(deny_unknown_fields)]
 pub struct SettingsChoicesResponse {
     pub catalogues: Vec<OfferedCatalogue>,
+    /// Additional names accepted in permission rules and bundles. These
+    /// name parts of tools and cannot be selected as a plugin's tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub tool_grants: Vec<SettingsChoice>,
     /// Previously declared plugin tools absent from the picker. Their
     /// names still have meaning in a rule when a bundle is renamed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +184,7 @@ mod tests {
     #[test]
     fn a_response_answers_for_a_catalogue_it_lacks_with_nothing() {
         let response = SettingsChoicesResponse {
+            tool_grants: vec![],
             unavailable_tool_names: None,
             catalogues: vec![OfferedCatalogue {
                 catalogue: SettingsCatalogue::Tool,
