@@ -1710,12 +1710,11 @@ pub(crate) fn build_tool_dispatcher_with_browser(
 ) -> crate::tool::ToolDispatcher {
     use crate::tool::{
         Tool, agent_definition::AgentDefinitionTool, browser::browser_tools,
-        hold::WorkflowHoldTool, knowledge::KnowledgeCiteTool,
-        knowledge::KnowledgeCurateOrientationTool, knowledge::KnowledgeCurateTool,
-        knowledge::KnowledgeOrientTool, knowledge::KnowledgeRecordTool,
-        knowledge::KnowledgeSearchTool, memory::MemoryDeleteTool, memory::MemoryEditTool,
-        memory::MemoryReadTool, memory::MemorySaveTool, memory::MemoryWriteTool,
-        run_event::RunEventPostTool, schedule::ScheduleTool, schedule::WakeMeLaterTool,
+        knowledge::KnowledgeCiteTool, knowledge::KnowledgeCurateOrientationTool,
+        knowledge::KnowledgeCurateTool, knowledge::KnowledgeOrientTool,
+        knowledge::KnowledgeRecordTool, knowledge::KnowledgeSearchTool, memory::MemoryDeleteTool,
+        memory::MemoryEditTool, memory::MemoryReadTool, memory::MemorySaveTool,
+        memory::MemoryWriteTool, schedule::ScheduleTool, schedule::WakeMeLaterTool,
         session_variable::SessionVariableTool, surface::SurfaceLibraryTool,
         surface::SurfaceReadTool, surface::SurfaceWriteTool, task_definition::TaskDefinitionTool,
         web_search::WebSearchTool,
@@ -1734,11 +1733,10 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(SurfaceLibraryTool),
         Arc::new(crate::tool::model_list::ModelListTool),
         Arc::new(crate::tool::skill_activate::SkillActivateTool),
-        Arc::new(crate::tool::workflow_list::WorkflowListTool),
+        Arc::new(crate::tool::workflows::SCRIPTS),
         Arc::new(crate::tool::workflow_run::WorkflowRunTool),
-        Arc::new(crate::tool::workflow_run_account::WorkflowRunAccountTool),
-        Arc::new(crate::tool::workflow_run_status::WorkflowRunStatusTool),
-        Arc::new(crate::tool::workflow_save::WorkflowSaveTool),
+        Arc::new(crate::tool::workflows::INSPECT),
+        Arc::new(crate::tool::workflows::CONTROL),
         // The operator's memory follows the calling session's scope on the
         // gateway host: every session may read; the curator alone holds the
         // whole-entry write (`Tool::platform_holder`); the agent a person is
@@ -1762,8 +1760,6 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(crate::tool::plugin_settings::PluginSettingsTool),
         Arc::new(TaskDefinitionTool),
         Arc::new(WakeMeLaterTool),
-        Arc::new(RunEventPostTool),
-        Arc::new(WorkflowHoldTool),
         Arc::new(SessionVariableTool),
         Arc::new(crate::tool::session_effort::SessionEffortTool),
         Arc::new(crate::tool::login::LoginTool),
@@ -1782,7 +1778,11 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     ]);
 
     // The resources whose tools are made from the routes their screens call.
-    base_tools.extend(crate::tool::resource::resource_tools());
+    base_tools.extend(
+        crate::tool::resource::resource_tools()
+            .into_iter()
+            .filter(|tool| !matches!(tool.name(), "workflow" | "workflow_question")),
+    );
 
     let base_tools = if include_browser {
         let mut tools = base_tools;
@@ -5725,7 +5725,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_tool_dispatcher_registers_workflow_list_tool() {
+    async fn build_tool_dispatcher_registers_workflow_scripts() {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let dispatcher = build_tool_dispatcher(
@@ -5733,12 +5733,7 @@ mod tests {
             storage as Arc<dyn swage_storage::store::Storage>,
         );
 
-        assert!(
-            dispatcher
-                .registry()
-                .get(crate::tool::workflow_list::WORKFLOW_LIST_TOOL)
-                .is_some()
-        );
+        assert!(dispatcher.registry().get("workflow_scripts").is_some());
     }
 
     #[tokio::test]
