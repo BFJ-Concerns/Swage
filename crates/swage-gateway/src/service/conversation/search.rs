@@ -340,7 +340,7 @@ fn exclude_transcript_copies(message: &mut MessageView) {
             continue;
         }
         let operation = arguments.get("operation").and_then(Value::as_str);
-        if tool == crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL {
+        if crate::tool::tool_result_read::is_result_read(tool, arguments) {
             if let Some(fields) = result.as_object_mut() {
                 fields.remove("output");
             }

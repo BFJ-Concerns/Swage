@@ -506,6 +506,62 @@ async fn an_agent_is_told_of_the_shell_that_serves_it() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_gives_the_default_limit_of_the_machine_running_it() {
+    journey(async {
+        let files = Files::new();
+        let client = ResolvedConfig::default();
+        for shell in ["shell", "shell_read_only", "shell_list_only"] {
+            for paired in [false, true] {
+                let mut config = granted(&[shell], &[]);
+                config.runtime.tools.shell_timeout_secs = 60;
+                let expected = if paired {
+                    client.runtime.tools.shell_timeout_secs
+                } else {
+                    60
+                };
+                let (provider, requests) =
+                    CapturingProvider::new("looks", vec![text_round("Done.")]);
+                let requests = turn_of(
+                    provider,
+                    &requests,
+                    0,
+                    tools_of(&config, true),
+                    paired.then(|| {
+                        swage_gateway::startup::workspace_tools(
+                            &client,
+                            ShellEnvironment::Inherited,
+                        )
+                    }),
+                    config,
+                    &files.project(),
+                )
+                .await;
+                let declaration = requests[0]
+                    .tool_definitions
+                    .iter()
+                    .find(|tool| tool["name"] == shell)
+                    .unwrap_or_else(|| panic!("missing {shell} with paired={paired}"));
+                let limit = &declaration["parameters"]["properties"]["timeout_secs"];
+                let numbers: Vec<_> = limit["description"]
+                    .as_str()
+                    .unwrap()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter_map(|number| number.parse::<u64>().ok())
+                    .collect();
+                assert!(
+                    numbers.contains(&expected),
+                    "{shell} with paired={paired}: {limit}"
+                );
+                if paired {
+                    assert!(!numbers.contains(&60), "{shell}: {limit}");
+                }
+            }
+        }
+    })
+    .await;
+}
+
 /// A tool an agent has and was not told of is told to it once a call names it.
 #[tokio::test(flavor = "multi_thread")]
 async fn naming_a_tool_the_agent_was_not_told_of_has_it_told() {
@@ -868,9 +924,16 @@ async fn the_rest_of_a_long_result_is_read_with_a_tool_the_agent_has() {
         ] {
             for (gateway, paired) in machines {
                 // On a paired machine an ordinary command waits for a yes.
-                if shell == "shell" && paired.is_some() {
-                    continue;
-                }
+                let shell = if shell == "shell" && paired.is_some() {
+                    if allow == ["shell"] {
+                        continue;
+                    }
+                    // The wildcard still permits listing. The paired machine
+                    // cannot run the general shell without asking.
+                    "shell_list_only"
+                } else {
+                    shell
+                };
                 let what = format!("{allow:?}, gateway {gateway}, paired {paired:?}");
                 let mut config = granted(&allow, &deny);
                 config.runtime.tools.max_output_bytes = 3000;
@@ -1893,6 +1956,42 @@ async fn file_tools_follow_symlinks_before_dotdot_matching_search() {
                 "{requested}"
             );
         }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_paired_edit_names_the_reader_available_to_the_agent() {
+    journey(async {
+        let files = Files::new();
+        let mut config = granted(&["file_edit"], &[]);
+        config.permission_preset =
+            swage_protocol::client::permission::PermissionPreset::Unrestricted;
+        let edit = json!({"changes": [{
+            "path": "src/two.txt",
+            "edits": [{"type":"replace", "old_text":"missing", "new_text":"updated"}]
+        }]});
+        let (provider, requests) = CapturingProvider::new(
+            "looks",
+            vec![call(0, "file_edit", edit), text_round("Done.")],
+        );
+        let requests = turn_of(
+            provider,
+            &requests,
+            1,
+            tools_of(&config, true),
+            Some(tools_of(&config, true)),
+            config,
+            &files.project(),
+        )
+        .await;
+        let result = answer(&requests, 0);
+        assert!(told_of(&requests[1]).contains(&"shell_read_only"));
+        assert!(result.contains("shell_read_only"), "{result}");
+        assert_eq!(
+            std::fs::read_to_string(files.project().join("src/two.txt")).unwrap(),
+            "fn second_error() {}\n"
+        );
     })
     .await;
 }

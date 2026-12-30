@@ -129,7 +129,7 @@ impl OrientationCardStore for SqliteStorage {
         let query = query
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_owned);
+            .map(|words| super::quoted_search_terms(words).join(" "));
         self.with_conn(move |conn| {
             let sql = if query.is_some() {
                 "SELECT c.id FROM orientation_card_fts f JOIN orientation_cards c ON c.rowid=f.rowid LEFT JOIN orientation_card_lifecycle l ON l.card_id=c.id WHERE c.topic_id=?1 AND l.id IS NULL AND orientation_card_fts MATCH ?2 ORDER BY bm25(orientation_card_fts), c.created_at DESC LIMIT ?3"

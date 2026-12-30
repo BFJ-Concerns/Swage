@@ -434,11 +434,18 @@ pub async fn execute_on_remote_device(
     )
     .await;
 
+    // Keep the prepared device context intact. A fresh snapshot of the
+    // generic context would lose the reader chosen for a failed edit.
+    let context = ctx
+        .as_any()
+        .downcast_ref::<swage_protocol::device::SerializableToolContext>()
+        .cloned()
+        .unwrap_or_else(|| serialise_tool_context(ctx));
     let sent = link.outbound.send(GatewayFrame::Operation {
         correlation_id,
         tool_name: tool_name.to_string(),
         params: params.clone(),
-        context: Box::new(serialise_tool_context(ctx)),
+        context: Box::new(context),
     });
     if sent.is_err() {
         in_flight.settled = true;

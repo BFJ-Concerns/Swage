@@ -78,8 +78,15 @@ pub(super) fn reading_as(tool: &str, arguments: &Value, cap: usize) -> Option<Va
             _ => return None,
         }
     }
+    let path = path?;
+    // A file page must retain its own continuation. Only a kept stream
+    // receives that treatment from a shell. A plain path also serves as
+    // a request for the name to suggest after an edit fails.
+    if arguments.get("offset_bytes").is_some() && !super::lone_command::is_saved_output(path) {
+        return None;
+    }
     let command = Stretch {
-        path: path?.to_owned(),
+        path: path.to_owned(),
         from,
         length: cap as u64,
     }
@@ -89,6 +96,10 @@ pub(super) fn reading_as(tool: &str, arguments: &Value, cap: usize) -> Option<Va
 
 #[async_trait]
 impl Tool for ShellTool {
+    fn continuation_fields(&self) -> &[&str] {
+        &["stdout_follow_up", "stderr_follow_up", "follow_up"]
+    }
+
     fn stands_in_for(&self, tool: &str, arguments: &Value) -> Option<Value> {
         reading_as(tool, arguments, self.max_output_bytes)
     }
@@ -124,11 +135,17 @@ impl Tool for ShellTool {
          is false `diagnostic`, which says what ended the command. One ended at its time \
          limit (`timed_out`), or stopped before it finished, comes back `partial`, with \
          what it had written where that could be collected. Whatever it changed stays \
-         changed, so check that before you run it again. A stream too long to return is \
-         cut in the middle, and one that is not UTF-8 shows the wrong bytes replaced. Its \
-         `stdout_artifact_path` or `stderr_artifact_path` then names a file holding all of \
-         it, and where that is text `stdout_follow_up` or `stderr_follow_up` gives the \
-         call that reads it: use that to see the rest, not the command again.\n\n\
+         changed, so check that before you run it again. A stream too long to return \
+         shows its beginning and its end, with a line between them that says how much was \
+         left out, and one that is not UTF-8 shows the wrong bytes replaced. Where it \
+         could be saved, `stdout_artifact_path` or `stderr_artifact_path` names the file \
+         that holds all of it that was collected. To read what was left out, make the \
+         call in `stdout_follow_up` or `stderr_follow_up` as it is given, with the tool \
+         and the arguments it names: it starts where the shown beginning stops, and the \
+         result of each part gives the call for the next. Do not run the command again to \
+         see its output, and do not work out a place to read from yourself. Where a \
+         stream was cut and the result gives no such call, it was not kept as text you \
+         can read back, so narrow the command if it is safe to run again.\n\n\
          A program can fetch a stored login as it runs. `swage-login NAME` prints the \
          password, token or key, or the one-time code valid now, and `swage-login \
          --username NAME` the user name kept with it. NAME is the name `login` lists, with \
@@ -174,12 +191,7 @@ impl Tool for ShellTool {
                     "type": "string",
                     "description": "Shell source for `sh`. Standard input is empty unless redirected."
                 },
-                "timeout_secs": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_SHELL_TIMEOUT_SECS,
-                    "description": format!("Time limit in whole seconds, from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit for {} seconds here, or a paired device's own setting.", self.timeout.as_secs())
-                },
+                "timeout_secs": super::call_limits::timeout_schema(Some(self.timeout)),
                 (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },
             "additionalProperties": false,
@@ -195,6 +207,8 @@ impl Tool for ShellTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let command = shell_command(&params, self.name())?;
         let timeout = shell_timeout(&params, self.timeout)?;
+        let page = super::lone_command::Stretch::saved_page(command, self.max_output_bytes);
+        let command = page.as_ref().map_or(command, |page| page.command.as_str());
         let mut process = Command::new("sh");
         if let ShellEnvironment::Constructed = self.environment {
             swage_sandbox::construct_environment(
@@ -210,7 +224,15 @@ impl Tool for ShellTool {
             .current_dir(ctx.working_directory())
             .stdin(std::process::Stdio::null());
         let _search = with_search(&mut process);
-        run_process(process, self.name(), timeout, self.max_output_bytes, ctx).await
+        run_process(
+            process,
+            self.name(),
+            timeout,
+            self.max_output_bytes,
+            ctx,
+            page,
+        )
+        .await
     }
 }
 
@@ -242,6 +264,7 @@ pub(super) async fn run_process(
     timeout: Duration,
     cap: usize,
     ctx: &dyn ToolContext,
+    page: Option<super::lone_command::SavedPage>,
 ) -> Result<Value, ToolError> {
     let mut attended = super::attend_program(ctx, name)?;
 
@@ -278,7 +301,10 @@ pub(super) async fn run_process(
         }
     };
 
-    let mut stdout = Capture::sharing(cap, "stdout.txt");
+    let mut stdout = match &page {
+        Some(page) => Capture::leading(page.wanted, "stdout.txt"),
+        None => Capture::sharing(cap, "stdout.txt"),
+    };
     let mut stderr = Capture::sharing(cap, "stderr.txt");
     let out = child.stdout.take().expect("stdout was piped");
     let err = child.stderr.take().expect("stderr was piped");
@@ -352,7 +378,27 @@ pub(super) async fn run_process(
         result["partial"] = json!(true);
         result["output_incomplete"] = json!(reason);
     }
-    report_streams(ctx, stdout, stderr, cap, &mut result).await;
+    if let Some(page) = page {
+        // Surrounding bytes are private to the decoder even on interruption.
+        if result["success"] == true && result["partial"] != true && stderr.is_empty() {
+            let mut fields = page.result(stdout.page_bytes());
+            result
+                .as_object_mut()
+                .expect("command_result returns an object")
+                .append(fields.as_object_mut().expect("a file page is an object"));
+        } else {
+            report_streams(
+                ctx,
+                Capture::sharing(cap, "stdout.txt"),
+                stderr,
+                cap,
+                &mut result,
+            )
+            .await;
+        }
+    } else {
+        report_streams(ctx, stdout, stderr, cap, &mut result).await;
+    }
     if let Some(stop) = attended {
         stop.answered();
     }
@@ -1095,6 +1141,94 @@ mod tests {
         assert_eq!(share_output_limit(100, 2, 10), (8, 2));
         assert_eq!(share_output_limit(2, 100, 10), (2, 8));
         assert_eq!(share_output_limit(100, 100, 11), (6, 5));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_read_uses_the_available_machine_without_another_question() {
+        use crate::tool::{
+            ToolDispatcher,
+            looking_shell::{LookingShellTool, Sees},
+        };
+        use std::sync::Arc;
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        for (sandboxed, asks, has_reader, expected) in [
+            (false, false, true, "shell_read_only"),
+            (true, true, true, "shell_read_only"),
+            (false, false, false, "shell"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = ctx_in_dir_with_ids(&dir);
+            let settings = swage_config::ToolConfig {
+                max_output_bytes: 4,
+                ..Default::default()
+            };
+            let tools: Vec<Arc<dyn Tool>> = vec![
+                Arc::new(ShellTool::new(&settings, ShellEnvironment::Inherited)),
+                Arc::new(LookingShellTool::new(Sees::Contents, &settings)),
+            ];
+            let d = ToolDispatcher::allow_all(tools)
+                .with_advertisement_filter(Arc::new(move |t| has_reader || t.name() == "shell"))
+                .with_call_policy(TurnCallPolicy {
+                    session: SessionPolicy {
+                        preset: PermissionPreset::Workspace,
+                        ask_before_changes: asks,
+                        sandbox_enabled: true,
+                        skip_questions: false,
+                        allow_unanswered_unattended: false,
+                    },
+                    attendance: TurnAttendance::Attended,
+                    sandboxed,
+                });
+            let first = d
+                .dispatch_approved(
+                    "shell",
+                    json!({"command":"printf abcdefghij"}),
+                    &ctx,
+                    "agent",
+                )
+                .await
+                .unwrap()
+                .result;
+            assert_eq!(first["stdout_follow_up"]["tool"], expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shell_alone_can_follow_each_character_of_a_saved_stream() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in_dir_with_ids(&dir);
+        let d = crate::tool::ToolDispatcher::allow_all([Arc::new(ShellTool {
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 1,
+            environment: ShellEnvironment::Inherited,
+        }) as Arc<dyn Tool>]);
+        let source = "A🍎ü金Z";
+        let first = d
+            .dispatch(
+                "shell",
+                json!({"command": format!("printf '{source}'")}),
+                &ctx,
+                "agent",
+            )
+            .await
+            .unwrap()
+            .result;
+        assert!(first["output"].as_str().unwrap().starts_with('A'));
+        let mut next = first["stdout_follow_up"].clone();
+        for character in source.chars().skip(1) {
+            assert_eq!(next["tool"], "shell");
+            let page = d
+                .dispatch("shell", next["arguments"].clone(), &ctx, "agent")
+                .await
+                .unwrap()
+                .result;
+            assert_eq!(page["output"], character.to_string());
+            next = page["follow_up"].clone();
+        }
+        assert!(next.is_null());
     }
 
     #[tokio::test(flavor = "multi_thread")]

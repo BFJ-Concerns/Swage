@@ -481,6 +481,7 @@ fn normalise_lexically(path: &Path) -> PathBuf {
 /// Snapshot an opaque context into the serialisable wire representation.
 pub fn serialise_tool_context(ctx: &dyn ToolContext) -> SerializableToolContext {
     SerializableToolContext {
+        file_reader: None,
         agent_id: ctx.agent_id().to_owned(),
         session_id: ctx.session_id().to_owned(),
         working_directory: ctx.working_directory().to_owned(),

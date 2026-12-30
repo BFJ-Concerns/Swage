@@ -50,6 +50,10 @@ impl Default for UrlFetchTool {
 
 #[async_trait]
 impl Tool for UrlFetchTool {
+    fn continuation_fields(&self) -> &[&str] {
+        &["follow_up", "raw_body_follow_up"]
+    }
+
     fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
@@ -520,7 +524,12 @@ fn fetch_html_output_value(
     let mut value = truncated_output_value(text, max_output_bytes);
     describe_retained_body(&mut value, retained);
     if body_cut {
-        note_cut(&mut value, TextCut::Leading {});
+        note_cut(
+            &mut value,
+            TextCut::Leading {
+                replacement_widths: Vec::new(),
+            },
+        );
         value["truncated"] = json!(true);
         value["total_bytes"] = json!(total_body_bytes);
         value["raw_body_follow_up"] = file_read_follow_up(retained.artifact_path);
