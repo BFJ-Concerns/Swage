@@ -12,7 +12,7 @@ measurement, with no search service set up:
   and `[tools]` with `allow = ["*", "workflow", "workflow_question"]` and
   `deny = []` (`--settings`). Those two named grants add operations to the
   workflow tools. With just the wildcard and email on, tool definitions
-  cost 41,624 tokens and the request costs 43,672.
+  cost 41,873 tokens and the request costs 43,921.
 
 The four workflow tools together cost 3,086 tokens on a fresh install
 and 3,897 with both named grants. The nine tools they replace cost
@@ -25,14 +25,14 @@ which each count the start of a request.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,300 | 1,366 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,282 | 1,369 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 57 tools, each below | 41,624 | 42,435 |
-| **everything** |  | 43,603 | 44,480 |
+| tool definitions | 56 tools, each below | 41,873 | 42,684 |
+| **everything** |  | 43,834 | 44,732 |
 
 ## The tools
 
@@ -40,28 +40,28 @@ which each count the start of a request.
 |---|---:|---:|
 | `schedule` | 3,518 | 3,518 |
 | `security_settings` | 2,406 | 2,406 |
-| `model_provider` | 2,257 | 2,257 |
-| `conversation` | 1,752 | 1,752 |
-| `topic` | 1,453 | 1,453 |
-| `agent_definition` | 1,375 | 1,375 |
-| `surface` | 1,250 | 1,250 |
+| `model_provider` | 2,301 | 2,301 |
+| `conversation` | 1,781 | 1,781 |
+| `agent_definition` | 1,662 | 1,662 |
+| `surface_write` | 1,324 | 1,324 |
+| `topic` | 1,267 | 1,267 |
 | `plugin_package` | 1,155 | 1,155 |
 | `pending_question` | 1,147 | 1,147 |
 | `workflow_inspect` | 1,122 | 1,376 |
 | `secret` | 1,074 | 1,074 |
+| `settings` | 1,059 | 1,059 |
 | `shell` | 1,046 | 1,046 |
 | `login` | 1,022 | 1,022 |
-| `settings` | 996 | 996 |
 | `file_edit` | 900 | 900 |
 | `task_definition` | 891 | 891 |
 | `turn_graph` | 879 | 879 |
 | `conversation_turn` | 851 | 851 |
 | `delegate` | 849 | 849 |
+| `surface_library` | 846 | 846 |
 | `administrator_command` | 813 | 813 |
 | `browser_act` | 739 | 739 |
 | `workflow_run` | 736 | 731 |
 | `plugin_settings` | 735 | 735 |
-| `surface_write` | 734 | 734 |
 | `workflow_scripts` | 627 | 782 |
 | `remembered_answer` | 625 | 625 |
 | `python_execute` | 611 | 611 |
@@ -70,13 +70,13 @@ which each count the start of a request.
 | `recovery_export` | 579 | 579 |
 | `skill` | 578 | 578 |
 | `browser_hand_over` | 545 | 545 |
-| `session_effort` | 520 | 520 |
+| `session_effort` | 535 | 535 |
 | `url_fetch` | 476 | 476 |
 | `file_write` | 468 | 468 |
 | `file_read` | 448 | 448 |
 | `model_list` | 435 | 435 |
+| `surface_read` | 414 | 414 |
 | `memory_save` | 405 | 405 |
-| `surface_library` | 384 | 384 |
 | `browser_navigate` | 383 | 383 |
 | `knowledge_record` | 369 | 369 |
 | `memory_edit` | 355 | 355 |
@@ -86,7 +86,6 @@ which each count the start of a request.
 | `material_read` | 227 | 227 |
 | `skill_activate` | 222 | 222 |
 | `knowledge_search` | 220 | 220 |
-| `surface_read` | 219 | 219 |
 | `memory_read` | 211 | 211 |
 | `memory_delete` | 165 | 165 |
 | `knowledge_curate` | 158 | 158 |
