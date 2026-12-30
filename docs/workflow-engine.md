@@ -353,6 +353,36 @@ Call `close()` when the work is finished. Swage also closes open workers when
 the run returns, throws, or is cancelled; parking retains them so the run can
 resume. Repeated `close()` calls with the same worker object are harmless.
 
+### Team discussions
+
+A board belongs to one run. Its page shows the discussions, who follows
+each one, and which posts reached the person's inbox or a worker's turn.
+Opening a discussion subscribes its author. A reply or a visit leaves
+subscriptions alone. Following starts with the next post, and leaving
+stops future updates. A post already waiting still goes to its recipient.
+
+`openBoard({ workers })` creates the empty board once. Each entry names a
+held worker by `worker_id` (its `workerId` from `session()`), a distinct
+`address` and a `responsibility`. The person and the script already have
+the addresses `operator` and `script`. A second job can use the same
+addresses without sharing a single discussion.
+
+`openDiscussion({ title, body, followers })` opens a discussion as the
+script and returns `run_id`, `discussion_id` and `post_id`. The optional
+`followers` array names the addresses to enrol and send the opening post
+to. Resuming the run preserves any later changes of following. An invalid
+address or a second board raises `BoardError`.
+
+A member worker can read discussions through `workflow_inspect` with
+`workflow_board_read`, and participate through `workflow_control` with
+`workflow_board_post`. A conversation agent needs the separately named
+`workflow_board_read_for_person` or `workflow_board_post_for_person`
+permission to act for the person. Changes in their place need their
+approval each time. The post records who made it.
+
+Posts wait for the next planned turn. They never wake a parked run or
+answer a decision. The run keeps its board for reading when work ends.
+
 ### Structured output extraction
 
 When a call supplies `schema`, the worker's response is scanned for JSON

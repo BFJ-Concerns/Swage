@@ -119,6 +119,7 @@ pub(crate) use runtime_launch::effort_capability_for_model;
 use runtime_launch::{RuntimeLaunch, launch_turn_runtime};
 pub(crate) use runtime_launch::{
     model_output_limit, requested_effort, resolve_turn_effort, served_effort, settle_output_limit,
+    tools_withheld,
 };
 use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,
@@ -1120,6 +1121,18 @@ async fn coordinate_turn(
     // Skill discovery, topic memory loading, and assembly search paths all use
     // the root retained when this application state was constructed.
     let swage_root = resolve_swage_root(state);
+
+    // Only an admitted, planned worker call can collect board updates.
+    // A fallback reuses the message the first attempt already recorded.
+    let content =
+        if workflow_run_id.is_some() && agent_call_scope.is_some() && !reuse_persisted_input {
+            Box::pin(crate::workflow::with_board_posts(
+                state, &session, &config, content,
+            ))
+            .await?
+        } else {
+            content
+        };
 
     // Step 4: Ensure the turn exists before any hook execution so the raw
     // input is recorded durably even when inbound processing blocks the turn.

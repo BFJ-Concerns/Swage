@@ -817,11 +817,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             });
         }
         if let Some(state) = &self.app_state {
-            if tool.name() == "workflow_control" {
-                if let Some(call) = crate::tool::workflows::stand_in_call(state, params).await? {
-                    crate::tool::resource::refuse_own_work(state, "workflow_question", &call, ctx)
-                        .await?;
-                }
+            if matches!(tool.name(), "workflow_control" | "workflow_inspect") {
+                crate::tool::workflows::check_before_review(state, tool.name(), params, ctx)
+                    .await?;
             } else {
                 crate::tool::resource::refuse_own_work(state, tool.name(), params, ctx).await?;
             }

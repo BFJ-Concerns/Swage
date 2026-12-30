@@ -12,6 +12,9 @@ import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
 import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
 import type { ApprovalListResponse } from "./ApprovalListResponse";
 import type { AttachedMaterialsResponse } from "./AttachedMaterialsResponse";
+import type { BoardFollowRequest } from "./BoardFollowRequest";
+import type { BoardPostRequest } from "./BoardPostRequest";
+import type { BoardReceipt } from "./BoardReceipt";
 import type { BrowserPageInputRequest } from "./BrowserPageInputRequest";
 import type { BrowserPageInputResponse } from "./BrowserPageInputResponse";
 import type { BrowserPageListResponse } from "./BrowserPageListResponse";
@@ -142,6 +145,7 @@ import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRe
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
 import type { UpdateWorkspaceTrustRequest } from "./UpdateWorkspaceTrustRequest";
 import type { WebActionModules } from "./WebActionModules";
+import type { WorkflowBoard } from "./WorkflowBoard";
 import type { WorkflowCapabilitiesResponse } from "./WorkflowCapabilitiesResponse";
 import type { WorkflowRun } from "./WorkflowRun";
 import type { WorkflowRunDetailResponse } from "./WorkflowRunDetailResponse";
@@ -443,6 +447,21 @@ export async function getWorkflowRun(id: string): Promise<WorkflowRunDetailRespo
 /** Read the state and number of open decisions on a workflow run. */
 export async function getWorkflowRunStanding(id: string): Promise<WorkflowRunStanding> {
   return request<WorkflowRunStanding>("GET", `/api/workflow-runs/${encodeURIComponent(id)}/standing`);
+}
+
+/** Read the discussions of a workflow run. */
+export async function getWorkflowBoard(id: string): Promise<WorkflowBoard> {
+  return request<WorkflowBoard>("GET", `/api/workflow-runs/${encodeURIComponent(id)}/board`);
+}
+
+/** Open or reply to a discussion. */
+export async function postWorkflowBoard(id: string, body: BoardPostRequest): Promise<BoardReceipt> {
+  return request<BoardReceipt>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/board`, body);
+}
+
+/** Follow or leave one discussion. */
+export async function followWorkflowDiscussion(id: string, body: BoardFollowRequest): Promise<WorkflowBoard> {
+  return request<WorkflowBoard>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/board/following`, body);
 }
 
 /** Post an event to a workflow run. */

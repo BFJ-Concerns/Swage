@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use async_trait::async_trait;
 use swage_core::{Role, StorageError};
 use swage_protocol::client::question::RememberedAnswer;
+use swage_protocol::client::workflow::{
+    WorkflowRunEventSource,
+    board::{BoardDirectory, BoardFollowRequest, BoardReceipt, WorkflowBoard},
+};
 use swage_protocol::hosting::SecretProblem;
 use swage_storage::model::{
     ActiveSkillRecord, AgentMessage, AppendMessage, ApprovalRequest, ApprovalState, Attachment,
@@ -27,6 +31,7 @@ use swage_storage::store::{
     SkillActivationStore, ThreadStore, ToolCallStore, TopicStore, TurnGraphStore, TurnOpeningStore,
     TurnStore, WorkspaceAttachmentStore, started_call_settled_record, started_call_settlement,
 };
+use swage_storage::{BoardResult, NewBoardPost};
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
@@ -243,6 +248,46 @@ impl swage_storage::ProviderRoundStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::WorkflowStore for MockStorage {
+    async fn open_workflow_board(&self, _: Uuid, _: BoardDirectory) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    async fn workflow_runs_with_board_calls(
+        &self,
+        _: &[Uuid],
+    ) -> Result<HashSet<Uuid>, StorageError> {
+        Ok(HashSet::new())
+    }
+
+    async fn workflow_board(&self, _: Uuid) -> Result<Option<BoardDirectory>, StorageError> {
+        Ok(None)
+    }
+
+    async fn board_worker(&self, _: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError> {
+        Ok(None)
+    }
+    async fn board_snapshot(&self, _: Uuid) -> Result<WorkflowBoard, StorageError> {
+        unimplemented!()
+    }
+
+    async fn send_board_post(
+        &self,
+        _: NewBoardPost,
+        _: Vec<String>,
+    ) -> Result<BoardResult<BoardReceipt>, StorageError> {
+        unimplemented!()
+    }
+
+    async fn set_board_following(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: BoardFollowRequest,
+        _: WorkflowRunEventSource,
+    ) -> Result<BoardResult<WorkflowBoard>, StorageError> {
+        unimplemented!()
+    }
+
     async fn list_unacknowledged_workflow_runs(
         &self,
         _: Uuid,

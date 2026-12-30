@@ -571,7 +571,7 @@ impl ToolDispatcher {
     fn canonical_call(&self, tool: &dyn Tool, params: Value, session: &str) -> Value {
         let mut params = tool.normalise_call(params);
         operation::surfaces::bind_session(tool.name(), &mut params, session, |key| {
-            self.offers_grant(tool.name(), key)
+            self.grant_for_tool(tool, key)
         });
         params
     }
@@ -1028,6 +1028,16 @@ impl ToolDispatcher {
     /// Whether this grant contributes to an offered tool's definition.
     /// A tool can use this to limit recovery hints to its available parts.
     pub fn offers_grant(&self, tool_name: &str, key: &str) -> bool {
+        self.registry
+            .get(tool_name)
+            .is_some_and(|tool| self.grant_for_tool(tool.as_ref(), key))
+    }
+
+    fn grant_for_tool(&self, tool: &dyn Tool, key: &str) -> bool {
+        if !tool.offers_grant(key) {
+            return false;
+        }
+        let tool_name = tool.name();
         match check_permission(&self.permissions, key) {
             Ok(_) => self.registry.is_listed(tool_name) || self.has_taken(key),
             Err(ToolError::PermissionDenied {
@@ -1042,8 +1052,9 @@ impl ToolDispatcher {
     pub fn offers_key(&self, key: &str) -> bool {
         self.registry.list().into_iter().any(|tool| {
             operation::of_tool(tool).any(|k| k == key)
-                && self.offers_grant(tool, key)
-                && self.offered_tool(tool).is_some()
+                && self
+                    .offered_tool(tool)
+                    .is_some_and(|t| self.grant_for_tool(t.as_ref(), key))
         })
     }
 
@@ -1064,10 +1075,10 @@ impl ToolDispatcher {
     }
 
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
-        if !operation::of_tool(tool_name).any(|key| self.offers_grant(tool_name, key)) {
-            return None;
-        }
-        self.available_tool(tool_name)
+        let tool = self.available_tool(tool_name)?;
+        operation::of_tool(tool_name)
+            .any(|key| self.grant_for_tool(tool.as_ref(), key))
+            .then_some(tool)
     }
 
     fn available_tool(&self, tool_name: &str) -> Option<Arc<dyn Tool>> {
@@ -1110,7 +1121,7 @@ impl ToolDispatcher {
                 definitions
             }
             _ => self
-                .selection(|name, key| self.offers_grant(name, key), None)
+                .selection(|tool, key| self.grant_for_tool(tool, key), None)
                 .beside(also_listed),
         }
     }
@@ -1149,11 +1160,12 @@ impl ToolDispatcher {
             None => None,
         };
         self.selection(
-            |name, key| {
+            |tool, key| {
                 let Some(access) = &access else {
-                    return self.offers_grant(name, key);
+                    return self.grant_for_tool(tool, key);
                 };
-                if !self.registry.is_listed(name)
+                if !tool.offers_grant(key)
+                    || !self.registry.is_listed(tool.name())
                     || access.standing(&Resource::here(ResourceItem::Tool { name: key.into() }))
                         == Standing::CannotHave
                 {
@@ -1174,7 +1186,7 @@ impl ToolDispatcher {
 
     fn selection(
         &self,
-        visible: impl Fn(&str, &str) -> bool,
+        visible: impl Fn(&dyn Tool, &str) -> bool,
         part: Option<(&str, &str)>,
     ) -> ToolSelection {
         // A definition may refer to work offered through another tool.
@@ -1186,7 +1198,7 @@ impl ToolDispatcher {
             .filter_map(|name| {
                 let tool = self.available_tool(name)?;
                 let grants = operation::of_tool(name)
-                    .filter(|key| visible(name, key))
+                    .filter(|key| visible(tool.as_ref(), key))
                     .collect::<Vec<_>>();
                 (!grants.is_empty()).then_some((tool, grants))
             })
