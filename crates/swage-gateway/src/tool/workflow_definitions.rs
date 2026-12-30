@@ -264,9 +264,10 @@ fn run(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
              run for the rest."
         }
         (false, true) => {
-            ". Questions of the run that are yours to answer are then in `questions`, unless \
-             listing them needs approval of its own, and `workflow_inspect` lists them for \
-             the whole topic."
+            ". `questions` then has those of its questions that `workflow_inspect` lists. \
+             Where listing them needs approval of its own, the result has no `questions`. \
+             The run can also be waiting on a question that is not among them, which its \
+             page shows."
         }
         (false, false) => ".",
     });
@@ -508,16 +509,12 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
                  lists another topic's runs, and `any_topic` true reads the run `run_id` \
                  names whatever topic it is in."
             }
-            // The `questions` view looks only in the session's own topic, and
-            // a call for it that names a topic or a run is refused.
-            _ if hold => {
-                "Every call but `view` `questions` says where to look: `topic_id` lists a \
-                 topic's runs, and `any_topic` true with `run_id` reads one run, whatever \
-                 topic it is in."
-            }
+            // A view says for itself what it takes: `questions` looks only in
+            // the session's own topic and is refused a topic or a run, and
+            // `ending` goes by `workflow_run_account` without `any_topic`.
             _ => {
-                "Every call says where to look: `topic_id` lists a topic's runs, and \
-                 `any_topic` true with `run_id` reads one run, whatever topic it is in."
+                "A call without `view` says where to look: `topic_id` lists a topic's runs, \
+                 and `any_topic` true with `run_id` reads one run, whatever topic it is in."
             }
         });
         text.push_str(
@@ -631,6 +628,9 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
              be recovered, and never the run's result. \
              For a run that has not ended it gives the workers' records so far.",
         );
+        if anywhere && account && !status {
+            text.push_str(" It reads a run of this session's topic unless `any_topic` is true.");
+        }
         if anywhere {
             text.push_str(" With `any_topic` true, `final_output` is the value the run returned.");
         }
@@ -725,7 +725,11 @@ fn inspect(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
                 "type": "array",
                 "items": {"type": "string"},
                 "maxItems": 100,
-                "description": "Up to 100 `run_id` values from `ended_runs` that you have dealt with, to take off that list from this response on. The runs can still be read by `run_id`."
+                "description": if anywhere {
+                    "Without `topic_id`, up to 100 `run_id` values from `ended_runs` that you have dealt with, to take off that list from this response on. The runs can still be read by `run_id`, and a listing by `topic_id` goes on giving them."
+                } else {
+                    "Up to 100 `run_id` values from `ended_runs` that you have dealt with, to take off that list from this response on. The runs can still be read by `run_id`."
+                }
             }),
         );
     }
