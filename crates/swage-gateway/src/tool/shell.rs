@@ -126,15 +126,15 @@ impl Tool for ShellTool {
          what it had written where that could be collected. Whatever it changed stays \
          changed, so check that before you run it again. A stream too long to return \
          shows its beginning and its end, with a line between them that says how much was \
-         left out, and one that is not UTF-8 shows the wrong bytes replaced. All of it is \
-         then kept in the file that `stdout_artifact_path` or `stderr_artifact_path` \
-         names. To read what was left out, make the call in `stdout_follow_up` or \
-         `stderr_follow_up` as it is given, with the tool and the arguments it names: it \
-         starts where the shown beginning stops, and the result of each part gives the \
-         call for the next. Do not run the command again to see its output, and do not \
-         work out a place to read from yourself. Where a stream was cut and the result \
-         gives no such call, it was not kept as text you can read back, so narrow the \
-         command if it is safe to run again.\n\n\
+         left out, and one that is not UTF-8 shows the wrong bytes replaced. Where it \
+         could be saved, `stdout_artifact_path` or `stderr_artifact_path` names the file \
+         that holds all of it that was collected. To read what was left out, make the \
+         call in `stdout_follow_up` or `stderr_follow_up` as it is given, with the tool \
+         and the arguments it names: it starts where the shown beginning stops, and the \
+         result of each part gives the call for the next. Do not run the command again to \
+         see its output, and do not work out a place to read from yourself. Where a \
+         stream was cut and the result gives no such call, it was not kept as text you \
+         can read back, so narrow the command if it is safe to run again.\n\n\
          A program can fetch a stored login as it runs. `swage-login NAME` prints the \
          password, token or key, or the one-time code valid now, and `swage-login \
          --username NAME` the user name kept with it. NAME is the name `login` lists, with \

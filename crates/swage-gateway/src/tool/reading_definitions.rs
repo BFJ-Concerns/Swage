@@ -31,8 +31,11 @@
 //! overview: the newest cards, up to `limit`. An agent that holds only
 //! `knowledge_orient` is given `search_in` as a required argument with the
 //! one value `cards`, so that the same arguments select the same operation
-//! whatever the caller holds; one that holds only `knowledge_search` is
-//! given no `search_in` and a required `query`.
+//! whatever the caller holds: a `query` it sent alone would be a search of
+//! the evidence. Its schema therefore refuses a call with neither argument,
+//! which the table makes the overview, and its guidance names `search_in`
+//! wherever it says to leave the `query` out. An agent that holds only
+//! `knowledge_search` is given no `search_in` and a required `query`.
 //!
 //! A document's name is never a UUID and never starts `tool_call:`, so the
 //! three kinds of reference cannot be taken for one another. A reference
@@ -82,7 +85,9 @@
 //! - the call that continues a shell stream starts where the shown beginning
 //!   stops, since the result has already shown the beginning and the end;
 //! - a continuation is left out where no tool the agent holds would run it,
-//!   which the passages call "no such call".
+//!   which the passages call "no such call";
+//! - a result names a kept file only where the output was saved, since the
+//!   passages promise the file no further than that.
 //!
 //! [`edit_text_not_found`], [`edit_section_changed`] and
 //! [`edit_heading_not_found`] are what `file_edit` says of an edit that
@@ -172,9 +177,9 @@ fn object(properties: Map<String, Value>, required: &[&str]) -> Value {
 fn search(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
     let (evidence, cards) = (has(Grant::Evidence), has(Grant::Cards));
     let mut text = String::from(match (evidence, cards) {
-        (true, true) => "Search this session's knowledge base, or see what it holds.",
+        (true, true) => "Search this session's knowledge base, or get an overview of it.",
         (true, false) => "Search this session's knowledge base for evidence.",
-        _ => "See what this session's knowledge base holds, through its cards.",
+        _ => "See the cards that signpost this session's knowledge base.",
     });
     text.push_str(
         " The knowledge base is material gathered from outside sources for the session's \
@@ -193,19 +198,21 @@ fn search(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
             " `citable` is false for text that an agent supplied when it recorded a \
              source. Such a passage can be found and can never support a citation: only \
              text Swage took from a source it retained can. A search that finds nothing \
-             says the material has not been gathered, not that it does not exist.",
+             means that no gathered passage holds any of the words: the material may be \
+             here in other words or may not have been gathered, and neither says that it \
+             does not exist.",
         );
     }
     if cards {
         text.push_str(if evidence {
             "\n\nCall with no `query` for an overview, which helps when you do not yet \
-             know what the knowledge base covers or which words it uses. It returns \
-             cards: short signposts that agents have written from the evidence, each \
-             saying what part of the knowledge base it covers and which words find it. \
-             To search the cards, give \
-             a `query` with `search_in` `cards`. A result holds passages or cards, never \
-             both. A card points the way and is not evidence: nothing can be cited from \
-             one, and a search for evidence needs no card first."
+             know what the knowledge base covers or which words it uses. It returns the \
+             newest cards: short signposts that agents have written from the evidence, \
+             each saying what part of the knowledge base it covers and which words find \
+             it. To search the cards, give a `query` with `search_in` `cards`. A result \
+             holds passages or cards, never both. A card points the way and is not \
+             evidence: nothing can be cited from one, and a search for evidence needs no \
+             card first."
         } else {
             "\n\nA card is a short signpost that an agent has written from the gathered \
              material, saying what part of the knowledge base it covers and which words \
@@ -278,12 +285,15 @@ pub fn evidence_guidance(
 ) -> Option<String> {
     if !found {
         let mut text = String::from(
-            "Nothing gathered into this knowledge base matches. It holds only what has \
-             been captured into it, so this says the material is not here, not that it \
-             does not exist.",
+            "No passage gathered into this knowledge base holds any of those words. The \
+             material may be here in other words, or may not have been gathered, and \
+             neither says that it does not exist.",
         );
         if held.contains(&Grant::Cards) {
-            text.push_str(" A call with no `query` shows what it does hold.");
+            text.push_str(
+                " A call with no `query` returns the newest cards, which signpost some of \
+                 what it holds and the words that find it.",
+            );
         }
         return Some(text);
     }
@@ -329,7 +339,8 @@ pub fn cards_guidance(held: &[Grant], searched: bool, found: bool) -> String {
              says nothing of the evidence: search it with a `query` and no `search_in`."
         }
         (false, true, false) => {
-            "No card matches. A call with no `query` shows the cards there are."
+            "No card matches. `search_in` `cards` with no `query` returns the newest \
+             cards there are."
         }
         (false, false, true) => {
             "No card has been written for this knowledge base, which says nothing of \
@@ -409,8 +420,9 @@ fn read(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
     text.push_str(
         "\n\nThe text comes back as `output`. Where it is too long for one result, \
          `output` is the first part, `total_bytes` is the length of the whole, and \
-         `follow_up` is the call that reads the next part: make that call as it is \
-         given, and so on until a part has no `follow_up`. Reading changes nothing.",
+         `follow_up` is the call that reads the next part. When you need more of the \
+         text, make that call as it is given. The last part has no `follow_up`. Reading \
+         changes nothing.",
     );
     text.push_str(READ_ABOUT_FILE_READ);
 
@@ -535,9 +547,20 @@ pub const RESULT_NOT_FINISHED: &str =
 /// What follows the account of a failed edit: how to see the file as it now
 /// stands. `read_with` is the tool that shows it to this agent, `file_read`
 /// or a shell that reads files, or nothing where the agent holds none.
-fn look_again(read_with: Option<&str>, what: &str, then: &str) -> String {
+/// `rewrites` is what the edit replaces, where sending it again unaltered
+/// would undo what someone has written there meanwhile.
+fn look_again(read_with: Option<&str>, what: &str, then: &str, rewrites: Option<&str>) -> String {
     match read_with {
-        Some(tool) => format!("Read {what} with `{tool}`, then {then}."),
+        Some(tool) => {
+            let mut text = format!("Read {what} with `{tool}`, then {then}.");
+            if let Some(rewritten) = rewrites {
+                text.push_str(&format!(
+                    " Where {rewritten} has changed since you last read it, make your \
+                     change to what is there now, so that nothing written since is lost."
+                ));
+            }
+            text
+        }
         None => "None of your tools shows what the file holds now, so this edit cannot be \
                  put right from here: say so, and what you were changing."
             .to_owned(),
@@ -552,7 +575,8 @@ pub fn edit_text_not_found(read_with: Option<&str>) -> String {
         look_again(
             read_with,
             "the passage",
-            "send the edit again with `old_text` copied from what it shows"
+            "send the edit again with `old_text` copied from what it shows",
+            Some("the passage"),
         )
     )
 }
@@ -565,7 +589,8 @@ pub fn edit_section_changed(heading: &str, read_with: Option<&str>) -> String {
         look_again(
             read_with,
             "the section",
-            "send the edit again with the whole of it as `old_text`"
+            "send the edit again with the whole of it as `old_text`",
+            Some("the section"),
         )
     )
 }
@@ -578,7 +603,8 @@ pub fn edit_heading_not_found(heading: &str, read_with: Option<&str>) -> String 
         look_again(
             read_with,
             "the file's headings",
-            "give `heading` as one of them stands, without its `#` marks"
+            "give `heading` as one of them stands, without its `#` marks",
+            None,
         )
     )
 }

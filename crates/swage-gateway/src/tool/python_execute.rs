@@ -78,10 +78,11 @@ impl Tool for PythonExecuteTool {
          `partial`, with what it had printed where that could be collected. Whatever it \
          changed stays changed, so read how far it got before you run it again. A printout \
          too long to return shows its beginning and is marked `truncated`, and one that is \
-         not UTF-8 shows the wrong bytes replaced. All of it is then kept in the file that \
-         `stdout_artifact_path` names. To read on, make the call in `follow_up` as it is \
-         given, with the tool and the arguments it names: it carries on from where \
-         `output` stops, and the result of each part gives the call for the next. Do not \
+         not UTF-8 shows the wrong bytes replaced. Where it could be saved, \
+         `stdout_artifact_path` names the file that holds all of it that was collected. \
+         To read on, make the call in `follow_up` as it is given, with the tool and the \
+         arguments it names: it carries on from where `output` stops, and the result of \
+         each part gives the call for the next. Do not \
          run the program again to see its printout, and do not work out a place to read \
          from yourself. Where the printout was cut and the result gives no `follow_up`, \
          it was not kept as text you can read back, so print less if the program is safe \

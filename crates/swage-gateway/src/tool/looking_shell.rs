@@ -102,14 +102,14 @@ const READS: &str = "Look at files with a command that can read and can change n
      limit (`timed_out`), or stopped before it finished, comes back `partial`, with \
      what it had written where that could be collected. A stream too long to return \
      shows its beginning and its end, with a line between them that says how much was \
-     left out, and one that is not UTF-8 shows the wrong bytes replaced. All of it is \
-     then kept in the file that `stdout_artifact_path` or `stderr_artifact_path` names. \
-     To read what was left out, make the call in `stdout_follow_up` or \
-     `stderr_follow_up` as it is given, with the tool and the arguments it names: it \
-     starts where the shown beginning stops, and the result of each part gives the call \
-     for the next. Do not run the command again to see its output, and do not work out \
-     a place to read from yourself. Where a stream was cut and the result gives no such \
-     call, narrow the command.";
+     left out, and one that is not UTF-8 shows the wrong bytes replaced. Where it \
+     could be saved, `stdout_artifact_path` or `stderr_artifact_path` names the file \
+     that holds all of it that was collected. To read what was left out, make the \
+     call in `stdout_follow_up` or `stderr_follow_up` as it is given, with the tool and \
+     the arguments it names: it starts where the shown beginning stops, and the result \
+     of each part gives the call for the next. Do not run the command again to see its \
+     output, and do not work out a place to read from yourself. Where a stream was cut \
+     and the result gives no such call, narrow the command.";
 
 /// The stretch of [`READS`] about the ordinary shell.
 const BESIDE_A_SHELL: &str = " A `shell` call can have to wait for the person's yes where \
@@ -136,12 +136,13 @@ const LISTS: &str = "Find files by name, with a command that can list the sessio
      limit (`timed_out`), or stopped before it finished, comes back `partial`, with \
      what it had written where that could be collected. A list too long to return shows \
      its beginning and its end, with a line between them that says how much was left \
-     out. All of it is then kept in the file that `stdout_artifact_path` names. To read \
-     what was left out, make the call in `stdout_follow_up` as it is given, with the \
-     tool and the arguments it names: it starts where the shown beginning stops, and \
-     the result of each part gives the call for the next. That call is allowed even \
-     where it has this tool read the kept file. Do not run the command again to see its \
-     list, and do not work out a place to read from yourself. Where the list was cut \
+     out. Where it could be saved, `stdout_artifact_path` names the file that holds all \
+     of it that was collected. To read what was left out, make the call in \
+     `stdout_follow_up` as it is given, with the tool and the arguments it names: it \
+     starts where the shown beginning stops, and the result of each part gives the call \
+     for the next. That call is allowed even where it has this tool read the kept file. \
+     Do not run the command again to see its list, and do not work out a place to read \
+     from yourself. Where the list was cut \
      and the result gives no such call, narrow the command.";
 
 #[async_trait]
