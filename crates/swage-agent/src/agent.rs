@@ -3470,6 +3470,9 @@ impl Agent {
                             return Err(failure);
                         }
                         Some(StreamChunk::ToolPreparing { index, name, arguments }) => {
+                            if let Some(name) = &name && steps_after.is_none() {
+                                calls.named(index.into(), name);
+                            }
                             // Argument fragments have no name. Wait for the
                             // target of an indirect call before showing it.
                             if let (Some(route), Some(name)) = (route, &name) {

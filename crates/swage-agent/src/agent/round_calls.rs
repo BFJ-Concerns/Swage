@@ -26,7 +26,7 @@ struct Finished {
 }
 
 enum Slot {
-    Preparing { observes: bool },
+    Preparing { provider_index: u64, name: String },
     Complete { call: ToolCall, started: bool },
 }
 
@@ -71,7 +71,7 @@ impl<'a> RoundCalls<'a> {
 
     /// The source order belongs to the reply, even if another call
     /// finishes writing first. A reply step sees that order too.
-    pub fn receive(&mut self, earlier: Vec<String>, call: ToolCall, held: bool) {
+    pub fn receive(&mut self, earlier: Vec<(u64, String)>, call: ToolCall, held: bool) {
         if self.turn.is_none() {
             return;
         }
@@ -84,34 +84,73 @@ impl<'a> RoundCalls<'a> {
         } else {
             earlier.len()
         };
-        if index >= self.slots.len() {
-            self.slots
-                .resize_with(index + 1, || Slot::Preparing { observes: false });
+        for (position, (provider_index, name)) in earlier.into_iter().enumerate() {
+            self.place(
+                position,
+                Slot::Preparing {
+                    provider_index,
+                    name,
+                },
+            );
         }
-        for (slot, name) in self.slots.iter_mut().zip(earlier) {
-            if let Slot::Preparing { observes } = slot {
-                *observes = self
-                    .agent
-                    .tool_dispatcher
-                    .as_ref()
-                    .is_some_and(|dispatcher| dispatcher.always_observes(&name));
+        self.place(
+            index,
+            Slot::Complete {
+                call,
+                started: false,
+            },
+        );
+        if !held {
+            self.start_ready();
+        }
+    }
+
+    /// Later calls can fill in more names but cannot replace a call
+    /// that has already been received.
+    fn place(&mut self, position: usize, slot: Slot) {
+        match self.slots.get_mut(position) {
+            Some(place @ Slot::Preparing { .. }) => *place = slot,
+            Some(Slot::Complete { .. }) => {}
+            None => self.slots.push(slot),
+        }
+    }
+
+    /// A provider can send the name after the first argument bytes.
+    /// Only revisit calls that were already complete and waiting.
+    pub fn named(&mut self, index: u64, name: &str) {
+        for slot in &mut self.slots {
+            if let Slot::Preparing {
+                provider_index,
+                name: previous,
+            } = slot
+                && *provider_index == index
+                && previous != name
+            {
+                name.clone_into(previous);
+                self.start_ready();
+                break;
             }
         }
-        self.slots[index] = Slot::Complete {
-            call,
-            started: false,
-        };
-        if held {
-            return;
-        }
+    }
+
+    fn start_ready(&mut self) {
         // A completed observation may pass an unfinished observation.
         // Nothing passes an unknown effect, nor can a change pass a gap.
         let mut gap = false;
         for index in 0..self.slots.len() {
             match &mut self.slots[index] {
                 Slot::Complete { started: true, .. } => continue,
-                Slot::Preparing { observes: false } => break,
-                Slot::Preparing { observes: true } => gap = true,
+                Slot::Preparing { name, .. } => {
+                    if !self
+                        .agent
+                        .tool_dispatcher
+                        .as_ref()
+                        .is_some_and(|dispatcher| dispatcher.always_observes(name))
+                    {
+                        break;
+                    }
+                    gap = true;
+                }
                 Slot::Complete { call, started } => {
                     if gap
                         && !self

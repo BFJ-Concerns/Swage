@@ -1396,7 +1396,8 @@ async fn a_search_finishing_first_is_delivered_while_the_earlier_search_stays_op
         release.send(()).unwrap();
         server.join().unwrap();
         let (earlier, call) = first.unwrap().unwrap();
-        assert_eq!(earlier, ["knowledge_search"]);
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].1, "knowledge_search");
         assert_eq!(call.call_id, "second");
         assert_eq!(call.arguments, json!({"query":"second"}));
     }

@@ -21,7 +21,14 @@ pub(crate) struct ToolBlocks(std::collections::BTreeMap<u64, Option<String>>);
 
 impl ToolBlocks {
     pub fn opened(&mut self, index: u64, name: &str) {
-        self.0.insert(index, Some(name.to_owned()));
+        // A fragment can identify a tool block before we know its name.
+        // Further fragments must not erase a name or reopen a closed call.
+        let entry = self.0.entry(index).or_insert_with(|| Some(String::new()));
+        if let Some(current) = entry
+            && !name.is_empty()
+        {
+            name.clone_into(current);
+        }
     }
 
     pub fn finished(&mut self, index: u64, call: swage_core::ToolCall) -> StreamChunk {
@@ -30,7 +37,7 @@ impl ToolBlocks {
             let earlier = self
                 .0
                 .range(..index)
-                .map(|(_, name)| name.clone().unwrap_or_default())
+                .map(|(&index, name)| (index, name.clone().unwrap_or_default()))
                 .collect();
             StreamChunk::ToolUseAhead { earlier, call }
         } else {

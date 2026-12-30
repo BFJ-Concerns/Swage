@@ -4911,12 +4911,119 @@ mod concurrent_calls {
             unreachable!()
         };
         StreamChunk::ToolUseAhead {
-            earlier: earlier.iter().map(|name| (*name).into()).collect(),
+            earlier: earlier
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (i as u64, (*name).into()))
+                .collect(),
             call: swage_core::ToolCall {
                 call_id,
                 name,
                 arguments,
             },
+        }
+    }
+
+    /// The first call never finishes. Keep the HTTP reply open for the
+    /// second fetch if the first name reveals it can safely go ahead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_tool_name_can_release_a_search_before_the_reply_is_cut_short() {
+        use swage_provider::{
+            ProviderConfig, openai::OpenAiProvider, responses::ResponsesProvider,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (responses, first) in [
+            (false, "fetch"),
+            (true, "fetch"),
+            (false, "counting"),
+            (true, "counting"),
+        ] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let (opened, mut pages) = mpsc::unbounded_channel();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = ProviderConfig::keyless(
+                "test",
+                format!("http://{}", listener.local_addr().unwrap()),
+            );
+            let provider: Arc<dyn LlmProvider> = if responses {
+                Arc::new(ResponsesProvider::from_config(config))
+            } else {
+                Arc::new(OpenAiProvider::from_config(config))
+            };
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(provider)
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                    Arc::new(CountingTool::new()),
+                ]))
+                .build()
+                .unwrap();
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let request = test_request(topic.id, session.id, thread.id, "Fetch pages", None);
+            let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            // Wait for the request and keep the socket until the turn ends.
+            socket.read_u8().await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+            let (frames, end) = if responses {
+                (
+                    [
+                        json!({"type":"response.function_call_arguments.delta","output_index":3,"item_id":"a","delta":"{"}),
+                        json!({"type":"response.output_item.done","output_index":4,"item":{"type":"function_call","id":"b","call_id":"second","name":"fetch","arguments":"{\"page\":2}"}}),
+                        json!({"type":"response.output_item.added","item":{"type":"function_call","id":"a","call_id":"first","name":first}}),
+                    ],
+                    json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}),
+                )
+            } else {
+                (
+                    [
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"arguments":"{"}}]}}]}),
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"second","function":{"name":"fetch","arguments":"{\"page\":2}"}}]}}]}),
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":first}}]}}]}),
+                    ],
+                    json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+                )
+            };
+            for frame in frames {
+                socket
+                    .write_all(format!("data: {frame}\n\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            if first == "fetch" {
+                let page = next_page(&mut pages).await;
+                assert_eq!(page.number, 2);
+                page.release.send(()).unwrap();
+                assert_eq!(ended(&mut events).await, "second");
+            }
+            socket
+                .write_all(format!("data: {end}\n\n").as_bytes())
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .expect("a fetch ran past an unfinished change")
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.incomplete_reason.as_deref(), Some("length"));
+            let calls = storage
+                .list_tool_calls_by_turn(result.turn_id)
+                .await
+                .unwrap();
+            if first == "fetch" {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].call_id, "second");
+                assert_eq!(calls[0].status.as_deref(), Some("success"));
+            } else {
+                assert!(calls.is_empty(), "{calls:?}");
+            }
         }
     }
 

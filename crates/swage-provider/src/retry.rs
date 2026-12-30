@@ -2382,7 +2382,7 @@ mod tests {
                 details: None,
             },
             StreamChunk::ToolUseAhead {
-                earlier: vec!["lookup".into()],
+                earlier: vec![(0, "lookup".into())],
                 call: swage_core::ToolCall {
                     call_id: "second".into(),
                     name: "lookup".into(),

@@ -349,20 +349,23 @@ pub enum StreamChunk {
     /// A completed provider response contained no usable model output.
     ProviderAnomaly { message: String },
     /// The provider has named a call whose arguments are still arriving.
-    /// This is provisional progress. It cannot trigger execution or commit
-    /// an attempt that might have to be retried.
+    /// A name can identify an earlier call holding up completed calls.
+    /// This progress cannot start the proposed call or commit an attempt.
     ToolPreparing {
         index: u32,
         name: Option<String>,
         arguments: String,
     },
-    /// A complete call that overtook unfinished calls. The names before
-    /// it are in the model's order, with an empty name where still unknown.
+    /// A complete call that overtook unfinished calls. Earlier calls are
+    /// in the model's order, each with its provider index (for a later
+    /// ToolPreparing) and its name, empty where still unknown. Provider
+    /// indexes may include non-tool blocks, so they can differ from the
+    /// call's position.
     /// Its position is earlier.len(). An ordinary ToolUse fills the first
     /// remaining gap. Call ids alone cannot give the order or be assumed
     /// unique. Like ToolUse, this commits the provider attempt.
     ToolUseAhead {
-        earlier: Vec<String>,
+        earlier: Vec<(u64, String)>,
         call: ToolCall,
     },
     /// The model is invoking a tool. The turn processor uses this to trigger

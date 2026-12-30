@@ -1063,26 +1063,28 @@ impl ResponsesProvider {
                 let position = seen.positions.position(&payload, false);
                 let (name, arguments) = if kind == "response.output_item.added" {
                     let item = &payload["item"];
-                    let Some(name) = item["name"]
-                        .as_str()
-                        .filter(|s| item["type"] == "function_call" && !s.is_empty())
-                    else {
+                    if item["type"] != "function_call" {
                         return vec![];
-                    };
+                    }
+                    let name = item["name"].as_str().unwrap_or_default();
                     seen.tools.opened(position, name);
+                    if name.is_empty() {
+                        return vec![];
+                    }
                     (
                         Some(name.to_owned()),
                         item["arguments"].as_str().unwrap_or_default(),
                     )
                 } else {
-                    (None, payload["delta"].as_str().unwrap_or_default())
+                    let Some(delta) = payload["delta"].as_str() else {
+                        return vec![];
+                    };
+                    seen.tools.opened(position, "");
+                    (None, delta)
                 };
-                // Progress fragments need the server's index. The order
-                // of calls above can also be recovered from item ids.
-                let Some(index) = payload["output_index"]
-                    .as_u64()
-                    .and_then(|i| u32::try_from(i).ok())
-                else {
+                // An item id can identify the same block even if a later
+                // frame omits the output index.
+                let Ok(index) = u32::try_from(position) else {
                     return vec![];
                 };
                 vec![StreamChunk::ToolPreparing {

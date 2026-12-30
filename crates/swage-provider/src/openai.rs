@@ -2095,7 +2095,11 @@ impl ToolCallAccumulator {
             entry.arguments.clear();
             chunks.push(if gap {
                 StreamChunk::ToolUseAhead {
-                    earlier: self.calls[..index].iter().map(|c| c.name.clone()).collect(),
+                    earlier: self.calls[..index]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (i as u64, c.name.clone()))
+                        .collect(),
                     call,
                 }
             } else {
