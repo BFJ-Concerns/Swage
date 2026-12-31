@@ -598,7 +598,13 @@ fn pages_drawn(
         if !images.is_empty() && bytes > MOST_RESULT_IMAGE_BYTES {
             break;
         }
-        images.extend(image_entry(&picture));
+        // Which page a saved copy shows, for a model that is sent some of
+        // the pictures and reads the paths of the rest.
+        let page = asked.first + images.len();
+        images.extend(image_entry(&picture).map(|mut entry| {
+            entry["page"] = json!(page);
+            entry
+        }));
     }
     let shown = asked.first + images.len() - 1;
     let mut result = json!({
@@ -1111,6 +1117,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(shown + pictures(&rest), 5);
+        let pages: Vec<_> = [&first, &rest]
+            .into_iter()
+            .flat_map(|result| result["images"].as_array().unwrap())
+            .map(|image| image["page"].as_u64().unwrap())
+            .collect();
+        assert_eq!(pages, [1, 2, 3, 4, 5]);
         assert!(rest.get("follow_up").is_none());
 
         // No more are attached than the turn's model is sent.
