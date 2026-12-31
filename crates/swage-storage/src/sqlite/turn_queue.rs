@@ -382,11 +382,14 @@ impl TurnQueueStore for SqliteStorage {
         receipt: crate::request_input::InputReceipt,
     ) -> Result<(), StorageError> {
         use crate::request_input::{InputOrigin, ReceivedBy};
-        if !matches!(&receipt.request, ReceivedBy::Program { request_id, .. } if !request_id.trim().is_empty())
-            || !matches!(receipt.offer.origin, InputOrigin::Person { .. })
-        {
+        let identified = match &receipt.request {
+            ReceivedBy::Program { request_id, .. } => !request_id.trim().is_empty(),
+            ReceivedBy::SentToProgram { program, .. } => !program.trim().is_empty(),
+            _ => false,
+        };
+        if !identified || !matches!(receipt.offer.origin, InputOrigin::Person { .. }) {
             return Err(StorageError::ConstraintViolation(
-                "A program must confirm a person's message with its request ID.".into(),
+                "A person's message needs an identified program hand-off or request.".into(),
             ));
         }
         self.with_conn(move |conn| {

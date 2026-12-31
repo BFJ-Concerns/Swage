@@ -3791,6 +3791,7 @@ dependencies = [
  "rusqlite",
  "rust-embed",
  "schemars",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

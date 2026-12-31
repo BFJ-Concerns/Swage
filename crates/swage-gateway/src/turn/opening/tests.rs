@@ -1000,12 +1000,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
     --model) printf %s "$2" > "run-$run/model"; shift ;;
     --resume) printf %s "$2" > "run-$run/resumed"; conversation=$2; shift ;;
-    --append-system-prompt-file) cat "$2" > "run-$run/handed"; shift ;;
+    --append-system-prompt-file) cat "$2" > "run-$run/instructions"; shift ;;
     esac
     shift
 done
-cat > "run-$run/asked"
-cat "run-$run/asked" >> "run-$run/handed"
+IFS= read -r asked
+printf '%s\n' "$asked" > "run-$run/asked"
 cat <<SAID
 {"type":"system","subtype":"init","session_id":"$conversation","mcp_servers":[{"name":"session","status":"connected"}]}
 {"type":"stream_event","event":{"type":"message_start","message":{"id":"m$run","model":"a-model"}}}
@@ -1063,12 +1063,18 @@ impl Claude {
 
     /// The message alone that it was handed.
     fn asked(&self, run: usize) -> String {
-        self.ran(run, "asked").unwrap()
+        let line = self.ran(run, "asked").unwrap();
+        let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+        message["message"]["content"].as_str().unwrap().to_owned()
     }
 
     /// The instructions and the message it was handed.
     fn handed(&self, run: usize) -> String {
-        self.ran(run, "handed").unwrap()
+        format!(
+            "{}{}",
+            self.ran(run, "instructions").unwrap_or_default(),
+            self.asked(run)
+        )
     }
 }
 

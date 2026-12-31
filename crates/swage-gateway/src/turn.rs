@@ -78,7 +78,7 @@ mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;
 mod sandbox_policy;
-mod steering;
+pub(crate) mod steering;
 mod succession;
 mod turn_input;
 pub(crate) mod turn_release;
