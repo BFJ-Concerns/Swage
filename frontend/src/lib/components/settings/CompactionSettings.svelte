@@ -110,7 +110,7 @@
         {:else if model?.listed?.context_window != null}
           The provider lists a window of {quantity(windowSize)}.
         {:else}
-          The window is unknown, so Swage assumes {quantity(windowSize)}.
+          The window is unknown. Swage uses {quantity(windowSize)} to plan compaction and lets the provider decide whether the request fits.
         {/if}
         {#if limit == null}
           With no reply limit set, Swage reserves 20% of the window ({quantity(reserve)}) for the reply.

@@ -164,13 +164,15 @@ pub(crate) async fn apply_dispatch_task_bounds(
 /// Tool discovery and compaction work from the same window, even when
 /// the model is missing from its provider's listing.
 pub(super) fn context_window(config: &swage_config::ResolvedConfig) -> u64 {
+    known_context_window(config).unwrap_or_else(swage_agent::config::default_context_window)
+}
+
+fn known_context_window(config: &swage_config::ResolvedConfig) -> Option<u64> {
     config
         .models
         .default_model()
         .and_then(|model| model.context_window_in_force())
-        .map_or_else(swage_agent::config::default_context_window, |limit| {
-            u64::from(limit.value)
-        })
+        .map(|limit| u64::from(limit.value))
 }
 
 fn generation_preset(
@@ -212,7 +214,7 @@ pub(crate) fn build_agent_config_with_workspace(
 ) -> AgentConfig {
     let mut agent_config =
         AgentConfig::new(agent_id).with_tool_root(&tool_root.path, allowed_paths, tool_root.source);
-    agent_config.context_window = context_window(config);
+    agent_config.context_window = known_context_window(config);
     agent_config.compaction_threshold = compaction_threshold(config);
     agent_config.accepts_supplied_reasoning = super::accepts_supplied_reasoning(config);
     agent_config.skip_permissions = config.dangerously_skip_permissions;
@@ -1710,7 +1712,7 @@ mod tests {
                 &ResolvedToolRoot::worker_placement("work".into()),
                 vec![],
             );
-            (agent.context_window, agent.compaction_threshold)
+            (agent.planning_window(), agent.compaction_threshold)
         };
         let mut config = swage_config::ResolvedConfig::default();
         assert_eq!(limits(&config), (32_768, TokenCount(20_972)));

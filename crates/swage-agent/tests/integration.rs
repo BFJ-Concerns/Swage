@@ -6344,6 +6344,38 @@ mod conversation_compaction {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_known_window_can_rule_out_the_current_request() {
+        let message = " sample".repeat(34_000);
+        for window in [None, Some(32_768)] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let provider = Arc::new(StreamingProvider::new(vec![done()]));
+            let mut config = resolved_config("agent-a");
+            config.context_window = window;
+            let agent = AgentBuilder::new()
+                .config(config)
+                .provider(provider.clone())
+                .storage(storage)
+                .build()
+                .unwrap();
+            let result = agent
+                .process_turn_streaming(
+                    test_request(topic.id, session.id, thread.id, &message, None),
+                    mpsc::unbounded_channel().0,
+                )
+                .await;
+            if window.is_some() {
+                assert!(matches!(result, Err(AgentError::ContextTooLong)));
+                assert!(provider.requests().is_empty());
+            } else {
+                assert_eq!(result.unwrap().response, "Finished.");
+                let sent = provider.requests();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].messages[0].text_content(), message);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_length_refusal_compacts_once_without_receiving_the_correction_twice() {
         for refused_again in [false, true] {
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
@@ -6434,7 +6466,7 @@ mod conversation_compaction {
         let counting = Arc::new(CountingTool::new());
         let mut config = resolved_config("agent-a");
         config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(8);
-        config.context_window = 4096;
+        config.context_window = Some(4096);
         let agent = AgentBuilder::new()
             .config(config)
             .provider(provider.clone())
@@ -6546,7 +6578,7 @@ mod conversation_compaction {
             .enumerate()
             {
                 let mut config = resolved_config("agent-a");
-                config.context_window = 4096;
+                config.context_window = Some(4096);
                 config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(900);
                 let agent = AgentBuilder::new()
                     .config(config)
@@ -6726,7 +6758,7 @@ mod conversation_compaction {
         let writer = Arc::new(Notes::default());
         let provider = Arc::new(StreamingProvider::new(vec![done()]));
         let mut config = resolved_config("agent-a");
-        config.context_window = 1024;
+        config.context_window = Some(1024);
         config.compaction_threshold = swage_agent::CompactionThreshold::for_window(1024, None);
         let agent = AgentBuilder::new()
             .config(config)

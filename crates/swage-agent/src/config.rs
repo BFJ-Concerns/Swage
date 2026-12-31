@@ -22,9 +22,10 @@ pub struct AgentConfig {
     pub max_identical_tool_failures: u32,
     /// Unique identifier for this agent — propagated to all storage records.
     pub agent_id: String,
-    /// Tokens shared by the request and the reply on this turn's model.
-    #[serde(default = "default_context_window")]
-    pub context_window: u64,
+    /// Tokens shared by the request and reply, when the model's window
+    /// is set by the person or listed by the provider.
+    #[serde(default)]
+    pub context_window: Option<u64>,
     /// When to trigger context compaction.
     pub compaction_threshold: CompactionThreshold,
     /// Arbitrary agent-level metadata.
@@ -174,6 +175,12 @@ fn default_closing_account_request() -> String {
 }
 
 impl AgentConfig {
+    /// Size used to plan cuts and bound the writing requests. Only a
+    /// known window can rule out sending the remaining work.
+    pub fn planning_window(&self) -> u64 {
+        self.context_window.unwrap_or_else(default_context_window)
+    }
+
     /// How the person chose for the session to run.
     pub fn permission_choice(&self) -> swage_protocol::client::permission::PermissionChoice {
         swage_protocol::client::permission::PermissionChoice {
@@ -189,7 +196,7 @@ impl AgentConfig {
         Self {
             max_identical_tool_failures: default_identical_failure_bound(),
             agent_id: agent_id.into(),
-            context_window: default_context_window(),
+            context_window: None,
             compaction_threshold: CompactionThreshold::for_window(default_context_window(), None),
             metadata: HashMap::new(),
             output_schema: None,
@@ -301,8 +308,8 @@ mod tests {
     fn new_sets_defaults() {
         let config = AgentConfig::new("test-agent");
         assert_eq!(config.agent_id, "test-agent");
-        assert_eq!(config.context_window, 32_768);
-        assert_eq!(input_capacity(config.context_window, None), 26_215);
+        assert_eq!(config.planning_window(), 32_768);
+        assert_eq!(input_capacity(config.planning_window(), None), 26_215);
         assert_eq!(
             config.compaction_threshold,
             CompactionThreshold::TokenCount(20_972)

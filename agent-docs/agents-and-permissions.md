@@ -2555,7 +2555,10 @@ model's context window, taking your override first, then the provider's
 listing, then 32,768 tokens if neither gives a size. It allows a fifth
 for the reply, or the reply limit if smaller. The automatic threshold is
 80% of the remaining space. Settings shows the calculation and lets you
-choose a message or token count instead. The request must still fit.
+choose a message or token count instead. Swage stops if the request
+still exceeds a known window after compaction. If the window is unknown,
+Swage uses the estimate to decide when to compact and lets the provider
+decide whether the remaining request fits.
 
 When the request passes the threshold, Swage saves a summary of the
 work since the last cut. The first summary opens the conversation after

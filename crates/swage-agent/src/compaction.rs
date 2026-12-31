@@ -199,7 +199,8 @@ impl Conversation {
         events: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<(), AgentError> {
         let config = &agent.config;
-        let capacity = crate::config::input_capacity(config.context_window, request.max_tokens);
+        let capacity = crate::config::input_capacity(config.planning_window(), request.max_tokens);
+        let exceeds_window = |tokens| config.context_window.is_some() && tokens > capacity;
         let limit = match config.compaction_threshold {
             CompactionThreshold::TokenCount(n) => capacity.min(n),
             CompactionThreshold::MessageCount(_) => capacity,
@@ -239,10 +240,10 @@ impl Conversation {
             cut = self.cut(&request.messages, execution, agent).await?;
             if cut.source.is_empty()
                 && !pending
-                && (self.stretches.is_empty() || (!refused && before.tokens <= capacity))
+                && (self.stretches.is_empty() || (!refused && !exceeds_window(before.tokens)))
             {
                 request.messages = original;
-                return if refused || before.tokens > capacity {
+                return if refused || exceeds_window(before.tokens) {
                     Err(AgentError::ContextTooLong)
                 } else {
                     Ok(())
@@ -375,7 +376,7 @@ impl Conversation {
         if before.confirmed && before.tokens > limit && !after.confirmed {
             return Err(AgentError::CompactionFailed("The model reported too many tokens and could not confirm the shortened request fits.".into()));
         }
-        if after.tokens > capacity || (refused && removed == 0 && !synthesised) {
+        if exceeds_window(after.tokens) || (refused && removed == 0 && !synthesised) {
             return Err(failure.map_or(AgentError::ContextTooLong, AgentError::CompactionFailed));
         }
         Ok(())

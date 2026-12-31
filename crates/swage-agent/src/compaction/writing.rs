@@ -72,12 +72,12 @@ impl<'a> Writer<'a> {
             self.focus,
             self.model,
         );
-        request.max_tokens = Some((self.agent.config.context_window / 12).clamp(1, 4096) as u32);
+        request.max_tokens = Some((self.agent.config.planning_window() / 12).clamp(1, 4096) as u32);
         request
     }
 
     async fn write(&mut self, text: &str, carried: &[ChatMessage]) -> Result<String, AgentError> {
-        let window = self.agent.config.context_window as usize;
+        let window = self.agent.config.planning_window() as usize;
         let room = |carried: &[ChatMessage]| {
             let request = self.request("", carried);
             window.saturating_sub(
