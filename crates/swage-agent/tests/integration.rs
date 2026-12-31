@@ -4864,9 +4864,90 @@ impl Tool for LimitChangingTool {
             under_way: None,
             gone: None,
         })
-        .await?;
+        .await
+        .map_err(ToolError::before_execution)?;
         Ok(json!("changed"))
     }
+}
+
+/// A definition can discover it needs permission only once it has read
+/// the existing limits. Three decisions still leave the turn free to reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declining_a_change_discovered_by_a_running_tool_does_not_end_the_turn() {
+    use swage_agent::approval::{AnswerScope, ApprovalDecision, ApprovalDecisionValue};
+    use swage_protocol::client::conversation::ToolExecution;
+
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let mut calls: Vec<_> = (1..=3)
+        .map(|n| StreamChunk::ToolUse {
+            call_id: n.to_string(),
+            name: "limit_changing".into(),
+            arguments: json!({}),
+        })
+        .collect();
+    calls.push(StreamChunk::Done {
+        finish_reason: Some(FinishReason::ToolUse),
+    });
+    let provider = Arc::new(StreamingProvider::new(vec![
+        calls,
+        vec![
+            StreamChunk::Delta {
+                content: "I left the limits alone.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]));
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([
+            Arc::new(LimitChangingTool) as Arc<dyn Tool>
+        ]))
+        .approval_registrar(Arc::new(|_, answer| {
+            answer
+                .send(ApprovalDecision {
+                    alternative: None,
+                    decision: ApprovalDecisionValue::Rejected,
+                    scope: AnswerScope::Once,
+                    reason: None,
+                })
+                .expect("a pending question");
+            Default::default()
+        }))
+        .build()
+        .expect("agent");
+    let request = test_request(topic.id, session.id, thread.id, "Change it", None);
+    let (tx, events) = mpsc::unbounded_channel();
+    let reply = agent
+        .process_turn_streaming(request, tx)
+        .await
+        .expect("the turn can still reply");
+    assert_eq!(reply.response, "I left the limits alone.");
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turns")
+        .remove(0);
+    let calls = storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .expect("calls");
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        assert_eq!(call.status.as_deref(), Some("rejected"));
+        assert_eq!(call.execution, Some(ToolExecution::refused()));
+    }
+    let shown: Vec<_> = drain_events(events)
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolEnd { status, .. } => Some(status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, ["rejected"; 3]);
 }
 
 /// The tool learns what would change only after dispatch.

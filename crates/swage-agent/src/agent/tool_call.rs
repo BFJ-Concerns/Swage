@@ -440,22 +440,28 @@ impl Agent {
             }
             result => (result?, None),
         };
-        // A call that answered a stop with what it had done is
-        // settled with a stopped call's status, as one cut off
-        // is, so its record and its event say one thing.
+        // A tool may ask after it has started and return an ordinary
+        // error when the person says no. Keep the tool's account of what
+        // ran, and the decision that stopped it, together on the record.
+        use swage_protocol::client::conversation::ToolOutcome;
         let mut dispatch_result = dispatch_result;
-        if dispatch_result.execution.outcome
-            == swage_protocol::client::conversation::ToolOutcome::Cancelled
-            && dispatch_result.status == "error"
-        {
-            dispatch_result.status = if approval_scope.call_interruption.get().is_some()
-                || approval_scope.reply_closed()
-            {
-                swage_storage::store::INTERRUPTED_TOOL_STATUS
-            } else {
-                self.stopped_call_settlement(execution.turn_id).await.1
+        if dispatch_result.status == "error" {
+            match dispatch_result.execution.outcome {
+                ToolOutcome::Refused | ToolOutcome::Failed if approval_scope.declined_by_person => {
+                    dispatch_result.status = "rejected".to_owned();
+                }
+                ToolOutcome::Cancelled => {
+                    dispatch_result.status = if approval_scope.call_interruption.get().is_some()
+                        || approval_scope.reply_closed()
+                    {
+                        swage_storage::store::INTERRUPTED_TOOL_STATUS
+                    } else {
+                        self.stopped_call_settlement(execution.turn_id).await.1
+                    }
+                    .to_owned();
+                }
+                _ => {}
             }
-            .to_owned();
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -598,8 +604,8 @@ impl Agent {
             content: safe_result,
             is_error,
             images: result_images,
-            // A declined approval has status rejected and never executed.
-            // A tool rejecting its own result has execution outcome Rejected.
+            // The status records a person's no. ToolOutcome::Rejected
+            // means the tool itself rejected its result and still counts.
             outcome: (status != "rejected").then_some(dispatch_result.execution.outcome),
         })
     }

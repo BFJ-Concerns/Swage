@@ -1754,6 +1754,124 @@ mod tests {
         );
     }
 
+    /// A browser can ask before handing over a page, or after a click.
+    /// It can also finish successfully without opening a declined site.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn declining_a_running_tools_question_preserves_what_ran() {
+        use swage_core::ToolError;
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_tool::question::ToolQuestion;
+
+        struct Visit;
+        #[async_trait]
+        impl Tool for Visit {
+            fn name(&self) -> &str {
+                "visit"
+            }
+            fn description(&self) -> &str {
+                "Open a page."
+            }
+            fn parameters(&self) -> Value {
+                json!({"type":"object"})
+            }
+            async fn execute(
+                &self,
+                params: Value,
+                ctx: &dyn ToolContext,
+            ) -> Result<Value, ToolError> {
+                let hand_over = params["action"] == "hand_over";
+                let subject = if hand_over {
+                    QuestionSubject::SignIn {
+                        site: "shop.example".into(),
+                        session_id: ctx.session_id().parse().expect("session id"),
+                    }
+                } else {
+                    QuestionSubject::Site {
+                        host: "shop.example".into(),
+                    }
+                };
+                let decision = ctx
+                    .questions()
+                    .expect("an attended turn")
+                    .ask(ToolQuestion {
+                        subject,
+                        tool_name: self.name().into(),
+                        arguments: params.clone(),
+                        prompt: "Continue?".into(),
+                        context: None,
+                        timeout_secs: None,
+                        timeout_policy: None,
+                        hook_name: None,
+                        under_way: None,
+                        gone: None,
+                    })
+                    .await;
+                assert!(matches!(
+                    decision,
+                    Err(swage_tool::question::QuestionError::Rejected)
+                ));
+                if params["action"] != "snapshot" {
+                    let error = ToolError::ExecutionFailed {
+                        name: self.name().into(),
+                        message: "Page left open".into(),
+                    };
+                    return Err(if hand_over {
+                        error.before_execution()
+                    } else {
+                        error.after_execution()
+                    });
+                }
+                Ok(json!({"page":"shop"}))
+            }
+        }
+        let mut hosted = hosted(false, ApprovalDecisionValue::Rejected).await;
+        let visit = Arc::new(Visit) as Arc<dyn Tool>;
+        hosted.turn.agent.tool_dispatcher = Some(ToolDispatcher::allow_all([visit]));
+        for (id, action) in ["hand_over", "hand_over", "hand_over", "click", "snapshot"]
+            .into_iter()
+            .enumerate()
+        {
+            let result = hosted
+                .turn
+                .call_tool(
+                    &ToolCall {
+                        call_id: id.to_string(),
+                        name: "visit".into(),
+                        arguments: json!({"action":action}),
+                    },
+                    1,
+                    std::future::pending(),
+                )
+                .await
+                .expect("a personal decline does not end the turn");
+            assert_eq!(result.is_error, action != "snapshot");
+        }
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(hosted.turn.execution().turn_id)
+            .await
+            .expect("tool records");
+        let outcomes: Vec<_> = calls
+            .iter()
+            .map(|c| {
+                (
+                    c.status.as_deref().expect("status"),
+                    c.execution.expect("execution"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                ("rejected", ToolExecution::refused()),
+                ("rejected", ToolExecution::refused()),
+                ("rejected", ToolExecution::refused()),
+                ("rejected", ToolExecution::failed()),
+                ("success", ToolExecution::succeeded()),
+            ]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_program_reporting_its_last_failure_after_stop_keeps_the_result() {
         let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
