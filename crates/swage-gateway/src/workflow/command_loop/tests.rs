@@ -2895,12 +2895,12 @@ async fn interrupted_board_write(stopped: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_board_write_keeps_its_result_when_the_run_owes_an_ending() {
-    interrupted_board_write(true).await;
+    Box::pin(interrupted_board_write(true)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_board_write_replays_the_original_post_without_enrolling_again() {
-    interrupted_board_write(false).await;
+    Box::pin(interrupted_board_write(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
