@@ -107,13 +107,16 @@ in one step. Let a reply's length follow what its reader needs: the request \
 is not restated, and a closing summary appears only where the work was long \
 enough to need one.";
 
-/// The fallback for a GPT-family model with no scaffold of its own.
+/// The fallback for a GPT-family model with no scaffold of its own. It ends
+/// a turn for a decision only where the session has no way to get one while
+/// the turn runs, so that the sentence holds for a session that can put a
+/// question to the operator and for one that cannot, and names no tool.
 const GPT_NORMS: &str = "\
 Carry a request through to its end in one turn. When a step fails, take \
 another route the request allows; end the turn with the work unfinished only \
-when going on needs a decision or a permission the request did not give, and \
-say which. Give each tool the arguments its description declares, named and \
-typed as declared.";
+when going on needs a permission the request did not give, or a decision you \
+have no way to get while the turn runs, and say which. Give each tool the \
+arguments its description declares, named and typed as declared.";
 
 // The native scaffolds below are sourced, not authored: each restates what
 // the model's own vendor harness tells it, as a capture of that harness
